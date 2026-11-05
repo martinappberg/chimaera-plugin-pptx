@@ -57,6 +57,20 @@ mod fixture_tests {
         assert!(has(3, "empty-placeholder"), "{lines:#?}");
         assert!(!has(3, "overflow"), "{lines:#?}");
         assert_eq!(all[0].severity, "error");
+        // A shape's finding links to the shape: its slide and its box in points.
+        let off = all
+            .iter()
+            .find(|f| f.slide == 2 && f.code == "off-slide")
+            .unwrap();
+        let place = off.place("flawed.pptx").unwrap();
+        assert!(place.starts_with("flawed.pptx#slide=2&xywh="), "{place}");
+        assert_eq!(
+            place.rsplit('=').next().unwrap().split(',').count(),
+            4,
+            "{place}"
+        );
+        let deck_wide = all.iter().find(|f| f.slide == 0).unwrap();
+        assert!(deck_wide.place("flawed.pptx").is_none());
         eprintln!("{}", lines.join("\n"));
     }
 

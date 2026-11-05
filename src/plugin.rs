@@ -643,7 +643,9 @@ pub fn parse_slides(spec: &str, pages: usize) -> Vec<usize> {
     out
 }
 
-fn findings_text(all: &[Finding], measured: bool) -> String {
+/// The findings as an agent reads them, each with a link to its place
+/// (`deck.pptx#slide=N&xywh=…`) that opens the slide with the shape outlined.
+fn findings_text(path: &str, all: &[Finding], measured: bool) -> String {
     let fix: Vec<&Finding> = all.iter().filter(|f| f.severity != "info").collect();
     let notes: Vec<&Finding> = all.iter().filter(|f| f.severity == "info").collect();
     let mut t = String::new();
@@ -652,19 +654,28 @@ fn findings_text(all: &[Finding], measured: bool) -> String {
     } else {
         t.push_str(&format!("{} to fix:\n", fix.len()));
         for f in fix.iter().take(60) {
-            t.push_str(&format!("- {}\n", f.line()));
+            t.push_str(&format!("- {}{}\n", f.line(), at(f, path)));
         }
     }
     if !notes.is_empty() {
         t.push_str(&format!("\nNotes ({}):\n", notes.len()));
         for f in notes.iter().take(30) {
-            t.push_str(&format!("- {}\n", f.line()));
+            t.push_str(&format!("- {}{}\n", f.line(), at(f, path)));
         }
     }
     if !measured {
         t.push_str("\n(Overflow is measured on a render: call render_slides to check it.)\n");
     }
+    if !fix.is_empty() {
+        t.push_str("\n(Each \"at\" link opens that slide in the deck viewer with the shape outlined; use it when you point the user at a problem.)\n");
+    }
     t
+}
+
+fn at(f: &Finding, path: &str) -> String {
+    f.place(path)
+        .map(|p| format!(" (at {p})"))
+        .unwrap_or_default()
 }
 
 fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
@@ -736,7 +747,7 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
         match check(cx, path) {
             Ok(Some((all, measured))) => {
                 t.push('\n');
-                t.push_str(&findings_text(&all, measured));
+                t.push_str(&findings_text(path, &all, measured));
             }
             Ok(None) => t.push_str("\nThe deck is large: it is being copied to be checked; call check_deck in a moment.\n"),
             Err(e) => t.push_str(&format!("\nThe deck couldn't be checked: {e}\n")),
@@ -801,9 +812,10 @@ impl Plugin for Pptx {
                     Err(e) => return ToolResult::error(e),
                 };
                 match check(&cx, &path) {
-                    Ok(Some((all, measured))) => {
-                        ToolResult::text(format!("{path}: {}", findings_text(&all, measured)))
-                    }
+                    Ok(Some((all, measured))) => ToolResult::text(format!(
+                        "{path}: {}",
+                        findings_text(&path, &all, measured)
+                    )),
                     Ok(None) => {
                         let job = render_of(&cx, &path)["copy_job"]
                             .as_str()
@@ -843,9 +855,10 @@ impl Plugin for Pptx {
             ("check_deck", _) => {
                 note_copy(&cx, &path, job);
                 match check(&cx, &path) {
-                    Ok(Some((all, measured))) => {
-                        ToolResult::text(format!("{path}: {}", findings_text(&all, measured)))
-                    }
+                    Ok(Some((all, measured))) => ToolResult::text(format!(
+                        "{path}: {}",
+                        findings_text(&path, &all, measured)
+                    )),
                     Ok(None) => {
                         ToolResult::error("the copy isn't readable yet; call check_deck again")
                     }

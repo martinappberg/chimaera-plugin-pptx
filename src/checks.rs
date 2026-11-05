@@ -10,6 +10,8 @@ use crate::pptx::{Deck, Kind, Rect, Shape, Slide, EMU_PT};
 pub struct Finding {
     pub slide: usize,
     pub shape: Option<String>,
+    /// Where the shape sits on its slide (EMU), for a link to it.
+    pub rect: Option<Rect>,
     /// `error`, `warning` or `info`.
     pub severity: &'static str,
     pub code: &'static str,
@@ -29,11 +31,32 @@ impl Finding {
         Finding {
             slide,
             shape: shape.map(|s| s.name.clone()).filter(|n| !n.is_empty()),
+            rect: shape.and_then(|s| s.rect),
             severity,
             code,
             message,
             fix: fix.to_string(),
         }
+    }
+
+    /// A link to the finding's place in the deck viewer: `deck.pptx#slide=3`,
+    /// with `&xywh=x,y,w,h` (points from the slide's top-left) when the
+    /// shape's box is known. None for a deck-wide finding.
+    pub fn place(&self, path: &str) -> Option<String> {
+        if self.slide == 0 {
+            return None;
+        }
+        let mut link = format!("{path}#slide={}", self.slide);
+        if let Some(r) = self.rect.filter(|r| r.w > 0 && r.h > 0) {
+            let pt = |emu: i64| (emu as f64 / 12700.0).round() as i64;
+            let (x, y) = (pt(r.x).max(0), pt(r.y).max(0));
+            link.push_str(&format!(
+                "&xywh={x},{y},{},{}",
+                pt(r.w).max(1),
+                pt(r.h).max(1)
+            ));
+        }
+        Some(link)
     }
 
     /// One line an agent reads: `slide 3 · "Title 1": … Fix: …`.
