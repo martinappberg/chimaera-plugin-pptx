@@ -172,6 +172,7 @@ pub struct Sheet {
     pub w: u32,
     pub h: u32,
     pub rgba: Vec<u8>,
+    cols: u32,
     cell_w: u32,
     cell_h: u32,
 }
@@ -179,21 +180,30 @@ pub struct Sheet {
 pub const SHEET_COLS: u32 = 4;
 pub const SHEET_ROWS: u32 = 3;
 const GAP: u32 = 16;
+/// Room above each slide for its number, so it never covers the slide.
+const LABEL: u32 = 26;
+const GROUND: [u8; 3] = [0xE6, 0xE8, 0xEC];
+const EDGE: [u8; 3] = [0xC4, 0xC9, 0xD1];
+const INK: [u8; 3] = [0x3F, 0x45, 0x4F];
 
 impl Sheet {
+    /// A sheet for `count` slides: up to 4 a row (fewer for a short deck),
+    /// on a light neutral ground.
     pub fn new(width: u32, aspect: f64, count: u32) -> Sheet {
-        let cell_w = (width - GAP * (SHEET_COLS + 1)) / SHEET_COLS;
+        let cols = count.clamp(1, SHEET_COLS);
+        let cell_w = (width - GAP * (cols + 1)) / cols;
         let cell_h = (f64::from(cell_w) / aspect).round() as u32;
-        let rows = count.div_ceil(SHEET_COLS).clamp(1, SHEET_ROWS);
-        let h = GAP + rows * (cell_h + GAP);
+        let rows = count.div_ceil(cols).clamp(1, SHEET_ROWS);
+        let h = GAP + rows * (LABEL + cell_h + GAP);
         let mut rgba = vec![0u8; (width * h * 4) as usize];
         for px in rgba.as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&[0x3A, 0x3D, 0x44, 0xFF]);
+            *px = [GROUND[0], GROUND[1], GROUND[2], 0xFF];
         }
         Sheet {
             w: width,
             h,
             rgba,
+            cols,
             cell_w,
             cell_h,
         }
@@ -205,12 +215,16 @@ impl Sheet {
 
     /// Put the `slot`-th thumbnail (already `cell_width` wide) in place.
     pub fn put(&mut self, slot: u32, number: usize, tw: u32, th: u32, thumb: &[u8]) {
-        let (col, row) = (slot % SHEET_COLS, slot / SHEET_COLS);
+        let (col, row) = (slot % self.cols, slot / self.cols);
         let ox = GAP + col * (self.cell_w + GAP);
-        let oy = GAP + row * (self.cell_h + GAP);
-        for y in 0..th.min(self.cell_h) {
-            for x in 0..tw.min(self.cell_w) {
-                let s = ((y * tw + x) * 4) as usize;
+        let oy = GAP + row * (LABEL + self.cell_h + GAP) + LABEL;
+        let stride = tw;
+        let (tw, th) = (tw.min(self.cell_w), th.min(self.cell_h));
+        // A hairline around the slide, so a white slide reads as a page.
+        self.fill(ox - 1, oy - 1, tw + 2, th + 2, EDGE);
+        for y in 0..th {
+            for x in 0..tw {
+                let s = ((y * stride + x) * 4) as usize;
                 let d = (((oy + y) * self.w + ox + x) * 4) as usize;
                 let a = u32::from(thumb[s + 3]);
                 for c in 0..3 {
@@ -221,34 +235,23 @@ impl Sheet {
                 self.rgba[d + 3] = 255;
             }
         }
-        self.label(ox + 6, oy + 6, number);
+        self.label(ox, oy - LABEL + 4, number);
     }
 
-    /// The slide number, white on a dark pill, in a 5×7 bitmap face at 3×.
+    /// The slide number above its slide, in a 5×7 bitmap face at 2×.
     fn label(&mut self, x: u32, y: u32, n: usize) {
         let digits: Vec<usize> = n
             .to_string()
             .bytes()
             .map(|b| usize::from(b - b'0'))
             .collect();
-        let scale = 3;
-        let (dw, dh) = (5 * scale, 7 * scale);
-        let pad = 5;
-        let w = pad * 2 + digits.len() as u32 * (dw + scale) - scale;
-        let h = pad * 2 + dh;
-        self.fill(x, y, w, h, [0x11, 0x13, 0x18]);
+        let scale = 2;
         for (k, d) in digits.iter().enumerate() {
-            let gx = x + pad + k as u32 * (dw + scale);
+            let gx = x + k as u32 * (6 * scale);
             for (row, bits) in DIGITS[*d].iter().enumerate() {
                 for col in 0..5 {
                     if bits & (0b10000 >> col) != 0 {
-                        self.fill(
-                            gx + col * scale,
-                            y + pad + row as u32 * scale,
-                            scale,
-                            scale,
-                            [0xFF, 0xFF, 0xFF],
-                        );
+                        self.fill(gx + col * scale, y + row as u32 * scale, scale, scale, INK);
                     }
                 }
             }

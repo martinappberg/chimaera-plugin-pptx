@@ -12,7 +12,7 @@ eleven layouts, and writes for each theme into themes/out/:
     <theme>-preview.png   contact sheet of the sample (with --preview)
 
 and themes/layouts.json (the shared layout/placeholder table). The templates are
-and the json are also copied to skill/decks/themes/.
+and the json are also copied to agent/skills/decks/themes/.
 """
 
 from __future__ import annotations
@@ -36,9 +36,9 @@ from pptx.oxml import parse_xml
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = HERE / "out"
-SKILL_THEMES = ROOT / "skill" / "decks" / "themes"
+SKILL_THEMES = ROOT / "agent" / "skills" / "decks" / "themes"
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(ROOT / "skill" / "decks" / "scripts"))
+sys.path.insert(0, str(ROOT / "agent" / "skills" / "decks" / "scripts"))
 
 import specs  # noqa: E402
 from specs import LAYOUTS, PROMPT, PURPOSE, SLIDE_H, SLIDE_W, SLDNUM, THEMES  # noqa: E402

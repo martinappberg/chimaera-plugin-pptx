@@ -497,7 +497,15 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
             let Some(rect) = s.rect else { continue };
             let (x0, y0, x1, y1) = to_page(rect);
             let own = letters(&s.text());
-            let mine: Vec<&TextLine> = page
+            let size_pt = s
+                .paras
+                .iter()
+                .flat_map(|p| &p.runs)
+                .find(|r| !r.text.trim().is_empty())
+                .map_or(18.0, |r| f64::from(r.size))
+                * sy;
+            // Lines with this shape's words, in its column, top to bottom.
+            let mut candidates: Vec<&TextLine> = page
                 .lines
                 .iter()
                 .filter(|l| {
@@ -509,17 +517,27 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
                         && l.y1 > y0 - 2.0
                 })
                 .collect();
-            if mine.is_empty() {
-                continue;
+            candidates.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+            // Its text starts inside the box and runs on line after line: a
+            // word lower down that merely repeats one of its words (a chart
+            // label under a title) is not its overflow.
+            let mut mine: Vec<&TextLine> = Vec::new();
+            let mut last_bottom: Option<f64> = None;
+            for l in candidates {
+                let follows = match last_bottom {
+                    None => l.y0 < y1 && l.y0 > y0 - size_pt,
+                    Some(b) => l.y0 - b < size_pt * 1.6,
+                };
+                if follows {
+                    last_bottom = Some(last_bottom.map_or(l.y1, |b| b.max(l.y1)));
+                    mine.push(l);
+                } else if last_bottom.is_some() {
+                    break;
+                }
             }
             let bottom = mine.iter().map(|l| l.y1).fold(f64::MIN, f64::max);
             let right = mine.iter().map(|l| l.x1).fold(f64::MIN, f64::max);
-            let size = s
-                .paras
-                .iter()
-                .flat_map(|p| &p.runs)
-                .find(|r| !r.text.trim().is_empty())
-                .map_or(18.0, |r| f64::from(r.size));
+            let size = size_pt / sy;
             let below = bottom - y1;
             let past = right - x1;
             if bottom > page.h + 1.0 || right > page.w + 1.0 {
@@ -817,6 +835,49 @@ mod tests {
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].code, "overflow");
         assert!(f[0].message.contains("past the bottom"), "{}", f[0].message);
+    }
+
+    #[test]
+    fn a_word_far_below_that_repeats_a_title_word_is_not_overflow() {
+        // "May" on a chart axis under a title that says "May".
+        let title = shape(
+            "Title 1",
+            Some("title"),
+            Rect {
+                x: INCH * 8 / 10,
+                y: INCH / 2,
+                w: 11 * INCH,
+                h: INCH,
+            },
+            "Signups nearly doubled after the May redesign",
+            32.0,
+        );
+        let d = deck(vec![title]);
+        let line = |x0: f64, y0: f64, y1: f64, t: &str| TextLine {
+            x0,
+            y0,
+            x1: x0 + 60.0,
+            y1,
+            text: t.into(),
+        };
+        let measured = Measured {
+            pages: vec![Page {
+                w: 960.0,
+                h: 540.0,
+                lines: vec![
+                    TextLine {
+                        x0: 58.0,
+                        y0: 39.0,
+                        x1: 707.0,
+                        y1: 73.0,
+                        text: "Signups nearly doubled after the May redesign".into(),
+                    },
+                    line(422.0, 449.0, 465.0, "May"),
+                ],
+            }],
+            fonts: vec![],
+        };
+        assert!(measured_checks(&d, &measured).is_empty());
     }
 
     #[test]

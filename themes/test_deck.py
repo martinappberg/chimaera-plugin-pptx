@@ -18,7 +18,7 @@ from PIL import Image, ImageDraw
 from pptx import Presentation
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "skill" / "decks" / "scripts"))
+sys.path.insert(0, str(HERE.parent / "agent" / "skills" / "decks" / "scripts"))
 from deck import add, add_chart, add_picture, layouts, open_theme  # noqa: E402
 
 SOFFICE = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")

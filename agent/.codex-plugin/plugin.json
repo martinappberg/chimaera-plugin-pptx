@@ -1,0 +1,20 @@
+{
+  "name": "decks",
+  "version": "0.1.0",
+  "description": "Make professional PowerPoint decks from curated themes: layouts and placeholders, native charts, and a checklist.",
+  "author": { "name": "Martin Kjellberg", "url": "https://github.com/martinappberg" },
+  "homepage": "https://github.com/martinappberg/chimaera-plugin-pptx",
+  "repository": "https://github.com/martinappberg/chimaera-plugin-pptx",
+  "license": "MIT",
+  "keywords": ["powerpoint", "pptx", "slides", "presentations"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Decks",
+    "shortDescription": "Professional PowerPoint decks from curated themes",
+    "longDescription": "Build .pptx decks from four curated themes with python-pptx: named layouts and placeholders, native charts, and a design checklist. Inside Chimaera, pairs with the PowerPoint plugin's render_slides and check_deck.",
+    "developerName": "Martin Kjellberg",
+    "category": "Productivity",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://github.com/martinappberg/chimaera-plugin-pptx"
+  }
+}

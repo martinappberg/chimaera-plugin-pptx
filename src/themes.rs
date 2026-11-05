@@ -58,6 +58,10 @@ pub const THEMES: &[Theme] = &[
 
 pub const LAYOUTS: &str = include_str!("../themes/layouts.json");
 
+/// The python-pptx helper the agent-side skill ships, written beside the
+/// themes (`scripts/deck.py` finds `../themes/<name>.pptx`).
+pub const DECK_PY: &str = include_str!("../agent/skills/decks/scripts/deck.py");
+
 pub fn find(name: &str) -> Option<&'static Theme> {
     let want = name.trim().to_ascii_lowercase();
     THEMES

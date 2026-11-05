@@ -1,0 +1,18 @@
+{
+  "name": "chimaera-plugin-pptx",
+  "owner": {
+    "name": "Martin Kjellberg",
+    "url": "https://github.com/martinappberg"
+  },
+  "metadata": {
+    "description": "Decks for agents: curated PowerPoint themes, a design checklist and a python-pptx helper.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "decks",
+      "description": "Make professional PowerPoint decks from curated themes: layouts and placeholders, native charts, and a checklist.",
+      "source": "./agent"
+    }
+  ]
+}

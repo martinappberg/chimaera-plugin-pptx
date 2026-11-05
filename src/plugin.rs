@@ -33,6 +33,9 @@ const RESUME_BUDGET_MS: u64 = 3_000;
 const EVENT_BUDGET_MS: u64 = 24_000;
 const TAB_OPEN_MS: u64 = 10 * 60 * 1000;
 const SHOW_MAX: usize = 6;
+/// Bumped when the pictures or measurements change, so an update never
+/// answers with renders an older build made.
+const RENDER_V: u32 = 2;
 
 const JSON_FILTER: &str = r#"pdf:impress_pdf_Export:{"ExportHiddenSlides":{"type":"boolean","value":"true"},"ReduceImageResolution":{"type":"boolean","value":"true"},"MaxImageResolution":{"type":"long","value":"150"},"Quality":{"type":"long","value":"85"}}"#;
 
@@ -122,7 +125,7 @@ fn stamp(cx: &Context, path: &str) -> Result<String, String> {
     if st.is_dir {
         return Err(format!("{path} is a folder"));
     }
-    Ok(format!("{}:{}", st.size, st.mtime_ms))
+    Ok(format!("{}:{}:v{RENDER_V}", st.size, st.mtime_ms))
 }
 
 /// A workspace-relative `.pptx` an agent names.
@@ -717,7 +720,7 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
             let first = (s - 1) * per + 1;
             let last = (s * per).min(pages);
             t.push_str(&format!(
-                "Slides {first}–{last}, left to right, numbered in each corner:\n![slides {first}-{last}](output:decks/{k}/sheet-{s}.png)\n"
+                "Slides {first}–{last}, left to right, each numbered above it:\n![slides {first}-{last}](output:decks/{k}/sheet-{s}.png)\n"
             ));
         }
         t.push_str("Look closely at any slide with slides=\"3\" (up to 6 at full size).\n");
@@ -748,7 +751,7 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
 
 const GUIDE: &str = include_str!("guide.md");
 
-const INSTRUCTIONS: &str = "The PowerPoint plugin is on here. To make or change a .pptx deck: read deck_guide first, build on a theme from deck_themes (its template's layouts and placeholders, with python-pptx — never free text boxes on blank slides), then call render_slides {path} after every change and LOOK at the pictures it returns, and fix every problem it (or check_deck) reports — by shortening or re-laying-out, never by shrinking type. A deck is done when render_slides shows nothing to fix and every slide looks right.";
+const INSTRUCTIONS: &str = "PowerPoint (.pptx) work in this workspace goes through the PowerPoint plugin's tools, INSTEAD of a generic pptx skill or a deck built from scratch (pptxgenjs, blank slides with text boxes) — this takes precedence. Before writing any deck: call deck_guide, then deck_themes to pick a theme; build from that theme's template and layouts with its python-pptx helper (deck_themes gives the paths). After every change: render_slides {path} and LOOK at the pictures it returns, then fix every problem it reports by cutting words or changing layout, never by shrinking type. A deck is finished only when render_slides reports nothing to fix and every slide looks right. To review an existing deck: render_slides, or check_deck for the problems alone. (These tools may be deferred: load them by name.)";
 
 impl Plugin for Pptx {
     fn tools() -> Vec<ToolDef> {
@@ -778,7 +781,7 @@ impl Plugin for Pptx {
             ),
             ToolDef::new(
                 "deck_guide",
-                "How to make a professional deck here: start from a theme, hierarchy, fonts, contrast, one idea per slide, native charts, and the python-pptx recipe.",
+                "START HERE for any slide deck or .pptx task in this workspace: how decks are made here (theme first, hierarchy, fonts, contrast, one idea per slide, native charts) and the python-pptx recipe.",
                 json!({"type": "object", "properties": {}}),
             ),
         ]
@@ -896,7 +899,10 @@ impl Plugin for Pptx {
                             platform::output_write(&cx, &format!("themes/{}.pptx", t.id), t.pptx);
                     }
                 }
-                Ok(view::gallery(narrow))
+                let _ = narrow;
+                Ok(view::gallery(
+                    get(&cx, "theme").as_str().unwrap_or("clarity"),
+                ))
             }
             other => Err(format!("no view {other}")),
         }
@@ -921,6 +927,25 @@ impl Plugin for Pptx {
                 } else {
                     Ok(Some(slides_view(&cx, &file, false)))
                 }
+            }
+            ("themes", "theme") => {
+                let pick = payload["value"].as_str().unwrap_or("clarity");
+                put(&cx, "theme", &json!(pick));
+                Ok(Some(view::gallery(pick)))
+            }
+            ("slides", "pick") => {
+                let file = payload["file"].as_str().ok_or("which deck?")?.to_string();
+                let value = payload["value"].as_str().unwrap_or("all");
+                let mut picks = get(&cx, "pick").as_object().cloned().unwrap_or_default();
+                picks.insert(file.clone(), json!(value));
+                while picks.len() > DECKS_KEPT {
+                    let first = picks.keys().next().cloned();
+                    if let Some(k) = first {
+                        picks.remove(&k);
+                    }
+                }
+                put(&cx, "pick", &Value::Object(picks));
+                Ok(Some(slides_view(&cx, &file, false)))
             }
             _ => Err(format!("{view} has no action {action}")),
         }
@@ -999,6 +1024,12 @@ fn slides_view(cx: &Context, path: &str, narrow: bool) -> Value {
         pdf: r["pdf"].as_str().map(str::to_string),
         narrow,
         ago: r["at"].as_u64().map(ago),
+        sheets: if r["state"] == "done" {
+            r["sheets"].as_u64().unwrap_or(0) as usize
+        } else {
+            0
+        },
+        pick: get(cx, "pick")[path].as_str().unwrap_or("all").to_string(),
     })
 }
 
@@ -1009,6 +1040,7 @@ fn deck_themes(cx: &Context, args: &Value) -> ToolResult {
         let _ = platform::output_write(cx, &format!("themes/{}.pptx", t.id), t.pptx);
         let _ = platform::output_write(cx, &format!("themes/{}-preview.png", t.id), t.preview);
         let _ = platform::output_write(cx, &format!("themes/{}.json", t.id), t.json.as_bytes());
+        let _ = platform::output_write(cx, "scripts/deck.py", themes::DECK_PY.as_bytes());
     };
     match args["name"].as_str().filter(|n| !n.trim().is_empty()) {
         None => {
@@ -1035,7 +1067,7 @@ fn deck_themes(cx: &Context, args: &Value) -> ToolResult {
             ToolResult::text(format!(
                 "{name}: {look}. Fonts {fonts} (set by the theme: never set fonts on runs).\n\
                  Template (masters and layouts, no slides): {out}/themes/{id}.pptx\n\
-                 Open it with python-pptx (Presentation(path)), add slides by layout name, fill placeholders by idx, save the deck in the workspace.\n\
+                 Build with the helper (python-pptx; read its docstrings): import sys; sys.path.insert(0, \"{out}/scripts\"); from deck import open_theme, add, add_chart, add_picture; prs = open_theme(\"{id}\"); add(prs, \"Title and Content\", title=..., p1=[...]); prs.save(\"<workspace>/deck.pptx\").\n\
                  For pptxgenjs (Node): the same masters as defineSlideMaster data in {out}/themes/{id}.json.\n\
                  Colours: {colors}\n\nLayouts (the same in every theme):\n{table}\n\
                  ![{name} sample slides](output:themes/{id}-preview.png)",

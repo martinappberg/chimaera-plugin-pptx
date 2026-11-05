@@ -21,11 +21,11 @@ python3 -m venv .venv && .venv/bin/pip install python-pptx lxml pillow
 | `specs.py` | The one spec per theme (colours, fonts, sizes, decor) and the shared layout geometry. A design fix is an edit here. |
 | `build.py` | Turns the specs into OOXML, writes everything below, checks it. |
 | `samples.py` | The sample deck per theme: a short story, one slide per layout, native charts. |
-| `test_deck.py` | Builds a deck on each theme with `skill/decks/scripts/deck.py` and renders it. |
+| `test_deck.py` | Builds a deck on each theme with `agent/skills/decks/scripts/deck.py` and renders it. |
 | `layouts.json` | The layout table: names, placeholder idx, type, purpose and box (EMU). Identical in every theme. |
-| `out/<theme>.pptx` | The template: master and layouts, no slides. Also copied to `skill/decks/themes/`. |
+| `out/<theme>.pptx` | The template: master and layouts, no slides. Also copied to `agent/skills/decks/themes/`. |
 | `out/<theme>-sample.pptx` | One slide per layout. |
-| `out/<theme>.json` | Colours, fonts and per-layout masters for pptxgenjs `defineSlideMaster` (inches). Also copied to `skill/decks/themes/`. |
+| `out/<theme>.json` | Colours, fonts and per-layout masters for pptxgenjs `defineSlideMaster` (inches). Also copied to `agent/skills/decks/themes/`. |
 | `out/<theme>-preview.png` | Contact sheet of the sample, rendered by LibreOffice. |
 
 ## Licence

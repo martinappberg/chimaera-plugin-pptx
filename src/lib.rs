@@ -61,14 +61,56 @@ mod fixture_tests {
     }
 
     #[test]
+    fn every_themes_sample_deck_passes_its_own_checks() {
+        for theme in ["clarity", "ink", "folio", "lab"] {
+            let bytes = std::fs::read(format!(
+                "{}/themes/out/{theme}-sample.pptx",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
+            let z = zip::Zip::open(&bytes).unwrap();
+            let deck = pptx::read(&z, &bytes).unwrap();
+            assert_eq!(deck.slides.len(), 11, "{theme}");
+            let bad: Vec<String> = checks::static_checks(&deck)
+                .iter()
+                .filter(|f| f.severity != "info")
+                .map(checks::Finding::line)
+                .collect();
+            assert!(bad.is_empty(), "{theme}: {bad:#?}");
+        }
+    }
+
+    #[test]
+    fn an_agents_themed_deck_measures_clean() {
+        // Built by an agent in a live run (Clarity theme, a native chart
+        // whose "May" label sits under a title that says May).
+        let bytes = fixture("agent-h1.pptx");
+        let z = zip::Zip::open(&bytes).unwrap();
+        let deck = pptx::read(&z, &bytes).unwrap();
+        let pdf = fixture("agent-h1.pdf");
+        let doc = render::Doc::open(pdf.clone()).unwrap();
+        let measured = checks::Measured {
+            pages: (0..doc.pages()).map(|i| doc.measure(i)).collect(),
+            fonts: render::Doc::fonts(&pdf),
+        };
+        let found: Vec<String> = checks::measured_checks(&deck, &measured)
+            .iter()
+            .chain(checks::static_checks(&deck).iter())
+            .filter(|f| f.severity != "info")
+            .map(checks::Finding::line)
+            .collect();
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
     fn pages_render_to_pictures_and_a_sheet() {
-        let doc = render::Doc::open(fixture("flawed.pdf")).unwrap();
+        let doc = render::Doc::open(fixture("agent-h1.pdf")).unwrap();
         let (w, h, rgba) = doc.rgba(0, 1600).unwrap();
         assert_eq!(w, 1600);
         assert!(h > 850 && h < 950, "{h}");
         let png = render::png(w, h, &rgba).unwrap();
-        let mut sheet = render::Sheet::new(1600, f64::from(w) / f64::from(h), 3);
-        for i in 0..3 {
+        let mut sheet = render::Sheet::new(1600, f64::from(w) / f64::from(h), 7);
+        for i in 0..7 {
             let (w, h, rgba) = doc.rgba(i, 800).unwrap();
             let (tw, th, t) = render::shrink(w, h, &rgba, sheet.cell_width());
             sheet.put(i as u32, i + 1, tw, th, &t);
