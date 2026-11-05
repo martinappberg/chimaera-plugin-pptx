@@ -192,13 +192,18 @@ pub fn gallery(pick: &str) -> Value {
         {"type": "keyvalue", "items": [
             {"key": "Fonts", "value": t.fonts},
             {"key": "For", "value": t.for_},
-            {"key": "Layouts", "value": "Title · Section · Title and Content · Two Content · Comparison · Title Only · Statement · Big Number · Figure · Figure and Notes · Closing"},
+            {"key": "Layouts", "value": "Title · Section · Title and Content · Two Content · Comparison · Title Only · Figure · Figure and Text · Two Figures · References · Closing"},
         ]},
         {"type": "row", "children": [
             {"type": "button", "label": "Ask agent", "action": "ask-agent", "icon": "bolt", "tone": "accent",
              "payload": {"text": format!("Build a deck on the {} theme about ", t.name)}},
             {"type": "button", "label": "Save template", "action": "save-to-workspace", "icon": "download",
              "payload": {"from": format!("output:themes/{}.pptx", t.id), "to": format!("{}.pptx", t.id)}},
+        ]},
+        {"type": "text", "text": "Something else? Describe the look, or give an agent your own template."},
+        {"type": "row", "children": [
+            {"type": "button", "label": "Describe a theme", "action": "ask-agent", "icon": "bolt",
+             "payload": {"text": "Make a deck theme that looks like this: "}},
         ]},
     ]});
     let mut tree = ui::tree(ui::stack(vec![

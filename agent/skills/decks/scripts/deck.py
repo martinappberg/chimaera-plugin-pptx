@@ -1,19 +1,22 @@
 """Build PowerPoint decks from a theme's layouts (python-pptx).
 
-    from deck import open_theme, add, add_chart, add_picture
-    prs = open_theme("clarity")                      # or a path to any .pptx template
+    from deck import open_theme, add, add_chart, add_picture, add_table
+    prs = open_theme("academic", footer="A. Researcher  ·  Annual Meeting 2026")
+                                    # or business, classic, dark, or a path to any .pptx / .potx template
     s = add(prs, "Title and Content", title="Revenue doubled in Q3",
             p1=["Driven by two new markets", ("Germany: +140%", 1)])
     s = add(prs, "Figure", title="Mobile drove the gain", p2="Figure 1. Conversion by device.")
     add_chart(s, 1, "column", ["Q1", "Q2", "Q3"], {"Mobile": [2.1, 2.9, 4.4]})
     prs.save("deck.pptx")
 
-    python deck.py layouts clarity|path/to/theme.pptx   # layout names and placeholder idx
+    python deck.py layouts academic|path/to/template.potx   # layout names and placeholder idx
 """
 from __future__ import annotations
 
 import copy
+import io
 import sys
+import zipfile
 from pathlib import Path
 
 from lxml import etree
@@ -23,11 +26,13 @@ from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION, XL_MARKER_STYLE
 from pptx.enum.shapes import PP_PLACEHOLDER
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
-from pptx.util import Pt
+from pptx.enum.dml import MSO_THEME_COLOR
+from pptx.util import Emu, Inches, Pt
 
 THEMES = Path(__file__).resolve().parent.parent / "themes"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+_CHROME = {PP_PLACEHOLDER.SLIDE_NUMBER, PP_PLACEHOLDER.FOOTER, PP_PLACEHOLDER.DATE}
 FIGURE_TYPES = {PP_PLACEHOLDER.OBJECT, PP_PLACEHOLDER.PICTURE, PP_PLACEHOLDER.CHART, PP_PLACEHOLDER.TABLE}
 CHARTS = {
     "column": XL_CHART_TYPE.COLUMN_CLUSTERED, "stacked_column": XL_CHART_TYPE.COLUMN_STACKED,
@@ -42,14 +47,44 @@ def theme_path(name_or_path) -> Path:
     return p if p.suffix.lower() in (".pptx", ".potx") else THEMES / f"{str(name_or_path).lower()}.pptx"
 
 
-def open_theme(name_or_path) -> Presentation:
-    """Open a theme or any deck as a template, with its slides removed."""
-    prs = Presentation(str(theme_path(name_or_path)))
+_TEMPLATE_TYPE = b"application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"
+_DECK_TYPE = b"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+_FOOTERS: dict[int, str] = {}
+
+
+def _load(path: Path):
+    """A .pptx, or a .potx (a PowerPoint template) read as a deck."""
+    if path.suffix.lower() != ".potx":
+        return Presentation(str(path))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(path) as src, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            if item.filename == "[Content_Types].xml":
+                data = data.replace(_TEMPLATE_TYPE, _DECK_TYPE)
+            dst.writestr(item, data)
+    buf.seek(0)
+    return Presentation(buf)
+
+
+def open_theme(name_or_path, footer=None) -> Presentation:
+    """Open a theme, or any deck or template (.pptx, .potx), with its slides removed.
+
+    footer: a line for every content slide's footer (presenter, venue, date), when the
+    template has a footer placeholder; add(..., footer=...) changes it for one slide.
+    """
+    path = theme_path(name_or_path)
+    if not path.is_file():
+        have = ", ".join(sorted(p.stem for p in THEMES.glob("*.pptx")))
+        raise FileNotFoundError(f"no theme or template {name_or_path!r}; themes: {have}")
+    prs = _load(path)
     lst = prs.slides._sldIdLst
     for sld in list(lst):
         rid = sld.rId
         lst.remove(sld)
         prs.part.drop_rel(rid)
+    if footer:
+        _FOOTERS[id(prs)] = str(footer)
     return prs
 
 
@@ -57,7 +92,7 @@ def layouts(prs):
     """[(layout name, [(idx, type, name), ...]), ...] — slide-number placeholders left out."""
     return [(l.name, [(p.placeholder_format.idx, p.placeholder_format.type.name if p.placeholder_format.type
                        else "OBJECT", p.name) for p in l.placeholders
-                      if p.placeholder_format.type != PP_PLACEHOLDER.SLIDE_NUMBER])
+                      if p.placeholder_format.type not in _CHROME])
             for l in prs.slide_layouts]
 
 
@@ -77,13 +112,29 @@ def _fill(ph, value):
         para.text, para.level = str(text), int(level)
 
 
-def add(prs, layout_name, fill=None, notes=None, number=True, **kw):
+def _copy_chrome(slide, layout_ph, text=None):
+    el = copy.deepcopy(layout_ph._element)
+    el.find(f"{P}nvSpPr/{P}cNvPr").set("id", str(slide.shapes._next_shape_id))
+    el.find(f"{P}spPr").clear()  # inherit the layout's position and style
+    if text is not None:
+        body = el.find(f"{P}txBody")
+        for para in body.findall(f"{A}p"):
+            body.remove(para)
+        para = etree.SubElement(body, f"{A}p")
+        run = etree.SubElement(para, f"{A}r")
+        etree.SubElement(run, f"{A}rPr", lang="en-US")
+        etree.SubElement(run, f"{A}t").text = text
+    slide.shapes._spTree.append(el)
+
+
+def add(prs, layout_name, fill=None, notes=None, number=True, footer=None, **kw):
     """Add a slide from a named layout and fill its placeholders by idx.
 
     fill: {idx: text}; or keywords title=... (idx 0) and p1=..., p2=... A value is a
     string (newlines split paragraphs) or a list of bullets, each a string or (text, level).
     Text placeholders left unfilled are removed; figure placeholders stay for
-    add_chart / add_picture. The layout's slide number is copied onto the slide.
+    add_chart / add_picture. The layout's slide number is copied onto the slide, and
+    its footer with the deck's footer line (open_theme(footer=...)) or this slide's.
     """
     values = dict(fill or {})
     for k, v in kw.items():
@@ -98,13 +149,13 @@ def add(prs, layout_name, fill=None, notes=None, number=True, **kw):
             ph._element.getparent().remove(ph._element)
     if values:
         raise KeyError(f"{layout_name!r} has no placeholder idx {sorted(values)}; see layouts()")
-    if number:
-        for ph in layout.placeholders:
-            if ph.placeholder_format.type == PP_PLACEHOLDER.SLIDE_NUMBER:
-                el = copy.deepcopy(ph._element)
-                el.find(f"{P}nvSpPr/{P}cNvPr").set("id", str(slide.shapes._next_shape_id))
-                el.find(f"{P}spPr").clear()  # inherit the layout's position and style
-                slide.shapes._spTree.append(el)
+    line = footer if footer is not None else _FOOTERS.get(id(prs))
+    for ph in layout.placeholders:
+        kind = ph.placeholder_format.type
+        if kind == PP_PLACEHOLDER.SLIDE_NUMBER and number:
+            _copy_chrome(slide, ph)
+        elif kind == PP_PLACEHOLDER.FOOTER and line:
+            _copy_chrome(slide, ph, line)
     if notes:
         slide.notes_slide.notes_text_frame.text = notes
     return slide
@@ -222,9 +273,49 @@ def add_picture(slide, idx, path):
     return pic
 
 
+def add_table(slide, rows, widths=None, header=True, size=None):
+    """A table under the title of a Title Only slide, in the theme's colours.
+
+    rows: a list of rows, each a list of cell texts; the first row is the header.
+    widths: relative column widths (e.g. [3, 1, 1]); size: font size in points
+    (default 18, 16 for tables over 8 rows). Keep tables short: a few rows and columns.
+    """
+    title = next((ph for ph in slide.placeholders if ph.placeholder_format.idx == 0), None)
+    W = slide.part.package.presentation_part.presentation.slide_width
+    left = title.left if title is not None else Inches(0.7)
+    top = (title.top + title.height + Inches(0.4)) if title is not None else Inches(1.7)
+    width = title.width if title is not None else W - 2 * left
+    n_rows, n_cols = len(rows), max(len(r) for r in rows)
+    size = size or (16 if n_rows > 8 else 18)
+    row_h = Pt(size * 2.1)
+    shape = slide.shapes.add_table(n_rows, n_cols, left, top, width, Emu(row_h * n_rows))
+    table = shape.table
+    widths = widths or [1] * n_cols
+    total = sum(widths)
+    for i, w in enumerate(widths[:n_cols]):
+        table.columns[i].width = Emu(int(width * w / total))
+    table.first_row = header
+    table.horz_banding = False
+    for r, row in enumerate(rows):
+        table.rows[r].height = Emu(row_h)
+        for c in range(n_cols):
+            cell = table.cell(r, c)
+            cell.text = str(row[c]) if c < len(row) else ""
+            cell.margin_left = cell.margin_right = Inches(0.12)
+            head = header and r == 0
+            cell.fill.solid()
+            cell.fill.fore_color.theme_color = MSO_THEME_COLOR.ACCENT_1 if head else (
+                MSO_THEME_COLOR.BACKGROUND_2 if r % 2 == 0 else MSO_THEME_COLOR.BACKGROUND_1)
+            for para in cell.text_frame.paragraphs:
+                for run in para.runs:
+                    run.font.size, run.font.bold = Pt(size), head
+                    run.font.color.theme_color = MSO_THEME_COLOR.BACKGROUND_1 if head else MSO_THEME_COLOR.TEXT_1
+    return table
+
+
 def main(argv):
     if len(argv) == 2 and argv[0] == "layouts":
-        prs = Presentation(str(theme_path(argv[1])))
+        prs = _load(theme_path(argv[1]))
         for name, phs in layouts(prs):
             print(f"{name}\n" + "".join(f"  idx {i:<2} {t.lower():<10} {n}\n" for i, t, n in phs), end="")
         return 0

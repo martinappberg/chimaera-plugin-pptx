@@ -1,6 +1,6 @@
 ---
 name: decks
-description: Make or edit PowerPoint decks (.pptx) that look designed, not default. Use whenever you create a presentation, slide deck or slides as a .pptx file, add or change slides in an existing deck, put a chart in a deck, or turn notes, a report or results into slides. Starts from a curated theme (Clarity, Ink, Folio, Lab), fills its layouts by placeholder, uses native charts, and renders the slides to check them.
+description: Make or edit PowerPoint decks (.pptx) that look professional and normal. Use whenever you create a presentation, slide deck or slides as a .pptx file, add or change slides in an existing deck, put a chart or table in a deck, or turn notes, a paper, a report or results into slides. Uses the theme or template the user names or describes (or a curated one: Academic, Classic, Business, Dark), fills its layouts by placeholder, uses native charts, and renders the slides to check them.
 ---
 
 # Decks
@@ -11,14 +11,14 @@ Good decks come from a theme's layouts, not from text boxes placed on blank slid
 
 When the PowerPoint plugin is on, prefer its tools:
 
-- `deck_themes` lists the themes and gives each template's path. Start from one.
+- `deck_themes` says which theme or template the user set for the workspace, lists the themes, and gives each template's path and the helpers' paths. Start there.
 - `render_slides` turns slides into pictures you can see. Use it after every change.
 - `check_deck` reports overflowing text, shapes off the slide, missing fonts, low contrast, inconsistent type and crowded slides. Fix the cause of each problem.
 - `deck_guide` has this checklist and the recipe.
 
 ## Elsewhere
 
-The four themes are bundled in `themes/` next to this file: `clarity.pptx`, `ink.pptx`, `folio.pptx`, `lab.pptx`. To see slides, render with LibreOffice if it is installed:
+The four themes are bundled in `themes/` next to this file: `academic.pptx`, `classic.pptx`, `business.pptx`, `dark.pptx`. To see slides, render with LibreOffice if it is installed:
 
 ```sh
 soffice --headless --convert-to pdf --outdir out deck.pptx
@@ -27,77 +27,98 @@ pdftoppm -png -r 60 out/deck.pdf out/slide     # then look at every out/slide-*.
 
 If neither is available, say so: you have not seen the slides.
 
-## Pick a theme
+## Choose the look
+
+1. **The user's words come first.** A theme they name; their own template or a deck whose look they want (`open_theme("their.potx")` opens any `.pptx` or `.potx`; `python scripts/deck.py layouts their.potx` lists its layouts and placeholder idx); or a look they describe, which `scripts/themekit.py make` turns into a theme (below).
+2. **Otherwise pick by purpose:**
 
 | Theme | Look | Fonts | For |
 |---|---|---|---|
-| Clarity | White, one cobalt accent, generous margins | Arial | Updates, proposals |
-| Ink | Near-black, warm white type, one amber accent | Arial | Talks, keynotes |
-| Folio | Warm paper, serif headlines, thin rules | Georgia / Arial | Narrative, reviews |
-| Lab | Light grey, figure-first, numbered captions | Calibri | Research talks, lab meetings |
+| Academic | White, navy titles over a thin rule, presenter and venue footer | Arial | Research talks, conferences, lab meetings |
+| Classic | White, serif headings, thin black rules, burgundy accent | Georgia / Arial | Reports, reviews, humanities and policy talks |
+| Business | White content slides, blue title and section slides | Arial | Business updates, proposals, reviews |
+| Dark | Charcoal background, white text, light-blue accent | Arial | Keynotes and talks in large, dim rooms |
 
-If the user already has a deck or template, use theirs: `open_theme("their.pptx")` works on any deck.
+3. **Not clear?** Ask one short question (a talk or a document? for whom?).
+
+### A look in the user's words
+
+`themekit.py make` starts from the closest curated theme and changes what the user asked for, keeping every layout and placeholder idx:
+
+```sh
+python scripts/themekit.py make --name Forest --base classic \
+    --background "#F7F5EF" --accent "#1E5631" --title-size 36 --cover color \
+    --out forest.pptx --sample forest-sample.pptx
+```
+
+Options: `--accent`, `--title-color`, `--text-color`, `--background` (a dark one makes a dark theme), `--heading-font`, `--body-font`, `--title-size` (20–48), `--body-size` (16–32), `--title-bold yes|no`, `--title-rule yes|no`, `--cover plain|color`, `--bullets '•,–'`, `--chart-colors`, `--logo logo.png`. Translate the user's words: named colours to hex, "big titles" to 36 or more, "minimal" to `--title-rule no --cover plain`, "our brand" to the colours, font and logo they give (ask for them if missing). It adjusts colours too light to read and prints a note; tell the user. Render the sample, show it, then build the deck with `open_theme("forest.pptx")`.
 
 ## The layouts
 
-Every theme has the same eleven layouts with the same placeholder `idx`:
+Every curated theme, and every theme made with themekit, has the same eleven layouts with the same placeholder `idx`:
 
 | Layout | Placeholders (idx) |
 |---|---|
-| Title | 0 title, 1 subtitle |
-| Section | 0 title, 1 short kicker ("Part 2") |
+| Title | 0 title, 1 presenters, affiliation, venue, date (one per line) |
+| Section | 0 title, 1 optional label ("Part 2") |
 | Title and Content | 0 title, 1 body |
 | Two Content | 0 title, 1 left body, 2 right body |
 | Comparison | 0 title, 1 left heading, 2 left body, 3 right heading, 4 right body |
-| Title Only | 0 title (your own content below) |
-| Statement | 0 one big sentence, 1 attribution or kicker |
-| Big Number | 0 the number, 1 what it means |
+| Title Only | 0 title (a table or your own content below) |
 | Figure | 0 title, 1 figure (chart or picture), 2 caption |
-| Figure and Notes | 0 title, 1 figure (left, ~60%), 2 notes (right) |
-| Closing | 0 title, 1 body |
+| Figure and Text | 0 title, 1 figure (left, ~60%), 2 text (right) |
+| Two Figures | 0 title, 1 left figure, 2 left caption, 3 right figure, 4 right caption |
+| References | 0 title, 1 references, one per paragraph |
+| Closing | 0 title, 1 acknowledgements, contact, next steps |
 
-`python scripts/deck.py layouts <theme>` prints the table for any deck.
+Content slides carry a footer (presenter · venue or date) and the slide number.
 
 ## The recipe (python-pptx)
 
 ```python
 import sys; sys.path.insert(0, "<this skill>/scripts")
-from deck import open_theme, add, add_chart, add_picture
+from deck import open_theme, add, add_chart, add_picture, add_table
 
-prs = open_theme("clarity")              # a bundled theme, or a path; sample slides removed
-add(prs, "Title", title="Checkout, simplified", p1="Q3 results  ·  Payments team")
-add(prs, "Title and Content", title="Conversion rose four points after the redesign",
-    p1=["Time to pay fell from 94 to 51 seconds",
-        ("Mobile gained most: +6.1 points", 1)],          # (text, level)
+prs = open_theme("academic", footer="A. Researcher  ·  Annual Meeting 2026")  # or a path to a template
+add(prs, "Title", title="Night temperature sets flowering time",
+    p1=["A. Researcher, B. Colleague", "Department of Plant Biology  ·  Annual Meeting 2026"])
+add(prs, "Title and Content", title="Plants with cool nights flowered 11 days later",
+    p1=["Same day length and day temperature in both chambers",
+        ("n = 96 plants per condition", 1)],          # (text, level)
     notes="Detail for the speaker goes here.")
-s = add(prs, "Figure", title="Conversion climbed every month after launch",
-        p2="Figure 1. Checkout conversion by device, January to September.")
-add_chart(s, 1, "line", ["Jan", "Feb", "Mar"], {"Mobile": [38, 41, 44], "Desktop": [52, 53, 54]})
-s = add(prs, "Figure and Notes", title="The new warehouse covers the north", p2=["80% of orders within 200 km"])
-add_picture(s, 1, "map.png")             # fitted inside the box, aspect ratio kept
+s = add(prs, "Figure", title="The colder the night, the later the flowering",
+        p2="Figure 1. Days to bolting against night temperature.")
+add_chart(s, 1, "scatter", None, {"Col-0": [(10, 44.5), (16, 37.4), (22, 31.2)]})
+s = add(prs, "Two Figures", title="Leaf number and bolting time agree",
+        p2="Figure 2. Rosette leaves.", p4="Figure 3. Days to bolting.")
+add_chart(s, 1, "column", ["Col-0", "flc-3"], {"22 °C": [12.1, 11.8], "12 °C": [16.4, 12.0]})
+add_picture(s, 3, "bolting.png")            # fitted inside the box, aspect ratio kept
+s = add(prs, "Title Only", title="Growth conditions")
+add_table(s, [["Condition", "Day / night", "Plants"], ["Warm", "22 / 22 °C", "96"], ["Cool", "22 / 12 °C", "96"]])
+add(prs, "References", title="References", p1=["Michaels SD, Amasino RM. Plant Cell. 1999;11:949–956."])
 prs.save("deck.pptx")
 ```
 
-- `add` fills placeholders by idx (`title=` is idx 0, `p1=` idx 1, ...). A value is a string or a list of bullets; a bullet may be `(text, level)`. Unfilled text placeholders are removed, so nothing shows "Click to add". It copies the slide number.
+- `add` fills placeholders by idx (`title=` is idx 0, `p1=` idx 1, ...). A value is a string or a list of bullets; a bullet may be `(text, level)`. Unfilled text placeholders are removed, so nothing shows "Click to add". It copies the slide number and the footer.
 - `add_chart(slide, idx, type, categories, series)`: `column`, `bar`, `stacked_column`, `stacked_bar`, `line`, `area`, `pie`, `doughnut`, `scatter` (series of `(x, y)` pairs). Options: `number_format='0"%"'`, `labels=True`, `legend=False`. It returns the python-pptx chart for further tweaks (axis range, axis titles).
-- Node: `themes/<theme>.json` describes each theme for pptxgenjs (`defineSlideMaster` per layout, colours, fonts). The same rules apply.
+- `add_table(slide, rows, widths=None)`: a short table under the title, header row in the accent.
+- Node: `themes/<theme>.json` describes each curated theme for pptxgenjs (`defineSlideMaster` per layout, colours, fonts). The same rules apply.
 
 ## The checklist
 
-1. **Start from a theme.** Every slide from a named layout; fill placeholders by idx. Never a blank slide with free text boxes. Never set fonts, sizes or colours on runs: the theme owns them. Title Only is the one place for your own shapes, and they use theme colours.
-2. **Hierarchy.** One headline per slide that states the point ("Revenue doubled in Q3", not "Q3 revenue"). The takeaway first. At most one level of sub-bullets.
-3. **Type.** The theme's two fonts only. Nothing under 14 pt (slide numbers excepted). If text does not fit, cut words or split the slide; never shrink the type.
-4. **Contrast.** Theme colours on theme backgrounds. Never text over a busy photo without a solid scrim behind it.
-5. **One idea per slide.** At most about six bullets or 60 words. Split rather than shrink; move detail to speaker notes.
-6. **Charts are charts.** Use native charts from the data (`add_chart`), in the theme's accents, so they stay editable and match. A picture only for a figure that already exists (a micrograph, a map, a screenshot). Let the title say what the chart shows; label axes and units; one message per chart.
-7. **Captions.** Figures get a caption that says what is shown and how it was measured; in Lab, number them ("Figure 1.").
+1. **Start from the theme.** Every slide from a named layout; fill placeholders by idx. Never a blank slide with free text boxes. Never set fonts, sizes or colours on runs: the theme owns them.
+2. **Titles say what the slide shows**, in a line or two. The content carries the talk: figures, results, methods, tables. Don't reduce a slide to one big number or slogan.
+3. **Type.** The theme's fonts only. Nothing under 14 pt (footer and slide numbers excepted). If text does not fit, cut words or split the slide; never shrink the type.
+4. **Contrast.** Theme colours on theme backgrounds. Never text over a busy photo without a solid band behind it.
+5. **One topic per slide.** At most about six bullets or 40 words. Split rather than shrink; move detail to speaker notes.
+6. **Figures.** Native charts from the data (`add_chart`), in the theme's colours, with a caption that says what is shown and how it was measured. A picture only for a figure that already exists (a plot from analysis code, a micrograph, a map). Label axes and units.
+7. **Citations.** Short form on the slide (Author et al., 2024); the full list on a References slide.
 8. **Look.** Render after every change and look at every slide: nothing overflowing or clipped, edges aligned, nothing crowded. With the plugin, run `check_deck` and fix each problem at its cause (shorter text, another layout).
 
 ## Common fixes
 
-- Title wraps to three lines: shorten it to the claim.
+- Title wraps to three lines: shorten it.
 - Too many bullets: split into two slides, or use Two Content.
-- A number is the point: use Big Number.
-- A quote or a recommendation: use Statement.
-- Comparing two options: use Comparison, with parallel bullets on each side.
-- A process or timeline: Title Only plus a few theme-coloured shapes, or bullets.
+- Two related plots: Two Figures. A plot and its explanation: Figure and Text.
+- Numbers in a grid: Title Only with `add_table`, or a chart if the trend is the point.
+- Comparing two options or models: Comparison, with parallel bullets on each side.

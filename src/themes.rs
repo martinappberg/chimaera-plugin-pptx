@@ -1,6 +1,7 @@
 //! The curated themes, embedded: each template (masters and layouts, no
 //! slides), its preview sheet and its pptxgenjs master description, plus
-//! the one layout table every theme shares (`themes/layouts.json`).
+//! the one layout table every theme shares (`themes/layouts.json`). None is
+//! the default: an agent picks by what the deck is for, or asks.
 
 pub struct Theme {
     pub id: &'static str,
@@ -15,52 +16,58 @@ pub struct Theme {
 
 pub const THEMES: &[Theme] = &[
     Theme {
-        id: "clarity",
-        name: "Clarity",
-        look: "White, one cobalt accent, generous margins",
-        fonts: "Arial / Arial",
-        for_: "updates, proposals",
-        pptx: include_bytes!("../themes/out/clarity.pptx"),
-        preview: include_bytes!("../themes/out/clarity-preview.png"),
-        json: include_str!("../themes/out/clarity.json"),
+        id: "academic",
+        name: "Academic",
+        look: "White, navy titles over a thin rule, a footer with presenter and venue",
+        fonts: "Arial",
+        for_: "research talks, conferences, lab meetings",
+        pptx: include_bytes!("../themes/out/academic.pptx"),
+        preview: include_bytes!("../themes/out/academic-preview.png"),
+        json: include_str!("../themes/out/academic.json"),
     },
     Theme {
-        id: "ink",
-        name: "Ink",
-        look: "Near-black, warm white text, one amber accent",
-        fonts: "Arial / Arial",
-        for_: "talks, keynotes",
-        pptx: include_bytes!("../themes/out/ink.pptx"),
-        preview: include_bytes!("../themes/out/ink-preview.png"),
-        json: include_str!("../themes/out/ink.json"),
-    },
-    Theme {
-        id: "folio",
-        name: "Folio",
-        look: "Warm paper, serif headlines, thin rules",
+        id: "classic",
+        name: "Classic",
+        look: "White, serif headings, thin black rules, a burgundy accent",
         fonts: "Georgia / Arial",
-        for_: "narrative, reviews",
-        pptx: include_bytes!("../themes/out/folio.pptx"),
-        preview: include_bytes!("../themes/out/folio-preview.png"),
-        json: include_str!("../themes/out/folio.json"),
+        for_: "reports, reviews, humanities and policy talks",
+        pptx: include_bytes!("../themes/out/classic.pptx"),
+        preview: include_bytes!("../themes/out/classic-preview.png"),
+        json: include_str!("../themes/out/classic.json"),
     },
     Theme {
-        id: "lab",
-        name: "Lab",
-        look: "Light grey, figure-first layouts, numbered captions",
-        fonts: "Calibri / Calibri",
-        for_: "research talks, lab meetings",
-        pptx: include_bytes!("../themes/out/lab.pptx"),
-        preview: include_bytes!("../themes/out/lab-preview.png"),
-        json: include_str!("../themes/out/lab.json"),
+        id: "business",
+        name: "Business",
+        look: "White content slides, blue title and section slides",
+        fonts: "Arial",
+        for_: "business updates, proposals, reviews",
+        pptx: include_bytes!("../themes/out/business.pptx"),
+        preview: include_bytes!("../themes/out/business-preview.png"),
+        json: include_str!("../themes/out/business.json"),
+    },
+    Theme {
+        id: "dark",
+        name: "Dark",
+        look: "Charcoal background, white text, a light-blue accent",
+        fonts: "Arial",
+        for_: "keynotes and talks in large, dim rooms",
+        pptx: include_bytes!("../themes/out/dark.pptx"),
+        preview: include_bytes!("../themes/out/dark-preview.png"),
+        json: include_str!("../themes/out/dark.json"),
     },
 ];
 
 pub const LAYOUTS: &str = include_str!("../themes/layouts.json");
 
-/// The python-pptx helper the agent-side skill ships, written beside the
-/// themes (`scripts/deck.py` finds `../themes/<name>.pptx`).
+/// The python-pptx helpers the agent-side skill ships, written beside the
+/// themes (`scripts/deck.py` finds `../themes/<name>.pptx`; `themekit.py`
+/// makes a theme from a description).
 pub const DECK_PY: &str = include_str!("../agent/skills/decks/scripts/deck.py");
+pub const THEMEKIT_PY: &str = include_str!("../agent/skills/decks/scripts/themekit.py");
+
+/// Bumped when a theme's files change, so a copy written to the output
+/// folder by an older version is replaced.
+pub const VERSION: &str = "2";
 
 pub fn find(name: &str) -> Option<&'static Theme> {
     let want = name.trim().to_ascii_lowercase();

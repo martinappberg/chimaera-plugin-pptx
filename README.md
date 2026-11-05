@@ -3,7 +3,7 @@
 A [Chimaera](https://github.com/martinappberg/chimaera) workbench plugin that helps agents make good `.pptx` decks, whichever agent you run.
 
 - **Agents see their slides.** `render_slides` renders a deck with LibreOffice and answers with pictures (a contact sheet, or chosen slides at full size), so the agent sees overflowing text and broken layouts itself.
-- **Themes.** Four curated themes (Clarity, Ink, Folio, Lab), each with the same eleven layouts and placeholders, fonts every PowerPoint has, and colours checked for contrast and colour-blind-safe charts. `deck_themes` hands an agent a template and a python-pptx helper; `deck_guide` teaches building from layouts instead of free text boxes.
+- **Themes.** Four plain, curated themes: **Academic** (research talks and conferences), **Classic** (reports and reviews), **Business** (business updates and proposals) and **Dark** (keynotes). Each has the same eleven layouts (figures with captions, two figures side by side, tables, references, a presenter and venue footer), fonts every PowerPoint has, and colours checked for contrast and colour-blind-safe charts. None is the default: the agent uses the theme you name, your own template (`.pptx` or `.potx`), or a look you describe in your own words, which `themekit.py make` turns into a theme of its own. Otherwise it picks by what the deck is for, or asks. Settings can pin a theme or a template for a workspace.
 - **Deck checks.** `check_deck` finds text overflowing its box (measured on the render), shapes off the slide, fonts the deck doesn't embed, low contrast, small or inconsistent type, crowded slides and empty placeholders. **Check** on any `.pptx` opens the Slides tab: its rendered slides beside their problems.
 
 The deck viewer and slide references are built into Chimaera; this plugin is the opt-in authoring half, because it brings LibreOffice.
@@ -14,7 +14,7 @@ LibreOffice (`soffice`) is the one program: the one on your terminals' PATH (a `
 
 ## Agent-side plugin (optional)
 
-The same repository is a Claude Code and Codex marketplace with one plugin, `decks`: a skill with the themes, the checklist and `deck.py`, useful outside Chimaera too. The card offers to install it; or `claude plugin marketplace add martinappberg/chimaera-plugin-pptx && claude plugin install decks@chimaera-plugin-pptx`.
+The same repository is a Claude Code and Codex marketplace with one plugin, `decks`: a skill with the themes, the checklist, `deck.py` and `themekit.py`, useful outside Chimaera too. The card offers to install it; or `claude plugin marketplace add martinappberg/chimaera-plugin-pptx && claude plugin install decks@chimaera-plugin-pptx`.
 
 ## Build
 
@@ -39,7 +39,8 @@ Themes: `.venv/bin/python themes/build.py --preview` (see [themes/README.md](the
 | `src/render.rs` | PDF → PNG, contact sheets, rendered text lines |
 | `src/zip.rs` | A small range-reading zip reader |
 | `src/view.rs`, `src/themes.rs`, `src/guide.md` | Screens, embedded themes, the agent guide |
-| `themes/` | Theme specs and generator; `themes/out/` is what ships |
+| `agent/skills/decks/scripts/themekit.py` | The layouts, the four theme specs, the generator and `make` (a theme from a description) |
+| `themes/` | Builds the curated themes and their previews; `themes/out/` is what ships |
 | `agent/` | The `decks` agent plugin (Claude Code and Codex) |
 
 MIT licensed. The themes are generated from python-pptx's default template (MIT); fonts are referenced, never shipped.

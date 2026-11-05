@@ -35,11 +35,11 @@ def figure_png(path: Path):
 
 
 def build(theme: str, out: Path) -> Path:
-    prs = open_theme(HERE / "out" / f"{theme}-sample.pptx")
+    prs = open_theme(HERE / "out" / f"{theme}-sample.pptx", footer="Operations  ·  November 2026")
     assert len(prs.slides) == 0
     names = [n for n, _ in layouts(prs)]
     assert len(names) == 11 and names[0] == "Title" and names[-1] == "Closing", names
-    add(prs, "Title", title="Quarterly review", p1="Operations  ·  November 2026")
+    add(prs, "Title", title="Quarterly review", p1=["Operations", "November 2026"])
     add(prs, "Title and Content", title="Shipping times fell by a third",
         p1=["Median delivery 2.1 days, down from 3.2", ("Largest gain in the north", 1),
             "Returns unchanged at 4%"], notes="Mention the new carrier contract.")
@@ -49,7 +49,7 @@ def build(theme: str, out: Path) -> Path:
             p2="Figure 1. Median delivery time in days, January to October 2026.")
     add_chart(s, 1, "line", ["Jan", "Mar", "May", "Jul", "Sep"], {"North": [3.4, 3.0, 2.4, 2.0, 1.8],
                                                                   "South": [3.0, 2.9, 2.6, 2.4, 2.3]})
-    s = add(prs, "Figure and Notes", title="The new warehouse covers the north",
+    s = add(prs, "Figure and Text", title="The new warehouse covers the north",
             p2=["One site within 200 km of 80% of orders", "Opened on 3 March"])
     png = out / f"{theme}-figure.png"
     figure_png(png)
@@ -66,7 +66,7 @@ def check(path: Path):
     W, H = prs.slide_width, prs.slide_height
     for n, slide in enumerate(prs.slides, 1):
         for ph in slide.placeholders:
-            if ph.has_text_frame and ph.placeholder_format.type.name != "SLIDE_NUMBER":
+            if ph.has_text_frame and ph.placeholder_format.type.name not in ("SLIDE_NUMBER", "FOOTER"):
                 assert ph.text_frame.text.strip(), f"slide {n}: empty placeholder {ph.name}"
         for sh in slide.shapes:
             if sh.width is not None:
@@ -84,15 +84,47 @@ def render(path: Path) -> int:
     return len(list(path.parent.glob(path.stem + "-*.png")))
 
 
+def template_and_made_theme(out: Path):
+    """A .potx opens as a template; a theme made from a description keeps every layout."""
+    import zipfile
+    import themekit
+    potx = out / "lab-template.potx"
+    with zipfile.ZipFile(HERE / "out" / "academic.pptx") as src, zipfile.ZipFile(potx, "w") as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            if item.filename == "[Content_Types].xml":
+                data = data.replace(b"presentation.main+xml", b"template.main+xml")
+            dst.writestr(item, data)
+    prs = open_theme(potx)
+    add(prs, "Title and Content", title="From a .potx", p1=["It opens"])
+    prs.save(str(out / "from-potx.pptx"))
+    notes = []
+    spec = themekit.derive("classic", "Forest", accent="#1E5631", background="#F7F5EF", title_size=36,
+                           cover="color", notes=notes)
+    themekit.write_theme(spec, out / "forest.pptx", out / "forest-sample.pptx")
+    check_sample = Presentation(str(out / "forest-sample.pptx"))
+    assert len(check_sample.slides) == 11
+    dark = themekit.derive("academic", "Night", accent="#9B8CFF", background="#140F2D", notes=notes)
+    assert dark["dark"]
+    themekit.write_theme(dark, out / "night.pptx")
+    try:
+        themekit.derive("academic", "Bad", body_size=10)
+        raise AssertionError("a 10 pt body was accepted")
+    except themekit.ThemeError:
+        pass
+    print(f"template and made themes: ok  ({'; '.join(notes) or 'no notes'})")
+
+
 def main(argv):
     out = Path(argv[0]) if argv else Path(tempfile.mkdtemp(prefix="deck-test-"))
     out.mkdir(parents=True, exist_ok=True)
-    for theme in ("clarity", "ink", "folio", "lab"):
+    for theme in ("academic", "classic", "business", "dark"):
         deck = build(theme, out)
         check(deck)
         pages = render(deck) if SOFFICE.exists() else None
         assert pages in (None, 6), f"{theme}: rendered {pages} pages"
         print(f"{theme}: ok  {deck}" + (f"  ({pages} pages rendered)" if pages else "  (LibreOffice not found)"))
+    template_and_made_theme(out)
 
 
 if __name__ == "__main__":

@@ -4,41 +4,41 @@
     "height": 6858000
   },
   "units": "EMU (914400 per inch)",
-  "note": "Identical in every theme. Fill placeholders by idx; slide-number placeholders (type sldNum, idx 12) are not listed.",
+  "note": "Identical in every theme. Fill placeholders by idx; the footer (idx 11) and slide number (idx 12) are set by deck.py, not listed.",
   "layouts": [
     {
       "name": "Title",
-      "slide_number": false,
+      "footer": false,
       "placeholders": [
         {
           "idx": 0,
           "type": "ctrTitle",
           "name": "Title",
-          "purpose": "Deck title: what this deck is about, in a few words",
+          "purpose": "Talk or deck title",
           "box": {
-            "x": 731520,
-            "y": 1325880,
-            "w": 10728655,
-            "h": 2514600
+            "x": 640080,
+            "y": 1554480,
+            "w": 10911535,
+            "h": 2057400
           }
         },
         {
           "idx": 1,
           "type": "subTitle",
           "name": "Subtitle",
-          "purpose": "Subtitle, presenter, date",
+          "purpose": "Presenter(s), affiliation, venue and date, one per line",
           "box": {
-            "x": 731520,
-            "y": 4224528,
-            "w": 9692640,
-            "h": 1005840
+            "x": 640080,
+            "y": 4005072,
+            "w": 10911535,
+            "h": 1737360
           }
         }
       ]
     },
     {
       "name": "Section",
-      "slide_number": false,
+      "footer": false,
       "placeholders": [
         {
           "idx": 0,
@@ -46,21 +46,21 @@
           "name": "Title",
           "purpose": "Section title",
           "box": {
-            "x": 731520,
-            "y": 3291840,
-            "w": 10728655,
-            "h": 2011680
+            "x": 640080,
+            "y": 2926080,
+            "w": 10911535,
+            "h": 1554480
           }
         },
         {
           "idx": 1,
           "type": "body",
-          "name": "Kicker",
-          "purpose": "Short section label, e.g. 'Part 2' or 'Results'",
+          "name": "Label",
+          "purpose": "Optional short label above the section title, e.g. 'Part 2'",
           "box": {
-            "x": 731520,
-            "y": 2423160,
-            "w": 9692640,
+            "x": 640080,
+            "y": 2240280,
+            "w": 10911535,
             "h": 502920
           }
         }
@@ -68,90 +68,90 @@
     },
     {
       "name": "Title and Content",
-      "slide_number": true,
+      "footer": true,
       "placeholders": [
         {
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Headline that states the point, one or two lines",
+          "purpose": "Slide title: what this slide shows, one or two lines",
           "box": {
-            "x": 731520,
-            "y": 502920,
-            "w": 10728655,
-            "h": 1005840
+            "x": 640080,
+            "y": 347472,
+            "w": 10911535,
+            "h": 868680
           }
         },
         {
           "idx": 1,
           "type": "body",
           "name": "Body",
-          "purpose": "Bullets: the takeaway first, at most one level of sub-bullets",
+          "purpose": "Bullets: the main point first, at most one level of sub-bullets",
           "box": {
-            "x": 731520,
-            "y": 1783080,
-            "w": 10728655,
-            "h": 4206240
+            "x": 640080,
+            "y": 1572768,
+            "w": 10911535,
+            "h": 4462272
           }
         }
       ]
     },
     {
       "name": "Two Content",
-      "slide_number": true,
+      "footer": true,
       "placeholders": [
         {
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Headline that states the point, one or two lines",
+          "purpose": "Slide title: what this slide shows, one or two lines",
           "box": {
-            "x": 731520,
-            "y": 502920,
-            "w": 10728655,
-            "h": 1005840
+            "x": 640080,
+            "y": 347472,
+            "w": 10911535,
+            "h": 868680
           }
         },
         {
           "idx": 1,
           "type": "body",
           "name": "Left Body",
-          "purpose": "Bullets: the takeaway first, at most one level of sub-bullets",
+          "purpose": "Bullets: the main point first, at most one level of sub-bullets",
           "box": {
-            "x": 731520,
-            "y": 1783080,
-            "w": 5120640,
-            "h": 4206240
+            "x": 640080,
+            "y": 1572768,
+            "w": 5227168,
+            "h": 4462272
           }
         },
         {
           "idx": 2,
           "type": "body",
           "name": "Right Body",
-          "purpose": "Bullets: the takeaway first, at most one level of sub-bullets",
+          "purpose": "Bullets: the main point first, at most one level of sub-bullets",
           "box": {
-            "x": 6339535,
-            "y": 1783080,
-            "w": 5120640,
-            "h": 4206240
+            "x": 6324448,
+            "y": 1572768,
+            "w": 5227168,
+            "h": 4462272
           }
         }
       ]
     },
     {
       "name": "Comparison",
-      "slide_number": true,
+      "footer": true,
       "placeholders": [
         {
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Headline that states the point, one or two lines",
+          "purpose": "Slide title: what this slide shows, one or two lines",
           "box": {
-            "x": 731520,
-            "y": 502920,
-            "w": 10728655,
-            "h": 1005840
+            "x": 640080,
+            "y": 347472,
+            "w": 10911535,
+            "h": 868680
           }
         },
         {
@@ -160,9 +160,9 @@
           "name": "Left Heading",
           "purpose": "Column heading, a few words",
           "box": {
-            "x": 731520,
-            "y": 1783080,
-            "w": 5120640,
+            "x": 640080,
+            "y": 1572768,
+            "w": 5227168,
             "h": 502920
           }
         },
@@ -170,12 +170,12 @@
           "idx": 2,
           "type": "body",
           "name": "Left Body",
-          "purpose": "Bullets: the takeaway first, at most one level of sub-bullets",
+          "purpose": "Bullets: the main point first, at most one level of sub-bullets",
           "box": {
-            "x": 731520,
-            "y": 2514600,
-            "w": 5120640,
-            "h": 3474720
+            "x": 640080,
+            "y": 2258568,
+            "w": 5227168,
+            "h": 3776472
           }
         },
         {
@@ -184,9 +184,9 @@
           "name": "Right Heading",
           "purpose": "Column heading, a few words",
           "box": {
-            "x": 6339535,
-            "y": 1783080,
-            "w": 5120640,
+            "x": 6324448,
+            "y": 1572768,
+            "w": 5227168,
             "h": 502920
           }
         },
@@ -194,108 +194,48 @@
           "idx": 4,
           "type": "body",
           "name": "Right Body",
-          "purpose": "Bullets: the takeaway first, at most one level of sub-bullets",
+          "purpose": "Bullets: the main point first, at most one level of sub-bullets",
           "box": {
-            "x": 6339535,
-            "y": 2514600,
-            "w": 5120640,
-            "h": 3474720
+            "x": 6324448,
+            "y": 2258568,
+            "w": 5227168,
+            "h": 3776472
           }
         }
       ]
     },
     {
       "name": "Title Only",
-      "slide_number": true,
+      "footer": true,
       "placeholders": [
         {
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Headline that states the point, one or two lines",
+          "purpose": "Slide title: what this slide shows, one or two lines",
           "box": {
-            "x": 731520,
-            "y": 502920,
-            "w": 10728655,
-            "h": 1005840
-          }
-        }
-      ]
-    },
-    {
-      "name": "Statement",
-      "slide_number": false,
-      "placeholders": [
-        {
-          "idx": 0,
-          "type": "title",
-          "name": "Statement",
-          "purpose": "One sentence the audience should remember",
-          "box": {
-            "x": 1527048,
-            "y": 594360,
-            "w": 9144000,
-            "h": 3063240
-          }
-        },
-        {
-          "idx": 1,
-          "type": "body",
-          "name": "Attribution",
-          "purpose": "Source, speaker, or a short kicker",
-          "box": {
-            "x": 1527048,
-            "y": 4041648,
-            "w": 9144000,
-            "h": 731520
-          }
-        }
-      ]
-    },
-    {
-      "name": "Big Number",
-      "slide_number": true,
-      "placeholders": [
-        {
-          "idx": 0,
-          "type": "title",
-          "name": "Number",
-          "purpose": "The number, with its unit (e.g. '41%', '2.4x', '$1.4M')",
-          "box": {
-            "x": 731520,
-            "y": 822960,
-            "w": 10728655,
-            "h": 2743200
-          }
-        },
-        {
-          "idx": 1,
-          "type": "body",
-          "name": "Label",
-          "purpose": "What the number means and where it comes from",
-          "box": {
-            "x": 731520,
-            "y": 3931920,
-            "w": 7680960,
-            "h": 1463040
+            "x": 640080,
+            "y": 347472,
+            "w": 10911535,
+            "h": 868680
           }
         }
       ]
     },
     {
       "name": "Figure",
-      "slide_number": true,
+      "footer": true,
       "placeholders": [
         {
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Headline that states the point, one or two lines",
+          "purpose": "Slide title: what this slide shows, one or two lines",
           "box": {
-            "x": 731520,
-            "y": 502920,
-            "w": 10728655,
-            "h": 1005840
+            "x": 640080,
+            "y": 347472,
+            "w": 10911535,
+            "h": 868680
           }
         },
         {
@@ -304,40 +244,40 @@
           "name": "Figure",
           "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box",
           "box": {
-            "x": 731520,
-            "y": 1783080,
-            "w": 10728655,
-            "h": 3703320
+            "x": 640080,
+            "y": 1572768,
+            "w": 10911535,
+            "h": 3931920
           }
         },
         {
           "idx": 2,
           "type": "body",
           "name": "Caption",
-          "purpose": "Numbered caption: 'Figure 1. What it shows; how it was measured.'",
+          "purpose": "Caption: what is shown and how it was measured ('Figure 1. ...')",
           "box": {
-            "x": 731520,
-            "y": 5605272,
-            "w": 10728655,
-            "h": 457200
+            "x": 640080,
+            "y": 5614416,
+            "w": 10911535,
+            "h": 420624
           }
         }
       ]
     },
     {
-      "name": "Figure and Notes",
-      "slide_number": true,
+      "name": "Figure and Text",
+      "footer": true,
       "placeholders": [
         {
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Headline that states the point, one or two lines",
+          "purpose": "Slide title: what this slide shows, one or two lines",
           "box": {
-            "x": 731520,
-            "y": 502920,
-            "w": 10728655,
-            "h": 1005840
+            "x": 640080,
+            "y": 347472,
+            "w": 10911535,
+            "h": 868680
           }
         },
         {
@@ -346,52 +286,148 @@
           "name": "Figure",
           "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box",
           "box": {
-            "x": 731520,
-            "y": 1783080,
-            "w": 6492240,
-            "h": 4206240
+            "x": 640080,
+            "y": 1572768,
+            "w": 6675120,
+            "h": 4462272
           }
         },
         {
           "idx": 2,
           "type": "body",
-          "name": "Notes",
-          "purpose": "Two to four short notes that explain the figure",
+          "name": "Text",
+          "purpose": "Text that goes with the figure: a few short bullets",
           "box": {
-            "x": 7680960,
-            "y": 1783080,
+            "x": 7772400,
+            "y": 1572768,
             "w": 3779215,
-            "h": 4206240
+            "h": 4462272
+          }
+        }
+      ]
+    },
+    {
+      "name": "Two Figures",
+      "footer": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Slide title: what this slide shows, one or two lines",
+          "box": {
+            "x": 640080,
+            "y": 347472,
+            "w": 10911535,
+            "h": 868680
+          }
+        },
+        {
+          "idx": 1,
+          "type": "obj",
+          "name": "Left Figure",
+          "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box",
+          "box": {
+            "x": 640080,
+            "y": 1572768,
+            "w": 5227168,
+            "h": 3703320
+          }
+        },
+        {
+          "idx": 2,
+          "type": "body",
+          "name": "Left Caption",
+          "purpose": "Caption: what is shown and how it was measured ('Figure 1. ...')",
+          "box": {
+            "x": 640080,
+            "y": 5385816,
+            "w": 5227168,
+            "h": 649224
+          }
+        },
+        {
+          "idx": 3,
+          "type": "obj",
+          "name": "Right Figure",
+          "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box",
+          "box": {
+            "x": 6324448,
+            "y": 1572768,
+            "w": 5227168,
+            "h": 3703320
+          }
+        },
+        {
+          "idx": 4,
+          "type": "body",
+          "name": "Right Caption",
+          "purpose": "Caption: what is shown and how it was measured ('Figure 1. ...')",
+          "box": {
+            "x": 6324448,
+            "y": 5385816,
+            "w": 5227168,
+            "h": 649224
+          }
+        }
+      ]
+    },
+    {
+      "name": "References",
+      "footer": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Slide title: what this slide shows, one or two lines",
+          "box": {
+            "x": 640080,
+            "y": 347472,
+            "w": 10911535,
+            "h": 868680
+          }
+        },
+        {
+          "idx": 1,
+          "type": "body",
+          "name": "References",
+          "purpose": "References, one per paragraph (Author et al., Journal, Year)",
+          "box": {
+            "x": 640080,
+            "y": 1572768,
+            "w": 10911535,
+            "h": 4462272
           }
         }
       ]
     },
     {
       "name": "Closing",
-      "slide_number": false,
+      "footer": false,
       "placeholders": [
         {
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Closing line: the ask, the decision, or thanks",
+          "purpose": "Closing line: thanks, questions, or the decision needed",
           "box": {
-            "x": 731520,
-            "y": 1325880,
-            "w": 10728655,
-            "h": 2514600
+            "x": 640080,
+            "y": 1554480,
+            "w": 10911535,
+            "h": 2057400
           }
         },
         {
           "idx": 1,
           "type": "body",
           "name": "Body",
-          "purpose": "Next steps, owner, contact",
+          "purpose": "Acknowledgements, contact, next steps",
           "box": {
-            "x": 731520,
-            "y": 4224528,
-            "w": 9692640,
-            "h": 1371600
+            "x": 640080,
+            "y": 4005072,
+            "w": 10911535,
+            "h": 2011680
           }
         }
       ]

@@ -62,7 +62,7 @@ mod fixture_tests {
 
     #[test]
     fn every_themes_sample_deck_passes_its_own_checks() {
-        for theme in ["clarity", "ink", "folio", "lab"] {
+        for theme in ["academic", "classic", "business", "dark"] {
             let bytes = std::fs::read(format!(
                 "{}/themes/out/{theme}-sample.pptx",
                 env!("CARGO_MANIFEST_DIR")
@@ -82,7 +82,7 @@ mod fixture_tests {
 
     #[test]
     fn an_agents_themed_deck_measures_clean() {
-        // Built by an agent in a live run (Clarity theme, a native chart
+        // Built by an agent in a live run (an earlier theme, a native chart
         // whose "May" label sits under a title that says May).
         let bytes = fixture("agent-h1.pptx");
         let z = zip::Zip::open(&bytes).unwrap();

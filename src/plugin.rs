@@ -751,7 +751,7 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
 
 const GUIDE: &str = include_str!("guide.md");
 
-const INSTRUCTIONS: &str = "PowerPoint (.pptx) work in this workspace goes through the PowerPoint plugin's tools, INSTEAD of a generic pptx skill or a deck built from scratch (pptxgenjs, blank slides with text boxes) — this takes precedence. Before writing any deck: call deck_guide, then deck_themes to pick a theme; build from that theme's template and layouts with its python-pptx helper (deck_themes gives the paths). After every change: render_slides {path} and LOOK at the pictures it returns, then fix every problem it reports by cutting words or changing layout, never by shrinking type. A deck is finished only when render_slides reports nothing to fix and every slide looks right. To review an existing deck: render_slides, or check_deck for the problems alone. (These tools may be deferred: load them by name.)";
+const INSTRUCTIONS: &str = "PowerPoint (.pptx) work in this workspace goes through the PowerPoint plugin's tools, INSTEAD of a generic pptx skill or a deck built from scratch (pptxgenjs, blank slides with text boxes) — this takes precedence. Before writing any deck: call deck_guide, then deck_themes. Use the theme or template the user names or describes (deck_themes says how, including the user's own template and a theme made from their description); otherwise pick by purpose and ask when unclear. Build from the theme's layouts with its python-pptx helper (deck_themes gives the paths). After every change: render_slides {path} and LOOK at the pictures it returns, then fix every problem it reports by cutting words or changing layout, never by shrinking type. A deck is finished only when render_slides reports nothing to fix and every slide looks right. To review an existing deck: render_slides, or check_deck for the problems alone. (These tools may be deferred: load them by name.)";
 
 impl Plugin for Pptx {
     fn tools() -> Vec<ToolDef> {
@@ -774,9 +774,9 @@ impl Plugin for Pptx {
             ),
             ToolDef::new(
                 "deck_themes",
-                "The curated deck themes. No name: the four themes and a picture of each. A name: its template's absolute path (open it with python-pptx), its layouts with each placeholder's idx and purpose, its colours and fonts, and its sample slides.",
+                "Deck themes: which one to use and how. No name: the user's choice for this workspace (if any), the four curated themes with a picture of each, and how to use the user's own template or make a theme from a description (colours, fonts, logo, in their words). A name: that theme's template path, its layouts with each placeholder's idx and purpose, its colours and fonts, and its sample slides.",
                 json!({"type": "object", "properties": {
-                    "name": {"type": "string", "description": "clarity, ink, folio or lab"},
+                    "name": {"type": "string", "description": "academic, classic, business or dark"},
                 }}),
             ),
             ToolDef::new(
@@ -888,20 +888,10 @@ impl Plugin for Pptx {
                 Ok(slides_view(&cx, &path, narrow))
             }
             "themes" => {
-                for t in themes::THEMES {
-                    let p = format!("themes/{}-preview.png", t.id);
-                    if platform::output_read(&cx, &p, 0, 8)
-                        .map(|b| b.is_empty())
-                        .unwrap_or(true)
-                    {
-                        let _ = platform::output_write(&cx, &p, t.preview);
-                        let _ =
-                            platform::output_write(&cx, &format!("themes/{}.pptx", t.id), t.pptx);
-                    }
-                }
+                ensure_themes(&cx);
                 let _ = narrow;
                 Ok(view::gallery(
-                    get(&cx, "theme").as_str().unwrap_or("clarity"),
+                    get(&cx, "theme").as_str().unwrap_or("academic"),
                 ))
             }
             other => Err(format!("no view {other}")),
@@ -929,7 +919,7 @@ impl Plugin for Pptx {
                 }
             }
             ("themes", "theme") => {
-                let pick = payload["value"].as_str().unwrap_or("clarity");
+                let pick = payload["value"].as_str().unwrap_or("academic");
                 put(&cx, "theme", &json!(pick));
                 Ok(Some(view::gallery(pick)))
             }
@@ -1033,33 +1023,75 @@ fn slides_view(cx: &Context, path: &str, narrow: bool) -> Value {
     })
 }
 
-fn deck_themes(cx: &Context, args: &Value) -> ToolResult {
-    let roots = platform::roots(cx);
-    let out = roots.output.trim_end_matches('/');
-    let write = |t: &themes::Theme| {
+/// Writes the themes and helpers into the output folder when missing or
+/// from an older version of the plugin.
+fn ensure_themes(cx: &Context) {
+    let current = platform::output_read(cx, "themes/version", 0, 16).unwrap_or_default();
+    if current == themes::VERSION.as_bytes() {
+        return;
+    }
+    for t in themes::THEMES {
         let _ = platform::output_write(cx, &format!("themes/{}.pptx", t.id), t.pptx);
         let _ = platform::output_write(cx, &format!("themes/{}-preview.png", t.id), t.preview);
         let _ = platform::output_write(cx, &format!("themes/{}.json", t.id), t.json.as_bytes());
-        let _ = platform::output_write(cx, "scripts/deck.py", themes::DECK_PY.as_bytes());
-    };
+    }
+    let _ = platform::output_write(cx, "scripts/deck.py", themes::DECK_PY.as_bytes());
+    let _ = platform::output_write(cx, "scripts/themekit.py", themes::THEMEKIT_PY.as_bytes());
+    let _ = platform::output_write(cx, "themes/version", themes::VERSION.as_bytes());
+}
+
+/// The user's choice for this workspace: a template of their own, a theme,
+/// or nothing (the agent picks).
+fn chosen(cx: &Context) -> String {
+    let template = platform::setting(cx, "template")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    if !template.trim().is_empty() {
+        return format!(
+            "THE USER'S CHOICE HERE: their own template, {template} (workspace). Build every new deck from it: open_theme(\"<workspace>/{template}\"), and list its layouts with python3 <output>/scripts/deck.py layouts <workspace>/{template}. Use another theme only if the user asks for one in this conversation.\n\n"
+        );
+    }
+    match platform::setting(cx, "theme").as_ref().and_then(Value::as_str) {
+        Some(name) => match themes::find(name) {
+            Some(t) => format!(
+                "THE USER'S CHOICE HERE: the {} theme (\"{}\"). Use it for new decks unless the user asks for something else in this conversation.\n\n",
+                t.name, t.id
+            ),
+            None => String::from(
+                "No theme is set for this workspace: if the user named a theme, a template or a look, use that; otherwise pick by what the deck is for (below), and ASK when it isn't clear.\n\n",
+            ),
+        },
+        None => String::new(),
+    }
+}
+
+fn deck_themes(cx: &Context, args: &Value) -> ToolResult {
+    let roots = platform::roots(cx);
+    let out = roots.output.trim_end_matches('/');
+    ensure_themes(cx);
     match args["name"].as_str().filter(|n| !n.trim().is_empty()) {
         None => {
-            let mut t = String::from("Four themes, 16:9, each with the same eleven layouts:\n");
+            let mut t = chosen(cx).replace("<output>", out);
+            t.push_str("The user's words come first: a theme they name, a template or deck of theirs, or a look they describe. Otherwise pick by purpose, and ask when it isn't clear (a talk or a report? for whom?).\n\nFour curated themes, 16:9, the same eleven layouts in each:\n");
             for th in themes::THEMES {
-                write(th);
                 t.push_str(&format!(
                     "\n{} (\"{}\"): {}. Fonts {}. For {}.\n![{} sample slides](output:themes/{}-preview.png)\n",
                     th.name, th.id, th.look, th.fonts, th.for_, th.name, th.id
                 ));
             }
-            t.push_str("\nCall deck_themes {name} for a theme's template path and its layouts.");
+            t.push_str(&format!(
+                "\nTHE USER'S OWN TEMPLATE (a company or lab .pptx/.potx, or a deck whose look they want): open_theme(\"<path>\") opens it with its slides removed; python3 {out}/scripts/deck.py layouts <path> lists its layouts and placeholder idx (they differ from the curated ones).\n\
+                 A LOOK IN THEIR WORDS (\"dark green, serif, our logo\", \"like a journal\", \"our brand colours\"): make a theme with python3 {out}/scripts/themekit.py make --name <Name> --base <closest curated theme> [--accent #RRGGBB] [--title-color] [--text-color] [--background] [--heading-font] [--body-font] [--title-size 20-48] [--body-size 16-32] [--title-bold yes|no] [--title-rule yes|no] [--cover plain|color] [--bullets '•,–'] [--chart-colors #..,#..] [--logo logo.png] --out <workspace>/<name>.pptx --sample <output>/<name>-sample.pptx. Translate their words into these settings (named colours to hex; 'big titles' 36+; 'minimal' no rules, plain covers); it keeps every layout and idx, fixes colours too light to read and says so. Render the sample with render_slides and show the user before building the deck; keep the theme file in the workspace so the next deck can use it.\n\
+                 Call deck_themes {{name}} for a curated theme's template path and layouts."
+            ).replace("<output>", out));
             ToolResult::text(t)
         }
         Some(name) => {
             let Some(th) = themes::find(name) else {
-                return ToolResult::error(format!("no theme {name}: clarity, ink, folio or lab"));
+                return ToolResult::error(format!(
+                    "no theme {name}: academic, classic, business or dark (or open the user's own template by path)"
+                ));
             };
-            write(th);
             let colors = serde_json::from_str::<Value>(th.json)
                 .ok()
                 .map(|v| v["colors"].to_string())
@@ -1067,9 +1099,9 @@ fn deck_themes(cx: &Context, args: &Value) -> ToolResult {
             ToolResult::text(format!(
                 "{name}: {look}. Fonts {fonts} (set by the theme: never set fonts on runs).\n\
                  Template (masters and layouts, no slides): {out}/themes/{id}.pptx\n\
-                 Build with the helper (python-pptx; read its docstrings): import sys; sys.path.insert(0, \"{out}/scripts\"); from deck import open_theme, add, add_chart, add_picture; prs = open_theme(\"{id}\"); add(prs, \"Title and Content\", title=..., p1=[...]); prs.save(\"<workspace>/deck.pptx\").\n\
+                 Build with the helper (python-pptx; read its docstrings): import sys; sys.path.insert(0, \"{out}/scripts\"); from deck import open_theme, add, add_chart, add_picture, add_table; prs = open_theme(\"{id}\", footer=\"<presenter>  ·  <venue or date>\"); add(prs, \"Title and Content\", title=..., p1=[...]); prs.save(\"<workspace>/deck.pptx\").\n\
                  For pptxgenjs (Node): the same masters as defineSlideMaster data in {out}/themes/{id}.json.\n\
-                 Colours: {colors}\n\nLayouts (the same in every theme):\n{table}\n\
+                 Colours: {colors}\n\nLayouts (the same in every curated theme):\n{table}\n\
                  ![{name} sample slides](output:themes/{id}-preview.png)",
                 name = th.name,
                 look = th.look,
