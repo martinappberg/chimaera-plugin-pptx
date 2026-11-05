@@ -1,0 +1,83 @@
+//! PowerPoint for Chimaera (plugin API 0.2): agents see their slides
+//! (`render_slides`: LibreOffice → PDF → pictures rasterized in this
+//! component), build on curated themes (`deck_themes`, `deck_guide`), and
+//! fix what the deck checker finds (`check_deck`, and `diagnostics/1` for
+//! the Slides tab). Design: chimaera's docs/design/pptx-plugin-plan.md.
+
+pub mod checks;
+pub mod plugin;
+pub mod pptx;
+pub mod render;
+pub mod themes;
+pub mod view;
+pub mod zip;
+
+use plugin::Pptx;
+chimaera_plugin_api::export!(Pptx);
+
+#[cfg(test)]
+mod fixture_tests {
+    use crate::{checks, pptx, render, zip};
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!("{}/tests/decks/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    #[test]
+    fn the_flawed_deck_shows_each_problem() {
+        let bytes = fixture("flawed.pptx");
+        let z = zip::Zip::open(&bytes).unwrap();
+        let deck = pptx::read(&z, &bytes).unwrap();
+        assert_eq!(deck.slides.len(), 3);
+        assert_eq!(deck.slides[0].layout, "Title and Content");
+        let body = deck.slides[0]
+            .shapes
+            .iter()
+            .find(|s| s.ph.as_deref() == Some("obj"))
+            .unwrap();
+        assert!(body.rect.is_some() && body.paras[0].runs[0].size > 0.0);
+
+        let mut all = checks::static_checks(&deck);
+        let pdf = fixture("flawed.pdf");
+        let doc = render::Doc::open(pdf.clone()).unwrap();
+        assert_eq!(doc.pages(), 3);
+        let measured = checks::Measured {
+            pages: (0..doc.pages()).map(|i| doc.measure(i)).collect(),
+            fonts: render::Doc::fonts(&pdf),
+        };
+        all.extend(checks::measured_checks(&deck, &measured));
+        let all = checks::sorted(all);
+        let lines: Vec<String> = all.iter().map(checks::Finding::line).collect();
+        let has = |slide: usize, code: &str| all.iter().any(|f| f.slide == slide && f.code == code);
+        assert!(has(1, "overflow"), "{lines:#?}");
+        assert!(has(2, "off-slide"), "{lines:#?}");
+        assert!(has(2, "contrast"), "{lines:#?}");
+        assert!(has(2, "small-type"), "{lines:#?}");
+        assert!(has(0, "font-not-embedded"), "{lines:#?}");
+        assert!(has(3, "empty-placeholder"), "{lines:#?}");
+        assert!(!has(3, "overflow"), "{lines:#?}");
+        assert_eq!(all[0].severity, "error");
+        eprintln!("{}", lines.join("\n"));
+    }
+
+    #[test]
+    fn pages_render_to_pictures_and_a_sheet() {
+        let doc = render::Doc::open(fixture("flawed.pdf")).unwrap();
+        let (w, h, rgba) = doc.rgba(0, 1600).unwrap();
+        assert_eq!(w, 1600);
+        assert!(h > 850 && h < 950, "{h}");
+        let png = render::png(w, h, &rgba).unwrap();
+        let mut sheet = render::Sheet::new(1600, f64::from(w) / f64::from(h), 3);
+        for i in 0..3 {
+            let (w, h, rgba) = doc.rgba(i, 800).unwrap();
+            let (tw, th, t) = render::shrink(w, h, &rgba, sheet.cell_width());
+            sheet.put(i as u32, i + 1, tw, th, &t);
+        }
+        let sheet_png = render::png(sheet.w, sheet.h, &sheet.rgba).unwrap();
+        let dir = std::env::temp_dir().join("pptx-plugin-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("slide-1.png"), &png).unwrap();
+        std::fs::write(dir.join("sheet.png"), &sheet_png).unwrap();
+        eprintln!("wrote {}", dir.display());
+    }
+}

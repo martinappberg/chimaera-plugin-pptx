@@ -1,0 +1,858 @@
+//! What is wrong with a deck: static checks on the model (`pptx::Deck`),
+//! plus overflow and font substitution measured on LibreOffice's render
+//! (`Measured`, from `render::measure`). Pure: data in, findings out.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::pptx::{Deck, Kind, Rect, Shape, Slide, EMU_PT};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Finding {
+    pub slide: usize,
+    pub shape: Option<String>,
+    /// `error`, `warning` or `info`.
+    pub severity: &'static str,
+    pub code: &'static str,
+    pub message: String,
+    pub fix: String,
+}
+
+impl Finding {
+    fn new(
+        slide: usize,
+        shape: Option<&Shape>,
+        severity: &'static str,
+        code: &'static str,
+        message: String,
+        fix: &str,
+    ) -> Finding {
+        Finding {
+            slide,
+            shape: shape.map(|s| s.name.clone()).filter(|n| !n.is_empty()),
+            severity,
+            code,
+            message,
+            fix: fix.to_string(),
+        }
+    }
+
+    /// One line an agent reads: `slide 3 · "Title 1": … Fix: …`.
+    pub fn line(&self) -> String {
+        let place = match &self.shape {
+            Some(s) => format!("slide {} · \"{s}\"", self.slide),
+            None if self.slide == 0 => "deck".to_string(),
+            None => format!("slide {}", self.slide),
+        };
+        format!(
+            "{place} [{}]: {} Fix: {}",
+            self.severity, self.message, self.fix
+        )
+    }
+
+    fn rank(&self) -> u8 {
+        match self.severity {
+            "error" => 0,
+            "warning" => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// A line of rendered text: its box in points (y down) and its letters.
+#[derive(Debug, Clone, Default)]
+pub struct TextLine {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Page {
+    pub w: f64,
+    pub h: f64,
+    pub lines: Vec<TextLine>,
+}
+
+/// LibreOffice's render of a deck, measured.
+#[derive(Debug, Clone, Default)]
+pub struct Measured {
+    pub pages: Vec<Page>,
+    /// The PDF's fonts (`ABCDEF+Carlito-Bold` as written).
+    pub fonts: Vec<String>,
+}
+
+/// Fonts every PowerPoint has (Windows and macOS, Microsoft 365): not
+/// embedding them is fine.
+const EVERYWHERE: &[&str] = &[
+    "Aptos",
+    "Aptos Display",
+    "Aptos Narrow",
+    "Arial",
+    "Arial Black",
+    "Arial Narrow",
+    "Calibri",
+    "Calibri Light",
+    "Cambria",
+    "Cambria Math",
+    "Candara",
+    "Consolas",
+    "Constantia",
+    "Corbel",
+    "Courier New",
+    "Georgia",
+    "Segoe UI",
+    "Tahoma",
+    "Times New Roman",
+    "Trebuchet MS",
+    "Verdana",
+    "Symbol",
+    "Wingdings",
+];
+
+/// Open twins LibreOffice uses with the same metrics: a render in one of
+/// them lays text out as PowerPoint does.
+const TWINS: &[(&str, &[&str])] = &[
+    ("calibri", &["carlito"]),
+    ("calibrilight", &["carlito"]),
+    ("cambria", &["caladea"]),
+    ("arial", &["liberationsans", "arimo", "helvetica"]),
+    ("arialnarrow", &["liberationsansnarrow"]),
+    ("timesnewroman", &["liberationserif", "tinos"]),
+    ("couriernew", &["liberationmono", "cousine"]),
+    ("georgia", &["gelasio"]),
+];
+
+fn norm_font(s: &str) -> String {
+    let s = s
+        .split_once('+')
+        .map_or(s, |(pre, rest)| if pre.len() == 6 { rest } else { s });
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn letters(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_mono(font: &str) -> bool {
+    let f = font.to_ascii_lowercase();
+    ["mono", "courier", "consolas", "code", "menlo"]
+        .iter()
+        .any(|m| f.contains(m))
+}
+
+fn pt(emu: i64) -> f64 {
+    emu as f64 / EMU_PT
+}
+
+fn inches(points: f64) -> String {
+    format!("{:.1} in", points / 72.0)
+}
+
+fn quiet_ph(s: &Shape) -> bool {
+    matches!(s.ph.as_deref(), Some("sldNum" | "dt" | "ftr" | "hdr"))
+}
+
+/// Everything the model alone can tell.
+pub fn static_checks(deck: &Deck) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for slide in &deck.slides {
+        off_slide(deck, slide, &mut out);
+        contrast(slide, &mut out);
+        small_type(slide, &mut out);
+        crowded(slide, &mut out);
+        placeholders(slide, &mut out);
+    }
+    fonts(deck, &mut out);
+    title_sizes(deck, &mut out);
+    if deck.more > 0 {
+        out.push(Finding::new(
+            0,
+            None,
+            "info",
+            "too-many",
+            format!(
+                "Only the first {} slides were checked ({} more).",
+                deck.slides.len(),
+                deck.more
+            ),
+            "Split the deck.",
+        ));
+    }
+    out
+}
+
+fn off_slide(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
+    let slack_x = deck.w / 100;
+    let slack_y = deck.h / 100;
+    for s in &slide.shapes {
+        let Some(r) = s.rect else { continue };
+        if r.w <= 0 && r.h <= 0 {
+            continue;
+        }
+        let entirely = (r.right() <= 0 && r.w > 0)
+            || (r.bottom() <= 0 && r.h > 0)
+            || r.x >= deck.w
+            || r.y >= deck.h;
+        let partly = r.x < -slack_x
+            || r.y < -slack_y
+            || r.right() > deck.w + slack_x
+            || r.bottom() > deck.h + slack_y;
+        if entirely {
+            out.push(Finding::new(
+                slide.n,
+                Some(s),
+                "error",
+                "off-slide",
+                "This shape is entirely off the slide: nobody will see it.".into(),
+                "Move it onto the slide or delete it.",
+            ));
+        } else if partly {
+            let over = [
+                (-r.x, "left"),
+                (-r.y, "top"),
+                (r.right() - deck.w, "right"),
+                (r.bottom() - deck.h, "bottom"),
+            ]
+            .into_iter()
+            .filter(|(d, _)| *d > 0)
+            .map(|(d, side)| format!("{} past the {side} edge", inches(pt(d))))
+            .collect::<Vec<_>>()
+            .join(", ");
+            out.push(Finding::new(
+                slide.n,
+                Some(s),
+                "warning",
+                "off-slide",
+                format!("This shape runs off the slide ({over})."),
+                "Keep it inside the slide, within the layout's margins.",
+            ));
+        }
+    }
+}
+
+fn contrast(slide: &Slide, out: &mut Vec<Finding>) {
+    for s in &slide.shapes {
+        if quiet_ph(s) || !s.has_text() {
+            continue;
+        }
+        let Some(bg) = s.fill.or(slide.bg) else {
+            continue;
+        };
+        let worst = s
+            .paras
+            .iter()
+            .flat_map(|p| &p.runs)
+            .filter(|r| !r.text.trim().is_empty())
+            .filter_map(|r| {
+                let c = r.color?;
+                let large = r.size >= 24.0 || (r.bold && r.size >= 18.66);
+                let need = if large { 3.0 } else { 4.5 };
+                let ratio = c.contrast(bg);
+                (ratio < need).then_some((ratio, need, c))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((ratio, need, c)) = worst {
+            out.push(Finding::new(
+                slide.n,
+                Some(s),
+                "warning",
+                "contrast",
+                format!(
+                    "Text {} on {} has a contrast of {ratio:.1}:1 (it needs {need}:1 to read from the back of a room).",
+                    c.css(),
+                    bg.css()
+                ),
+                "Use the theme's text colour on its background, or a darker/lighter shade.",
+            ));
+        }
+    }
+}
+
+fn small_type(slide: &Slide, out: &mut Vec<Finding>) {
+    for s in &slide.shapes {
+        if quiet_ph(s) || !s.has_text() || s.kind == Kind::Frame {
+            continue;
+        }
+        let smallest = s
+            .paras
+            .iter()
+            .flat_map(|p| &p.runs)
+            .filter(|r| !r.text.trim().is_empty())
+            .map(|r| r.size)
+            .fold(f32::INFINITY, f32::min);
+        if smallest < 12.0 {
+            out.push(Finding::new(
+                slide.n,
+                Some(s),
+                "warning",
+                "small-type",
+                format!("{smallest} pt text is too small to read when presented."),
+                "Say less and keep text at 14 pt or more; move detail to the speaker notes.",
+            ));
+        } else if smallest < 14.0 && !s.is_title() {
+            out.push(Finding::new(
+                slide.n,
+                Some(s),
+                "info",
+                "small-type",
+                format!("{smallest} pt text is small for a slide."),
+                "Keep text at 14 pt or more.",
+            ));
+        }
+    }
+}
+
+fn crowded(slide: &Slide, out: &mut Vec<Finding>) {
+    let body: Vec<&Shape> = slide
+        .shapes
+        .iter()
+        .filter(|s| !s.is_title() && !quiet_ph(s) && s.has_text() && s.kind == Kind::Text)
+        .collect();
+    let words: usize = body
+        .iter()
+        .map(|s| s.text().split_whitespace().count())
+        .sum();
+    let bullets: usize = body
+        .iter()
+        .map(|s| {
+            s.paras
+                .iter()
+                .filter(|p| !p.text().trim().is_empty())
+                .count()
+        })
+        .sum();
+    if words > 60 || bullets > 6 {
+        out.push(Finding::new(
+            slide.n,
+            None,
+            "info",
+            "crowded",
+            format!("{words} words in {bullets} lines of body text: more than one idea."),
+            "Split it into two slides, or keep the point here and move detail to the speaker notes.",
+        ));
+    }
+}
+
+fn placeholders(slide: &Slide, out: &mut Vec<Finding>) {
+    for s in &slide.shapes {
+        let Some(ph) = s.ph.as_deref() else { continue };
+        if quiet_ph(s) || s.kind != Kind::Text || s.has_text() {
+            continue;
+        }
+        if matches!(ph, "pic" | "chart" | "tbl" | "dgm" | "media" | "clipArt") {
+            continue;
+        }
+        out.push(Finding::new(
+            slide.n,
+            Some(s),
+            "warning",
+            "empty-placeholder",
+            "This placeholder is empty: PowerPoint shows \"Click to add text\" in it while editing, and a layout made for content looks unfinished.".into(),
+            "Fill it, or delete the placeholder (or pick a layout without it).",
+        ));
+    }
+    let has_title = slide.shapes.iter().any(|s| s.is_title() && s.has_text());
+    let any_text = slide.shapes.iter().any(Shape::has_text);
+    if !has_title && any_text && !slide.hidden {
+        out.push(Finding::new(
+            slide.n,
+            None,
+            "info",
+            "no-title",
+            "The slide has no title: navigation, the outline and screen readers use it.".into(),
+            "Put the slide's point in its title placeholder.",
+        ));
+    }
+}
+
+fn fonts(deck: &Deck, out: &mut Vec<Finding>) {
+    let used = deck.fonts();
+    let embedded: BTreeSet<String> = deck.embedded.iter().map(|f| norm_font(f)).collect();
+    let everywhere: BTreeSet<String> = EVERYWHERE.iter().map(|f| norm_font(f)).collect();
+    let missing: Vec<&String> = used
+        .iter()
+        .filter(|f| !f.is_empty())
+        .filter(|f| !embedded.contains(&norm_font(f)) && !everywhere.contains(&norm_font(f)))
+        .collect();
+    if !missing.is_empty() {
+        out.push(Finding::new(
+            0,
+            None,
+            "warning",
+            "font-not-embedded",
+            format!(
+                "The deck uses {} but doesn't embed {}: PowerPoint on another computer substitutes another font, and lines break differently.",
+                missing.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(", "),
+                if missing.len() == 1 { "it" } else { "them" }
+            ),
+            "Use the theme's fonts (fonts every PowerPoint has), or embed the font when saving from PowerPoint.",
+        ));
+    }
+    let families: BTreeSet<&String> = used
+        .iter()
+        .filter(|f| !is_mono(f) && !f.is_empty())
+        .collect();
+    if families.len() > 2 {
+        out.push(Finding::new(
+            0,
+            None,
+            "warning",
+            "font-mix",
+            format!(
+                "{} type families in one deck ({}): it reads as unplanned.",
+                families.len(),
+                families.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(", ")
+            ),
+            "Keep to the theme's two fonts: one for headings, one for text. Don't set fonts on runs.",
+        ));
+    }
+}
+
+fn title_sizes(deck: &Deck, out: &mut Vec<Finding>) {
+    // Per layout: the slides whose titles use each size.
+    let mut by_layout: BTreeMap<&str, BTreeMap<u32, Vec<usize>>> = BTreeMap::new();
+    for slide in &deck.slides {
+        for s in slide.shapes.iter().filter(|s| s.is_title() && s.has_text()) {
+            if let Some(r) = s
+                .paras
+                .iter()
+                .flat_map(|p| &p.runs)
+                .find(|r| !r.text.trim().is_empty())
+            {
+                by_layout
+                    .entry(slide.layout.as_str())
+                    .or_default()
+                    .entry((r.size * 10.0).round() as u32)
+                    .or_default()
+                    .push(slide.n);
+            }
+        }
+    }
+    for (layout, sizes) in by_layout {
+        if sizes.len() < 2 {
+            continue;
+        }
+        let common = sizes
+            .iter()
+            .max_by_key(|(_, v)| v.len())
+            .map(|(k, _)| *k)
+            .unwrap_or(0);
+        for (size, slides) in &sizes {
+            if *size == common {
+                continue;
+            }
+            for n in slides {
+                out.push(Finding::new(
+                    *n,
+                    None,
+                    "warning",
+                    "inconsistent-type",
+                    format!(
+                        "The title is {} pt where other \"{layout}\" slides use {} pt.",
+                        f64::from(*size) / 10.0,
+                        f64::from(common) / 10.0
+                    ),
+                    "Remove the size set on the title's text so the layout's size applies.",
+                ));
+            }
+        }
+    }
+}
+
+/// Text that runs past its box, measured on the render: each rendered line
+/// belongs to the text shape whose text contains it and whose column it
+/// sits in; a shape whose lines end below (or right of) its box overflows.
+pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let visible: Vec<&Slide> = deck.slides.iter().filter(|s| !s.hidden).collect();
+    // A render that left hidden slides out has one page per visible slide.
+    let slides: Vec<&Slide> = if measured.pages.len() == deck.slides.len() {
+        deck.slides.iter().collect()
+    } else {
+        visible
+    };
+    for (slide, page) in slides.iter().zip(&measured.pages) {
+        let sx = page.w / pt(deck.w).max(1.0);
+        let sy = page.h / pt(deck.h).max(1.0);
+        let to_page = |r: Rect| {
+            (
+                pt(r.x) * sx,
+                pt(r.y) * sy,
+                pt(r.right()) * sx,
+                pt(r.bottom()) * sy,
+            )
+        };
+        for s in &slide.shapes {
+            if s.kind != Kind::Text || !s.has_text() {
+                continue;
+            }
+            let Some(rect) = s.rect else { continue };
+            let (x0, y0, x1, y1) = to_page(rect);
+            let own = letters(&s.text());
+            let mine: Vec<&TextLine> = page
+                .lines
+                .iter()
+                .filter(|l| {
+                    let t = letters(&l.text);
+                    t.chars().count() >= 3
+                        && own.contains(&t)
+                        && l.x1 > x0 - 2.0
+                        && l.x0 < x1 + 2.0
+                        && l.y1 > y0 - 2.0
+                })
+                .collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let bottom = mine.iter().map(|l| l.y1).fold(f64::MIN, f64::max);
+            let right = mine.iter().map(|l| l.x1).fold(f64::MIN, f64::max);
+            let size = s
+                .paras
+                .iter()
+                .flat_map(|p| &p.runs)
+                .find(|r| !r.text.trim().is_empty())
+                .map_or(18.0, |r| f64::from(r.size));
+            let below = bottom - y1;
+            let past = right - x1;
+            if bottom > page.h + 1.0 || right > page.w + 1.0 {
+                out.push(Finding::new(
+                    slide.n,
+                    Some(s),
+                    "error",
+                    "overflow",
+                    "Its text runs off the slide.".into(),
+                    "Shorten the text, or use a layout with more room. Don't shrink the type.",
+                ));
+            } else if below > size * 0.35 {
+                let lines = (below / (size * 1.2)).ceil().max(1.0) as u32;
+                out.push(Finding::new(
+                    slide.n,
+                    Some(s),
+                    "error",
+                    "overflow",
+                    format!(
+                        "Its text runs {} past the bottom of its box (about {lines} line{}).",
+                        inches(below / sy),
+                        if lines == 1 { "" } else { "s" }
+                    ),
+                    "Shorten the text, split the slide, or use a layout with more room. Don't shrink the type.",
+                ));
+            } else if past > size * 0.35 {
+                out.push(Finding::new(
+                    slide.n,
+                    Some(s),
+                    "error",
+                    "overflow",
+                    format!(
+                        "Its text runs {} past the right of its box.",
+                        inches(past / sx)
+                    ),
+                    "Let the text wrap (word wrap on) or shorten it.",
+                ));
+            }
+        }
+    }
+    // What the render drew with: a font it didn't have shows its stand-in.
+    let drawn: Vec<String> = measured.fonts.iter().map(|f| norm_font(f)).collect();
+    let mut stand_ins = Vec::new();
+    for f in deck.fonts() {
+        if f.is_empty() {
+            continue;
+        }
+        let want = norm_font(&f);
+        let twins = TWINS
+            .iter()
+            .find(|(n, _)| *n == want)
+            .map(|(_, t)| *t)
+            .unwrap_or(&[]);
+        let found = drawn
+            .iter()
+            .any(|d| d.starts_with(&want) || twins.iter().any(|t| d.starts_with(t)));
+        if !found && !drawn.is_empty() {
+            stand_ins.push(f);
+        }
+    }
+    if !stand_ins.is_empty() {
+        out.push(Finding::new(
+            0,
+            None,
+            "info",
+            "font-substituted",
+            format!(
+                "This computer has no {}: the pictures use a stand-in, so line breaks may differ from PowerPoint's.",
+                stand_ins.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(", ")
+            ),
+            "Use the theme's fonts, which every PowerPoint has and LibreOffice renders faithfully.",
+        ));
+    }
+    out
+}
+
+/// Findings in the order an agent should fix them.
+pub fn sorted(mut all: Vec<Finding>) -> Vec<Finding> {
+    all.sort_by(|a, b| a.rank().cmp(&b.rank()).then(a.slide.cmp(&b.slide)));
+    all
+}
+
+/// The colour a text run is drawn in, for tests.
+#[cfg(test)]
+pub(crate) fn black() -> crate::pptx::Rgb {
+    crate::pptx::Rgb(0, 0, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pptx::{Para, Rgb, Run};
+
+    fn shape(name: &str, ph: Option<&str>, rect: Rect, text: &str, size: f32) -> Shape {
+        Shape {
+            name: name.into(),
+            kind: Kind::Text,
+            ph: ph.map(str::to_string),
+            rect: Some(rect),
+            paras: text
+                .split('\n')
+                .map(|t| Para {
+                    level: 0,
+                    runs: vec![Run {
+                        text: t.into(),
+                        size,
+                        font: "Arial".into(),
+                        color: Some(black()),
+                        bold: false,
+                    }],
+                })
+                .collect(),
+            fill: None,
+            autofit: false,
+        }
+    }
+
+    fn deck(shapes: Vec<Shape>) -> Deck {
+        Deck {
+            w: 12_192_000,
+            h: 6_858_000,
+            slides: vec![Slide {
+                n: 1,
+                layout: "Title and Content".into(),
+                hidden: false,
+                shapes,
+                chrome: vec![],
+                bg: Some(Rgb(255, 255, 255)),
+            }],
+            ..Deck::default()
+        }
+    }
+
+    const INCH: i64 = 914_400;
+
+    #[test]
+    fn a_shape_past_the_edge_is_found_and_said_in_inches() {
+        let d = deck(vec![
+            shape(
+                "Title 1",
+                Some("title"),
+                Rect {
+                    x: INCH,
+                    y: INCH / 2,
+                    w: 11 * INCH,
+                    h: INCH,
+                },
+                "Hi",
+                40.0,
+            ),
+            shape(
+                "Box",
+                None,
+                Rect {
+                    x: 12 * INCH,
+                    y: INCH,
+                    w: 2 * INCH,
+                    h: INCH,
+                },
+                "x",
+                18.0,
+            ),
+            shape(
+                "Gone",
+                None,
+                Rect {
+                    x: 20 * INCH,
+                    y: INCH,
+                    w: INCH,
+                    h: INCH,
+                },
+                "y",
+                18.0,
+            ),
+        ]);
+        let f = static_checks(&d);
+        let off: Vec<&Finding> = f.iter().filter(|f| f.code == "off-slide").collect();
+        assert_eq!(off.len(), 2, "{f:?}");
+        assert_eq!(off[0].shape.as_deref(), Some("Box"));
+        assert!(
+            off[0].message.contains("0.7 in past the right edge"),
+            "{}",
+            off[0].message
+        );
+        assert_eq!(off[1].severity, "error");
+    }
+
+    #[test]
+    fn low_contrast_and_small_type_and_crowding() {
+        let mut grey = shape(
+            "Content",
+            Some("body"),
+            Rect {
+                x: INCH,
+                y: 2 * INCH,
+                w: 10 * INCH,
+                h: 4 * INCH,
+            },
+            "a\nb\nc\nd\ne\nf\ng",
+            11.0,
+        );
+        grey.paras[0].runs[0].color = Some(Rgb(0xAA, 0xAA, 0xAA));
+        let d = deck(vec![grey]);
+        let codes: Vec<&str> = static_checks(&d).iter().map(|f| f.code).collect();
+        assert!(codes.contains(&"contrast"), "{codes:?}");
+        assert!(codes.contains(&"small-type"), "{codes:?}");
+        assert!(codes.contains(&"crowded"), "{codes:?}");
+        assert!(codes.contains(&"no-title"), "{codes:?}");
+    }
+
+    #[test]
+    fn fonts_not_everywhere_and_too_many_families() {
+        let mut a = shape(
+            "A",
+            Some("title"),
+            Rect {
+                x: 0,
+                y: 0,
+                w: INCH,
+                h: INCH,
+            },
+            "Title",
+            40.0,
+        );
+        a.paras[0].runs[0].font = "Inter".into();
+        let mut b = shape(
+            "B",
+            None,
+            Rect {
+                x: 0,
+                y: INCH,
+                w: INCH,
+                h: INCH,
+            },
+            "x",
+            18.0,
+        );
+        b.paras[0].runs[0].font = "Georgia".into();
+        let c = shape(
+            "C",
+            None,
+            Rect {
+                x: 0,
+                y: 2 * INCH,
+                w: INCH,
+                h: INCH,
+            },
+            "y",
+            18.0,
+        );
+        let f = static_checks(&deck(vec![a, b, c]));
+        let not_embedded = f.iter().find(|f| f.code == "font-not-embedded").unwrap();
+        assert!(not_embedded.message.contains("\"Inter\""));
+        assert!(!not_embedded.message.contains("Georgia"));
+        assert!(f.iter().any(|f| f.code == "font-mix"));
+    }
+
+    #[test]
+    fn overflow_is_measured_from_the_rendered_lines() {
+        // A 1-inch-tall body whose rendered lines reach 2 inches down.
+        let body = shape(
+            "Content 2",
+            Some("body"),
+            Rect {
+                x: INCH,
+                y: 2 * INCH,
+                w: 6 * INCH,
+                h: INCH,
+            },
+            "first line of text that wraps onto a second line and a third",
+            20.0,
+        );
+        let d = deck(vec![body]);
+        let line = |y: f64, t: &str| TextLine {
+            x0: 74.0,
+            y0: y,
+            x1: 400.0,
+            y1: y + 22.0,
+            text: t.into(),
+        };
+        let measured = Measured {
+            pages: vec![Page {
+                w: 960.0,
+                h: 540.0,
+                lines: vec![
+                    line(146.0, "first line of text that"),
+                    line(172.0, "wraps onto a second"),
+                    line(198.0, "line and a third"),
+                    line(230.0, "line and a third"),
+                ],
+            }],
+            fonts: vec!["ABCDEF+LiberationSans".into()],
+        };
+        let f = measured_checks(&d, &measured);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].code, "overflow");
+        assert!(f[0].message.contains("past the bottom"), "{}", f[0].message);
+    }
+
+    #[test]
+    fn a_font_the_render_lacked_is_said_but_a_metric_twin_is_not() {
+        let mut a = shape(
+            "A",
+            Some("title"),
+            Rect {
+                x: 0,
+                y: 0,
+                w: INCH,
+                h: INCH,
+            },
+            "Title",
+            40.0,
+        );
+        a.paras[0].runs[0].font = "Calibri".into();
+        let mut b = shape(
+            "B",
+            None,
+            Rect {
+                x: 0,
+                y: INCH,
+                w: INCH,
+                h: INCH,
+            },
+            "x",
+            18.0,
+        );
+        b.paras[0].runs[0].font = "Inter".into();
+        let measured = Measured {
+            pages: vec![],
+            fonts: vec!["BAAAAA+Carlito-Bold".into(), "CAAAAA+DejaVuSans".into()],
+        };
+        let f = measured_checks(&deck(vec![a, b]), &measured);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].message.contains("\"Inter\"") && !f[0].message.contains("Calibri"));
+    }
+}

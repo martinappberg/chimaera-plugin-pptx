@@ -1,0 +1,236 @@
+"""Build PowerPoint decks from a theme's layouts (python-pptx).
+
+    from deck import open_theme, add, add_chart, add_picture
+    prs = open_theme("clarity")                      # or a path to any .pptx template
+    s = add(prs, "Title and Content", title="Revenue doubled in Q3",
+            p1=["Driven by two new markets", ("Germany: +140%", 1)])
+    s = add(prs, "Figure", title="Mobile drove the gain", p2="Figure 1. Conversion by device.")
+    add_chart(s, 1, "column", ["Q1", "Q2", "Q3"], {"Mobile": [2.1, 2.9, 4.4]})
+    prs.save("deck.pptx")
+
+    python deck.py layouts clarity|path/to/theme.pptx   # layout names and placeholder idx
+"""
+from __future__ import annotations
+
+import copy
+import sys
+from pathlib import Path
+
+from lxml import etree
+from pptx import Presentation
+from pptx.chart.data import CategoryChartData, XyChartData
+from pptx.dml.color import RGBColor
+from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION, XL_MARKER_STYLE
+from pptx.enum.shapes import PP_PLACEHOLDER
+from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+from pptx.util import Pt
+
+THEMES = Path(__file__).resolve().parent.parent / "themes"
+A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+FIGURE_TYPES = {PP_PLACEHOLDER.OBJECT, PP_PLACEHOLDER.PICTURE, PP_PLACEHOLDER.CHART, PP_PLACEHOLDER.TABLE}
+CHARTS = {
+    "column": XL_CHART_TYPE.COLUMN_CLUSTERED, "stacked_column": XL_CHART_TYPE.COLUMN_STACKED,
+    "bar": XL_CHART_TYPE.BAR_CLUSTERED, "stacked_bar": XL_CHART_TYPE.BAR_STACKED,
+    "line": XL_CHART_TYPE.LINE, "area": XL_CHART_TYPE.AREA, "pie": XL_CHART_TYPE.PIE,
+    "doughnut": XL_CHART_TYPE.DOUGHNUT, "scatter": XL_CHART_TYPE.XY_SCATTER,
+}
+
+
+def theme_path(name_or_path) -> Path:
+    p = Path(name_or_path)
+    return p if p.suffix.lower() in (".pptx", ".potx") else THEMES / f"{str(name_or_path).lower()}.pptx"
+
+
+def open_theme(name_or_path) -> Presentation:
+    """Open a theme or any deck as a template, with its slides removed."""
+    prs = Presentation(str(theme_path(name_or_path)))
+    lst = prs.slides._sldIdLst
+    for sld in list(lst):
+        rid = sld.rId
+        lst.remove(sld)
+        prs.part.drop_rel(rid)
+    return prs
+
+
+def layouts(prs):
+    """[(layout name, [(idx, type, name), ...]), ...] — slide-number placeholders left out."""
+    return [(l.name, [(p.placeholder_format.idx, p.placeholder_format.type.name if p.placeholder_format.type
+                       else "OBJECT", p.name) for p in l.placeholders
+                      if p.placeholder_format.type != PP_PLACEHOLDER.SLIDE_NUMBER])
+            for l in prs.slide_layouts]
+
+
+def _layout(prs, name):
+    for l in prs.slide_layouts:
+        if l.name == name:
+            return l
+    raise KeyError(f"no layout {name!r}; have: {', '.join(l.name for l in prs.slide_layouts)}")
+
+
+def _fill(ph, value):
+    items = value if isinstance(value, (list, tuple)) else str(value).split("\n")
+    tf = ph.text_frame
+    for n, item in enumerate(items):
+        text, level = item if isinstance(item, tuple) else (item, 0)
+        para = tf.paragraphs[0] if n == 0 else tf.add_paragraph()
+        para.text, para.level = str(text), int(level)
+
+
+def add(prs, layout_name, fill=None, notes=None, number=True, **kw):
+    """Add a slide from a named layout and fill its placeholders by idx.
+
+    fill: {idx: text}; or keywords title=... (idx 0) and p1=..., p2=... A value is a
+    string (newlines split paragraphs) or a list of bullets, each a string or (text, level).
+    Text placeholders left unfilled are removed; figure placeholders stay for
+    add_chart / add_picture. The layout's slide number is copied onto the slide.
+    """
+    values = dict(fill or {})
+    for k, v in kw.items():
+        values[0 if k == "title" else int(k.lstrip("p_"))] = v
+    layout = _layout(prs, layout_name)
+    slide = prs.slides.add_slide(layout)
+    for ph in list(slide.placeholders):
+        idx = ph.placeholder_format.idx
+        if idx in values:
+            _fill(ph, values.pop(idx))
+        elif ph.placeholder_format.type not in FIGURE_TYPES:
+            ph._element.getparent().remove(ph._element)
+    if values:
+        raise KeyError(f"{layout_name!r} has no placeholder idx {sorted(values)}; see layouts()")
+    if number:
+        for ph in layout.placeholders:
+            if ph.placeholder_format.type == PP_PLACEHOLDER.SLIDE_NUMBER:
+                el = copy.deepcopy(ph._element)
+                el.find(f"{P}nvSpPr/{P}cNvPr").set("id", str(slide.shapes._next_shape_id))
+                el.find(f"{P}spPr").clear()  # inherit the layout's position and style
+                slide.shapes._spTree.append(el)
+    if notes:
+        slide.notes_slide.notes_text_frame.text = notes
+    return slide
+
+
+def _placeholder(slide, idx):
+    for ph in slide.placeholders:
+        if ph.placeholder_format.idx == idx:
+            return ph
+    raise KeyError(f"slide has no placeholder idx {idx} (already filled?)")
+
+
+def theme_colors(slide) -> dict:
+    """Scheme colour name (bg1, tx1, bg2, tx2, accent1..6) -> RGBColor, through the master's colour map."""
+    master = slide.slide_layout.slide_master
+    theme = etree.fromstring(master.part.part_related_by(RT.THEME).blob)
+    scheme = {el.tag[len(A):]: (el[0].get("val") if el[0].tag == f"{A}srgbClr" else el[0].get("lastClr"))
+              for el in theme.find(f"{A}themeElements/{A}clrScheme")}
+    cmap = master._element.find(f"{P}clrMap").attrib
+    out = {k: RGBColor.from_string(scheme[cmap.get(k, k)]) for k in ("bg1", "tx1", "bg2", "tx2")}
+    out.update({f"accent{i}": RGBColor.from_string(scheme[f"accent{i}"]) for i in range(1, 7)})
+    out["font"] = theme.find(f"{A}themeElements/{A}fontScheme/{A}minorFont/{A}latin").get("typeface")
+    return out
+
+
+def _mix(a: RGBColor, b: RGBColor, t: float) -> RGBColor:
+    return RGBColor(*(round(x + (y - x) * t) for x, y in zip(a, b)))
+
+
+def add_chart(slide, idx, chart_type, categories, series, number_format=None, legend=None, labels=False):
+    """Native chart in placeholder idx's box, coloured with the theme's accents.
+
+    chart_type: column, stacked_column, bar, stacked_bar, line, area, pie, doughnut, scatter
+    series: {name: [values]} (scatter: {name: [(x, y), ...]}; categories ignored).
+    """
+    ph = _placeholder(slide, idx)
+    box = (ph.left, ph.top, ph.width, ph.height)
+    ph._element.getparent().remove(ph._element)
+    kind = CHARTS[chart_type] if isinstance(chart_type, str) else chart_type
+    scatter = kind == XL_CHART_TYPE.XY_SCATTER
+    data = XyChartData() if scatter else CategoryChartData(number_format=number_format or "General")
+    flip = chart_type in ("bar", "stacked_bar")  # bars draw bottom-up; keep the first category on top
+    if not scatter:
+        data.categories = list(categories)[::-1] if flip else list(categories)
+    for name, values in (series.items() if isinstance(series, dict) else series):
+        values = list(values)[::-1] if flip else values
+        if scatter:
+            s = data.add_series(name)
+            for x, y in values:
+                s.add_data_point(x, y)
+        else:
+            data.add_series(name, list(values))
+    chart = slide.shapes.add_chart(kind, *box, data).chart
+    c = theme_colors(slide)
+    ink, grid = c["tx2"], _mix(c["bg1"], c["tx2"], 0.18)
+    chart.font.name, chart.font.size, chart.font.color.rgb = c["font"], Pt(14), ink
+    pie = chart_type in ("pie", "doughnut")
+    chart.has_title = False  # the slide title states the point
+    chart.has_legend = legend if legend is not None else (pie or len(data) > 1)
+    if chart.has_legend:
+        chart.legend.position, chart.legend.include_in_layout = XL_LEGEND_POSITION.TOP, False
+    plot = chart.plots[0]
+    if hasattr(plot, "gap_width"):
+        plot.gap_width, plot.overlap = 60, (-10 if chart_type in ("column", "bar") else plot.overlap)
+    plot.vary_by_categories = pie
+    marks = list(plot.series[0].points) if pie else plot.series
+    for i, s in enumerate(marks):
+        colour = c[f"accent{i % 6 + 1}"]
+        if chart_type in ("line", "scatter"):
+            s.format.line.color.rgb, s.format.line.width, s.smooth = colour, Pt(2.75), False
+            s.marker.style = XL_MARKER_STYLE.CIRCLE if scatter else XL_MARKER_STYLE.NONE
+            if scatter:
+                s.format.line.fill.background()
+                s.marker.size = 9
+                s.marker.format.fill.solid()
+                s.marker.format.fill.fore_color.rgb = colour
+                s.marker.format.line.fill.background()
+        else:
+            s.format.fill.solid()
+            s.format.fill.fore_color.rgb = colour
+            if pie:
+                s.format.line.color.rgb = c["bg1"]
+            else:
+                s.format.line.fill.background()
+    if labels:
+        plot.has_data_labels = True
+        plot.data_labels.font.size, plot.data_labels.font.color.rgb = Pt(14), ink
+        if chart_type == "pie":
+            plot.data_labels.position = XL_LABEL_POSITION.OUTSIDE_END
+        if number_format:
+            plot.data_labels.number_format, plot.data_labels.number_format_is_linked = number_format, False
+    if not pie:
+        for axis in (chart.category_axis, chart.value_axis):
+            axis.format.line.color.rgb = grid
+            axis.tick_labels.font.size, axis.tick_labels.font.color.rgb = Pt(14), ink
+        va = chart.value_axis
+        va.format.line.fill.background()
+        va.has_major_gridlines = va.visible = not labels  # data labels make the value axis redundant
+        if not labels:
+            va.major_gridlines.format.line.color.rgb, va.major_gridlines.format.line.width = grid, Pt(0.75)
+        if number_format:
+            va.tick_labels.number_format, va.tick_labels.number_format_is_linked = number_format, False
+    return chart
+
+
+def add_picture(slide, idx, path):
+    """Picture fitted inside placeholder idx's box, aspect ratio kept, centred."""
+    ph = _placeholder(slide, idx)
+    left, top, width, height = ph.left, ph.top, ph.width, ph.height
+    ph._element.getparent().remove(ph._element)
+    pic = slide.shapes.add_picture(str(path), left, top)
+    scale = min(width / pic.width, height / pic.height)
+    pic.width, pic.height = int(pic.width * scale), int(pic.height * scale)
+    pic.left, pic.top = left + (width - pic.width) // 2, top + (height - pic.height) // 2
+    return pic
+
+
+def main(argv):
+    if len(argv) == 2 and argv[0] == "layouts":
+        prs = Presentation(str(theme_path(argv[1])))
+        for name, phs in layouts(prs):
+            print(f"{name}\n" + "".join(f"  idx {i:<2} {t.lower():<10} {n}\n" for i, t, n in phs), end="")
+        return 0
+    print(__doc__.strip().splitlines()[-1].strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

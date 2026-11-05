@@ -1,0 +1,1072 @@
+//! A deck as the checks see it: slide size, each slide's shapes with their
+//! boxes and text resolved through slide → layout → master → theme (sizes,
+//! typefaces, colours), the background, and the fonts the deck embeds.
+//! Pure: it reads parts through `zip::Zip`, never the host.
+
+use std::collections::{BTreeSet, HashMap};
+
+use roxmltree::{Document, Node};
+
+use crate::zip::{Source, Zip};
+
+const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+/// At most this many slides are read (a check of a larger deck says so).
+pub const SLIDES_MAX: usize = 400;
+
+/// EMU: 914,400 an inch, 12,700 a point.
+pub const EMU_PT: f64 = 12_700.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgb(pub u8, pub u8, pub u8);
+
+impl Rgb {
+    fn hex(s: &str) -> Option<Rgb> {
+        let s = s.trim_start_matches('#');
+        if s.len() != 6 {
+            return None;
+        }
+        let v = u32::from_str_radix(s, 16).ok()?;
+        Some(Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+    }
+
+    pub fn css(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.0, self.1, self.2)
+    }
+
+    /// WCAG relative luminance.
+    pub fn luminance(self) -> f64 {
+        let ch = |c: u8| {
+            let c = f64::from(c) / 255.0;
+            if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(self.0) + 0.7152 * ch(self.1) + 0.0722 * ch(self.2)
+    }
+
+    pub fn contrast(self, other: Rgb) -> f64 {
+        let (a, b) = (self.luminance(), other.luminance());
+        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+}
+
+impl Rect {
+    pub fn right(&self) -> i64 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> i64 {
+        self.y + self.h
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Picture,
+    /// A chart, table, diagram or other graphic frame.
+    Frame,
+    Line,
+}
+
+#[derive(Debug, Clone)]
+pub struct Run {
+    pub text: String,
+    /// Points.
+    pub size: f32,
+    pub font: String,
+    pub color: Option<Rgb>,
+    pub bold: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Para {
+    pub level: u32,
+    pub runs: Vec<Run>,
+}
+
+impl Para {
+    pub fn text(&self) -> String {
+        self.runs.iter().map(|r| r.text.as_str()).collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Shape {
+    pub name: String,
+    pub kind: Kind,
+    /// The placeholder type (`title`, `body`, …) when it is one.
+    pub ph: Option<String>,
+    pub rect: Option<Rect>,
+    pub paras: Vec<Para>,
+    pub fill: Option<Rgb>,
+    /// It shrinks its text to fit (`normAutofit`).
+    pub autofit: bool,
+}
+
+impl Shape {
+    pub fn text(&self) -> String {
+        self.paras
+            .iter()
+            .map(Para::text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    pub fn has_text(&self) -> bool {
+        self.paras.iter().any(|p| !p.text().trim().is_empty())
+    }
+    pub fn is_title(&self) -> bool {
+        matches!(self.ph.as_deref(), Some("title" | "ctrTitle"))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Slide {
+    /// 1-based, in the deck's order.
+    pub n: usize,
+    pub layout: String,
+    pub hidden: bool,
+    pub shapes: Vec<Shape>,
+    /// What the layout and master draw on this slide besides placeholders
+    /// (rules, logos, fixed text): text found there is not overflow.
+    pub chrome: Vec<Rect>,
+    pub bg: Option<Rgb>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Deck {
+    pub w: i64,
+    pub h: i64,
+    pub slides: Vec<Slide>,
+    /// More slides than were read.
+    pub more: usize,
+    pub embedded: Vec<String>,
+    pub major: String,
+    pub minor: String,
+}
+
+impl Deck {
+    /// Every typeface a run asks for.
+    pub fn fonts(&self) -> BTreeSet<String> {
+        self.slides
+            .iter()
+            .flat_map(|s| &s.shapes)
+            .flat_map(|sh| &sh.paras)
+            .flat_map(|p| &p.runs)
+            .filter(|r| !r.text.trim().is_empty())
+            .map(|r| r.font.clone())
+            .collect()
+    }
+}
+
+// ---- parts and relationships ----
+
+fn dir_of(part: &str) -> &str {
+    part.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+/// A relationship target, resolved against its source part.
+fn resolve(base_part: &str, target: &str) -> String {
+    if let Some(abs) = target.strip_prefix('/') {
+        return abs.to_string();
+    }
+    let mut parts: Vec<&str> = dir_of(base_part)
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    for seg in target.split('/') {
+        match seg {
+            ".." => {
+                parts.pop();
+            }
+            "." | "" => {}
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+fn rels_name(part: &str) -> String {
+    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
+    if dir.is_empty() {
+        format!("_rels/{file}.rels")
+    } else {
+        format!("{dir}/_rels/{file}.rels")
+    }
+}
+
+/// id → (type suffix, resolved target).
+fn rels(zip: &Zip, src: &dyn Source, part: &str) -> HashMap<String, (String, String)> {
+    let mut out = HashMap::new();
+    let Ok(text) = zip.read_text(src, &rels_name(part)) else {
+        return out;
+    };
+    let Ok(doc) = Document::parse(&text) else {
+        return out;
+    };
+    for r in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
+        if r.attribute("TargetMode") == Some("External") {
+            continue;
+        }
+        if let (Some(id), Some(t), Some(target)) = (
+            r.attribute("Id"),
+            r.attribute("Type"),
+            r.attribute("Target"),
+        ) {
+            let kind = t.rsplit('/').next().unwrap_or(t).to_string();
+            out.insert(id.to_string(), (kind, resolve(part, target)));
+        }
+    }
+    out
+}
+
+fn rel_of_kind(rels: &HashMap<String, (String, String)>, kind: &str) -> Option<String> {
+    rels.values()
+        .find(|(k, _)| k == kind)
+        .map(|(_, t)| t.clone())
+}
+
+fn child<'a, 'i>(n: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+    n.children()
+        .find(|c| c.is_element() && c.tag_name().name() == name)
+}
+
+fn children<'a, 'i>(n: Node<'a, 'i>, name: &'static str) -> impl Iterator<Item = Node<'a, 'i>> {
+    n.children()
+        .filter(move |c| c.is_element() && c.tag_name().name() == name)
+}
+
+fn path<'a, 'i>(n: Node<'a, 'i>, names: &[&str]) -> Option<Node<'a, 'i>> {
+    names.iter().try_fold(n, |n, name| child(n, name))
+}
+
+fn int(n: Node, attr: &str) -> Option<i64> {
+    n.attribute(attr)?.parse().ok()
+}
+
+// ---- theme and colours ----
+
+#[derive(Debug, Clone, Default)]
+struct Theme {
+    colors: HashMap<String, Rgb>,
+    major: String,
+    minor: String,
+}
+
+fn parse_theme(text: &str) -> Theme {
+    let mut t = Theme::default();
+    let Ok(doc) = Document::parse(text) else {
+        return t;
+    };
+    if let Some(scheme) = doc.descendants().find(|n| {
+        n.has_tag_name((
+            "http://schemas.openxmlformats.org/drawingml/2006/main",
+            "clrScheme",
+        ))
+    }) {
+        for c in scheme.children().filter(|c| c.is_element()) {
+            let rgb =
+                c.children()
+                    .filter(|x| x.is_element())
+                    .find_map(|x| match x.tag_name().name() {
+                        "srgbClr" => x.attribute("val").and_then(Rgb::hex),
+                        "sysClr" => x.attribute("lastClr").and_then(Rgb::hex),
+                        _ => None,
+                    });
+            if let Some(rgb) = rgb {
+                t.colors.insert(c.tag_name().name().to_string(), rgb);
+            }
+        }
+    }
+    let face = |which: &str| {
+        doc.descendants()
+            .find(|n| n.tag_name().name() == which)
+            .and_then(|n| child(n, "latin"))
+            .and_then(|n| n.attribute("typeface"))
+            .unwrap_or("")
+            .to_string()
+    };
+    t.major = face("majorFont");
+    t.minor = face("minorFont");
+    t
+}
+
+/// The master's colour map (`tx1` → `dk1`, …), overridden by a slide's.
+type ClrMap = HashMap<String, String>;
+
+fn clr_map(n: Node) -> ClrMap {
+    n.attributes()
+        .map(|a| (a.name().to_string(), a.value().to_string()))
+        .collect()
+}
+
+fn hsl(c: Rgb) -> (f64, f64, f64) {
+    let (r, g, b) = (
+        f64::from(c.0) / 255.0,
+        f64::from(c.1) / 255.0,
+        f64::from(c.2) / 255.0,
+    );
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    if (max - min).abs() < 1e-9 {
+        return (0.0, 0.0, l);
+    }
+    let d = max - min;
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let h = if max == r {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h / 6.0, s, l)
+}
+
+fn from_hsl(h: f64, s: f64, l: f64) -> Rgb {
+    if s <= 0.0 {
+        let v = (l * 255.0).round() as u8;
+        return Rgb(v, v, v);
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    let f = |mut t: f64| {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        let v = if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        };
+        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    Rgb(f(h + 1.0 / 3.0), f(h), f(h - 1.0 / 3.0))
+}
+
+#[derive(Clone)]
+struct Colors<'t> {
+    theme: &'t Theme,
+    map: ClrMap,
+}
+
+impl Colors<'_> {
+    fn scheme(&self, name: &str) -> Option<Rgb> {
+        let name = match name {
+            "phClr" => "tx1",
+            n => n,
+        };
+        let mapped = self.map.get(name).map(String::as_str).unwrap_or(name);
+        self.theme.colors.get(mapped).copied()
+    }
+
+    /// A colour element (`srgbClr`, `schemeClr`, …) with its modifiers.
+    fn color(&self, n: Node) -> Option<Rgb> {
+        let base = match n.tag_name().name() {
+            "srgbClr" => n.attribute("val").and_then(Rgb::hex),
+            "schemeClr" => self.scheme(n.attribute("val")?),
+            "sysClr" => n.attribute("lastClr").and_then(Rgb::hex),
+            "prstClr" => match n.attribute("val")? {
+                "black" => Some(Rgb(0, 0, 0)),
+                "white" => Some(Rgb(255, 255, 255)),
+                _ => None,
+            },
+            _ => None,
+        }?;
+        let (mut h, s, mut l) = hsl(base);
+        let mut s = s;
+        let mut rgb = base;
+        let mut touched = false;
+        for m in n.children().filter(|c| c.is_element()) {
+            let v = m
+                .attribute("val")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(100_000.0)
+                / 100_000.0;
+            match m.tag_name().name() {
+                "lumMod" => {
+                    l *= v;
+                    touched = true;
+                }
+                "lumOff" => {
+                    l += v;
+                    touched = true;
+                }
+                "satMod" => {
+                    s *= v;
+                    touched = true;
+                }
+                "hueOff" => {
+                    h += v * 100_000.0 / 21_600_000.0;
+                    touched = true;
+                }
+                "tint" => {
+                    let c = from_hsl(h, s, l);
+                    let t =
+                        |x: u8| (f64::from(x) + (255.0 - f64::from(x)) * (1.0 - v)).round() as u8;
+                    rgb = Rgb(t(c.0), t(c.1), t(c.2));
+                    (h, s, l) = hsl(rgb);
+                }
+                "shade" => {
+                    let c = from_hsl(h, s, l);
+                    let t = |x: u8| (f64::from(x) * v).round() as u8;
+                    rgb = Rgb(t(c.0), t(c.1), t(c.2));
+                    (h, s, l) = hsl(rgb);
+                }
+                _ => {}
+            }
+        }
+        if touched {
+            rgb = from_hsl(h.rem_euclid(1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
+        }
+        Some(rgb)
+    }
+
+    /// The colour of a fill-carrying element (`solidFill` inside it).
+    fn solid(&self, holder: Node) -> Option<Rgb> {
+        let fill = child(holder, "solidFill")?;
+        fill.children()
+            .filter(|c| c.is_element())
+            .find_map(|c| self.color(c))
+    }
+}
+
+// ---- text styles ----
+
+/// What a level's default run properties say (each optional).
+#[derive(Debug, Clone, Default)]
+struct RunStyle {
+    size: Option<f32>,
+    font: Option<String>,
+    color: Option<Rgb>,
+    bold: Option<bool>,
+}
+
+impl RunStyle {
+    fn from_rpr(n: Node, colors: &Colors) -> RunStyle {
+        RunStyle {
+            size: n
+                .attribute("sz")
+                .and_then(|v| v.parse::<f32>().ok())
+                .map(|v| v / 100.0),
+            font: child(n, "latin")
+                .and_then(|l| l.attribute("typeface"))
+                .map(str::to_string),
+            color: colors.solid(n),
+            bold: n.attribute("b").map(|b| b == "1" || b == "true"),
+        }
+    }
+
+    fn under(self, more: &RunStyle) -> RunStyle {
+        RunStyle {
+            size: self.size.or(more.size),
+            font: self.font.or_else(|| more.font.clone()),
+            color: self.color.or(more.color),
+            bold: self.bold.or(more.bold),
+        }
+    }
+}
+
+/// A list style (`lstStyle`, `titleStyle`, …): level (1–9) → its defaults.
+type ListStyle = HashMap<u32, RunStyle>;
+
+fn list_style(n: Option<Node>, colors: &Colors) -> ListStyle {
+    let mut out = ListStyle::new();
+    let Some(n) = n else {
+        return out;
+    };
+    for lvl in n.children().filter(|c| c.is_element()) {
+        let name = lvl.tag_name().name();
+        let Some(level) = name
+            .strip_prefix("lvl")
+            .and_then(|r| r.strip_suffix("pPr"))
+            .and_then(|d| d.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some(def) = child(lvl, "defRPr") {
+            out.insert(level, RunStyle::from_rpr(def, colors));
+        }
+    }
+    out
+}
+
+// ---- shapes in a part ----
+
+/// A shape as a part declares it, before inheritance.
+#[derive(Debug, Clone)]
+struct RawShape {
+    name: String,
+    kind: Kind,
+    ph: Option<(String, Option<u32>)>,
+    rect: Option<Rect>,
+    lst: ListStyle,
+    /// Paragraphs: level and runs' own properties.
+    paras: Vec<(u32, Vec<(String, RunStyle)>)>,
+    fill: Option<Rgb>,
+    autofit: bool,
+    has_body: bool,
+}
+
+/// A group's child space mapped into its parent's.
+#[derive(Clone, Copy)]
+struct Map {
+    sx: f64,
+    sy: f64,
+    dx: f64,
+    dy: f64,
+}
+
+impl Map {
+    const ID: Map = Map {
+        sx: 1.0,
+        sy: 1.0,
+        dx: 0.0,
+        dy: 0.0,
+    };
+    fn rect(&self, r: Rect) -> Rect {
+        Rect {
+            x: (r.x as f64 * self.sx + self.dx).round() as i64,
+            y: (r.y as f64 * self.sy + self.dy).round() as i64,
+            w: (r.w as f64 * self.sx).round() as i64,
+            h: (r.h as f64 * self.sy).round() as i64,
+        }
+    }
+}
+
+fn xfrm_rect(x: Node) -> Option<Rect> {
+    let off = child(x, "off")?;
+    let ext = child(x, "ext")?;
+    Some(Rect {
+        x: int(off, "x")?,
+        y: int(off, "y")?,
+        w: int(ext, "cx")?,
+        h: int(ext, "cy")?,
+    })
+}
+
+fn raw_shapes(tree: Node, map: Map, colors: &Colors, out: &mut Vec<RawShape>) {
+    for n in tree.children().filter(|c| c.is_element()) {
+        let tag = n.tag_name().name();
+        if tag == "grpSp" {
+            let inner = path(n, &["grpSpPr", "xfrm"])
+                .and_then(|x| {
+                    let r = xfrm_rect(x)?;
+                    let ch_off = child(x, "chOff")?;
+                    let ch_ext = child(x, "chExt")?;
+                    let (cx, cy) = (int(ch_off, "x")?, int(ch_off, "y")?);
+                    let (cw, chh) = (int(ch_ext, "cx")?, int(ch_ext, "cy")?);
+                    let r = map.rect(r);
+                    let sx = if cw > 0 { r.w as f64 / cw as f64 } else { 1.0 };
+                    let sy = if chh > 0 {
+                        r.h as f64 / chh as f64
+                    } else {
+                        1.0
+                    };
+                    Some(Map {
+                        sx,
+                        sy,
+                        dx: r.x as f64 - cx as f64 * sx,
+                        dy: r.y as f64 - cy as f64 * sy,
+                    })
+                })
+                .unwrap_or(map);
+            raw_shapes(n, inner, colors, out);
+            continue;
+        }
+        let (kind, nv, xfrm) = match tag {
+            "sp" => (Kind::Text, "nvSpPr", path(n, &["spPr", "xfrm"])),
+            "pic" => (Kind::Picture, "nvPicPr", path(n, &["spPr", "xfrm"])),
+            "graphicFrame" => (Kind::Frame, "nvGraphicFramePr", child(n, "xfrm")),
+            "cxnSp" => (Kind::Line, "nvCxnSpPr", path(n, &["spPr", "xfrm"])),
+            _ => continue,
+        };
+        let nv = child(n, nv);
+        let name = nv
+            .and_then(|v| child(v, "cNvPr"))
+            .and_then(|c| c.attribute("name"))
+            .unwrap_or("")
+            .to_string();
+        let ph = nv.and_then(|v| path(v, &["nvPr", "ph"])).map(|p| {
+            (
+                p.attribute("type").unwrap_or("obj").to_string(),
+                p.attribute("idx").and_then(|i| i.parse().ok()),
+            )
+        });
+        let body = child(n, "txBody");
+        let mut paras = Vec::new();
+        let mut lst = ListStyle::new();
+        let mut autofit = false;
+        if let Some(body) = body {
+            lst = list_style(child(body, "lstStyle"), colors);
+            autofit = child(body, "bodyPr")
+                .and_then(|b| child(b, "normAutofit"))
+                .is_some();
+            for p in children(body, "p") {
+                let level = child(p, "pPr")
+                    .and_then(|pp| pp.attribute("lvl"))
+                    .and_then(|l| l.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let mut runs = Vec::new();
+                for r in p.children().filter(|c| c.is_element()) {
+                    match r.tag_name().name() {
+                        "r" | "fld" => {
+                            let text: String = child(r, "t")
+                                .and_then(|t| t.text())
+                                .unwrap_or("")
+                                .to_string();
+                            let style = child(r, "rPr")
+                                .map(|rp| RunStyle::from_rpr(rp, colors))
+                                .unwrap_or_default();
+                            runs.push((text, style));
+                        }
+                        "br" => runs.push(("\n".to_string(), RunStyle::default())),
+                        _ => {}
+                    }
+                }
+                paras.push((level, runs));
+            }
+        }
+        let fill = child(n, "spPr")
+            .and_then(|sp| colors.solid(sp))
+            .or_else(|| {
+                // A styled shape's fill comes from its style unless it says none.
+                let no_fill = path(n, &["spPr", "noFill"]).is_some();
+                let r = path(n, &["style", "fillRef"])?;
+                if no_fill || r.attribute("idx") == Some("0") {
+                    return None;
+                }
+                r.children()
+                    .filter(|c| c.is_element())
+                    .find_map(|c| colors.color(c))
+            });
+        out.push(RawShape {
+            name,
+            kind,
+            ph,
+            rect: xfrm.and_then(xfrm_rect).map(|r| map.rect(r)),
+            lst,
+            paras,
+            fill,
+            autofit,
+            has_body: body.is_some(),
+        });
+    }
+}
+
+/// A part's own background colour, if it says one.
+fn background(csld: Node, colors: &Colors) -> Option<Option<Rgb>> {
+    let bg = child(csld, "bg")?;
+    if let Some(pr) = child(bg, "bgPr") {
+        // A gradient or picture: no single colour to check against.
+        return Some(colors.solid(pr));
+    }
+    let r = child(bg, "bgRef")?;
+    Some(
+        r.children()
+            .filter(|c| c.is_element())
+            .find_map(|c| colors.color(c)),
+    )
+}
+
+struct Part {
+    shapes: Vec<RawShape>,
+    bg: Option<Option<Rgb>>,
+    show_master: bool,
+    name: String,
+    map: Option<ClrMap>,
+}
+
+fn part(text: &str, colors: &Colors) -> Result<Part, String> {
+    let doc = Document::parse(text).map_err(|e| format!("not XML: {e}"))?;
+    let root = doc.root_element();
+    let csld = child(root, "cSld").ok_or("no cSld")?;
+    // A part's own colour mapping, when it overrides the master's.
+    let map = path(root, &["clrMapOvr", "overrideClrMapping"])
+        .or_else(|| child(root, "clrMap"))
+        .map(clr_map);
+    let local = Colors {
+        theme: colors.theme,
+        map: match &map {
+            Some(m) if !m.is_empty() => m.clone(),
+            _ => colors.map.clone(),
+        },
+    };
+    let mut shapes = Vec::new();
+    if let Some(tree) = child(csld, "spTree") {
+        raw_shapes(tree, Map::ID, &local, &mut shapes);
+    }
+    Ok(Part {
+        shapes,
+        bg: background(csld, &local),
+        show_master: root.attribute("showMasterSp") != Some("0"),
+        name: csld.attribute("name").unwrap_or("").to_string(),
+        map,
+    })
+}
+
+/// A placeholder on the layout (or master) that a slide's one inherits from.
+fn matching<'a>(
+    shapes: &'a [RawShape],
+    ty: &str,
+    idx: Option<u32>,
+    by_type_only: bool,
+) -> Option<&'a RawShape> {
+    fn family(t: &str) -> &str {
+        match t {
+            "ctrTitle" | "title" => "title",
+            "subTitle" | "obj" | "body" => "body",
+            other => other,
+        }
+    }
+    let phs = || shapes.iter().filter_map(|s| s.ph.as_ref().map(|p| (s, p)));
+    if !by_type_only {
+        if let Some(i) = idx {
+            if let Some((s, _)) = phs().find(|(_, (_, pi))| *pi == Some(i)) {
+                return Some(s);
+            }
+        }
+    }
+    phs()
+        .find(|(_, (pt, _))| pt == ty)
+        .or_else(|| phs().find(|(_, (pt, _))| family(pt) == family(ty)))
+        .map(|(s, _)| s)
+}
+
+struct Master {
+    shapes: Vec<RawShape>,
+    bg: Option<Option<Rgb>>,
+    title: ListStyle,
+    body: ListStyle,
+    other: ListStyle,
+    map: ClrMap,
+}
+
+/// Everything read from the package, shared by its slides.
+pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
+    let pres_part = "ppt/presentation.xml";
+    let pres_text = zip.read_text(src, pres_part)?;
+    let pres = Document::parse(&pres_text).map_err(|e| format!("presentation.xml: {e}"))?;
+    let root = pres.root_element();
+    let (w, h) = child(root, "sldSz")
+        .map(|s| {
+            (
+                int(s, "cx").unwrap_or(12_192_000),
+                int(s, "cy").unwrap_or(6_858_000),
+            )
+        })
+        .unwrap_or((12_192_000, 6_858_000));
+    let embedded: Vec<String> = child(root, "embeddedFontLst")
+        .map(|l| {
+            l.descendants()
+                .filter(|n| n.tag_name().name() == "font")
+                .filter_map(|n| n.attribute("typeface").map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let pres_rels = rels(zip, src, pres_part);
+    let empty_theme = Theme::default();
+    let default_colors = Colors {
+        theme: &empty_theme,
+        map: ClrMap::new(),
+    };
+    let defaults = list_style(child(root, "defaultTextStyle"), &default_colors);
+    let slide_parts: Vec<String> = child(root, "sldIdLst")
+        .map(|l| {
+            children(l, "sldId")
+                .filter_map(|s| s.attribute((NS_R, "id")))
+                .filter_map(|id| pres_rels.get(id).map(|(_, t)| t.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut themes: HashMap<String, Theme> = HashMap::new();
+    let mut masters: HashMap<String, Master> = HashMap::new();
+    let mut layouts: HashMap<String, (String, Part)> = HashMap::new();
+    let mut deck = Deck {
+        w,
+        h,
+        embedded,
+        more: slide_parts.len().saturating_sub(SLIDES_MAX),
+        ..Deck::default()
+    };
+
+    for (i, slide_part) in slide_parts.iter().take(SLIDES_MAX).enumerate() {
+        let srels = rels(zip, src, slide_part);
+        let Some(layout_part) = rel_of_kind(&srels, "slideLayout") else {
+            continue;
+        };
+        if !layouts.contains_key(&layout_part) {
+            let lrels = rels(zip, src, &layout_part);
+            let master_part = rel_of_kind(&lrels, "slideMaster").unwrap_or_default();
+            if !masters.contains_key(&master_part) {
+                let mrels = rels(zip, src, &master_part);
+                let theme_part = rel_of_kind(&mrels, "theme").unwrap_or_default();
+                let theme = themes
+                    .entry(theme_part.clone())
+                    .or_insert_with(|| {
+                        zip.read_text(src, &theme_part)
+                            .map(|t| parse_theme(&t))
+                            .unwrap_or_default()
+                    })
+                    .clone();
+                let mtext = zip.read_text(src, &master_part)?;
+                let mdoc = Document::parse(&mtext).map_err(|e| format!("{master_part}: {e}"))?;
+                let map = child(mdoc.root_element(), "clrMap")
+                    .map(clr_map)
+                    .unwrap_or_default();
+                if deck.major.is_empty() {
+                    deck.major = theme.major.clone();
+                    deck.minor = theme.minor.clone();
+                }
+                let theme_ref: &Theme = themes.get(&theme_part).unwrap_or(&empty_theme);
+                let colors = Colors {
+                    theme: theme_ref,
+                    map: map.clone(),
+                };
+                let p = part(&mtext, &colors)?;
+                let tx = child(mdoc.root_element(), "txStyles");
+                masters.insert(
+                    master_part.clone(),
+                    Master {
+                        shapes: p.shapes,
+                        bg: p.bg,
+                        title: list_style(tx.and_then(|t| child(t, "titleStyle")), &colors),
+                        body: list_style(tx.and_then(|t| child(t, "bodyStyle")), &colors),
+                        other: list_style(tx.and_then(|t| child(t, "otherStyle")), &colors),
+                        map,
+                    },
+                );
+            }
+            let m = &masters[&master_part];
+            let theme_part =
+                rel_of_kind(&rels(zip, src, &master_part), "theme").unwrap_or_default();
+            let colors = Colors {
+                theme: themes.get(&theme_part).unwrap_or(&empty_theme),
+                map: m.map.clone(),
+            };
+            let ltext = zip.read_text(src, &layout_part)?;
+            layouts.insert(layout_part.clone(), (master_part, part(&ltext, &colors)?));
+        }
+        let (master_part, layout) = &layouts[&layout_part];
+        let master = &masters[master_part];
+        let theme_part = rel_of_kind(&rels(zip, src, master_part), "theme").unwrap_or_default();
+        let theme = themes.get(&theme_part).unwrap_or(&empty_theme);
+        let base_map = layout
+            .map
+            .clone()
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| master.map.clone());
+        let colors = Colors {
+            theme,
+            map: base_map,
+        };
+        let stext = zip.read_text(src, slide_part)?;
+        let sdoc = Document::parse(&stext).map_err(|e| format!("{slide_part}: {e}"))?;
+        let hidden = sdoc.root_element().attribute("show") == Some("0");
+        let slide = part(&stext, &colors)?;
+        let colors = Colors {
+            theme,
+            map: slide
+                .map
+                .clone()
+                .filter(|m| !m.is_empty())
+                .unwrap_or(colors.map.clone()),
+        };
+        let _ = &colors;
+
+        let mut chrome = Vec::new();
+        if slide.show_master {
+            chrome.extend(
+                layout
+                    .shapes
+                    .iter()
+                    .filter(|s| s.ph.is_none())
+                    .filter_map(|s| s.rect),
+            );
+            if layout.show_master {
+                chrome.extend(
+                    master
+                        .shapes
+                        .iter()
+                        .filter(|s| s.ph.is_none())
+                        .filter_map(|s| s.rect),
+                );
+            }
+        }
+        let bg = slide.bg.or(layout.bg).or(master.bg).flatten();
+
+        let mut shapes = Vec::new();
+        for s in &slide.shapes {
+            let (lay, mas) = match &s.ph {
+                Some((ty, idx)) => (
+                    matching(&layout.shapes, ty, *idx, false),
+                    matching(&master.shapes, ty, *idx, true),
+                ),
+                None => (None, None),
+            };
+            let rect = s
+                .rect
+                .or(lay.and_then(|l| l.rect))
+                .or(mas.and_then(|m| m.rect));
+            let txstyle = match s.ph.as_ref().map(|(t, _)| t.as_str()) {
+                Some("title" | "ctrTitle") => &master.title,
+                Some("dt" | "ftr" | "sldNum" | "hdr") => &master.other,
+                Some(_) => &master.body,
+                None => &master.other,
+            };
+            let is_title = matches!(
+                s.ph.as_ref().map(|(t, _)| t.as_str()),
+                Some("title" | "ctrTitle")
+            );
+            let mut paras = Vec::new();
+            for (level, runs) in &s.paras {
+                let lvl = level + 1;
+                let mut chain = RunStyle::default();
+                for ls in [
+                    Some(&s.lst),
+                    lay.map(|l| &l.lst),
+                    mas.map(|m| &m.lst),
+                    Some(txstyle),
+                    Some(&defaults),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(st) = ls.get(&lvl) {
+                        chain = chain.under(st);
+                    }
+                }
+                let runs = runs
+                    .iter()
+                    .map(|(text, own)| {
+                        let st = own.clone().under(&chain);
+                        let font = st.font.unwrap_or_else(|| {
+                            if is_title {
+                                "+mj-lt".into()
+                            } else {
+                                "+mn-lt".into()
+                            }
+                        });
+                        let font = match font.as_str() {
+                            "+mj-lt" | "+mj-ea" | "+mj-cs" => theme.major.clone(),
+                            "+mn-lt" | "+mn-ea" | "+mn-cs" => theme.minor.clone(),
+                            _ => font,
+                        };
+                        Run {
+                            text: text.clone(),
+                            size: st.size.unwrap_or(18.0),
+                            font,
+                            color: st.color.or_else(|| colors.scheme("tx1")),
+                            bold: st.bold.unwrap_or(false),
+                        }
+                    })
+                    .collect();
+                paras.push(Para {
+                    level: *level,
+                    runs,
+                });
+            }
+            let kind = if s.kind == Kind::Text && !s.has_body && s.ph.is_none() {
+                Kind::Line
+            } else {
+                s.kind
+            };
+            shapes.push(Shape {
+                name: s.name.clone(),
+                kind,
+                ph: s.ph.as_ref().map(|(t, _)| t.clone()),
+                rect,
+                paras,
+                fill: s.fill,
+                autofit: s.autofit || lay.is_some_and(|l| l.autofit),
+            });
+        }
+        deck.slides.push(Slide {
+            n: i + 1,
+            layout: layout.name.clone(),
+            hidden,
+            shapes,
+            chrome,
+            bg,
+        });
+    }
+    Ok(deck)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_resolve_against_their_part() {
+        assert_eq!(
+            resolve("ppt/slides/slide1.xml", "../slideLayouts/slideLayout2.xml"),
+            "ppt/slideLayouts/slideLayout2.xml"
+        );
+        assert_eq!(
+            resolve("ppt/presentation.xml", "slides/slide3.xml"),
+            "ppt/slides/slide3.xml"
+        );
+        assert_eq!(
+            resolve("ppt/slides/slide1.xml", "/ppt/media/a.png"),
+            "ppt/media/a.png"
+        );
+        assert_eq!(
+            rels_name("ppt/slides/slide1.xml"),
+            "ppt/slides/_rels/slide1.xml.rels"
+        );
+    }
+
+    #[test]
+    fn contrast_is_wcag() {
+        let black = Rgb(0, 0, 0);
+        let white = Rgb(255, 255, 255);
+        assert!((black.contrast(white) - 21.0).abs() < 0.01);
+        assert!((Rgb(0x77, 0x77, 0x77).contrast(white) - 4.48).abs() < 0.02);
+    }
+
+    #[test]
+    fn luminance_modifiers_darken_and_lighten() {
+        let theme = Theme {
+            colors: HashMap::from([("accent1".to_string(), Rgb(0x44, 0x72, 0xC4))]),
+            ..Theme::default()
+        };
+        let colors = Colors {
+            theme: &theme,
+            map: ClrMap::new(),
+        };
+        let doc = Document::parse(
+            r#"<a:schemeClr xmlns:a="x" val="accent1"><a:lumMod val="50000"/></a:schemeClr>"#,
+        )
+        .unwrap();
+        let dark = colors.color(doc.root_element()).unwrap();
+        assert!(dark.luminance() < Rgb(0x44, 0x72, 0xC4).luminance());
+    }
+}

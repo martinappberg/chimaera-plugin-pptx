@@ -1,0 +1,400 @@
+{
+  "slide": {
+    "width": 12192000,
+    "height": 6858000
+  },
+  "units": "EMU (914400 per inch)",
+  "note": "Identical in every theme. Fill placeholders by idx; slide-number placeholders (type sldNum, idx 12) are not listed.",
+  "layouts": [
+    {
+      "name": "Title",
+      "slide_number": false,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "ctrTitle",
+          "name": "Title",
+          "purpose": "Deck title: what this deck is about, in a few words",
+          "box": {
+            "x": 731520,
+            "y": 1325880,
+            "w": 10728655,
+            "h": 2514600
+          }
+        },
+        {
+          "idx": 1,
+          "type": "subTitle",
+          "name": "Subtitle",
+          "purpose": "Subtitle, presenter, date",
+          "box": {
+            "x": 731520,
+            "y": 4224528,
+            "w": 9692640,
+            "h": 1005840
+          }
+        }
+      ]
+    },
+    {
+      "name": "Section",
+      "slide_number": false,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Section title",
+          "box": {
+            "x": 731520,
+            "y": 3291840,
+            "w": 10728655,
+            "h": 2011680
+          }
+        },
+        {
+          "idx": 1,
+          "type": "body",
+          "name": "Kicker",
+          "purpose": "Short section label, e.g. 'Part 2' or 'Results'",
+          "box": {
+            "x": 731520,
+            "y": 2423160,
+            "w": 9692640,
+            "h": 502920
+          }
+        }
+      ]
+    },
+    {
+      "name": "Title and Content",
+      "slide_number": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Headline that states the point, one or two lines",
+          "box": {
+            "x": 731520,
+            "y": 502920,
+            "w": 10728655,
+            "h": 1005840
+          }
+        },
+        {
+          "idx": 1,
+          "type": "body",
+          "name": "Body",
+          "purpose": "Bullets: the takeaway first, at most one level of sub-bullets",
+          "box": {
+            "x": 731520,
+            "y": 1783080,
+            "w": 10728655,
+            "h": 4206240
+          }
+        }
+      ]
+    },
+    {
+      "name": "Two Content",
+      "slide_number": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Headline that states the point, one or two lines",
+          "box": {
+            "x": 731520,
+            "y": 502920,
+            "w": 10728655,
+            "h": 1005840
+          }
+        },
+        {
+          "idx": 1,
+          "type": "body",
+          "name": "Left Body",
+          "purpose": "Bullets: the takeaway first, at most one level of sub-bullets",
+          "box": {
+            "x": 731520,
+            "y": 1783080,
+            "w": 5120640,
+            "h": 4206240
+          }
+        },
+        {
+          "idx": 2,
+          "type": "body",
+          "name": "Right Body",
+          "purpose": "Bullets: the takeaway first, at most one level of sub-bullets",
+          "box": {
+            "x": 6339535,
+            "y": 1783080,
+            "w": 5120640,
+            "h": 4206240
+          }
+        }
+      ]
+    },
+    {
+      "name": "Comparison",
+      "slide_number": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Headline that states the point, one or two lines",
+          "box": {
+            "x": 731520,
+            "y": 502920,
+            "w": 10728655,
+            "h": 1005840
+          }
+        },
+        {
+          "idx": 1,
+          "type": "body",
+          "name": "Left Heading",
+          "purpose": "Column heading, a few words",
+          "box": {
+            "x": 731520,
+            "y": 1783080,
+            "w": 5120640,
+            "h": 502920
+          }
+        },
+        {
+          "idx": 2,
+          "type": "body",
+          "name": "Left Body",
+          "purpose": "Bullets: the takeaway first, at most one level of sub-bullets",
+          "box": {
+            "x": 731520,
+            "y": 2514600,
+            "w": 5120640,
+            "h": 3474720
+          }
+        },
+        {
+          "idx": 3,
+          "type": "body",
+          "name": "Right Heading",
+          "purpose": "Column heading, a few words",
+          "box": {
+            "x": 6339535,
+            "y": 1783080,
+            "w": 5120640,
+            "h": 502920
+          }
+        },
+        {
+          "idx": 4,
+          "type": "body",
+          "name": "Right Body",
+          "purpose": "Bullets: the takeaway first, at most one level of sub-bullets",
+          "box": {
+            "x": 6339535,
+            "y": 2514600,
+            "w": 5120640,
+            "h": 3474720
+          }
+        }
+      ]
+    },
+    {
+      "name": "Title Only",
+      "slide_number": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Headline that states the point, one or two lines",
+          "box": {
+            "x": 731520,
+            "y": 502920,
+            "w": 10728655,
+            "h": 1005840
+          }
+        }
+      ]
+    },
+    {
+      "name": "Statement",
+      "slide_number": false,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Statement",
+          "purpose": "One sentence the audience should remember",
+          "box": {
+            "x": 1527048,
+            "y": 594360,
+            "w": 9144000,
+            "h": 3063240
+          }
+        },
+        {
+          "idx": 1,
+          "type": "body",
+          "name": "Attribution",
+          "purpose": "Source, speaker, or a short kicker",
+          "box": {
+            "x": 1527048,
+            "y": 4041648,
+            "w": 9144000,
+            "h": 731520
+          }
+        }
+      ]
+    },
+    {
+      "name": "Big Number",
+      "slide_number": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Number",
+          "purpose": "The number, with its unit (e.g. '41%', '2.4x', '$1.4M')",
+          "box": {
+            "x": 731520,
+            "y": 822960,
+            "w": 10728655,
+            "h": 2743200
+          }
+        },
+        {
+          "idx": 1,
+          "type": "body",
+          "name": "Label",
+          "purpose": "What the number means and where it comes from",
+          "box": {
+            "x": 731520,
+            "y": 3931920,
+            "w": 7680960,
+            "h": 1463040
+          }
+        }
+      ]
+    },
+    {
+      "name": "Figure",
+      "slide_number": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Headline that states the point, one or two lines",
+          "box": {
+            "x": 731520,
+            "y": 502920,
+            "w": 10728655,
+            "h": 1005840
+          }
+        },
+        {
+          "idx": 1,
+          "type": "obj",
+          "name": "Figure",
+          "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box",
+          "box": {
+            "x": 731520,
+            "y": 1783080,
+            "w": 10728655,
+            "h": 3703320
+          }
+        },
+        {
+          "idx": 2,
+          "type": "body",
+          "name": "Caption",
+          "purpose": "Numbered caption: 'Figure 1. What it shows; how it was measured.'",
+          "box": {
+            "x": 731520,
+            "y": 5605272,
+            "w": 10728655,
+            "h": 457200
+          }
+        }
+      ]
+    },
+    {
+      "name": "Figure and Notes",
+      "slide_number": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Headline that states the point, one or two lines",
+          "box": {
+            "x": 731520,
+            "y": 502920,
+            "w": 10728655,
+            "h": 1005840
+          }
+        },
+        {
+          "idx": 1,
+          "type": "obj",
+          "name": "Figure",
+          "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box",
+          "box": {
+            "x": 731520,
+            "y": 1783080,
+            "w": 6492240,
+            "h": 4206240
+          }
+        },
+        {
+          "idx": 2,
+          "type": "body",
+          "name": "Notes",
+          "purpose": "Two to four short notes that explain the figure",
+          "box": {
+            "x": 7680960,
+            "y": 1783080,
+            "w": 3779215,
+            "h": 4206240
+          }
+        }
+      ]
+    },
+    {
+      "name": "Closing",
+      "slide_number": false,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Closing line: the ask, the decision, or thanks",
+          "box": {
+            "x": 731520,
+            "y": 1325880,
+            "w": 10728655,
+            "h": 2514600
+          }
+        },
+        {
+          "idx": 1,
+          "type": "body",
+          "name": "Body",
+          "purpose": "Next steps, owner, contact",
+          "box": {
+            "x": 731520,
+            "y": 4224528,
+            "w": 9692640,
+            "h": 1371600
+          }
+        }
+      ]
+    }
+  ]
+}

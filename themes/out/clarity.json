@@ -1,0 +1,933 @@
+{
+  "name": "Clarity",
+  "for": "Updates, proposals",
+  "look": "White, one cobalt accent, generous margins",
+  "layout": {
+    "name": "LAYOUT_WIDE",
+    "width": 13.333,
+    "height": 7.5
+  },
+  "fonts": {
+    "heading": "Arial",
+    "body": "Arial"
+  },
+  "colors": {
+    "background": "FFFFFF",
+    "panel": "F1F4F8",
+    "title": "111827",
+    "text": "414B5A",
+    "accent": "1F4FD1",
+    "accents": [
+      "1F4FD1",
+      "D9480F",
+      "0E8C7F",
+      "9B3FB5",
+      "5B6577",
+      "C2185B"
+    ],
+    "rule": "D3D9E2",
+    "hyperlink": "1F4FD1"
+  },
+  "usage": "pptx.layout = 'LAYOUT_WIDE'; for (const m of theme.masters) pptx.defineSlideMaster(m); then pptx.addSlide({ masterName: 'Title and Content' }).addText(text, { placeholder: 'body' }).",
+  "masters": [
+    {
+      "title": "Title",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0.8,
+            "y": 4.4,
+            "w": 0.9,
+            "h": 0.075,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.8,
+              "y": 1.45,
+              "w": 11.733,
+              "h": 2.75,
+              "fontFace": "Arial",
+              "fontSize": 50,
+              "color": "111827",
+              "align": "left",
+              "valign": "bottom",
+              "margin": 0,
+              "lineSpacingMultiple": 0.92,
+              "bold": true,
+              "charSpacing": -0.8
+            },
+            "text": "Presentation title"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "subtitle",
+              "type": "body",
+              "x": 0.8,
+              "y": 4.62,
+              "w": 10.6,
+              "h": 1.1,
+              "fontFace": "Arial",
+              "fontSize": 22,
+              "color": "414B5A",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.2
+            },
+            "text": "Subtitle  \u00b7  presenter  \u00b7  date"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Section",
+      "background": {
+        "color": "1F4FD1"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0.8,
+            "y": 3.36,
+            "w": 0.6,
+            "h": 0.06,
+            "fill": {
+              "color": "FFFFFF"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.8,
+              "y": 3.6,
+              "w": 11.733,
+              "h": 2.2,
+              "fontFace": "Arial",
+              "fontSize": 46,
+              "color": "FFFFFF",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.92,
+              "bold": true,
+              "charSpacing": -0.6
+            },
+            "text": "Section title"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "kicker",
+              "type": "body",
+              "x": 0.8,
+              "y": 2.65,
+              "w": 10.6,
+              "h": 0.55,
+              "fontFace": "Arial",
+              "fontSize": 16,
+              "color": "FFFFFF",
+              "align": "left",
+              "valign": "bottom",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bold": true,
+              "charSpacing": 2.0
+            },
+            "text": "Section label"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Title and Content",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0.8,
+            "y": 0.34,
+            "w": 0.45,
+            "h": 0.06,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.8,
+              "y": 0.55,
+              "w": 11.733,
+              "h": 1.1,
+              "fontFace": "Arial",
+              "fontSize": 30,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.92,
+              "bold": true,
+              "charSpacing": -0.4
+            },
+            "text": "Headline that states the point"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "body",
+              "type": "body",
+              "x": 0.8,
+              "y": 1.95,
+              "w": 11.733,
+              "h": 4.6,
+              "fontFace": "Arial",
+              "fontSize": 20,
+              "color": "414B5A",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bullet": {
+                "characterCode": "2022",
+                "indent": 22
+              }
+            },
+            "text": "The takeaway first"
+          }
+        }
+      ],
+      "slideNumber": {
+        "x": 11.333,
+        "y": 6.88,
+        "w": 1.2,
+        "h": 0.3,
+        "fontFace": "Arial",
+        "fontSize": 12,
+        "color": "414B5A",
+        "align": "right"
+      }
+    },
+    {
+      "title": "Two Content",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0.8,
+            "y": 0.34,
+            "w": 0.45,
+            "h": 0.06,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.8,
+              "y": 0.55,
+              "w": 11.733,
+              "h": 1.1,
+              "fontFace": "Arial",
+              "fontSize": 30,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.92,
+              "bold": true,
+              "charSpacing": -0.4
+            },
+            "text": "Headline that states the point"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "left-body",
+              "type": "body",
+              "x": 0.8,
+              "y": 1.95,
+              "w": 5.6,
+              "h": 4.6,
+              "fontFace": "Arial",
+              "fontSize": 20,
+              "color": "414B5A",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bullet": {
+                "characterCode": "2022",
+                "indent": 22
+              }
+            },
+            "text": "The takeaway first"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "right-body",
+              "type": "body",
+              "x": 6.933,
+              "y": 1.95,
+              "w": 5.6,
+              "h": 4.6,
+              "fontFace": "Arial",
+              "fontSize": 20,
+              "color": "414B5A",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bullet": {
+                "characterCode": "2022",
+                "indent": 22
+              }
+            },
+            "text": "The takeaway first"
+          }
+        }
+      ],
+      "slideNumber": {
+        "x": 11.333,
+        "y": 6.88,
+        "w": 1.2,
+        "h": 0.3,
+        "fontFace": "Arial",
+        "fontSize": 12,
+        "color": "414B5A",
+        "align": "right"
+      }
+    },
+    {
+      "title": "Comparison",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0.8,
+            "y": 0.34,
+            "w": 0.45,
+            "h": 0.06,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 0.8,
+            "y": 2.58,
+            "w": 5.6,
+            "h": 0.0139,
+            "fill": {
+              "color": "D3D9E2"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 6.933,
+            "y": 2.58,
+            "w": 5.6,
+            "h": 0.0139,
+            "fill": {
+              "color": "D3D9E2"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.8,
+              "y": 0.55,
+              "w": 11.733,
+              "h": 1.1,
+              "fontFace": "Arial",
+              "fontSize": 30,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.92,
+              "bold": true,
+              "charSpacing": -0.4
+            },
+            "text": "Headline that states the point"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "left-heading",
+              "type": "body",
+              "x": 0.8,
+              "y": 1.95,
+              "w": 5.6,
+              "h": 0.55,
+              "fontFace": "Arial",
+              "fontSize": 20,
+              "color": "111827",
+              "align": "left",
+              "valign": "bottom",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bold": true
+            },
+            "text": "Column heading"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "left-body",
+              "type": "body",
+              "x": 0.8,
+              "y": 2.75,
+              "w": 5.6,
+              "h": 3.8,
+              "fontFace": "Arial",
+              "fontSize": 20,
+              "color": "414B5A",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bullet": {
+                "characterCode": "2022",
+                "indent": 22
+              }
+            },
+            "text": "The takeaway first"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "right-heading",
+              "type": "body",
+              "x": 6.933,
+              "y": 1.95,
+              "w": 5.6,
+              "h": 0.55,
+              "fontFace": "Arial",
+              "fontSize": 20,
+              "color": "111827",
+              "align": "left",
+              "valign": "bottom",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bold": true
+            },
+            "text": "Column heading"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "right-body",
+              "type": "body",
+              "x": 6.933,
+              "y": 2.75,
+              "w": 5.6,
+              "h": 3.8,
+              "fontFace": "Arial",
+              "fontSize": 20,
+              "color": "414B5A",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bullet": {
+                "characterCode": "2022",
+                "indent": 22
+              }
+            },
+            "text": "The takeaway first"
+          }
+        }
+      ],
+      "slideNumber": {
+        "x": 11.333,
+        "y": 6.88,
+        "w": 1.2,
+        "h": 0.3,
+        "fontFace": "Arial",
+        "fontSize": 12,
+        "color": "414B5A",
+        "align": "right"
+      }
+    },
+    {
+      "title": "Title Only",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0.8,
+            "y": 0.34,
+            "w": 0.45,
+            "h": 0.06,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.8,
+              "y": 0.55,
+              "w": 11.733,
+              "h": 1.1,
+              "fontFace": "Arial",
+              "fontSize": 30,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.92,
+              "bold": true,
+              "charSpacing": -0.4
+            },
+            "text": "Headline that states the point"
+          }
+        }
+      ],
+      "slideNumber": {
+        "x": 11.333,
+        "y": 6.88,
+        "w": 1.2,
+        "h": 0.3,
+        "fontFace": "Arial",
+        "fontSize": 12,
+        "color": "414B5A",
+        "align": "right"
+      }
+    },
+    {
+      "title": "Statement",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 6.367,
+            "y": 4.22,
+            "w": 0.6,
+            "h": 0.05,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "statement",
+              "type": "title",
+              "x": 1.67,
+              "y": 0.65,
+              "w": 10.0,
+              "h": 3.35,
+              "fontFace": "Arial",
+              "fontSize": 38,
+              "color": "111827",
+              "align": "center",
+              "valign": "bottom",
+              "margin": 0,
+              "lineSpacingMultiple": 1.0,
+              "bold": true,
+              "charSpacing": -0.4
+            },
+            "text": "One sentence the audience should remember."
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "attribution",
+              "type": "body",
+              "x": 1.67,
+              "y": 4.42,
+              "w": 10.0,
+              "h": 0.8,
+              "fontFace": "Arial",
+              "fontSize": 18,
+              "color": "414B5A",
+              "align": "center",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.2
+            },
+            "text": "Source or speaker"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Big Number",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0.8,
+            "y": 4.08,
+            "w": 0.9,
+            "h": 0.075,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "number",
+              "type": "title",
+              "x": 0.8,
+              "y": 0.9,
+              "w": 11.733,
+              "h": 3.0,
+              "fontFace": "Arial",
+              "fontSize": 132,
+              "color": "1F4FD1",
+              "align": "left",
+              "valign": "bottom",
+              "margin": 0,
+              "lineSpacingMultiple": 0.85,
+              "bold": true,
+              "charSpacing": -1.5
+            },
+            "text": "42%"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "label",
+              "type": "body",
+              "x": 0.8,
+              "y": 4.3,
+              "w": 8.4,
+              "h": 1.6,
+              "fontFace": "Arial",
+              "fontSize": 24,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.15
+            },
+            "text": "What the number means and where it comes from"
+          }
+        }
+      ],
+      "slideNumber": {
+        "x": 11.333,
+        "y": 6.88,
+        "w": 1.2,
+        "h": 0.3,
+        "fontFace": "Arial",
+        "fontSize": 12,
+        "color": "414B5A",
+        "align": "right"
+      }
+    },
+    {
+      "title": "Figure",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0.8,
+            "y": 0.34,
+            "w": 0.45,
+            "h": 0.06,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.8,
+              "y": 0.55,
+              "w": 11.733,
+              "h": 1.1,
+              "fontFace": "Arial",
+              "fontSize": 30,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.92,
+              "bold": true,
+              "charSpacing": -0.4
+            },
+            "text": "Headline that states the point"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "figure",
+              "type": "pic",
+              "x": 0.8,
+              "y": 1.95,
+              "w": 11.733,
+              "h": 4.05,
+              "fontFace": "Arial",
+              "fontSize": 20,
+              "color": "414B5A",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bullet": {
+                "characterCode": "2022",
+                "indent": 22
+              }
+            },
+            "text": "Chart or picture"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "caption",
+              "type": "body",
+              "x": 0.8,
+              "y": 6.13,
+              "w": 11.733,
+              "h": 0.5,
+              "fontFace": "Arial",
+              "fontSize": 16,
+              "color": "414B5A",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1
+            },
+            "text": "Figure 1. What the figure shows; how it was measured."
+          }
+        }
+      ],
+      "slideNumber": {
+        "x": 11.333,
+        "y": 6.88,
+        "w": 1.2,
+        "h": 0.3,
+        "fontFace": "Arial",
+        "fontSize": 12,
+        "color": "414B5A",
+        "align": "right"
+      }
+    },
+    {
+      "title": "Figure and Notes",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0.8,
+            "y": 0.34,
+            "w": 0.45,
+            "h": 0.06,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.8,
+              "y": 0.55,
+              "w": 11.733,
+              "h": 1.1,
+              "fontFace": "Arial",
+              "fontSize": 30,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.92,
+              "bold": true,
+              "charSpacing": -0.4
+            },
+            "text": "Headline that states the point"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "figure",
+              "type": "pic",
+              "x": 0.8,
+              "y": 1.95,
+              "w": 7.1,
+              "h": 4.6,
+              "fontFace": "Arial",
+              "fontSize": 20,
+              "color": "414B5A",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bullet": {
+                "characterCode": "2022",
+                "indent": 22
+              }
+            },
+            "text": "Chart or picture"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "notes",
+              "type": "body",
+              "x": 8.4,
+              "y": 1.95,
+              "w": 4.133,
+              "h": 4.6,
+              "fontFace": "Arial",
+              "fontSize": 18,
+              "color": "414B5A",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bullet": {
+                "characterCode": "2022",
+                "indent": 22
+              }
+            },
+            "text": "What to notice"
+          }
+        }
+      ],
+      "slideNumber": {
+        "x": 11.333,
+        "y": 6.88,
+        "w": 1.2,
+        "h": 0.3,
+        "fontFace": "Arial",
+        "fontSize": 12,
+        "color": "414B5A",
+        "align": "right"
+      }
+    },
+    {
+      "title": "Closing",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0.8,
+            "y": 4.4,
+            "w": 0.9,
+            "h": 0.075,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.8,
+              "y": 1.45,
+              "w": 11.733,
+              "h": 2.75,
+              "fontFace": "Arial",
+              "fontSize": 46,
+              "color": "111827",
+              "align": "left",
+              "valign": "bottom",
+              "margin": 0,
+              "lineSpacingMultiple": 0.92,
+              "bold": true,
+              "charSpacing": -0.6
+            },
+            "text": "The ask, the decision, or thanks"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "body",
+              "type": "body",
+              "x": 0.8,
+              "y": 4.62,
+              "w": 10.6,
+              "h": 1.5,
+              "fontFace": "Arial",
+              "fontSize": 20,
+              "color": "414B5A",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.3
+            },
+            "text": "Next steps  \u00b7  owner  \u00b7  contact"
+          }
+        }
+      ]
+    }
+  ]
+}

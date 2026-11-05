@@ -1,0 +1,72 @@
+id = "pptx"
+name = "PowerPoint"
+version = "0.1.0"
+summary = "Agents see their slides, build on curated themes, and fix what the deck checker finds."
+description = "Gives every agent in the workspace eyes for .pptx decks: render_slides turns slides into pictures the agent sees in the same answer, check_deck finds text overflowing its box, shapes off the slide, fonts the deck doesn't embed, low contrast and inconsistent type, and four curated themes (Clarity, Ink, Folio, Lab) with a guide teach building from a theme's layouts instead of free text boxes. Check on any .pptx opens its rendered slides beside their problems. Pictures come from LibreOffice, the one program it runs: the one your terminals have (a module counts), or the macOS app; renders stay in the plugin's own folder, never in your project."
+homepage = "https://github.com/martinappberg/chimaera-plugin-pptx"
+api = "0.2"
+
+[access]
+files = "read"
+
+[provides]
+mcp_tools = ["render_slides", "check_deck", "deck_themes", "deck_guide"]
+events = ["file-changed", "job-finished", "settings-changed"]
+
+[adds]
+ui = ["Check on every .pptx: its rendered slides beside their problems · a Themes gallery"]
+agents = ["render_slides shows an agent its slides · check_deck lists overflow, off-slide shapes, fonts, contrast · deck_themes · deck_guide"]
+
+[[views]]
+id = "slides"
+title = "Slides"
+slot = "tab"
+
+[[views]]
+id = "themes"
+title = "Themes"
+slot = "tab"
+
+[[actions]]
+match = ["*.pptx"]
+label = "Check"
+action = "check"
+
+[[programs]]
+name = "soffice"
+version = ["--version"]
+also = ["/Applications/LibreOffice.app/Contents/MacOS", "~/Applications/LibreOffice.app/Contents/MacOS"]
+
+[[programs]]
+name = "cp"
+
+[[settings]]
+key = "render_on_change"
+type = "bool"
+default = true
+label = "Render when the deck changes"
+description = "While the Slides tab is open, render a deck again when an agent (or anything else) changes it."
+
+[[settings]]
+key = "timeout_s"
+type = "number"
+default = 120
+min = 30
+max = 600
+label = "Time limit (seconds)"
+description = "A render that runs longer is stopped."
+scope = "host"
+
+[recommends]
+summary = "The decks skill gives claude and codex the same themes and guide outside Chimaera too, with a small python-pptx helper. Optional: the workbench tools work without it."
+
+[recommends.agent_plugins.claude]
+id = "decks@chimaera-plugin-pptx"
+marketplace = "martinappberg/chimaera-plugin-pptx"
+
+[recommends.agent_plugins.codex]
+id = "decks@chimaera-plugin-pptx"
+marketplace = "martinappberg/chimaera-plugin-pptx"
+
+[release]
+github = "martinappberg/chimaera-plugin-pptx"

@@ -1,0 +1,444 @@
+//! LibreOffice's PDF of a deck → pictures and measurements, inside the
+//! component: each page rasterized with hayro and encoded as PNG, a
+//! contact sheet of up to 12 slides, and the rendered text lines (boxes in
+//! points, with their letters) the overflow check reads.
+
+use std::sync::Arc;
+
+use hayro::hayro_interpret::font::{Glyph, GlyphRun};
+use hayro::hayro_interpret::util::TransformExt;
+use hayro::hayro_interpret::{
+    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
+    ImageDrawProps, InterpreterSettings, SoftMask,
+};
+use hayro::hayro_syntax::Pdf;
+use hayro::kurbo::{Affine, BezPath, Rect, Shape as _};
+use hayro::vello_cpu::Pixmap;
+use hayro::{render, PixmapSettings, RenderCache, RenderSettings};
+
+use crate::checks::{Page, TextLine};
+
+pub struct Doc {
+    pdf: Pdf,
+}
+
+impl Doc {
+    pub fn open(bytes: Vec<u8>) -> Result<Doc, String> {
+        let pdf =
+            Pdf::new(Arc::new(bytes)).map_err(|e| format!("the PDF can't be read ({e:?})"))?;
+        Ok(Doc { pdf })
+    }
+
+    pub fn pages(&self) -> usize {
+        self.pdf.pages().len()
+    }
+
+    /// Page `i` (0-based) `width` pixels wide, as straight RGBA.
+    pub fn rgba(&self, i: usize, width: u32) -> Result<(u32, u32, Vec<u8>), String> {
+        let pages = self.pdf.pages();
+        let page = pages.get(i).ok_or("no such page")?;
+        let (w, _) = page.render_dimensions();
+        let scale = width as f32 / w.max(1.0);
+        let cache = RenderCache::new();
+        let pixmap = render(
+            page,
+            &cache,
+            &InterpreterSettings::default(),
+            &RenderSettings::default(),
+            &PixmapSettings {
+                x_scale: scale,
+                y_scale: scale,
+                ..Default::default()
+            },
+        );
+        Ok(straight(pixmap))
+    }
+
+    /// The text lines LibreOffice drew on page `i`, in points (y down).
+    pub fn measure(&self, i: usize) -> Page {
+        let pages = self.pdf.pages();
+        let Some(page) = pages.get(i) else {
+            return Page::default();
+        };
+        let (w, h) = page.render_dimensions();
+        let transform = page.initial_transform(true).to_kurbo();
+        let cache = hayro::hayro_interpret::InterpreterCache::new();
+        let mut ctx = Context::new(
+            transform,
+            Rect::new(0.0, 0.0, f64::from(w), f64::from(h)),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        let mut collector = Collector::default();
+        interpret_page(page, &mut ctx, &mut collector);
+        Page {
+            w: f64::from(w),
+            h: f64::from(h),
+            lines: collector.lines(),
+        }
+    }
+
+    /// Every font the PDF names (`/BaseFont`), as written.
+    pub fn fonts(bytes: &[u8]) -> Vec<String> {
+        let key = b"/BaseFont";
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0;
+        while let Some(at) = find(&bytes[i..], key) {
+            let mut j = i + at + key.len();
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'/') {
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len() && !b" /<>[]()\r\n\t".contains(&bytes[j]) {
+                j += 1;
+            }
+            let name = String::from_utf8_lossy(&bytes[start..j]).into_owned();
+            if !name.is_empty() && !out.contains(&name) && out.len() < 64 {
+                out.push(name);
+            }
+            i = j;
+        }
+        out
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// A pixmap's premultiplied pixels made straight (PNG wants straight).
+fn straight(pixmap: Pixmap) -> (u32, u32, Vec<u8>) {
+    let (w, h) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
+    let mut data = pixmap.data_as_u8_slice().to_vec();
+    for px in data.as_chunks_mut::<4>().0 {
+        let a = u32::from(px[3]);
+        if a > 0 && a < 255 {
+            for c in &mut px[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    (w, h, data)
+}
+
+pub fn png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(rgba).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+/// `rgba` (w × h) scaled down to `tw` wide by box averaging.
+pub fn shrink(w: u32, h: u32, rgba: &[u8], tw: u32) -> (u32, u32, Vec<u8>) {
+    let tw = tw.min(w).max(1);
+    let th = ((u64::from(h) * u64::from(tw)) / u64::from(w.max(1))).max(1) as u32;
+    let mut out = vec![0u8; (tw * th * 4) as usize];
+    for ty in 0..th {
+        let y0 = ty * h / th;
+        let y1 = ((ty + 1) * h / th).max(y0 + 1).min(h);
+        for tx in 0..tw {
+            let x0 = tx * w / tw;
+            let x1 = ((tx + 1) * w / tw).max(x0 + 1).min(w);
+            let mut acc = [0u32; 4];
+            let mut n = 0u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * w + x) * 4) as usize;
+                    for c in 0..4 {
+                        acc[c] += u32::from(rgba[i + c]);
+                    }
+                    n += 1;
+                }
+            }
+            let o = ((ty * tw + tx) * 4) as usize;
+            for c in 0..4 {
+                out[o + c] = (acc[c] / n.max(1)) as u8;
+            }
+        }
+    }
+    (tw, th, out)
+}
+
+/// A contact sheet: `cells` (slide number, thumbnail) in a 4-wide grid on
+/// a neutral ground, each numbered in its top-left corner.
+pub struct Sheet {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+    cell_w: u32,
+    cell_h: u32,
+}
+
+pub const SHEET_COLS: u32 = 4;
+pub const SHEET_ROWS: u32 = 3;
+const GAP: u32 = 16;
+
+impl Sheet {
+    pub fn new(width: u32, aspect: f64, count: u32) -> Sheet {
+        let cell_w = (width - GAP * (SHEET_COLS + 1)) / SHEET_COLS;
+        let cell_h = (f64::from(cell_w) / aspect).round() as u32;
+        let rows = count.div_ceil(SHEET_COLS).clamp(1, SHEET_ROWS);
+        let h = GAP + rows * (cell_h + GAP);
+        let mut rgba = vec![0u8; (width * h * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[0x3A, 0x3D, 0x44, 0xFF]);
+        }
+        Sheet {
+            w: width,
+            h,
+            rgba,
+            cell_w,
+            cell_h,
+        }
+    }
+
+    pub fn cell_width(&self) -> u32 {
+        self.cell_w
+    }
+
+    /// Put the `slot`-th thumbnail (already `cell_width` wide) in place.
+    pub fn put(&mut self, slot: u32, number: usize, tw: u32, th: u32, thumb: &[u8]) {
+        let (col, row) = (slot % SHEET_COLS, slot / SHEET_COLS);
+        let ox = GAP + col * (self.cell_w + GAP);
+        let oy = GAP + row * (self.cell_h + GAP);
+        for y in 0..th.min(self.cell_h) {
+            for x in 0..tw.min(self.cell_w) {
+                let s = ((y * tw + x) * 4) as usize;
+                let d = (((oy + y) * self.w + ox + x) * 4) as usize;
+                let a = u32::from(thumb[s + 3]);
+                for c in 0..3 {
+                    // Over white: a transparent page is a white slide.
+                    self.rgba[d + c] =
+                        ((u32::from(thumb[s + c]) * a + 255 * (255 - a)) / 255) as u8;
+                }
+                self.rgba[d + 3] = 255;
+            }
+        }
+        self.label(ox + 6, oy + 6, number);
+    }
+
+    /// The slide number, white on a dark pill, in a 5×7 bitmap face at 3×.
+    fn label(&mut self, x: u32, y: u32, n: usize) {
+        let digits: Vec<usize> = n
+            .to_string()
+            .bytes()
+            .map(|b| usize::from(b - b'0'))
+            .collect();
+        let scale = 3;
+        let (dw, dh) = (5 * scale, 7 * scale);
+        let pad = 5;
+        let w = pad * 2 + digits.len() as u32 * (dw + scale) - scale;
+        let h = pad * 2 + dh;
+        self.fill(x, y, w, h, [0x11, 0x13, 0x18]);
+        for (k, d) in digits.iter().enumerate() {
+            let gx = x + pad + k as u32 * (dw + scale);
+            for (row, bits) in DIGITS[*d].iter().enumerate() {
+                for col in 0..5 {
+                    if bits & (0b10000 >> col) != 0 {
+                        self.fill(
+                            gx + col * scale,
+                            y + pad + row as u32 * scale,
+                            scale,
+                            scale,
+                            [0xFF, 0xFF, 0xFF],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn fill(&mut self, x: u32, y: u32, w: u32, h: u32, rgb: [u8; 3]) {
+        for yy in y..(y + h).min(self.h) {
+            for xx in x..(x + w).min(self.w) {
+                let d = ((yy * self.w + xx) * 4) as usize;
+                self.rgba[d..d + 3].copy_from_slice(&rgb);
+                self.rgba[d + 3] = 255;
+            }
+        }
+    }
+}
+
+const DIGITS: [[u8; 7]; 10] = [
+    [
+        0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+    ],
+    [
+        0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+    ],
+    [
+        0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
+    ],
+    [
+        0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110,
+    ],
+    [
+        0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+    ],
+    [
+        0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+    ],
+    [
+        0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+    ],
+    [
+        0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+    ],
+    [
+        0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+    ],
+    [
+        0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+    ],
+];
+
+/// One drawn glyph: its box in page points and its text.
+struct GlyphBox {
+    rect: Rect,
+    text: String,
+    run: usize,
+}
+
+/// A device that draws nothing and keeps where text went.
+#[derive(Default)]
+struct Collector {
+    glyphs: Vec<GlyphBox>,
+    runs: usize,
+}
+
+const GLYPHS_MAX: usize = 60_000;
+
+impl Collector {
+    /// Glyphs joined into lines: the same run (or a neighbour on the same
+    /// baseline), close enough to be one line of a paragraph.
+    fn lines(mut self) -> Vec<TextLine> {
+        self.glyphs.sort_by(|a, b| {
+            a.rect
+                .y1
+                .total_cmp(&b.rect.y1)
+                .then(a.rect.x0.total_cmp(&b.rect.x0))
+        });
+        let mut lines: Vec<(TextLine, usize, f64)> = Vec::new();
+        'glyph: for g in &self.glyphs {
+            let height = (g.rect.y1 - g.rect.y0).max(1.0);
+            for (line, run, base) in lines.iter_mut().rev().take(8) {
+                let same_base = (g.rect.y1 - *base).abs() < height * 0.45;
+                let near = g.rect.x0 - line.x1 < height * 1.6 && g.rect.x1 > line.x0 - height;
+                if same_base && (near || *run == g.run) {
+                    let gap = g.rect.x0 - line.x1;
+                    if gap > height * 0.2 && !line.text.ends_with(' ') {
+                        line.text.push(' ');
+                    }
+                    line.text.push_str(&g.text);
+                    line.x0 = line.x0.min(g.rect.x0);
+                    line.x1 = line.x1.max(g.rect.x1);
+                    line.y0 = line.y0.min(g.rect.y0);
+                    line.y1 = line.y1.max(g.rect.y1);
+                    continue 'glyph;
+                }
+            }
+            lines.push((
+                TextLine {
+                    x0: g.rect.x0,
+                    y0: g.rect.y0,
+                    x1: g.rect.x1,
+                    y1: g.rect.y1,
+                    text: g.text.clone(),
+                },
+                g.run,
+                g.rect.y1,
+            ));
+        }
+        lines.into_iter().map(|(l, _, _)| l).collect()
+    }
+}
+
+impl<'a> Device<'a> for Collector {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+    fn pop_clip(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
+        self.runs += 1;
+        for g in run.glyphs() {
+            if self.glyphs.len() >= GLYPHS_MAX {
+                return;
+            }
+            let t: Affine = props.transform * g.transform();
+            // The glyph's em box (1000 units, descender to ascender), so a
+            // space or a dot still has a line's height.
+            let em = Rect::new(0.0, -220.0, advance(g), 900.0);
+            let rect = t.transform_rect_bbox(em);
+            let text = match g.as_unicode() {
+                Some(hayro::hayro_interpret::hayro_cmap::BfString::Char(c)) => c.to_string(),
+                Some(hayro::hayro_interpret::hayro_cmap::BfString::String(s)) => s,
+                None => String::new(),
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            self.glyphs.push(GlyphBox {
+                rect,
+                text,
+                run: self.runs,
+            });
+        }
+    }
+}
+
+/// A glyph's advance in 1000-unit space (its outline's width otherwise).
+fn advance(g: &Glyph<'_>) -> f64 {
+    match g {
+        Glyph::Outline(o) => o
+            .advance_width()
+            .map(f64::from)
+            .unwrap_or_else(|| o.outline().bounding_box().width().max(500.0)),
+        Glyph::Type3(_) => 500.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shrinking_averages_and_keeps_the_aspect() {
+        let (w, h) = (4, 2);
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| [if i % 2 == 0 { 0 } else { 200 }, 0, 0, 255])
+            .collect();
+        let (tw, th, out) = shrink(w, h, &rgba, 2);
+        assert_eq!((tw, th), (2, 1));
+        assert_eq!(out[0], 100);
+    }
+
+    #[test]
+    fn a_sheet_numbers_its_cells() {
+        let mut sheet = Sheet::new(800, 16.0 / 9.0, 5);
+        let cw = sheet.cell_width();
+        let thumb = vec![255u8; (cw * 10 * 4) as usize];
+        sheet.put(4, 12, cw, 10, &thumb);
+        // Two rows of cells for five slides.
+        assert!(sheet.h > 2 * (cw * 9 / 16));
+        assert!(!png(sheet.w, sheet.h, &sheet.rgba).unwrap().is_empty());
+    }
+
+    #[test]
+    fn base_fonts_are_listed_once() {
+        let pdf = b"<< /Type /Font /BaseFont /ABCDEF+Carlito-Bold >> << /BaseFont/BCDEFG+LiberationSans >> << /BaseFont /ABCDEF+Carlito-Bold >>";
+        assert_eq!(
+            Doc::fonts(pdf),
+            vec!["ABCDEF+Carlito-Bold", "BCDEFG+LiberationSans"]
+        );
+    }
+}
