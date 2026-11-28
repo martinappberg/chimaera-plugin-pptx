@@ -20,8 +20,11 @@ pub const TIMING_MAX: usize = 512 << 10;
 pub const EFFECTS_MAX: usize = 2_000;
 pub const CLICKS_MAX: usize = 300;
 pub const NEST_MAX: usize = 32;
+/// A slide part over this many bytes isn't read for timing (R21).
+pub const PART_MAX: usize = 4 << 20;
 
 const NS_P14: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
+const NS_P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
 const NS_P159: &str = "http://schemas.microsoft.com/office/powerpoint/2015/09/main";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,71 +52,78 @@ impl Trigger {
     }
 }
 
-/// What an effect animates. A character range, sub-shape or chart element
-/// counts as its whole shape (the contract leaves them out on purpose).
+/// What an effect animates, by the `spid` as written (1–10 ASCII digits,
+/// R3). A character range, sub-shape or chart element counts as its whole
+/// shape (R4).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Target {
-    Shape(u32),
+    Shape(String),
     /// A text box's background (`p:spTgt/p:bg`).
-    Bg(u32),
+    Bg(String),
     /// Paragraphs `st..=end`, numbered from 0 as PowerPoint does.
-    Paras(u32, u32, u32),
+    Paras(String, u32, u32),
 }
 
 impl Target {
-    pub fn id(&self) -> u32 {
+    pub fn spid(&self) -> &str {
         match self {
-            Target::Shape(i) | Target::Bg(i) | Target::Paras(i, _, _) => *i,
+            Target::Shape(i) | Target::Bg(i) | Target::Paras(i, _, _) => i,
         }
+    }
+
+    /// The shape id, when it fits one (`cNvPr@id` is a 32-bit number).
+    pub fn id(&self) -> Option<u32> {
+        self.spid().parse().ok()
     }
 
     /// The contract's string: `4`, `4:bg`, `4:p1-1`.
     pub fn key(&self) -> String {
         match self {
-            Target::Shape(i) => i.to_string(),
+            Target::Shape(i) => i.clone(),
             Target::Bg(i) => format!("{i}:bg"),
             Target::Paras(i, a, b) => format!("{i}:p{a}-{b}"),
         }
     }
 }
 
-/// A `style.visibility` set inside an effect: ms from the effect's start,
-/// what it targets, and whether it shows (true) or hides.
+/// A `style.visibility` set inside an effect (R12, R16, R17).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Vis {
-    pub at: i64,
-    pub target: Target,
+    /// Its end, in thousandths of a ms from the effect's start (R10);
+    /// None when it never ends.
+    pub end: Option<i128>,
+    /// None: it targets nothing, so it changes no state (R3).
+    pub target: Option<Target>,
     pub visible: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effect {
     pub trigger: Trigger,
-    /// The effect's own delay (ms), on top of when its group starts.
+    /// The effect node's own delay (ms), on top of when its group starts.
     pub delay: i64,
-    /// Ms from the start of its step: the delays summed from the click
-    /// group down to the effect.
+    /// Ms from the start of its step: the delays summed from just below
+    /// the click group down to the effect (R9).
     pub start: i64,
-    /// Ms: its latest behaviour end, repeats included; 0 for an instant
-    /// one; None when nothing in it ends (every behaviour `indefinite`).
+    /// Ms (R11); None when nothing in it ends.
     pub dur: Option<i64>,
     /// `presetClass` as written (`entr`, `exit`, `emph`, `path`, …).
     pub class: Option<String>,
-    pub preset: u32,
-    pub subtype: u32,
+    pub preset: i64,
+    pub subtype: i64,
     /// The vocabulary name, or `other`.
     pub name: String,
     /// `top`, `right`, `bottom` or `left` for fly and wipe.
     pub dir: Option<&'static str>,
-    /// The first target among its behaviours.
+    /// The first target among its behaviours (R4).
     pub target: Option<Target>,
-    /// What it leaves visibility at: its last visibility set in time.
+    /// What it leaves visibility at (R12).
     pub sets: Option<bool>,
     /// A motion path, as PowerPoint writes it (on `path` effects).
     pub path: Option<String>,
-    /// Its visibility sets, in document order (for the states).
+    /// Its visibility sets, in document order.
     pub vis: Vec<Vis>,
-    /// Its motion paths and their targets (for the states).
+    /// Its motion paths and their own targets (R18).
     pub motions: Vec<(Option<Target>, String)>,
 }
 
@@ -152,7 +162,8 @@ pub struct Transition {
 /// A sequence that plays when a shape is clicked: one entry per click on it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Interactive {
-    pub trigger: Option<u32>,
+    /// The clicked shape's spid.
+    pub trigger: Option<String>,
     pub clicks: Vec<Vec<Effect>>,
 }
 
@@ -162,9 +173,9 @@ pub struct Timeline {
     /// `steps[0]` runs when the slide appears; `steps[k]` is click k.
     pub steps: Vec<Vec<Effect>>,
     pub interactive: Vec<Interactive>,
-    /// Why the animation was dropped (a cap, XML it couldn't use): the slide
-    /// then plays as a plain slide (the contract's `approximate`).
-    pub skipped: Option<String>,
+    /// The contract's `approximate` code when the timing was dropped (the
+    /// slide then plays as a plain slide, R22).
+    pub skipped: Option<&'static str>,
 }
 
 impl Default for Timeline {
@@ -193,10 +204,23 @@ impl Timeline {
     }
 }
 
+/// What an `approximate` code means, for people.
+pub fn skipped_reason(code: &str) -> &'static str {
+    match code {
+        "part-too-large" => "the slide's XML is over 4 MiB",
+        "unreadable" => "the slide's XML doesn't read",
+        "timing-too-large" => "its animation XML is over 512 KiB",
+        "too-deep" => "its animation nests deeper than 32",
+        "too-many-effects" => "it has more than 2,000 effects",
+        "too-many-clicks" => "it has more than 300 clicks",
+        _ => "it couldn't be read",
+    }
+}
+
 // ---- the vocabulary ----
 
 /// PowerPoint's side subtypes for fly and wipe.
-fn side(subtype: u32) -> Option<&'static str> {
+fn side(subtype: i64) -> Option<&'static str> {
     match subtype {
         1 => Some("top"),
         2 => Some("right"),
@@ -206,7 +230,7 @@ fn side(subtype: u32) -> Option<&'static str> {
     }
 }
 
-fn side_subtype(side: &str) -> Option<u32> {
+fn side_subtype(side: &str) -> Option<i64> {
     match side {
         "top" => Some(1),
         "right" => Some(2),
@@ -217,7 +241,7 @@ fn side_subtype(side: &str) -> Option<u32> {
 }
 
 /// Entrance/exit presets by id: the stem of the name.
-const ENTR: &[(u32, &str)] = &[
+const ENTR: &[(i64, &str)] = &[
     (10, "fade"),
     (2, "fly"),
     (22, "wipe"),
@@ -231,7 +255,7 @@ const ENTR: &[(u32, &str)] = &[
     (9, "dissolve"),
 ];
 
-const EMPH: &[(u32, &str)] = &[
+const EMPH: &[(i64, &str)] = &[
     (6, "grow-shrink"),
     (8, "spin"),
     (9, "transparency"),
@@ -242,7 +266,7 @@ const EMPH: &[(u32, &str)] = &[
 
 /// The subtype PowerPoint writes for an effect's only variant (seen in the
 /// corpus): the text says `/N` only when an effect has another.
-fn usual_subtype(stem: &str) -> u32 {
+fn usual_subtype(stem: &str) -> i64 {
     match stem {
         "zoom" | "circle" | "box" => 16,
         "split" => 21,
@@ -263,7 +287,7 @@ fn has_sides(name: &str) -> bool {
 }
 
 /// (class, preset, subtype) → (name, dir).
-pub fn vocab(class: &str, preset: u32, subtype: u32) -> (String, Option<&'static str>) {
+pub fn vocab(class: &str, preset: i64, subtype: i64) -> (String, Option<&'static str>) {
     match class {
         "entr" | "exit" => {
             let entr = class == "entr";
@@ -293,7 +317,7 @@ pub fn vocab(class: &str, preset: u32, subtype: u32) -> (String, Option<&'static
 }
 
 /// A vocabulary name → (class, preset); `path` keeps the preset it's given.
-fn unvocab(name: &str) -> Option<(&'static str, u32)> {
+fn unvocab(name: &str) -> Option<(&'static str, i64)> {
     match name {
         "appear" => return Some(("entr", 1)),
         "disappear" => return Some(("exit", 1)),
@@ -335,7 +359,7 @@ fn is_container(n: Node) -> bool {
 }
 
 /// `mc:AlternateContent`: the first `mc:Choice` whose every `Requires`
-/// prefix resolves to p14 or p159, else the `mc:Fallback`.
+/// prefix resolves to p14 or p159, else the `mc:Fallback` (R13).
 fn alternate<'a, 'i>(n: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
     for c in els(n, "Choice") {
         let req: Vec<&str> = c
@@ -370,55 +394,59 @@ fn slide_child<'a, 'i>(sld: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
     None
 }
 
+/// R2: an optional `-` and 1–9 ASCII digits, nothing else.
 fn int(v: Option<&str>) -> Option<i64> {
-    v?.trim().parse::<i64>().ok()
+    let v = v?;
+    let digits = v.strip_prefix('-').unwrap_or(v);
+    if digits.is_empty() || digits.len() > 9 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    v.parse().ok()
 }
 
-/// A time node's start delay: its first plain condition (no event) with a
-/// number; never negative.
+/// A count that can't be negative (R2): negatives are 0.
+fn nonneg(v: Option<&str>) -> Option<i64> {
+    int(v).map(|n| n.max(0))
+}
+
+/// R3: 1–10 ASCII digits.
+fn spid(v: Option<&str>) -> Option<String> {
+    let v = v?;
+    (!v.is_empty() && v.len() <= 10 && v.bytes().all(|b| b.is_ascii_digit())).then(|| v.to_string())
+}
+
+/// A time node's start delay: its first plain condition (no `evt`) whose
+/// delay is an integer, never negative (R9).
 fn delay_of(ctn: Node) -> i64 {
     el(ctn, "stCondLst")
         .into_iter()
         .flat_map(|l| els(l, "cond"))
         .filter(|c| c.attribute("evt").is_none())
-        .find_map(|c| int(c.attribute("delay")))
-        .map_or(0, |d| d.max(0))
+        .find_map(|c| nonneg(c.attribute("delay")))
+        .unwrap_or(0)
 }
 
-/// `dur` (None for indefinite), `repeatCount` (thousandths; None for
-/// indefinite) and `autoRev` of a time node; a missing node runs 0 ms.
-fn node_timing(ctn: Option<Node>) -> (Option<i64>, Option<i64>, bool) {
-    let Some(c) = ctn else {
-        return (Some(0), Some(1000), false);
-    };
-    let dur = match c.attribute("dur") {
+/// `repeatCount` in thousandths (default 1000); None for `indefinite`.
+fn repeat(ctn: Option<Node>) -> Option<i128> {
+    match ctn.and_then(|c| c.attribute("repeatCount")) {
         Some("indefinite") => None,
-        d => Some(int(d).unwrap_or(0).max(0)),
-    };
-    let rep = match c.attribute("repeatCount") {
-        Some("indefinite") => None,
-        r => Some(int(r).unwrap_or(1000).max(0)),
-    };
-    (
-        dur,
-        rep,
-        matches!(c.attribute("autoRev"), Some("1" | "true")),
-    )
+        r => Some(i128::from(nonneg(r).unwrap_or(1000))),
+    }
 }
 
-/// How long a node runs once started, repeats and reversal included.
-fn span(dur: Option<i64>, rep: Option<i64>, auto_rev: bool) -> Option<i64> {
-    let (d, r) = (dur?, rep?);
-    let v = d as f64 * (r as f64 / 1000.0) * if auto_rev { 2.0 } else { 1.0 };
-    Some(v.round() as i64)
+fn auto_rev(ctn: Option<Node>) -> i128 {
+    if matches!(ctn.and_then(|c| c.attribute("autoRev")), Some("1" | "true")) {
+        2
+    } else {
+        1
+    }
 }
 
-/// The transition, from `p:transition`.
+/// The transition, from `p:transition` (R14, R15).
 fn transition(t: Node) -> Transition {
-    let p14 = int(t.attribute((NS_P14, "dur"))).filter(|d| *d >= 0);
-    let dur = p14.unwrap_or(match t.attribute("spd").unwrap_or("fast") {
-        "slow" => 1000,
-        "med" => 750,
+    let dur = nonneg(t.attribute((NS_P14, "dur"))).unwrap_or(match t.attribute("spd") {
+        Some("slow") => 1000,
+        Some("med") => 750,
         _ => 500,
     });
     let kid = t
@@ -432,10 +460,10 @@ fn transition(t: Node) -> Transition {
                 "morph".to_string(),
                 Some(k.attribute("option").unwrap_or("byObject").to_string()),
             ),
-            ("fade", _) if matches!(k.attribute("thruBlk"), Some("1" | "true")) => {
+            ("fade", Some(NS_P)) if matches!(k.attribute("thruBlk"), Some("1" | "true")) => {
                 ("fade-black".into(), None)
             }
-            (n @ ("fade" | "push" | "wipe" | "cut"), _) => (n.to_string(), None),
+            (n @ ("fade" | "push" | "wipe" | "cut"), Some(NS_P)) => (n.to_string(), None),
             _ => ("other".into(), None),
         },
     };
@@ -446,14 +474,13 @@ fn transition(t: Node) -> Transition {
         kind,
         dir: kid.and_then(|k| k.attribute("dir")).map(str::to_string),
         dur,
-        advance_after: int(t.attribute("advTm")),
+        advance_after: nonneg(t.attribute("advTm")),
         advance_on_click: !matches!(t.attribute("advClick"), Some("0" | "false")),
         morph,
     }
 }
 
-/// Whether a time node is an effect: PowerPoint marks it with a preset
-/// class or an effect node type.
+/// An effect node (R6): a `p:cTn` with a preset class or an effect type.
 fn is_effect(ctn: Node) -> bool {
     ctn.attribute("presetClass").is_some()
         || matches!(
@@ -462,20 +489,18 @@ fn is_effect(ctn: Node) -> bool {
         )
 }
 
-/// `p:tgtEl` → a target: `spTgt` (or `inkTgt`) with its background or
-/// paragraph range; anything finer counts as the whole shape.
+/// `p:tgtEl` → a target (R3, R4).
 fn target_in(tgt: Option<Node>) -> Option<Target> {
-    let tgt = tgt?;
-    let sp = el(tgt, "spTgt").or_else(|| el(tgt, "inkTgt"))?;
-    let id: u32 = sp.attribute("spid")?.trim().parse().ok()?;
+    let sp = el(tgt?, "spTgt")?;
+    let id = spid(sp.attribute("spid"))?;
     if el(sp, "bg").is_some() {
         return Some(Target::Bg(id));
     }
-    if let Some(r) = el(sp, "txEl").and_then(|t| el(t, "pRg")) {
-        let st = int(r.attribute("st")).and_then(|v| u32::try_from(v).ok());
-        let end = int(r.attribute("end")).and_then(|v| u32::try_from(v).ok());
-        if let (Some(a), Some(b)) = (st, end) {
-            return Some(Target::Paras(id, a, b));
+    if let Some(tx) = el(sp, "txEl") {
+        if let Some(r) = el(tx, "pRg") {
+            let st = int(r.attribute("st")).filter(|v| *v >= 0)?;
+            let end = int(r.attribute("end")).filter(|v| *v >= 0)?;
+            return Some(Target::Paras(id, st as u32, end as u32));
         }
     }
     Some(Target::Shape(id))
@@ -497,13 +522,13 @@ const BEHAVIOURS: &[&str] = &[
 struct Behaviour<'a, 'i> {
     node: Node<'a, 'i>,
     target: Option<Target>,
-    /// Ms from the effect's start.
-    at: i64,
-    /// When it ends; None if never.
-    end: Option<i64>,
+    /// Its end in thousandths of a ms from the effect's start; None if never.
+    end: Option<i128>,
+    /// An `indefinite` repeatCount: the effect never ends (R11).
+    forever: bool,
 }
 
-/// The behaviours under an effect, flattened, each `at` relative to it.
+/// The behaviours under an effect, flattened, delays summed from it (R10).
 fn behaviours<'a, 'i>(list: Option<Node<'a, 'i>>, base: i64, out: &mut Vec<Behaviour<'a, 'i>>) {
     let Some(list) = list else { return };
     for b in list.children().filter(|c| c.is_element()) {
@@ -519,19 +544,22 @@ fn behaviours<'a, 'i>(list: Option<Node<'a, 'i>>, base: i64, out: &mut Vec<Behav
         }
         let cb = el(b, "cBhvr").or_else(|| el(b, "cMediaNode"));
         let ctn = cb.and_then(|c| el(c, "cTn"));
-        let at = base + ctn.map_or(0, delay_of);
-        let (dur, rep, rev) = node_timing(ctn);
-        // A `set` of 1 ms is PowerPoint's instant: it ends where it starts.
-        let end = if name == "set" && dur == Some(1) {
-            Some(at)
-        } else {
-            span(dur, rep, rev).map(|s| at + s)
+        let at = i128::from(base + ctn.map_or(0, delay_of));
+        let rep = repeat(ctn);
+        // A `p:set` of exactly 1 ms is PowerPoint's instant (R10).
+        let dur = match ctn.and_then(|c| c.attribute("dur")) {
+            Some("indefinite") | None => None,
+            d => nonneg(d).map(|d| if name == "set" && d == 1 { 0 } else { d }),
+        };
+        let end = match (dur, rep) {
+            (Some(d), Some(r)) => Some(at * 1000 + i128::from(d) * r * auto_rev(ctn)),
+            _ => None,
         };
         out.push(Behaviour {
             node: b,
             target: target_in(cb.and_then(|c| el(c, "tgtEl"))),
-            at,
             end,
+            forever: rep.is_none(),
         });
     }
 }
@@ -559,14 +587,15 @@ fn visibility(b: &Behaviour) -> Option<bool> {
     }
 }
 
+/// Half away from zero (values here are never negative).
+fn round_div(n: i128, d: i128) -> i64 {
+    ((n + d / 2) / d) as i64
+}
+
 fn effect(ctn: Node, start: i64, first: bool) -> Effect {
     let class = ctn.attribute("presetClass").map(str::to_string);
-    let num = |a: &str| {
-        int(ctn.attribute(a))
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0)
-    };
-    let (preset, subtype) = (num("presetID"), num("presetSubtype"));
+    let preset = int(ctn.attribute("presetID")).unwrap_or(0);
+    let subtype = int(ctn.attribute("presetSubtype")).unwrap_or(0);
     let trigger = match ctn.attribute("nodeType") {
         Some("clickEffect") => Trigger::Click,
         Some("afterEffect") => Trigger::After,
@@ -576,31 +605,41 @@ fn effect(ctn: Node, start: i64, first: bool) -> Effect {
     };
     let mut bs = Vec::new();
     behaviours(el(ctn, "childTnLst"), 0, &mut bs);
-    let finite = bs.is_empty() || bs.iter().any(|b| b.end.is_some());
-    let latest = bs.iter().filter_map(|b| b.end).fold(0, i64::max);
-    let (_, rep, rev) = node_timing(Some(ctn));
-    let dur = if finite {
-        span(Some(latest), rep, rev)
-    } else {
-        None
+    // R11: the latest finite end (thousandths), times the effect's own
+    // repeat and reversal (millionths), rounded once.
+    let latest = bs.iter().filter_map(|b| b.end).max();
+    let rep = repeat(Some(ctn));
+    let dur = match (latest, rep) {
+        (Some(span), Some(r)) if !bs.iter().any(|b| b.forever) => {
+            Some(round_div(span * r * auto_rev(Some(ctn)), 1_000_000))
+        }
+        _ => None,
     };
     let target = bs.iter().find_map(|b| b.target.clone());
+    let vis: Vec<Vis> = bs
+        .iter()
+        .filter_map(|b| {
+            visibility(b).map(|v| Vis {
+                end: b.end,
+                target: b.target.clone(),
+                visible: v,
+            })
+        })
+        .collect();
+    // R12: the set that ends latest (never ending is latest), ties later.
     let mut sets = None;
-    let mut set_at = i64::MIN;
-    let mut vis = Vec::new();
-    for b in &bs {
-        if let Some(v) = visibility(b) {
-            if b.at >= set_at {
-                sets = Some(v);
-                set_at = b.at;
-            }
-            if let Some(t) = b.target.clone().or_else(|| target.clone()) {
-                vis.push(Vis {
-                    at: b.at,
-                    target: t,
-                    visible: v,
-                });
-            }
+    let mut best: Option<Option<i128>> = None;
+    for v in &vis {
+        let later = match (best, v.end) {
+            (None, _) => true,
+            (Some(None), None) => true,
+            (Some(None), Some(_)) => false,
+            (Some(Some(_)), None) => true,
+            (Some(Some(b)), Some(e)) => e >= b,
+        };
+        if later {
+            best = Some(v.end);
+            sets = Some(v.visible);
         }
     }
     let (name, dir) = vocab(class.as_deref().unwrap_or(""), preset, subtype);
@@ -610,7 +649,7 @@ fn effect(ctn: Node, start: i64, first: bool) -> Effect {
         .filter_map(|b| {
             b.node
                 .attribute("path")
-                .map(|p| (b.target.clone().or_else(|| target.clone()), p.to_string()))
+                .map(|p| (b.target.clone(), p.to_string()))
         })
         .collect();
     let path = if name == "path" {
@@ -637,7 +676,7 @@ fn effect(ctn: Node, start: i64, first: bool) -> Effect {
 }
 
 /// The effects under one click group, in document order, each started at
-/// the summed delays on its path below the group.
+/// the summed delays on its path below the group (R6, R9).
 fn click_group(group_ctn: Node) -> Vec<Effect> {
     fn visit(list: Option<Node>, offset: i64, out: &mut Vec<Effect>) {
         let Some(list) = list else { return };
@@ -666,14 +705,15 @@ fn groups_of<'a, 'i>(seq_ctn: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
         .collect()
 }
 
-/// Container nesting and effect count under `p:timing`, without recursion.
+/// Container nesting and effect count under `p:timing` (R21), without
+/// recursion.
 fn measure(tm: Node) -> (usize, usize) {
     let (mut depth, mut effects) = (0, 0);
     let mut stack = vec![(tm, 0usize)];
     while let Some((n, d)) = stack.pop() {
         let here = if is_container(n) { d + 1 } else { d };
         depth = depth.max(here);
-        if n.is_element() && n.tag_name().name() == "cTn" && is_effect(n) {
+        if n.tag_name().name() == "cTn" && is_effect(n) {
             effects += 1;
         }
         for c in n.children().filter(|c| c.is_element()) {
@@ -683,21 +723,18 @@ fn measure(tm: Node) -> (usize, usize) {
     (depth, effects)
 }
 
-fn timing(tm: Node) -> Result<(Vec<Vec<Effect>>, Vec<Interactive>), String> {
-    let len = tm.range().len();
-    if len > TIMING_MAX {
-        return Err(format!(
-            "its animation XML is {} KB, over the {} KB this reads",
-            len >> 10,
-            TIMING_MAX >> 10
-        ));
+type Steps = (Vec<Vec<Effect>>, Vec<Interactive>);
+
+fn timing(tm: Node) -> Result<Steps, &'static str> {
+    if tm.range().len() > TIMING_MAX {
+        return Err("timing-too-large");
     }
     let (depth, effects) = measure(tm);
     if depth > NEST_MAX {
-        return Err(format!("its animation nests deeper than {NEST_MAX}"));
+        return Err("too-deep");
     }
     if effects > EFFECTS_MAX {
-        return Err(format!("it has more than {EFFECTS_MAX} effects"));
+        return Err("too-many-effects");
     }
     let root = el(tm, "tnLst")
         .into_iter()
@@ -710,22 +747,27 @@ fn timing(tm: Node) -> Result<(Vec<Vec<Effect>>, Vec<Interactive>), String> {
         .flat_map(|l| els(l, "seq"))
         .filter_map(|s| el(s, "cTn"))
         .collect();
-    let mut steps: Vec<Vec<Effect>> = seqs
+    let groups = seqs
         .iter()
         .find(|c| c.attribute("nodeType") == Some("mainSeq"))
-        .map(|m| groups_of(*m).into_iter().map(click_group).collect())
+        .map(|m| groups_of(*m))
         .unwrap_or_default();
-    // A first group that doesn't open with a click runs on entry (step 0);
-    // otherwise nothing runs on entry and every group is a click.
+    if groups.len() > CLICKS_MAX {
+        return Err("too-many-clicks");
+    }
+    // R6: a group with no effects isn't a click.
+    let mut steps: Vec<Vec<Effect>> = groups
+        .into_iter()
+        .map(click_group)
+        .filter(|g| !g.is_empty())
+        .collect();
+    // R8: a first group that doesn't open with a click runs on entry.
     let starts_itself = steps
         .first()
         .and_then(|g| g.first())
         .is_some_and(|e| e.trigger != Trigger::Click);
     if !starts_itself {
         steps.insert(0, Vec::new());
-    }
-    if steps.len() - 1 > CLICKS_MAX {
-        return Err(format!("it has more than {CLICKS_MAX} clicks"));
     }
     let interactive = seqs
         .iter()
@@ -736,16 +778,27 @@ fn timing(tm: Node) -> Result<(Vec<Vec<Effect>>, Vec<Interactive>), String> {
                 .flat_map(|l| els(l, "cond"))
                 .filter(|cd| cd.attribute("evt") == Some("onClick"))
                 .find_map(|cd| target_in(el(cd, "tgtEl")))
-                .map(|t| t.id()),
-            clicks: groups_of(*c).into_iter().map(click_group).collect(),
+                .map(|t| t.spid().to_string()),
+            clicks: groups_of(*c)
+                .into_iter()
+                .map(click_group)
+                .filter(|g| !g.is_empty())
+                .collect(),
         })
         .collect();
     Ok((steps, interactive))
 }
 
-/// A slide's timeline from its root element (`p:sld`). Never panics: past
-/// a cap, the slide plays as a plain slide with `skipped` saying why.
-pub fn parse(sld: Node) -> Timeline {
+/// A slide's timeline from its root element (`p:sld`) and the size of its
+/// part in bytes. Never panics: past a cap, the slide plays as a plain
+/// slide with the contract's code in `skipped` (R21, R22).
+pub fn parse_sized(sld: Node, part_bytes: usize) -> Timeline {
+    if part_bytes > PART_MAX {
+        return Timeline {
+            skipped: Some("part-too-large"),
+            ..Timeline::default()
+        };
+    }
     let mut tl = Timeline {
         transition: slide_child(sld, "transition").map(transition),
         ..Timeline::default()
@@ -756,64 +809,111 @@ pub fn parse(sld: Node) -> Timeline {
                 tl.steps = steps;
                 tl.interactive = interactive;
             }
-            Err(why) => tl.skipped = Some(why),
+            Err(code) => tl.skipped = Some(code),
         }
     }
     tl
 }
 
+/// A slide part's timeline from its XML text.
+pub fn parse_xml(xml: &str) -> Timeline {
+    if xml.len() > PART_MAX {
+        return Timeline {
+            skipped: Some("part-too-large"),
+            ..Timeline::default()
+        };
+    }
+    match roxmltree::Document::parse(xml) {
+        Ok(doc) => parse_sized(doc.root_element(), xml.len()),
+        Err(_) => Timeline {
+            skipped: Some("unreadable"),
+            ..Timeline::default()
+        },
+    }
+}
+
 // ---- states ----
 
-/// The end point of a motion path (`M 0 0 L 0.25 0 E`), in slide fractions
-/// (`Z` returns to the subpath's start).
-pub fn path_end(path: &str) -> (f64, f64) {
-    // Tokens: single letters and numbers, as the viewer splits them.
-    let mut toks: Vec<String> = Vec::new();
-    let mut num = String::new();
-    for ch in path.chars() {
-        if ch.is_ascii_digit()
-            || ch == '.'
-            || ((ch == '-' || ch == '+') && num.is_empty())
-            || ((ch == '-' || ch == '+') && num.ends_with(['e', 'E']))
-            || ((ch == 'e' || ch == 'E')
-                && !num.is_empty()
-                && num.chars().any(|c| c.is_ascii_digit()))
-        {
-            num.push(ch);
+/// Numbers and command letters, as the contract tokenizes a path.
+fn path_tokens(path: &str) -> Vec<&str> {
+    let b = path.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_alphabetic() {
+            out.push(&path[i..i + 1]);
+            i += 1;
             continue;
         }
-        if !num.is_empty() {
-            toks.push(std::mem::take(&mut num));
+        let start = i;
+        let mut j = i;
+        if b[j] == b'-' {
+            j += 1;
         }
-        if ch == '-' {
-            num.push(ch);
-        } else if ch.is_ascii_alphabetic() {
-            toks.push(ch.to_string());
+        let int_start = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        let mut ok = j > int_start;
+        if j < b.len() && b[j] == b'.' {
+            let frac = j + 1;
+            let mut k = frac;
+            while k < b.len() && b[k].is_ascii_digit() {
+                k += 1;
+            }
+            if ok || k > frac {
+                ok = true;
+                j = k;
+            }
+        }
+        if ok {
+            if j < b.len() && (b[j] == b'e' || b[j] == b'E') {
+                let mut k = j + 1;
+                if k < b.len() && (b[k] == b'-' || b[k] == b'+') {
+                    k += 1;
+                }
+                let d = k;
+                while k < b.len() && b[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k > d {
+                    j = k;
+                }
+            }
+            out.push(&path[start..j]);
+            i = j;
+        } else {
+            i = start + 1;
         }
     }
-    if !num.is_empty() {
-        toks.push(num);
-    }
+    out
+}
+
+/// Where a motion path ends, in slide fractions (R19).
+pub fn path_end(path: &str) -> (f64, f64) {
+    let toks = path_tokens(path);
     let (mut x, mut y, mut sx, mut sy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    let mut cmd = String::new();
+    let mut cmd = "";
     let mut i = 0;
     while i < toks.len() {
-        let t = &toks[i];
-        if t.len() == 1 && t.chars().all(|c| c.is_ascii_alphabetic()) {
-            cmd = t.clone();
+        let t = toks[i];
+        if t.len() == 1 && t.as_bytes()[0].is_ascii_alphabetic() {
+            cmd = t;
             i += 1;
-            if cmd.eq_ignore_ascii_case("z") {
-                x = sx;
-                y = sy;
-            }
-            if cmd.eq_ignore_ascii_case("e") {
-                break;
+            match t {
+                "Z" | "z" => {
+                    x = sx;
+                    y = sy;
+                }
+                "E" | "e" => break,
+                _ => {}
             }
             continue;
         }
-        let arity = match cmd.to_ascii_uppercase().as_str() {
-            "M" | "L" => 2,
-            "C" => 6,
+        let arity = match cmd {
+            "M" | "m" | "L" | "l" => 2,
+            "C" | "c" => 6,
             _ => break,
         };
         let vals: Option<Vec<f64>> = (0..arity)
@@ -821,7 +921,7 @@ pub fn path_end(path: &str) -> (f64, f64) {
             .collect();
         let Some(v) = vals else { break };
         i += arity;
-        let rel = cmd.chars().all(|c| c.is_ascii_lowercase());
+        let rel = cmd.as_bytes()[0].is_ascii_lowercase();
         let (nx, ny) = (v[arity - 2], v[arity - 1]);
         if rel {
             x += nx;
@@ -830,16 +930,19 @@ pub fn path_end(path: &str) -> (f64, f64) {
             x = nx;
             y = ny;
         }
-        if cmd.eq_ignore_ascii_case("m") {
+        if cmd == "M" || cmd == "m" {
             sx = x;
             sy = y;
+            // Pairs after a move's first are line-tos (R19).
+            cmd = if cmd == "M" { "L" } else { "l" };
         }
     }
     (x, y)
 }
 
+/// R18: 4 decimals, half away from zero, never −0.
 fn round4(v: f64) -> f64 {
-    let r = (v * 10_000.0).round() / 10_000.0;
+    let r = v.signum() * (v.abs() * 10_000.0).round() / 10_000.0;
     if r == 0.0 {
         0.0
     } else {
@@ -855,13 +958,19 @@ pub struct State {
     pub moved: BTreeMap<String, (f64, f64)>,
 }
 
-/// Targets whose first visibility set (document order) is `visible`.
-fn entering<'e>(steps: impl Iterator<Item = &'e Vec<Effect>>) -> BTreeSet<String> {
+/// R16: the targets whose first visibility set, main sequence then the
+/// interactive sequences in document order, is `visible`.
+pub fn initially_hidden(tl: &Timeline) -> BTreeSet<String> {
     let mut first: BTreeMap<String, bool> = BTreeMap::new();
-    for step in steps {
-        for e in step {
-            for v in &e.vis {
-                first.entry(v.target.key()).or_insert(v.visible);
+    let all = tl.steps.iter().flatten().chain(
+        tl.interactive
+            .iter()
+            .flat_map(|i| i.clicks.iter().flatten()),
+    );
+    for e in all {
+        for v in &e.vis {
+            if let Some(t) = &v.target {
+                first.entry(t.key()).or_insert(v.visible);
             }
         }
     }
@@ -872,25 +981,32 @@ fn entering<'e>(steps: impl Iterator<Item = &'e Vec<Effect>>) -> BTreeSet<String
         .collect()
 }
 
+/// A step's visibility sets in the order they end (R17): (key, visible).
+pub fn step_events(step: &[Effect]) -> Vec<(String, bool)> {
+    let mut ev: Vec<(Option<i128>, usize, String, bool)> = Vec::new();
+    for e in step {
+        for v in &e.vis {
+            if let Some(t) = &v.target {
+                let at = v.end.map(|end| i128::from(e.start) * 1000 + end);
+                ev.push((at, ev.len(), t.key(), v.visible));
+            }
+        }
+    }
+    ev.sort_by(|a, b| match (a.0, b.0) {
+        (Some(x), Some(y)) => x.cmp(&y).then(a.1.cmp(&b.1)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.1.cmp(&b.1),
+    });
+    ev.into_iter().map(|(_, _, k, v)| (k, v)).collect()
+}
+
 pub fn states(tl: &Timeline) -> Vec<State> {
-    let always: BTreeSet<String> = tl
-        .interactive
-        .iter()
-        .flat_map(|i| entering(i.clicks.iter()))
-        .collect();
-    let mut hidden = entering(tl.steps.iter());
+    let mut hidden = initially_hidden(tl);
     let mut moved: BTreeMap<String, (f64, f64)> = BTreeMap::new();
     let mut out = Vec::new();
     for step in &tl.steps {
-        // Within a step the sets apply in time order (ties: document order).
-        let mut events: Vec<(i64, usize, String, bool)> = Vec::new();
-        for e in step {
-            for v in &e.vis {
-                events.push((e.start + v.at, events.len(), v.target.key(), v.visible));
-            }
-        }
-        events.sort_by_key(|(at, i, _, _)| (*at, *i));
-        for (_, _, key, visible) in events {
+        for (key, visible) in step_events(step) {
             if visible {
                 hidden.remove(&key);
             } else {
@@ -907,7 +1023,7 @@ pub fn states(tl: &Timeline) -> Vec<State> {
             }
         }
         out.push(State {
-            hidden: hidden.union(&always).cloned().collect(),
+            hidden: hidden.iter().cloned().collect(),
             moved: moved
                 .iter()
                 .map(|(k, (x, y))| (k.clone(), (round4(*x), round4(*y))))
@@ -1029,15 +1145,20 @@ fn delay_text(d: i64) -> String {
 
 struct Printer<'a> {
     names: &'a dyn Fn(u32) -> Option<String>,
-    named: HashSet<u32>,
+    named: HashSet<String>,
 }
 
 impl Printer<'_> {
     /// `#5 "Body"` the first time an id appears on the slide, `#5` after.
-    fn shape(&mut self, id: u32) -> String {
-        let mut s = format!("#{id}");
-        if self.named.insert(id) {
-            if let Some(n) = (self.names)(id).filter(|n| !n.is_empty()) {
+    fn shape(&mut self, spid: &str) -> String {
+        let mut s = format!("#{spid}");
+        if self.named.insert(spid.to_string()) {
+            if let Some(n) = spid
+                .parse::<u32>()
+                .ok()
+                .and_then(|id| (self.names)(id))
+                .filter(|n| !n.is_empty())
+            {
                 s.push(' ');
                 s.push_str(&quote(&n));
             }
@@ -1086,6 +1207,14 @@ impl Printer<'_> {
             s.push(' ');
             s.push_str(&self.target(e.target.as_ref()));
         }
+        // What it leaves visibility at, when its class doesn't say.
+        if e.sets != sets_for(e.class_str()) {
+            s.push_str(match e.sets {
+                Some(true) => " sets=visible",
+                Some(false) => " sets=hidden",
+                None => " sets=none",
+            });
+        }
         match e.dur {
             None => s.push_str(" indefinite"),
             Some(0) => {}
@@ -1097,10 +1226,10 @@ impl Printer<'_> {
     fn target(&mut self, t: Option<&Target>) -> String {
         match t {
             None => "#none".to_string(),
-            Some(Target::Shape(id)) => self.shape(*id),
-            Some(Target::Bg(id)) => format!("{} ¶bg", self.shape(*id)),
+            Some(Target::Shape(id)) => self.shape(id),
+            Some(Target::Bg(id)) => format!("{} ¶bg", self.shape(id)),
             Some(Target::Paras(id, a, b)) => {
-                let sh = self.shape(*id);
+                let sh = self.shape(id);
                 if a == b {
                     format!("{sh} ¶{}", a + 1)
                 } else {
@@ -1188,7 +1317,7 @@ pub fn render(tl: &Timeline, names: &dyn Fn(u32) -> Option<String>) -> Vec<Strin
         }
     }
     for i in &tl.interactive {
-        let who = match i.trigger {
+        let who = match &i.trigger {
             Some(id) => p.shape(id),
             None => "#?".to_string(),
         };
@@ -1302,10 +1431,7 @@ fn target_word(w: &str) -> Result<Option<Target>, String> {
     if w == "#none" {
         return Ok(None);
     }
-    let id = w
-        .strip_prefix('#')
-        .and_then(|v| v.parse::<u32>().ok())
-        .ok_or_else(|| format!("{w}: a shape is #id"))?;
+    let id = spid(w.strip_prefix('#')).ok_or_else(|| format!("{w}: a shape is #id"))?;
     Ok(Some(Target::Shape(id)))
 }
 
@@ -1353,7 +1479,7 @@ fn effect_text(c: &mut Cursor, trigger: Trigger, delay: i64) -> Result<Effect, S
             Some((b, s)) => (
                 b,
                 Some(
-                    s.parse::<u32>()
+                    s.parse::<i64>()
                         .map_err(|_| format!("{head}: /N is a number"))?,
                 ),
             ),
@@ -1363,7 +1489,7 @@ fn effect_text(c: &mut Cursor, trigger: Trigger, delay: i64) -> Result<Effect, S
             Some((n, p)) => (
                 n,
                 Some(
-                    p.parse::<u32>()
+                    p.parse::<i64>()
                         .map_err(|_| format!("{head}: :N is a number"))?,
                 ),
             ),
@@ -1404,6 +1530,7 @@ fn effect_text(c: &mut Cursor, trigger: Trigger, delay: i64) -> Result<Effect, S
     if c.rest().starts_with('"') {
         c.quoted()?;
     }
+    let mut sets: Option<Option<bool>> = None;
     loop {
         let w = c.peek_word();
         if w.is_empty() {
@@ -1411,7 +1538,12 @@ fn effect_text(c: &mut Cursor, trigger: Trigger, delay: i64) -> Result<Effect, S
         }
         if let Some(p) = w.strip_prefix('¶') {
             c.word();
-            let id = e.target.as_ref().ok_or("¶ needs a shape")?.id();
+            let id = e
+                .target
+                .as_ref()
+                .ok_or("¶ needs a shape")?
+                .spid()
+                .to_string();
             e.target = Some(if p == "bg" {
                 Target::Bg(id)
             } else {
@@ -1427,6 +1559,14 @@ fn effect_text(c: &mut Cursor, trigger: Trigger, delay: i64) -> Result<Effect, S
                 }
                 Target::Paras(id, a - 1, b - 1)
             });
+        } else if let Some(v) = w.strip_prefix("sets=") {
+            c.word();
+            sets = Some(match v {
+                "visible" => Some(true),
+                "hidden" => Some(false),
+                "none" => None,
+                _ => return Err(format!("{w}: sets=visible, hidden or none")),
+            });
         } else if w == "indefinite" {
             c.word();
             e.dur = None;
@@ -1439,16 +1579,18 @@ fn effect_text(c: &mut Cursor, trigger: Trigger, delay: i64) -> Result<Effect, S
     }
     // What PowerPoint writes for it: an entrance shows its target first, an
     // exit hides it last; a path moves it.
-    e.sets = sets_for(e.class_str());
-    if let (Some(v), Some(t)) = (e.sets, e.target.clone()) {
-        let at = if v {
-            0
+    e.sets = sets.unwrap_or_else(|| sets_for(e.class_str()));
+    if let Some(v) = e.sets {
+        // As PowerPoint writes them: an entrance's set at 0, an exit's in
+        // the effect's last millisecond.
+        let end = if v {
+            Some(0)
         } else {
-            e.dur.map_or(0, |d| (d - 1).max(0))
+            e.dur.map(|d| i128::from((d - 1).max(0)) * 1000)
         };
         e.vis.push(Vis {
-            at,
-            target: t,
+            end,
+            target: e.target.clone(),
             visible: v,
         });
     }
@@ -1576,7 +1718,7 @@ pub fn parse_text(text: &str) -> Result<Timeline, String> {
         } else if line.starts_with("trigger ") {
             c.word();
             let who = c.word();
-            let id = who.strip_prefix('#').and_then(|v| v.parse::<u32>().ok());
+            let id = spid(who.strip_prefix('#'));
             c.ws();
             if c.rest().starts_with('"') {
                 c.quoted().map_err(at)?;
@@ -1683,42 +1825,92 @@ mod tests {
         })
     }
 
-    /// Every golden the TypeScript parser wrote: this parser must agree.
-    /// Turned on by the presence of `goldens/`.
+    /// Every golden the TypeScript parser wrote, decks and cases: this
+    /// parser must agree with each, and each input must have its golden.
     #[test]
     fn golden_parity() {
-        let dir = format!("{DIR}/goldens");
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            eprintln!("no {dir}: parity test off");
-            return;
+        let jsons = |dir: &str| -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| {
+                    let p = e.unwrap().path();
+                    (p.extension()? == "json")
+                        .then(|| p.file_stem()?.to_str().map(str::to_string))?
+                })
+                .collect();
+            v.sort();
+            v
         };
-        let mut n = 0;
-        for entry in entries {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
+        let inputs = |dir: &str, ext: &str| -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| {
+                    let p = e.unwrap().path();
+                    (p.extension()? == ext).then(|| p.file_stem()?.to_str().map(str::to_string))?
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let load = |p: String| -> Value {
+            chimaera_plugin_api::serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap()
+        };
+        let check = |what: &str, got: &Value, want: &Value| {
+            if same(got, want) {
+                return;
             }
-            let name = path.file_stem().unwrap().to_str().unwrap().to_string();
-            let want: Value =
-                chimaera_plugin_api::serde_json::from_slice(&std::fs::read(&path).unwrap())
-                    .unwrap();
-            let got = golden_deck(&name, &corpus(&name));
-            if !same(&got, &want) {
-                for (g, w) in got["slides"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .zip(want["slides"].as_array().unwrap())
-                {
-                    if !same(g, w) {
-                        panic!("{name} {}:\n got {g}\nwant {w}", w["part"]);
+            if let (Some(g), Some(w)) = (got["slides"].as_array(), want["slides"].as_array()) {
+                for (g, w) in g.iter().zip(w) {
+                    assert!(same(g, w), "{what} {}:\n got {g}\nwant {w}", w["part"]);
+                }
+            }
+            panic!("{what}:\n got {got}\nwant {want}");
+        };
+        // Decks, through their slide parts.
+        let decks = jsons(&format!("{DIR}/goldens"));
+        assert_eq!(
+            decks,
+            inputs(&format!("{DIR}/decks"), "pptx"),
+            "a deck without a golden, or a golden without a deck"
+        );
+        for name in &decks {
+            let want = load(format!("{DIR}/goldens/{name}.json"));
+            check(name, &golden_deck(name, &corpus(name)), &want);
+        }
+        // Cases, from the slide XML directly.
+        let cases = jsons(&format!("{DIR}/goldens/cases"));
+        assert_eq!(
+            cases,
+            inputs(&format!("{DIR}/cases"), "xml"),
+            "a case without a golden, or a golden without a case"
+        );
+        for name in &cases {
+            let xml = std::fs::read_to_string(format!("{DIR}/cases/{name}.xml")).unwrap();
+            let got = golden_slide(&format!("{name}.xml"), 0, &parse_xml(&xml));
+            let want = load(format!("{DIR}/goldens/cases/{name}.json"));
+            check(name, &got, &want);
+        }
+        assert_eq!((decks.len(), cases.len()), (11, 10));
+    }
+
+    /// R9: PowerPoint wrote every `after` to start when all before it ended.
+    #[test]
+    fn every_after_starts_when_the_step_has_ended() {
+        for name in DECKS {
+            for slide in &corpus(name).slides {
+                for step in &slide.timeline.steps {
+                    let mut ended = 0;
+                    for e in step {
+                        if e.trigger == Trigger::After {
+                            assert_eq!(e.start - e.delay, ended, "{name} slide {}", slide.n);
+                        }
+                        if let Some(end) = e.end() {
+                            ended = ended.max(end);
+                        }
                     }
                 }
-                panic!("{name}: {got}\n!= {want}");
             }
-            n += 1;
         }
-        assert_eq!(n, DECKS.len(), "one golden per corpus deck");
     }
 
     fn eff(k: &[Effect], i: usize) -> &Effect {
@@ -1738,7 +1930,7 @@ mod tests {
             [Trigger::Click, Trigger::With, Trigger::After]
         );
         assert_eq!((eff(c1, 2).start, eff(c1, 2).dur), (500, Some(500)));
-        assert_eq!(eff(c1, 2).target, Some(Target::Shape(4)));
+        assert_eq!(eff(c1, 2).target, Some(Target::Shape("4".into())));
         assert_eq!(
             (eff(&t.steps[2], 0).name.as_str(), eff(&t.steps[2], 0).dir),
             ("fly-in", Some("left"))
@@ -1765,8 +1957,8 @@ mod tests {
         assert_eq!(t.clicks(), 2);
         assert_eq!(t.steps[1].len(), 3);
         assert_eq!(t.steps[1][1].trigger, Trigger::With);
-        assert_eq!(t.steps[1][1].target, Some(Target::Paras(2, 1, 1)));
-        assert_eq!(t.steps[2][0].target, Some(Target::Paras(2, 3, 3)));
+        assert_eq!(t.steps[1][1].target, Some(Target::Paras("2".into(), 1, 1)));
+        assert_eq!(t.steps[2][0].target, Some(Target::Paras("2".into(), 3, 3)));
 
         // exits-emphasis 3: in, spun, out over three clicks.
         let t = &corpus("exits-emphasis").slides[2].timeline;
@@ -1862,6 +2054,16 @@ mod tests {
             }
         }
         assert!(lines > 40, "{lines}");
+        for e in std::fs::read_dir(format!("{DIR}/cases")).unwrap() {
+            let p = e.unwrap().path();
+            let tl = parse_xml(&std::fs::read_to_string(&p).unwrap());
+            let text = render(&tl, &|_| None).join("\n");
+            let back = parse_text(&text).unwrap_or_else(|e| panic!("{p:?}: {e}\n{text}"));
+            assert_eq!(render(&back, &|_| None).join("\n"), text, "{p:?}");
+            for (a, b) in tl.steps.iter().flatten().zip(back.steps.iter().flatten()) {
+                assert_eq!(essence(a), essence(b), "{p:?}\n{text}");
+            }
+        }
     }
 
     #[test]
@@ -1954,18 +2156,13 @@ mod tests {
     }
 
     #[test]
-    fn an_on_shape_click_sequence_is_counted_and_hides_what_it_reveals() {
+    fn an_on_shape_click_sequence_is_counted_and_starts_hidden() {
         let xml = std::fs::read_to_string(format!("{DIR}/cases/interactive-trigger.xml")).unwrap();
-        let doc = roxmltree::Document::parse(&xml).unwrap();
-        let tl = parse(doc.root_element());
+        let tl = parse_xml(&xml);
         assert_eq!(tl.interactive.len(), 1);
-        assert_eq!(tl.interactive[0].trigger, Some(2));
+        assert_eq!(tl.interactive[0].trigger.as_deref(), Some("2"));
         assert_eq!(golden_slide("x", 1, &tl)["interactive"], 1);
-        let st = states(&tl);
-        assert!(
-            st.iter().all(|s| s.hidden.contains(&"3".to_string())),
-            "{st:?}"
-        );
+        assert!(states(&tl)[0].hidden.contains(&"3".to_string()));
         let text = render(&tl, &|id| Some(format!("S{id}")));
         assert!(
             text.iter().any(|l| l.starts_with("trigger #2 \"S2\": ")),
@@ -1991,9 +2188,8 @@ mod tests {
             deep.push_str("</p:childTnLst></p:cTn></p:par>");
         }
         let xml = slide_with(&format!("<p:timing><p:tnLst>{deep}</p:tnLst></p:timing>"));
-        let doc = roxmltree::Document::parse(&xml).unwrap();
-        let tl = parse(doc.root_element());
-        assert!(tl.skipped.as_deref().unwrap_or("").contains("nests"));
+        let tl = parse_xml(&xml);
+        assert_eq!(tl.skipped, Some("too-deep"));
         assert_eq!(tl.steps, vec![Vec::<Effect>::new()]);
         assert!(golden_slide("x", 1, &tl).get("approximate").is_some());
 
@@ -2003,14 +2199,13 @@ mod tests {
             "<p:transition/>",
         ] {
             let xml = slide_with(odd);
-            let doc = roxmltree::Document::parse(&xml).unwrap();
-            let tl = parse(doc.root_element());
+            let tl = parse_xml(&xml);
             let _ = golden_slide("x", 1, &tl);
             let _ = render(&tl, &|_| None);
         }
         let xml = slide_with("<p:transition/>");
-        let doc = roxmltree::Document::parse(&xml).unwrap();
-        assert_eq!(parse(doc.root_element()).transition.unwrap().kind, "none");
+        assert_eq!(parse_xml(&xml).transition.unwrap().kind, "none");
+        assert_eq!(parse_xml("<p:sld").skipped, Some("unreadable"));
     }
 
     #[test]
@@ -2019,6 +2214,10 @@ mod tests {
         assert_eq!(path_end("M 0 0 C 0.1 0 0.2 0.1 0.2 0.2 Z"), (0.0, 0.0));
         assert_eq!(path_end("M 0 0 l 0.1 0.1 l 0.1 0 E"), (0.2, 0.1));
         assert_eq!(path_end("garbage"), (0.0, 0.0));
+        assert_eq!(path_end("M 0 0 0.1 0.1 Z"), (0.0, 0.0));
+        assert_eq!(path_end("M 0 0 L 0.1 0.2 X 5 5 L 1 1 E"), (0.1, 0.2));
+        assert_eq!(round4(-0.00001), 0.0);
+        assert_eq!(round4(0.00025), 0.0003);
         assert_eq!(secs(1500), "1.5");
         assert_eq!(secs(2000), "2");
         assert_eq!(secs(1), "0.001");

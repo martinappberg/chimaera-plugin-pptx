@@ -1059,7 +1059,7 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
         let stext = zip.read_text(src, slide_part)?;
         let sdoc = Document::parse(&stext).map_err(|e| format!("{slide_part}: {e}"))?;
         let hidden = matches!(sdoc.root_element().attribute("show"), Some("0" | "false"));
-        let timeline = timing::parse(sdoc.root_element());
+        let timeline = timing::parse_sized(sdoc.root_element(), stext.len());
         let notes = rel_of_kind(&srels, "notesSlide")
             .map(|p| notes_text(zip, src, &p))
             .unwrap_or_default();
@@ -1285,5 +1285,40 @@ mod tests {
         .unwrap();
         let dark = colors.color(doc.root_element()).unwrap();
         assert!(dark.luminance() < Rgb(0x44, 0x72, 0xC4).luminance());
+    }
+
+    #[test]
+    fn a_shape_keeps_its_id_name_and_creation_id() {
+        let doc = Document::parse(
+            r#"<p:nvSpPr xmlns:p="p" xmlns:a="a" xmlns:a16="x"><p:cNvPr id="7" name="Chart 3"><a:extLst><a:ext uri="{FF2B5EF4}"><a16:creationId id="{A1B2-C3}"/></a:ext></a:extLst></p:cNvPr></p:nvSpPr>"#,
+        )
+        .unwrap();
+        let (id, name, cid) = identity(Some(doc.root_element()));
+        assert_eq!(
+            (id, name.as_str(), cid.as_deref()),
+            (7, "Chart 3", Some("{A1B2-C3}"))
+        );
+    }
+
+    #[test]
+    fn slides_keep_their_ids_parts_and_notes() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/decks/agent-h1.pptx"
+        ))
+        .unwrap();
+        let z = Zip::open(&bytes).unwrap();
+        let deck = read(&z, &bytes).unwrap();
+        assert!(deck
+            .slides
+            .iter()
+            .all(|s| s.id >= 256 && s.part.starts_with("ppt/slides/")));
+        assert!(deck.slides.iter().any(|s| !s.notes.is_empty()));
+        assert!(deck
+            .slides
+            .iter()
+            .all(|s| s.notes.chars().count() <= NOTES_MAX));
+        let ids: Vec<u32> = deck.slides[0].shapes.iter().map(|s| s.id).collect();
+        assert!(ids.iter().all(|i| *i > 1), "{ids:?}");
     }
 }
