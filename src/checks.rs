@@ -208,6 +208,10 @@ fn letters(s: &str) -> String {
         .collect()
 }
 
+/// A rendered line with fewer letters than this, inside a table or a chart, is
+/// taken for a cell or a label of it, not for text of a shape above.
+const FRAME_LABEL: usize = 16;
+
 /// A rendered line that holds a long run of a shape's text beside something
 /// else: two shapes' text drawn on one line. The run must be most of a line's
 /// worth (16 letters, and two fifths of the line), so a word a caption repeats
@@ -219,7 +223,8 @@ fn shares_a_run(line: &str, own: &str) -> bool {
         return false;
     }
     let need = RUN.max(line.len() * 2 / 5);
-    let own: Vec<char> = own.chars().take(20_000).collect();
+    // Bounded: a slide's worth of text, however long the shape's is.
+    let own: Vec<char> = own.chars().take(6_000).collect();
     // Longest common substring, one row at a time.
     let mut row = vec![0usize; line.len() + 1];
     for o in &own {
@@ -1628,10 +1633,12 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
                         && l.y1 > y0 - 2.0
                         && (own.contains(&t) || shares_a_run(&t, &own))
                 })
-                // A line below this box that sits in a table, a chart or a
-                // picture, or in another text box that has those very words, is
-                // theirs: a header cell "Titre" under a title that says "Titres"
-                // is not the title running on.
+                // A line outside this box that sits in another text box which
+                // has those very words is that box's. A short one in a table or
+                // a chart is a cell or a label: a header cell "Titre" under a
+                // title that says "Titres" is not the title running on. A whole
+                // line of this shape's text over a chart, and anything over a
+                // picture (which has no text of its own), is still overflow.
                 .filter(|l| {
                     let (cx, cy) = ((l.x0 + l.x1) / 2.0, (l.y0 + l.y1) / 2.0);
                     if cy <= y1 && cx <= x1 {
@@ -1647,7 +1654,7 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
                         let inside = cx > ox0 && cx < ox1 && cy > oy0 && cy < oy1;
                         inside
                             && match o.kind {
-                                Kind::Frame | Kind::Picture => true,
+                                Kind::Frame => t.chars().count() < FRAME_LABEL,
                                 Kind::Text => letters(&o.text()).contains(&t),
                                 _ => false,
                             }
@@ -2043,32 +2050,36 @@ mod tests {
 
     #[test]
     fn a_table_cell_that_repeats_a_title_word_is_not_the_title_running_on() {
-        let title = shape(
-            "Title 1",
-            Some("title"),
-            Rect {
-                x: INCH * 7 / 10,
-                y: INCH * 38 / 100,
-                w: 12 * INCH,
-                h: INCH * 95 / 100,
-            },
-            "Titres peaked at 35x the pre-booster level",
-            28.0,
-        );
-        let mut table = shape(
-            "Table 3",
-            None,
-            Rect {
-                x: INCH * 7 / 10,
-                y: INCH * 17 / 10,
-                w: 12 * INCH,
-                h: 3 * INCH,
-            },
-            "",
-            18.0,
-        );
-        table.kind = Kind::Frame;
-        let d = deck(vec![title, table]);
+        let title = || {
+            shape(
+                "Title 1",
+                Some("title"),
+                Rect {
+                    x: INCH * 7 / 10,
+                    y: INCH * 38 / 100,
+                    w: 12 * INCH,
+                    h: INCH * 95 / 100,
+                },
+                "Titres peaked at 35x the pre-booster level",
+                28.0,
+            )
+        };
+        let frame = || {
+            let mut table = shape(
+                "Table 3",
+                None,
+                Rect {
+                    x: INCH * 7 / 10,
+                    y: INCH * 135 / 100,
+                    w: 12 * INCH,
+                    h: 3 * INCH,
+                },
+                "",
+                18.0,
+            );
+            table.kind = Kind::Frame;
+            table
+        };
         let line = |x0: f64, y0: f64, t: &str| TextLine {
             x0,
             y0,
@@ -2076,6 +2087,8 @@ mod tests {
             y1: y0 + 26.0,
             text: t.into(),
         };
+        // The cells sit within a title line's distance of the title (28 pt
+        // type follows on for 45 pt), so only where they are tells them apart.
         let measured = Measured {
             pages: vec![Page {
                 w: 960.0,
@@ -2088,17 +2101,81 @@ mod tests {
                         y1: 73.0,
                         text: "Titres peaked at 35x the pre-booster level".into(),
                     },
-                    line(420.0, 128.0, "Titre"),
-                    line(58.0, 168.0, "Pre-booster"),
+                    line(420.0, 102.0, "Titre"),
+                    line(58.0, 140.0, "Pre-booster"),
                 ],
             }],
             fonts: vec![],
         };
+        let with_table = deck(vec![title(), frame()]);
         assert!(
-            measured_checks(&d, &measured).is_empty(),
+            measured_checks(&with_table, &measured).is_empty(),
             "{:?}",
-            measured_checks(&d, &measured)
+            measured_checks(&with_table, &measured)
         );
+        // Without the table there, the same lines are the title running on.
+        let alone = deck(vec![title()]);
+        assert_eq!(measured_checks(&alone, &measured).len(), 1);
+    }
+
+    #[test]
+    fn a_whole_line_of_a_body_over_a_chart_below_it_is_still_overflow() {
+        let body = shape(
+            "Text Placeholder 2",
+            Some("body"),
+            Rect {
+                x: INCH * 7 / 10,
+                y: INCH * 17 / 10,
+                w: 12 * INCH,
+                h: INCH,
+            },
+            "Same day length and day temperature in both chambers\nCool nights against warm nights, scored daily for bolting by two people",
+            18.0,
+        );
+        let mut chart = shape(
+            "Chart 6",
+            None,
+            Rect {
+                x: INCH * 7 / 10,
+                y: INCH * 28 / 10,
+                w: 12 * INCH,
+                h: 3 * INCH,
+            },
+            "",
+            18.0,
+        );
+        chart.kind = Kind::Frame;
+        let d = deck(vec![body, chart]);
+        let line = |y0: f64, x1: f64, t: &str| TextLine {
+            x0: 58.0,
+            y0,
+            x1,
+            y1: y0 + 26.0,
+            text: t.into(),
+        };
+        let measured = Measured {
+            pages: vec![Page {
+                w: 960.0,
+                h: 540.0,
+                lines: vec![
+                    line(
+                        128.0,
+                        620.0,
+                        "• Same day length and day temperature in both chambers",
+                    ),
+                    line(
+                        166.0,
+                        700.0,
+                        "• Cool nights against warm nights, scored daily for",
+                    ),
+                    line(204.0, 330.0, "bolting by two people"),
+                ],
+            }],
+            fonts: vec![],
+        };
+        let f = measured_checks(&d, &measured);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].message.contains("past the bottom"), "{}", f[0].message);
     }
 
     #[test]

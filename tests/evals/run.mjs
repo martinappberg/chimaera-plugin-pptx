@@ -12,7 +12,7 @@
 // what the agent DID. Zero dependencies: Node 22+ (fetch, WebSocket).
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, appendFileSync,
+  cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, appendFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -188,15 +188,35 @@ async function inspectDeck(file, name) {
 
 // ---- permission prompts -------------------------------------------------
 
-// The eval agent may run shell commands and edit files in its workspace and
-// use the workbench's tools. It may not reach other MCP servers (mail,
-// calendars, the PowerPoint app's connector) or drive desktop apps.
-const FORBIDDEN_COMMAND = /\bosascript\b|(^|[;&|]\s*)open\s|Microsoft PowerPoint|Keynote\.app|\bsudo\b/;
+// The eval agent may run shell commands, edit files in its workspace and in
+// temp folders, and use the workbench's tools. It may not reach other MCP
+// servers (mail, calendars, the PowerPoint app's connector), open or script
+// desktop apps, push, or touch the user's agent settings and keys. This is a
+// filter on what the agent asks for, not a sandbox: the agent runs as the
+// user, with the user's home (README, "What a run is").
+const FORBIDDEN_COMMAND = new RegExp([
+  String.raw`\bosascript\b`,
+  String.raw`(^|[\n;&|(]\s*|/)open\s`, // the macOS `open`: a deck would come up in PowerPoint
+  String.raw`\[\s*['"]open['"]`, // …or through subprocess
+  'Microsoft PowerPoint', String.raw`Keynote\.app`,
+  String.raw`\bsudo\b`, String.raw`\bgit\s+push\b`,
+  String.raw`\.ssh\b`, String.raw`\.claude/settings`, String.raw`\.claude\.json`, String.raw`\.codex/(config|auth)`,
+  String.raw`\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(~|\$HOME|/Users|/home)`,
+].join('|'));
+let workspaceRoot = '';
 function decide(ev) {
   const title = String(ev.title ?? '');
-  const preview = JSON.stringify(ev.input_preview ?? {});
+  const input = ev.input_preview ?? {};
   if (/^mcp__(?!chimaera__)/.test(title)) return 'reject';
-  if (FORBIDDEN_COMMAND.test(preview) || FORBIDDEN_COMMAND.test(title)) return 'reject';
+  const command = typeof input.command === 'string' ? input.command : JSON.stringify(input);
+  if (FORBIDDEN_COMMAND.test(command) || FORBIDDEN_COMMAND.test(title)) return 'reject';
+  // A file tool writes only inside the workspace or a temp folder.
+  const file = input.file_path ?? input.path ?? input.notebook_path;
+  if (/^(Write|Edit|MultiEdit|NotebookEdit)$/.test(title) && typeof file === 'string') {
+    const ok = [workspaceRoot, realpathSync(workspaceRoot), '/tmp/', '/private/tmp/', tmpdir(), realpathSync(tmpdir())]
+      .some((dir) => dir && file.startsWith(dir));
+    if (!ok) return 'reject';
+  }
   return 'allow';
 }
 function option(ev, want) {
@@ -240,6 +260,7 @@ async function runOne(taskId, n) {
   const dir = join(OUT, `${taskId}-${AGENT}-${n}`);
   rmSync(dir, { recursive: true, force: true });
   const root = seed(task, dir, `${taskId}-${n}`);
+  workspaceRoot = root;
   const events = join(dir, 'events.jsonl');
   const meta = {
     task: taskId, agent: AGENT, run: n, label: LABEL, model: MODEL || 'agent default', skill: SKILL,

@@ -100,12 +100,14 @@ FIGURES: A PLOT, AN SVG, A SCHEMATIC
   in inches: take the free area from deck_read's boxes, make room by narrowing the
   text box if you must (text left, figure right), never over the text. The
   picture is fitted inside the box and keeps its proportions.
-- An SVG (a plot from analysis code, a schematic): python-pptx can't place SVG.
-  Today it goes on the slide as a PNG made from it, 2000 px wide or more, and the
-  SVG stays in the workspace beside the deck; say so to the person (a picture,
-  not editable shapes). Make the PNG, in this order: from the plot's own code (savefig(...,
-  dpi=300)); the PNG the drawing tool already wrote (schematic-figure leaves
-  figure/out/<name>.png); else convert it:
+- An SVG (a plot from analysis code, a schematic): python-pptx has no call that
+  places an SVG. PowerPoint can hold one beside a PNG fallback, and the plugin
+  will place it that way for you (below); writing that package part by hand is
+  not asked of you. Today it goes on the slide as a PNG made from it, 2000 px
+  wide or more, and the SVG stays in the workspace beside the deck; say so to
+  the person (a picture, not editable shapes). Make the PNG, in this order: from
+  the plot's own code (savefig(..., dpi=300)); the PNG the drawing tool already
+  wrote (schematic-figure leaves figure/out/<name>.png); else convert it:
       rsvg-convert -w 2400 fig.svg -o fig.png      (librsvg), or
       magick -density 300 fig.svg fig.png          (ImageMagick), or, with nothing
       installed, pip install pymupdf into the venv that has python-pptx, then

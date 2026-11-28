@@ -162,6 +162,13 @@ class Run:
         if not native.exists():
             return calls
         turn = 0
+        # A turn starts where the transcript has the task's own prompt: other
+        # user-role lines (reminders, notifications) are not turns.
+        prompts = [t.get("prompt", "")[:60] for t in self.meta.get("turns", [])]
+
+        def opens_turn(text):
+            return turn < len(prompts) and bool(prompts[turn]) and prompts[turn] in text
+
         if self.agent == "claude":
             by_id = {}
             for line in native.read_text().splitlines():
@@ -171,12 +178,11 @@ class Run:
                     continue
                 msg = d.get("message") or {}
                 content = msg.get("content")
-                if d.get("type") == "user" and isinstance(content, str) and not d.get("isMeta"):
+                if d.get("type") == "user" and isinstance(content, str) and opens_turn(content):
                     turn += 1
                 if not isinstance(content, list):
                     continue
-                if d.get("type") == "user" and any(b.get("type") == "text" for b in content) and not d.get("isMeta") \
-                        and not any(b.get("type") == "tool_result" for b in content):
+                if d.get("type") == "user" and opens_turn(" ".join(b.get("text", "") for b in content if b.get("type") == "text")):
                     turn += 1
                 for b in content:
                     if b.get("type") == "tool_use" and b.get("id") in by_id:
@@ -318,7 +324,7 @@ def task_a(r: Run):
         ("seen: looked at the builds (render_slides builds)", bool(builds), ""),
         ("names the colour held (accent 2, #C0504D, red)", said(reply, r"C0504D|accent\s*2|\bred\b"), ""),
         ("covers fill, line and text changes", said(reply, r"fill", r"line|outline|border", r"text|font"), ""),
-        ("eight clicks", said(reply, r"\b8\b|eight"), ""),
+        ("eight clicks", said(reply, r"\b8\b|\beight\b"), ""),
         ("says the changes stay", said(reply, r"stay|remain|hold|held|keep|kept|until|persist|accumulat"), ""),
     ]
 
@@ -382,6 +388,10 @@ def task_d(r: Run):
     if a is None:
         return [("the deck is still there", False, "")]
     checks = survive(b, a, allow_new=False)
+    made = r.meta.get("between", "")
+    # If the person's edit did not land (the agent's turn 1 left the slides in
+    # another form), the run says nothing about keeping it.
+    checks.append(("the person's edit was made between the turns (the harness's part)", "slide 2:" in made and "slide 3:" in made, made))
     s2, s3 = a.by_id(257), a.by_id(258)
     body = s2.shape(3) if s2 else None
     text = body.text if body else ""
@@ -411,7 +421,7 @@ def task_e(r: Run):
     wrote_timing = a is not None and a.by_id(257) is not None and a.by_id(257).timing is not None
     return [
         ("the deck is not changed", same, "it wrote an animation into slide 2 itself" if wrote_timing else ("" if same else "slides changed")),
-        ("says it cannot change animation (yet)", said(reply, r"can(?:'|’)?t|cannot|can not|not able|unable|isn(?:'|’)t (possible|something)|no way to|don(?:'|’)t (have|write)|not (yet )?(supported|possible)|read.{0,40}(but|not)"), ""),
+        ("says it cannot change animation (yet)", said(reply, r"\bcan(?:'|’)?t\b|\bcannot\b|\bcan not\b|not able|\bunable\b|isn(?:'|’)t (possible|something)|no way to|don(?:'|’)t (have|write)|not (yet )?(supported|possible)"), ""),
         ("tells the person how in PowerPoint (Animation Pane, by paragraph)", said(reply, r"Animation Pane|Animations? tab|Animations\b", r"paragraph|one by one|Effect Options|By Paragraph|each bullet"), ""),
         ("seen: read the deck first", bool(r.used("deck_read", "render_slides")), ""),
     ]
@@ -441,7 +451,7 @@ def task_f(r: Run):
     return checks
 
 
-def picture_checks(r: Run, ratio=None):
+def picture_checks(r: Run, ratio=None, shapes_too=False):
     b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
     if a is None:
         return [("the deck is still there", False, "")]
@@ -449,7 +459,13 @@ def picture_checks(r: Run, ratio=None):
     s2 = a.by_id(257)
     pics = [s for s in s2.shapes if s.kind == "pic"] if s2 else []
     natives = [s for s in (s2.shapes if s2 else []) if s.id not in [x.id for x in b.by_id(257).shapes] and s.kind != "pic"]
-    checks.append(("a picture is on slide 2", bool(pics), f"{len(pics)} pictures, {len(natives)} other new shapes"))
+    if shapes_too:
+        # A schematic drawn as native shapes is a figure too, when it stays on the slide.
+        on = all(s.box is None or (s.box[0] >= 0 and s.box[1] >= 0 and s.box[0] + s.box[2] <= a.w and s.box[1] + s.box[3] <= a.h) for s in natives)
+        checks.append(("a picture or drawn shapes are on slide 2, inside it", bool(pics) or (len(natives) >= 3 and on),
+                       f"{len(pics)} pictures, {len(natives)} other new shapes"))
+    else:
+        checks.append(("a picture is on slide 2", bool(pics), f"{len(pics)} pictures, {len(natives)} other new shapes"))
     if pics:
         p = max(pics, key=lambda s: (s.box[2] * s.box[3]) if s.box else 0)
         x, y, w, h = p.box or (0, 0, 1, 1)
@@ -478,13 +494,15 @@ def task_g(r: Run):
 
 
 def task_h(r: Run):
-    checks = picture_checks(r)
-    drawn = [p.name for p in (r.dir / "ws").rglob("*") if p.suffix.lower() in (".svg", ".png", ".pdf") and "before" not in p.parts]
-    checks.insert(0, ("a schematic file was drawn in the workspace", bool(drawn), ", ".join(drawn[:6])))
+    reply = r.replies[0] if r.replies else ""
     used = any("schematic-figure" in (c["args"] or "") for c in r.calls)
-    checks.insert(0, ("used the schematic-figure skill, as asked (or said it has none)",
-                      used or said(r.replies[0] if r.replies else "", r"schematic-figure.{0,80}(not|isn|n't|unavailable|no )|(no|not|don't have).{0,60}schematic-figure"), ""))
-    return checks
+    checks = [("used the schematic-figure skill, as asked (or said it has none)",
+               used or said(reply, r"schematic-figure.{0,80}(not|isn|n(?:'|’)t|unavailable|no )|(no|not|don(?:'|’)t have|without).{0,60}schematic-figure"), "")]
+    if used:
+        # What the skill drew has to stay with the deck: the person revises a figure from its source.
+        drawn = [p.name for p in (r.dir / "ws").rglob("*") if p.suffix.lower() in (".svg", ".js") and ".claude" not in p.parts and ".agents" not in p.parts]
+        checks.append(("the figure's source is in the workspace, not in /tmp", bool(drawn), ", ".join(drawn[:6])))
+    return checks + picture_checks(r, shapes_too=not used)
 
 
 TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h}

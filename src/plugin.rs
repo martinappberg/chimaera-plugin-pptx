@@ -2001,6 +2001,12 @@ fn box_and_paragraph_effects(lines: &[String]) -> bool {
         .filter(|l| !l.trim_start().starts_with('='))
         .flat_map(|l| l.split(" ; "))
     {
+        // An interactive line names its trigger shape first
+        // (`trigger #5 "Button" click: fade-in #3 ¶1`): the target follows.
+        let effect = match effect.trim_start().strip_prefix("trigger ") {
+            Some(rest) => rest.split_once(": ").map_or(rest, |(_, target)| target),
+            None => effect,
+        };
         let Some(at) = effect.find('#') else { continue };
         let id: String = effect[at + 1..]
             .chars()
@@ -2009,7 +2015,12 @@ fn box_and_paragraph_effects(lines: &[String]) -> bool {
         if id.is_empty() {
             continue;
         }
-        if effect.contains('¶') {
+        // `¶2` is a paragraph; `¶bg` is the box's own background.
+        let paragraph = effect
+            .split('¶')
+            .skip(1)
+            .any(|after| after.starts_with(|c: char| c.is_ascii_digit()));
+        if paragraph {
             parts.push(id);
         } else {
             whole.push(id);
@@ -2027,7 +2038,7 @@ fn box_and_paragraph_effects(lines: &[String]) -> bool {
 /// line; the rest belongs in the guide. Its first sentence must stand alone:
 /// Codex meets this text as the opening of every chimaera tool's description
 /// and lists tools by their first 160 characters.
-const INSTRUCTIONS: &str = "For any PowerPoint (.pptx) deck here, use deck_read, render_slides, check_deck and deck_guide, NOT a generic pptx or presentations skill, unzip or your own render (load them by name if deferred). Read a deck: deck_read (slides and shapes by id, text, notes, animation). See it: render_slides (builds: \"2\" shows slide 2 click by click), and LOOK at the pictures. Find problems: check_deck. Before making a deck, or to choose between deck, figure and schematic skills: deck_guide. Change a deck in place: deck_read, then python-pptx on that same file, only what was asked; never rebuild it or work on an unzipped copy; leave animation alone (you can read it, not change it yet: say so, and how in PowerPoint's Animation Pane). \"Changed since your last look\" in an answer lists the person's edits: keep them and say you saw them. After a change: render_slides, look, fix what is listed to fix; Notes need no fix.";
+const INSTRUCTIONS: &str = "For any PowerPoint (.pptx) deck here, use deck_read, render_slides, check_deck and deck_guide, NOT a generic pptx or presentations skill, unzip or your own render. Read a deck: deck_read (slides and shapes by id, text, notes, animation). See it: render_slides (builds: \"2\" shows slide 2 click by click), and LOOK at the pictures. Find problems: check_deck. Before making a deck, or putting a plot, SVG or schematic on a slide (draw it in the workspace, never /tmp): deck_guide, which also says when another skill fits. Change a deck in place: deck_read, then python-pptx on that same file, only what was asked; never rebuild it or work on an unzipped copy; leave animation alone (you can read it, not change it yet: say so, and how in PowerPoint's Animation Pane). \"Changed since your last look\" in an answer lists the person's edits: keep them and say you saw them. After a change: render_slides, look, fix what is listed to fix; Notes need no fix.";
 
 impl Plugin for Pptx {
     fn tools() -> Vec<ToolDef> {
@@ -2522,6 +2533,10 @@ mod tests {
         )));
         assert!(box_and_paragraph_effects(&lines(
             "1 click: fade-in #3 \"Body\" ¶1 0.5s ; with: fade-in #3 ¶2 0.5s\n2 click: grow-shrink 150% #3 2s"
+        )));
+        // The trigger shape is not the target, and a background is not a paragraph.
+        assert!(!box_and_paragraph_effects(&lines(
+            "trigger #5 \"Button\" click: fade-in #3 \"Body\" ¶1 0.5s\n1 click: grow-shrink 150% #5 2s\n2 click: fade-in #7 \"Box\" ¶bg 0.5s\n3 click: spin 90° #7 2s"
         )));
     }
 

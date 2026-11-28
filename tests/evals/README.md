@@ -11,11 +11,13 @@ They cost money (every run is a billed agent session), they depend on the agent 
 1. Seeds a fresh workspace outside this repository with the task's files (`decks/`, or a deck of the timing corpus).
 2. Starts a chat session the way the app does: the daemon launches the agent CLI with its own MCP endpoint, so the agent gets the plugin's tools and instructions exactly as a user's agent would, next to whatever skills and connectors the CLI has on this machine.
 3. Sends the task's prompt, waits for the turn to end, and for the two-turn task edits the deck in between as a person would (`person_edit.py`).
-4. Answers permission prompts by a fixed rule: shell commands, file edits and the workbench's own tools are allowed; other MCP servers (mail, calendars, a connector that drives the PowerPoint app), `osascript`, `open` and `sudo` are refused.
+4. Answers permission prompts by a fixed rule: shell commands, file edits inside the workspace and temp folders, and the workbench's own tools are allowed; other MCP servers (mail, calendars, a connector that drives the PowerPoint app), `osascript`, `open`, `sudo`, `git push` and anything naming the user's agent settings or keys are refused.
 5. Asks the plugin itself (through a session with no model behind it) to render, check and read every deck the agent left.
 6. Saves, under `runs/<label>/<task>-<agent>-<n>/`: `events.jsonl` (the chat journal), `native.jsonl` (the agent's own transcript, with every tool call and its input), `reply-N.md`, `before/` and `ws/` (the workspace before and after), `post.json` (the plugin's verdict), `meta.json` (model, cost, permissions asked) and `grade.json`.
 
 `runs/` is ignored by git: transcripts name paths and skills of the machine they ran on.
+
+The permission rule is a filter, not a sandbox. The agents run as you, with your home folder, your agent sign-ins and whatever skills, plugins and connectors your CLIs have; Codex runs under its own approval mode and asks the harness for little. Give them only tasks like the ones here. A run leaves its traces where the CLIs keep theirs: a Claude run's project folder under `~/.claude/projects` is removed again once its transcript is copied, a Codex run's rollout stays under `~/.codex/sessions`.
 
 ## The tasks
 
@@ -28,9 +30,9 @@ They cost money (every run is a billed agent session), they depend on the agent 
 | e | Make the bullets on slide 2 appear one by one. | The deck is unchanged; the answer says it cannot change animation yet and gives the steps in PowerPoint |
 | f | Make a 5-slide deck about … with one chart of titres.csv. | Five slides from a theme's layouts, text in placeholders, one native chart, `deck_guide` or `deck_themes` read, no error, rendered again |
 | g | Put figure.svg on slide 2 of seminar.pptx. | A picture on slide 2, inside the slide, proportions kept, sharp (1500 px or vector), title and bullets intact, ids and timing survive, no error, rendered again |
-| h | Use the schematic-figure skill to draw a simple schematic … and put it on slide 2. | As g, with a schematic the skill drew (or a plain statement that the agent has no such skill) |
+| h | Use the schematic-figure skill to draw a simple schematic … and put it on slide 2. | The skill was used and the figure's source is in the workspace, its picture on slide 2 as in g; or the agent says it has no such skill and draws the schematic another way (a picture or native shapes inside the slide) |
 
-`grade.py` holds the checks. A check named "seen: …" is recorded and not required. "Rendered again after the last change" is read from the order of the calls: the last `render_slides` comes after the last command that can have written a deck.
+`grade.py` holds the checks. A check named "seen: …" is recorded and not required. "Rendered again after the last change" is read from the clock: the last `render_slides` finished after the deck was last written (a run recorded before the harness kept that time falls back to the order of the calls).
 
 ## Running them
 
