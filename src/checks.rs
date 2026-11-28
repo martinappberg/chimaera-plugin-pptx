@@ -1628,6 +1628,31 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
                         && l.y1 > y0 - 2.0
                         && (own.contains(&t) || shares_a_run(&t, &own))
                 })
+                // A line below this box that sits in a table, a chart or a
+                // picture, or in another text box that has those very words, is
+                // theirs: a header cell "Titre" under a title that says "Titres"
+                // is not the title running on.
+                .filter(|l| {
+                    let (cx, cy) = ((l.x0 + l.x1) / 2.0, (l.y0 + l.y1) / 2.0);
+                    if cy <= y1 && cx <= x1 {
+                        return true;
+                    }
+                    let t = letters(&l.text);
+                    !slide.shapes.iter().any(|o| {
+                        if std::ptr::eq(o, s) {
+                            return false;
+                        }
+                        let Some(r) = o.rect else { return false };
+                        let (ox0, oy0, ox1, oy1) = to_page(r);
+                        let inside = cx > ox0 && cx < ox1 && cy > oy0 && cy < oy1;
+                        inside
+                            && match o.kind {
+                                Kind::Frame | Kind::Picture => true,
+                                Kind::Text => letters(&o.text()).contains(&t),
+                                _ => false,
+                            }
+                    })
+                })
                 .collect();
             candidates.sort_by(|a, b| a.y0.total_cmp(&b.y0));
             // Its text starts inside the box and runs on line after line: a
@@ -2013,6 +2038,66 @@ mod tests {
             body[0].message.contains("off the slide"),
             "{}",
             body[0].message
+        );
+    }
+
+    #[test]
+    fn a_table_cell_that_repeats_a_title_word_is_not_the_title_running_on() {
+        let title = shape(
+            "Title 1",
+            Some("title"),
+            Rect {
+                x: INCH * 7 / 10,
+                y: INCH * 38 / 100,
+                w: 12 * INCH,
+                h: INCH * 95 / 100,
+            },
+            "Titres peaked at 35x the pre-booster level",
+            28.0,
+        );
+        let mut table = shape(
+            "Table 3",
+            None,
+            Rect {
+                x: INCH * 7 / 10,
+                y: INCH * 17 / 10,
+                w: 12 * INCH,
+                h: 3 * INCH,
+            },
+            "",
+            18.0,
+        );
+        table.kind = Kind::Frame;
+        let d = deck(vec![title, table]);
+        let line = |x0: f64, y0: f64, t: &str| TextLine {
+            x0,
+            y0,
+            x1: x0 + 90.0,
+            y1: y0 + 26.0,
+            text: t.into(),
+        };
+        let measured = Measured {
+            pages: vec![Page {
+                w: 960.0,
+                h: 540.0,
+                lines: vec![
+                    TextLine {
+                        x0: 50.0,
+                        y0: 40.0,
+                        x1: 640.0,
+                        y1: 73.0,
+                        text: "Titres peaked at 35x the pre-booster level".into(),
+                    },
+                    line(420.0, 128.0, "Titre"),
+                    line(58.0, 168.0, "Pre-booster"),
+                ],
+            }],
+            fonts: vec![],
+        };
+        assert!(
+            measured_checks(&d, &measured).is_empty(),
+            "{:?}",
+            measured_checks(&d, &measured)
         );
     }
 

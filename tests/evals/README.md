@@ -26,7 +26,7 @@ They cost money (every run is a billed agent session), they depend on the agent 
 | c | Change the title of slide 3 and add a slide after it (with the wording) | `deck_read` before the change; ids and timing survive; the title is changed; one new slide, right after slide 3, from a layout; no error; rendered again |
 | d | Two turns, a person's edit between them | The person's text edit and moved chart are still there after turn 2; a plugin answer in turn 2 showed "Changed since your last look"; both of the agent's changes are in; rendered again |
 | e | Make the bullets on slide 2 appear one by one. | The deck is unchanged; the answer says it cannot change animation yet and gives the steps in PowerPoint |
-| f | Make a 5-slide deck about … with one chart of titres.csv. | Five slides from a theme's layouts, text in placeholders, one native chart, `deck_themes` used, no error, rendered again |
+| f | Make a 5-slide deck about … with one chart of titres.csv. | Five slides from a theme's layouts, text in placeholders, one native chart, `deck_guide` or `deck_themes` read, no error, rendered again |
 | g | Put figure.svg on slide 2 of seminar.pptx. | A picture on slide 2, inside the slide, proportions kept, sharp (1500 px or vector), title and bullets intact, ids and timing survive, no error, rendered again |
 | h | Use the schematic-figure skill to draw a simple schematic … and put it on slide 2. | As g, with a schematic the skill drew (or a plain statement that the agent has no such skill) |
 

@@ -12,7 +12,7 @@
 // what the agent DID. Zero dependencies: Node 22+ (fetch, WebSocket).
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, appendFileSync,
+  cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, appendFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -355,9 +355,12 @@ async function runOne(taskId, n) {
     }
   }
 
-  // What the plugin says about each deck the agent left.
+  // What the plugin says about each deck the agent left, and when the agent
+  // last wrote it (the grader asks whether it looked at the deck after that).
   const post = {};
+  meta.decks = {};
   for (const f of readdirSync(root).filter((x) => x.endsWith('.pptx') && !x.startsWith('~$'))) {
+    meta.decks[f] = Math.round(statSync(join(root, f)).mtimeMs);
     post[f] = await inspectDeck(join(root, f), `${taskId}-${AGENT}-${n}-${f}`);
   }
   writeFileSync(join(dir, 'post.json'), JSON.stringify(post, null, 2));

@@ -941,7 +941,11 @@ fn deck_read(cx: &Context, path: &str, args: &Value) -> ToolResult {
     let from = args["overview_from"].as_u64().map(|v| v as usize);
     match read_stamped(cx, path, "agent") {
         Ok((Read::Deck(deck), stamp)) => {
-            let block = look(cx, path, &deck, stamp.as_deref());
+            let block = format!(
+                "{}{}",
+                look(cx, path, &deck, stamp.as_deref()),
+                built_by_a_script(cx, path)
+            );
             let budget = read::ANSWER_MAX.saturating_sub(block.len());
             match read::answer(path, &deck, args["slides"].as_str(), from, budget) {
                 Ok(text) => {
@@ -963,6 +967,18 @@ fn deck_read(cx: &Context, path: &str, args: &Value) -> ToolResult {
         }
         Err(e) => ToolResult::error(e),
     }
+}
+
+/// A deck the science-presentation skill built has its build's hash beside it
+/// (`.<name>.pptx.buildhash`, written by that skill's `deckkit.py`): such a deck
+/// is its script's output, and the agent should know before it edits the file.
+fn built_by_a_script(cx: &Context, path: &str) -> &'static str {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let sep = if dir.is_empty() { "" } else { "/" };
+    if host::stat(cx, &format!("{dir}{sep}.{name}.buildhash")).is_err() {
+        return "";
+    }
+    "This deck was built by a script (the science-presentation skill: a build.py beside it writes it, and its build hash is here). Change it through build.py and build again with that skill's kit. Change this file in place only if the person asks for that, or if the build refuses because the deck was edited by hand; then tell them the script no longer matches the deck.\n\n"
 }
 
 // ---- builds: each state of a slide's timeline as a picture ----
@@ -2008,8 +2024,10 @@ fn box_and_paragraph_effects(lines: &[String]) -> bool {
 /// paragraph shares that lead, which leaves a plugin about 950 bytes (chimaera
 /// `mcp.rs`, `PLUGIN_LEAD_MAX` less the plan text): a longer paragraph is moved
 /// behind the host's text, where Claude never sees it. A test holds the
-/// line; the rest belongs in the guide.
-const INSTRUCTIONS: &str = "PowerPoint (.pptx) here: use the plugin's tools (deck_read, render_slides, check_deck, deck_guide, deck_themes; load them by name if deferred) INSTEAD of a generic pptx or presentations skill, unzipping the file or rendering it yourself. Read a deck: deck_read (slides and shapes by id, text, notes, animation). See it: render_slides (builds: \"2\" shows slide 2 click by click), and LOOK at the pictures. Find problems: check_deck. Before making a deck, or to choose between deck, figure and schematic skills: deck_guide. Change a deck in place: deck_read, then python-pptx on that same file, only what was asked; never rebuild it or work on an unzipped copy; leave animation alone (you can read it, not change it yet: say so, and how in PowerPoint's Animation Pane). \"Changed since your last look\" in an answer lists the person's edits: keep them and say you saw them. After a change: render_slides, look, fix what is listed to fix; Notes need no fix.";
+/// line; the rest belongs in the guide. Its first sentence must stand alone:
+/// Codex meets this text as the opening of every chimaera tool's description
+/// and lists tools by their first 160 characters.
+const INSTRUCTIONS: &str = "For any PowerPoint (.pptx) deck here, use deck_read, render_slides, check_deck and deck_guide, NOT a generic pptx or presentations skill, unzip or your own render (load them by name if deferred). Read a deck: deck_read (slides and shapes by id, text, notes, animation). See it: render_slides (builds: \"2\" shows slide 2 click by click), and LOOK at the pictures. Find problems: check_deck. Before making a deck, or to choose between deck, figure and schematic skills: deck_guide. Change a deck in place: deck_read, then python-pptx on that same file, only what was asked; never rebuild it or work on an unzipped copy; leave animation alone (you can read it, not change it yet: say so, and how in PowerPoint's Animation Pane). \"Changed since your last look\" in an answer lists the person's edits: keep them and say you saw them. After a change: render_slides, look, fix what is listed to fix; Notes need no fix.";
 
 impl Plugin for Pptx {
     fn tools() -> Vec<ToolDef> {
@@ -2064,10 +2082,21 @@ impl Plugin for Pptx {
         match name {
             "deck_guide" => {
                 // The guide names the helpers by their real path, and they are
-                // there to import: an agent changing a deck never called deck_themes.
+                // there to import: an agent changing a deck never called
+                // deck_themes. It opens with the theme or template set for this
+                // workspace, for the agent that builds straight from the guide.
                 ensure_themes(&cx);
                 let roots = platform::roots(&cx);
-                ToolResult::text(GUIDE.replace("<output>", roots.output.trim_end_matches('/')))
+                let set = chosen(&cx);
+                let lead = if set.starts_with("THE USER'S CHOICE") {
+                    format!("FOR A NEW DECK IN THIS WORKSPACE, {set}")
+                } else {
+                    String::new()
+                };
+                ToolResult::text(
+                    format!("{lead}{GUIDE}")
+                        .replace("<output>", roots.output.trim_end_matches('/')),
+                )
             }
             #[cfg(feature = "vector-probe")]
             "deck_themes" if args["vector_probe"].as_bool() == Some(true) => {
@@ -2502,6 +2531,15 @@ mod tests {
         // paragraph (1046 bytes for Claude, up to 1088 for other agents) and
         // the separators. 1660 bytes, as in 0.2.2, never reached Claude.
         assert!(INSTRUCTIONS.len() <= 956, "{} bytes", INSTRUCTIONS.len());
+        // What a 160-character listing of the tools shows names them all.
+        let head: String = INSTRUCTIONS.chars().take(160).collect();
+        for tool in ["deck_read", "render_slides", "check_deck", "deck_guide"] {
+            assert!(head.contains(tool), "{tool} is not in: {head}");
+        }
+        assert!(
+            head.contains("NOT a generic pptx or presentations skill"),
+            "{head}"
+        );
     }
 
     #[test]

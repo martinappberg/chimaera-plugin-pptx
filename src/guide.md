@@ -36,10 +36,12 @@ Other deck tools you may also have, and when they are the right one:
   render_slides and check_deck here. A new talk when nobody named that skill:
   build it here from a theme; its story method (one claim per slide, stated in
   the title) still holds.
-- schematic-figure (draws a schematic as SVG, PDF and PNG): use it to DRAW. It
-  does not place a figure in a deck: its svg2pptx.py writes a NEW deck, one figure
-  per slide, so never point it at a deck that exists. Put its PNG on the slide
-  yourself (FIGURES below).
+- schematic-figure (draws a schematic as SVG, PDF and PNG): use it to DRAW, in a
+  folder of the workspace (figures/<name>/), never in /tmp: the person needs the
+  figure's source beside the deck to revise it. It does not place a figure in a
+  deck: its svg2pptx.py writes a NEW deck, one figure per slide, so never point it
+  at a deck that exists. Put its PNG on the slide yourself (FIGURES below), sized
+  for the free area deck_read shows, and tell the person where the source is.
 - Manimble (a code-first deck format of its own, a Manim Slides project): only
   when the person asks for Manimble. Never pass a .pptx through it and back: its
   import drops animation and charts, its PowerPoint export is one video per build.
@@ -100,8 +102,8 @@ FIGURES: A PLOT, AN SVG, A SCHEMATIC
   picture is fitted inside the box and keeps its proportions.
 - An SVG (a plot from analysis code, a schematic): python-pptx can't place SVG.
   Today it goes on the slide as a PNG made from it, 2000 px wide or more, and the
-  SVG stays beside the deck; say so to the person (a picture, not editable
-  shapes). Make the PNG, in this order: from the plot's own code (savefig(...,
+  SVG stays in the workspace beside the deck; say so to the person (a picture,
+  not editable shapes). Make the PNG, in this order: from the plot's own code (savefig(...,
   dpi=300)); the PNG the drawing tool already wrote (schematic-figure leaves
   figure/out/<name>.png); else convert it:
       rsvg-convert -w 2400 fig.svg -o fig.png      (librsvg), or
@@ -117,7 +119,8 @@ THE LOOP (a new deck)
 1. Choose the look (deck_themes):
    - The user's words come first: a theme they name, their own template or deck
      ("use our lab template"), or a look they describe ("dark green, serif, our
-     logo"). deck_themes also says if a theme or template is set for this workspace.
+     logo"). deck_themes also says if a theme or template is set for this
+     workspace (when one is, this guide opens with it).
    - Otherwise pick by purpose: Academic for research talks, conferences and lab
      meetings; Classic for reports, reviews, humanities and policy; Business for
      business updates and proposals; Dark for keynotes in large, dim rooms.

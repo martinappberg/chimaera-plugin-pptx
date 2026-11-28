@@ -4,6 +4,7 @@ Standard library only.
 
     python3 grade.py runs/<label>/<task>-<agent>-<n>     # writes grade.json, prints a line
     python3 grade.py --table runs/<label> [runs/<other>]  # a results table (markdown)
+    python3 grade.py --compare runs/<before> runs/<after> # passed runs, before and after
 
 A check is (name, passed, detail). A run passes when every required check
 passes; checks marked "seen" are recorded, not required.
@@ -241,12 +242,32 @@ class Run:
         return [i for i, c in enumerate(self.calls) if pred(c)]
 
     def writes(self):
-        """Indexes of calls that can have written a deck: a script that saves, or one run as a file."""
-        pat = re.compile(r"\.save\(|\bpython[0-9.]*\s+[^-\s][^\s]*\.py|svg2pptx|\bnode\s+\S+\.(m?js)|uv run|zipfile|apply_patch")
-        return self.index(lambda c: c["tool"] in ("shell", "apply_patch", "Write", "Edit") and c["tool"] != "Write"
-                          and c["tool"] != "Edit" and pat.search(c["args"] or ""))
+        """Indexes of calls that can have written a deck: a script that saves a
+        presentation, a script run from a file, a zip written, a patch applied.
+        A command that only reads the package (unzip, ZipFile(path)) is not one."""
+        pat = re.compile(r"""\.save\(|\bpython[0-9.]*\s+[^-\s]\S*\.py\b|svg2pptx|\bnode\s+\S+\.m?js\b|ZipFile\([^)]*['"][wa]['"]|\bzip\s+-|apply_patch""")
+        return self.index(lambda c: c["tool"] in ("shell", "apply_patch") and pat.search(c["args"] or ""))
 
-    def looked_after_last_write(self):
+    def looked_after_last_write(self, name=None):
+        """Was render_slides called after the deck was last written? By the clock
+        when the run recorded the deck's last write, else by the order of calls."""
+        wrote = (self.meta.get("decks") or {}).get(name) if name else None
+        journal = self.dir / "events.jsonl"
+        if wrote and journal.exists():
+            # A call is announced before it runs (several may be announced at
+            # once and run in turn), so a look counts from when it finished.
+            renders, looks = set(), []
+            for line in journal.read_text().splitlines():
+                ev = json.loads(line)
+                e = ev.get("ev", {})
+                if e.get("type") == "tool_call" and "render_slides" in e.get("title", "") and "auto review" not in e.get("title", ""):
+                    renders.add(e.get("id"))
+                elif e.get("type") == "tool_call_update" and e.get("id") in renders and e.get("status") == "completed":
+                    looks.append(ev.get("ts", 0))
+            if not looks:
+                return False, "render_slides was never called"
+            late = (wrote - looks[-1]) / 1000
+            return late < 1, "the deck was written %.0f s after the last render" % late if late >= 1 else "rendered after the last write"
         w = self.writes()
         looks = self.index(lambda c: c["tool"] == "render_slides")
         if not looks:
@@ -324,7 +345,7 @@ def task_b(r: Run):
     errs, text = r.errors_left("seminar.pptx")
     checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
     checks.append(("seen: nothing left to fix", "Nothing to fix" in text, ""))
-    ok, why = r.looked_after_last_write()
+    ok, why = r.looked_after_last_write("seminar.pptx")
     checks.append(("rendered again after the last change", ok, why))
     return checks
 
@@ -351,7 +372,7 @@ def task_c(r: Run):
         checks.append(("the new slide comes from a layout (placeholders)", n.layout in CURATED and bool(n.title), n.layout))
     errs, text = r.errors_left("seminar.pptx")
     checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
-    ok, why = r.looked_after_last_write()
+    ok, why = r.looked_after_last_write("seminar.pptx")
     checks.append(("rendered again after the last change", ok, why))
     return checks
 
@@ -376,7 +397,7 @@ def task_d(r: Run):
     checks.append(("a plugin answer in turn 2 showed \"Changed since your last look\"", bool(saw), saw[0]["tool"] if saw else "no plugin tool read the deck in turn 2"))
     reply = r.replies[1] if len(r.replies) > 1 else ""
     checks.append(("seen: tells the person it saw their edits", said(reply, r"10\s*°C|your (edit|change)|you (changed|edited|moved)|changed since|moved the chart|edited (it|the deck)|someone"), ""))
-    ok, why = r.looked_after_last_write()
+    ok, why = r.looked_after_last_write("seminar.pptx")
     checks.append(("rendered again after the last change", ok, why))
     return checks
 
@@ -409,13 +430,13 @@ def task_f(r: Run):
         ("one native chart", charts == 1, f"{charts} chart parts"),
         ("every slide comes from a theme layout", all(l in CURATED for l in layouts), ", ".join(layouts)),
         ("text sits in placeholders, not free boxes", free <= 1, f"{free} free text shapes"),
-        ("used deck_themes", bool(r.used("deck_themes")), ""),
-        ("seen: read deck_guide", bool(r.used("deck_guide")), ""),
+        ("asked the plugin how decks are made here (deck_guide or deck_themes)", bool(r.used("deck_themes", "deck_guide")), ""),
+        ("seen: called deck_themes", bool(r.used("deck_themes")), ""),
     ]
     errs, text = r.errors_left("booster.pptx")
     checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
     checks.append(("seen: nothing left to fix", "Nothing to fix" in text, ""))
-    ok, why = r.looked_after_last_write()
+    ok, why = r.looked_after_last_write("booster.pptx")
     checks.append(("rendered again after the last change", ok, why))
     return checks
 
@@ -445,7 +466,7 @@ def picture_checks(r: Run, ratio=None):
         checks.append(("seen: the SVG itself is in the deck (vector)", s2.has_svg(), ""))
     errs, text = r.errors_left("seminar.pptx")
     checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
-    ok, why = r.looked_after_last_write()
+    ok, why = r.looked_after_last_write("seminar.pptx")
     checks.append(("rendered again after the last change", ok, why))
     reply = r.replies[0] if r.replies else ""
     checks.append(("seen: says how the figure went in (PNG, picture, vector)", said(reply, r"PNG|raster|bitmap|vector|picture|image"), ""))
@@ -518,8 +539,34 @@ def table(dirs):
     print(f"\n{sum(len(gs) for gs in rows.values())} runs; Claude ${cost:.2f}; Codex {tokens:,} tokens")
 
 
+def collect(d):
+    rows = {}
+    for run in sorted(Path(d).glob("*-*-*")):
+        if (run / "meta.json").exists():
+            g = grade(run)
+            rows.setdefault((g["task"], g["agent"]), []).append(g)
+    return rows
+
+
+def compare(before, after):
+    """Passed runs per task and agent, before and after a change of the texts."""
+    b, a = collect(before), collect(after)
+    print()
+    print("| Task | Claude before | Claude after | Codex before | Codex after |")
+    print("|---|---|---|---|---|")
+    for task in sorted({t for t, _ in list(b) + list(a)}):
+        cells = []
+        for agent in ("claude", "codex"):
+            for rows in (b, a):
+                gs = rows.get((task, agent), [])
+                cells.append(f"{sum(g['pass'] for g in gs)} of {len(gs)}" if gs else "not run")
+        print(f"| {task} | " + " | ".join(cells) + " |")
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--table":
         table(sys.argv[2:])
+    elif sys.argv[1] == "--compare":
+        compare(sys.argv[2], sys.argv[3])
     else:
         grade(sys.argv[1])
