@@ -1,0 +1,65 @@
+{
+  "recipe": 1,
+  "set": "lucide",
+  "name": "Lucide",
+  "version": "1.83.0",
+  "home": "https://lucide.dev",
+  "built": "2026-11-28",
+  "upstream": {
+    "version": "1.83.0",
+    "url": "https://github.com/lucide-icons/lucide/releases/download/1.83.0/lucide-icons-1.83.0.zip",
+    "sha256": "784fecf81ce8876ef7fe5045c3f4465b9cb9144eb79c0302056f876ed5e91aa6",
+    "size": 1628829,
+    "format": "zip"
+  },
+  "layout": {
+    "svg": "icons/{name}.svg",
+    "meta": "icons/{name}.json",
+    "meta_required": true
+  },
+  "skip_deprecated": true,
+  "source": "https://lucide.dev/icons/{id}",
+  "svg_cap": 65536,
+  "max_rejected": 0,
+  "licence_files": {
+    "LICENSES/lucide-LICENSE.txt": {
+      "file": "licences/lucide-LICENSE.txt",
+      "sha256": "b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57"
+    }
+  },
+  "licences": [
+    {
+      "key": "isc",
+      "spdx": "ISC",
+      "name": "ISC License",
+      "url": "https://github.com/lucide-icons/lucide/blob/1.83.0/LICENSE",
+      "text": "LICENSES/lucide-LICENSE.txt",
+      "attribution": true,
+      "credit": "{name} icon: Lucide {version} (ISC), lucide.dev",
+      "share_alike": false,
+      "state_changes": false
+    },
+    {
+      "key": "mit-feather",
+      "spdx": "MIT",
+      "name": "MIT License (Feather, Copyright (c) 2013-present Cole Bemis)",
+      "url": "https://github.com/lucide-icons/lucide/blob/1.83.0/LICENSE",
+      "text": "LICENSES/lucide-LICENSE.txt",
+      "attribution": true,
+      "credit": "{name} icon: Lucide {version}, from Feather (MIT, Copyright (c) 2013-present Cole Bemis)",
+      "share_alike": false,
+      "state_changes": false
+    }
+  ],
+  "default_licence": "isc",
+  "overrides": [
+    {
+      "licence": "mit-feather",
+      "names_in_text": {
+        "file": "LICENSES/lucide-LICENSE.txt",
+        "after": "The following Lucide icons are derived from the Feather project:",
+        "before": "The MIT License (MIT)"
+      }
+    }
+  ]
+}

@@ -1,0 +1,60 @@
+From 61659830c40b086492a97a046aec598b00dee7bf Mon Sep 17 00:00:00 2001
+From: martinappberg <mkjberg@gmail.com>
+Date: Sat, 28 Nov 2026 10:02:24 -0800
+Subject: [PATCH 8/9] svg2pptx_native: name shapes and groups from
+ inkscape:label, aria-label and <title>
+
+Problem: objects were named only from data-name, id and the engine's
+data-* attributes. Figures from Inkscape, Illustrator exports and
+accessible icon sets carry their human names in inkscape:label,
+aria-label or a <title> child, and those names were lost, so parts
+could not be found in PowerPoint's selection pane or animation list.
+A text was named after its content unless it had data-name or id.
+
+Change: name_of tries data-name, inkscape:label, aria-label, the first
+<title> child (white space collapsed, 80 characters), then id and the
+data-part/data-panel/data-role attributes, as before. Text boxes use
+the same rule and fall back to "Text: <content>".
+
+Checked: a test file with an Inkscape-labelled group, a path with
+aria-label and a title, a group with only a title, an id'd rect and an
+id'd text: the slide XML holds "Nucleus", "Membrane", "Legend block",
+"r1" and "lbl".
+---
+ .../foundation/tools/svg2pptx_native.py             | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/.claude/skills/schematic-figure/foundation/tools/svg2pptx_native.py b/.claude/skills/schematic-figure/foundation/tools/svg2pptx_native.py
+index 6d9585f..5e7f0a0 100644
+--- a/.claude/skills/schematic-figure/foundation/tools/svg2pptx_native.py
++++ b/.claude/skills/schematic-figure/foundation/tools/svg2pptx_native.py
+@@ -1012,7 +1012,16 @@ class Converter:
+         return self.next_id
+ 
+     def name_of(self, el, fallback):
+-        for a in ('data-name', 'id', 'data-part', 'data-panel', 'data-role'):
++        """The name an object gets in PowerPoint's selection pane (and so in its animation list): what the SVG calls
++        the element. A label meant for people (data-name, Inkscape's label, aria-label, <title>) comes before the id."""
++        for a in ('data-name', '{http://www.inkscape.org/namespaces/inkscape}label', 'aria-label'):
++            v = el.get(a)
++            if v and v.strip():
++                return v.strip()
++        for ch in el:
++            if isinstance(ch.tag, str) and local(ch.tag) == 'title' and (ch.text or '').strip():
++                return ' '.join(ch.text.split())[:80]
++        for a in ('id', 'data-part', 'data-panel', 'data-role'):
+             v = el.get(a)
+             if v:
+                 return v
+@@ -1872,7 +1881,7 @@ class Converter:
+             if how != 'inside':
+                 self.warn['clip-path dropped (text partly clipped, drawn whole)'] += 1
+         content = ' / '.join(''.join(r['text'] for r in ln['runs']) for ln in lines)
+-        name = self.name_of(el, 'Text') if (el.get('data-name') or el.get('id')) else 'Text: ' + content[:40]
++        name = self.name_of(el, None) or 'Text: ' + content[:40]
+         boxes = [self.text_box(name + ' (halo)' if back else name, back, csx, csy, W, H, rot)] if back else []
+         boxes.append(self.text_box(name, front, csx, csy, W, H, rot))
+         self.stats['text boxes'] += 1
+-- 
+2.43.0
+

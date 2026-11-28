@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#ffffff"/>
+<rect x="40" y="60" width="140" height="100" fill="none" stroke="#999999" stroke-dasharray="4 3"/>
+<image href="https://example.invalid/x.png" x="40" y="60" width="140" height="100"/>
+<rect x="220" y="60" width="140" height="100" fill="none" stroke="#999999" stroke-dasharray="4 3"/>
+<image xlink:href="https://example.invalid/x.png" x="220" y="60" width="140" height="100"/>
+<circle cx="200" cy="220" r="20" fill="#2ca02c"/>
+<text x="200" y="270" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">two empty dashed boxes (nothing fetched) and a green disc</text>
+<text x="8" y="17" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">image-external</text>
+</svg>

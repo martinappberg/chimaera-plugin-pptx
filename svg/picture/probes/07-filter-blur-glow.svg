@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#ffffff"/>
+<defs>
+<filter id="bl" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="8"/></filter>
+<filter id="gl" x="-50%" y="-50%" width="200%" height="200%">
+<feGaussianBlur in="SourceAlpha" stdDeviation="6" result="b"/>
+<feFlood flood-color="#ff7f0e"/><feComposite in2="b" operator="in" result="g"/>
+<feMerge><feMergeNode in="g"/><feMergeNode in="g"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+</defs>
+<circle cx="100" cy="120" r="50" fill="#1f77b4" filter="url(#bl)"/>
+<circle cx="100" cy="120" r="50" fill="none" stroke="#000000" stroke-width="0.8" stroke-dasharray="3 3"/>
+<circle cx="290" cy="120" r="40" fill="#1f77b4" filter="url(#gl)"/>
+<text x="100" y="210" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">blur: edge fuzzy across the ring</text>
+<text x="290" y="210" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">glow: sharp disc, orange halo</text>
+<text x="8" y="17" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">filter-blur-glow</text>
+</svg>

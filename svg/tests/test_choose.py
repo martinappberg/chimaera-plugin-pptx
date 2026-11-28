@@ -1,0 +1,116 @@
+"""The rule: native shapes only when nothing visible is lost and the figure stays editable."""
+import unittest
+from collections import Counter
+
+from svg.choose import SHAPE_CAP, VISIBLE_APPROX, Choice, choose, is_visible
+
+
+def report(stats=None, warn=None, approx=None):
+    return {"stats": stats or {}, "warn": warn or {}, "approx": approx or {}}
+
+
+class Chooses(unittest.TestCase):
+    def test_a_clean_icon_is_shapes(self):
+        c = choose(report({"shapes": 11, "groups": 1}))
+        self.assertEqual(c.mode, "shapes")
+        self.assertEqual(c.reason, "shapes: 11 shapes, nothing dropped")
+        self.assertEqual(c.objects, 11)
+        self.assertEqual(c.lost, ())
+
+    def test_a_plot_with_labels_says_its_text_is_live(self):
+        c = choose(report({"shapes": 66, "text boxes": 29, "pictures": 1, "groups": 12}))
+        self.assertEqual(c.mode, "shapes")
+        self.assertEqual(c.reason, "shapes: 66 shapes, 29 live text boxes, 1 picture, nothing dropped")
+        self.assertEqual(c.objects, 96)
+
+    def test_singular_words(self):
+        c = choose(report({"shapes": 1, "text boxes": 1}))
+        self.assertEqual(c.reason, "shapes: 1 shape, 1 live text box, nothing dropped")
+
+    def test_anything_dropped_is_a_picture_and_names_it(self):
+        c = choose(report({"shapes": 200}, warn={"mask dropped": 1,
+                                                 "clip-path dropped (not a single convex shape)": 276}))
+        self.assertEqual(c.mode, "picture")
+        self.assertEqual(c.reason, "picture: native shapes would drop "
+                                   "clip-path dropped (not a single convex shape) x276, mask dropped")
+        self.assertEqual(c.lost[0], "clip-path dropped (not a single convex shape) x276")
+
+    def test_a_long_list_of_losses_is_cut_to_three(self):
+        c = choose(report({"shapes": 5}, warn={"a": 1, "b": 1, "c": 1, "d": 1, "e": 1}))
+        self.assertEqual(c.reason, "picture: native shapes would drop a, b, c, and 2 more")
+        self.assertEqual(len(c.lost), 5)
+
+    def test_a_visible_approximation_is_a_picture(self):
+        for key in VISIBLE_APPROX:
+            with self.subTest(key=key):
+                c = choose(report({"shapes": 5}, approx={key: 2}))
+                self.assertEqual(c.mode, "picture")
+                self.assertIn(key + " x2", c.reason)
+
+    def test_an_approximation_named_with_a_value_is_visible_too(self):
+        for key in ("text: dominant-baseline hanging ignored", "text: per-glyph x list, first value used"):
+            with self.subTest(key=key):
+                self.assertTrue(is_visible(key))
+                self.assertEqual(choose(report({"shapes": 5}, approx={key: 1})).mode, "picture")
+        self.assertFalse(is_visible("clip: stroke reaching past the clip edge kept"))
+
+    def test_a_small_approximation_keeps_shapes_and_is_counted(self):
+        c = choose(report({"shapes": 5}, approx={"group opacity pushed down to children": 2,
+                                                 "rounded rect with elliptic corners: circular corners used": 1}))
+        self.assertEqual(c.mode, "shapes")
+        self.assertEqual(c.reason, "shapes: 5 shapes, nothing dropped, 3 small approximations")
+
+    def test_the_cap_counts_every_selectable_object(self):
+        at = choose(report({"shapes": SHAPE_CAP - 10, "text boxes": 10, "groups": 900}))
+        self.assertEqual(at.mode, "shapes")
+        over = choose(report({"shapes": SHAPE_CAP - 10, "text boxes": 10, "pictures": 1}))
+        self.assertEqual(over.mode, "picture")
+        self.assertEqual(over.reason, "picture: 401 objects is over the 400 a slide stays easy to edit with")
+        self.assertEqual(over.lost, ("over the cap",))
+
+    def test_a_big_figure_is_written_with_thousands(self):
+        c = choose(report({"shapes": 2244}))
+        self.assertIn("2,244 objects", c.reason)
+
+    def test_the_cap_can_be_set(self):
+        self.assertEqual(choose(report({"shapes": 50}), cap=40).mode, "picture")
+        with self.assertRaises(ValueError):
+            choose(report({"shapes": 1}), cap=0)
+
+    def test_dropping_wins_over_the_cap(self):
+        c = choose(report({"shapes": 5000}, warn={"mask dropped": 1}))
+        self.assertTrue(c.reason.startswith("picture: native shapes would drop"))
+
+    def test_nothing_drawn_is_a_picture(self):
+        c = choose(report({"groups": 3}))
+        self.assertEqual(c.mode, "picture")
+        self.assertEqual(c.objects, 0)
+        self.assertEqual(c.reason, "picture: the converter found nothing it can draw as shapes")
+
+    def test_asking_for_a_picture_gets_one(self):
+        c = choose(report({"shapes": 3}), prefer="picture")
+        self.assertEqual(c.mode, "picture")
+        self.assertTrue(c.reason.startswith("picture: asked for"))
+        with self.assertRaises(ValueError):
+            choose(report({"shapes": 3}), prefer="native")
+
+    def test_it_reads_the_converters_own_counters(self):
+        stats, warn, approx = Counter(), Counter(), Counter()
+        stats["shapes"] += 4
+        warn["mask dropped"] += 0          # a Counter key touched but never counted is not a loss
+        c = choose({"stats": stats, "warn": warn, "approx": approx})
+        self.assertEqual(c.mode, "shapes")
+
+    def test_a_malformed_report_never_chooses_shapes(self):
+        for bad in ({}, {"stats": None}, {"stats": {"shapes": "many"}}, {"stats": {"shapes": True}}, None, []):
+            with self.subTest(bad=bad):
+                self.assertEqual(choose(bad).mode, "picture")
+
+    def test_the_reason_is_one_line(self):
+        for c in (choose(report({"shapes": 3})), choose(report({"shapes": 3}, warn={"x\ny": 1}))):
+            self.assertIsInstance(c, Choice)
+            self.assertNotIn("\n", c.reason.replace("x\ny", "xy"))
+
+
+if __name__ == "__main__":
+    unittest.main()

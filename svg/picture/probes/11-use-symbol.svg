@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#ffffff"/>
+<defs>
+<symbol id="s" viewBox="0 0 20 20"><path d="M10 1 L19 19 L1 19 z"/></symbol>
+<g id="pair"><rect width="30" height="30" fill="#2ca02c"/><circle cx="45" cy="15" r="15" fill="#ff7f0e"/></g>
+</defs>
+<use xlink:href="#s" x="30" y="40" width="40" height="40" fill="#1f77b4"/>
+<use xlink:href="#s" x="90" y="40" width="80" height="80" fill="#d62728"/>
+<use xlink:href="#pair" x="30" y="160"/>
+<use xlink:href="#pair" transform="translate(110 160) scale(1.5)"/>
+<g transform="translate(200 0)">
+<path d="M50 42 L68 78 L32 78 z" fill="#1f77b4"/>
+<path d="M130 44 L166 116 L94 116 z" fill="#d62728"/>
+<rect x="30" y="160" width="30" height="30" fill="#2ca02c"/><circle cx="75" cy="175" r="15" fill="#ff7f0e"/>
+<g transform="translate(110 160) scale(1.5)"><rect width="30" height="30" fill="#2ca02c"/><circle cx="45" cy="15" r="15" fill="#ff7f0e"/></g>
+</g>
+<text x="100" y="290" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">use / symbol</text><text x="300" y="290" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">reference drawn plainly</text>
+<text x="8" y="17" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">use-symbol</text>
+</svg>

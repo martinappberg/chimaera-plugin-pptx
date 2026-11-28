@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#ffffff"/>
+<defs><path id="arc" d="M40 220 C 120 60, 280 60, 360 220"/></defs>
+<path d="M40 220 C 120 60, 280 60, 360 220" fill="none" stroke="#bbbbbb" stroke-width="1"/>
+<text font-family="Helvetica, Arial, sans-serif" font-size="20" fill="#1f77b4"><textPath xlink:href="#arc" startOffset="50%" text-anchor="middle">letters follow the curve</textPath></text>
+<path d="M40 260 L 360 260" fill="none" stroke="#bbbbbb" stroke-width="1"/>
+<text x="200" y="285" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">blue text should sit on the grey arc, centred, each letter turned with it</text>
+<text x="8" y="17" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">text-on-path</text>
+</svg>

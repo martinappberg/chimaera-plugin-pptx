@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#ffffff"/>
+<style>
+.fillb { fill: #1f77b4; }
+.ring { fill: none; stroke: #d62728; stroke-width: 6px; }
+.vars { --c: #ff7f0e; }
+.usevar { fill: var(--c); }
+</style>
+<rect x="30" y="40" width="120" height="40" class="fillb"/>
+<rect x="36" y="96" width="108" height="28" class="ring"/>
+<rect x="30" y="140" width="120" height="40" style="fill: #2ca02c; stroke: #000000; stroke-width: 2px"/>
+<g class="vars"><rect x="30" y="196" width="120" height="40" class="usevar"/></g>
+<g color="#9467bd"><rect x="30" y="250" width="120" height="30" fill="currentColor"/></g>
+<g transform="translate(200 0)">
+<rect x="30" y="40" width="120" height="40" fill="#1f77b4"/>
+<rect x="36" y="96" width="108" height="28" fill="none" stroke="#d62728" stroke-width="6"/>
+<rect x="30" y="140" width="120" height="40" fill="#2ca02c" stroke="#000000" stroke-width="2"/>
+<rect x="30" y="196" width="120" height="40" fill="#ff7f0e"/>
+<rect x="30" y="250" width="120" height="30" fill="#9467bd"/>
+</g>
+<text x="90" y="32" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">class, style=, var(), currentColor</text><text x="290" y="32" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">reference</text>
+<text x="8" y="17" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">css</text>
+</svg>

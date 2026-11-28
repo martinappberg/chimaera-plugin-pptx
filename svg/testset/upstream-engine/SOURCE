@@ -1,0 +1,7 @@
+Rendered by the upstream engine of lgwrightlab/schematic-figure (MIT, see LICENSE) at commit 09d8b6e98d04b91de6e8b6632b3356b9fc237417 (the pinned submodule third_party/schematic-figure), unmodified:
+
+  cd third_party/schematic-figure/.claude/skills/schematic-figure/foundation
+  node tools/render.mjs --fig demo/figure.js --out <scratch>/figure --no-pdf            -> demo.svg
+  node tools/render.mjs --fig demo/bio-motors-trees.js --out <scratch>/bmt --no-pdf     -> bio-motors-trees.svg
+
+render.mjs drives a headless Chrome (found by tools/lib/cdp.mjs) with node alone; no npm install. The larger demos (illustrated.js 2.3 MB, bio.js 0.9 MB) were left out to keep the test set small.

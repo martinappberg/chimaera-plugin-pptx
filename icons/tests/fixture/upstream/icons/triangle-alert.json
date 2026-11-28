@@ -1,0 +1,14 @@
+{
+  "tags": [
+    "caution",
+    "danger"
+  ],
+  "categories": [
+    "notifications"
+  ],
+  "aliases": [
+    {
+      "name": "alert-triangle"
+    }
+  ]
+}

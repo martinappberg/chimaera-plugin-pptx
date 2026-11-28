@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#ffffff"/>
+<g transform="translate(20 40) scale(4 1)"><rect x="0" y="0" width="40" height="80" fill="#dddddd" stroke="#d62728" stroke-width="3" vector-effect="non-scaling-stroke"/></g>
+<rect x="220" y="40" width="160" height="80" fill="#dddddd" stroke="#d62728" stroke-width="3"/>
+<g transform="translate(20 160) scale(4 1)"><path d="M0 40 L 10 0 L 20 80 L 30 20 L 40 40" fill="none" stroke="#1f77b4" stroke-width="3" vector-effect="non-scaling-stroke"/></g>
+<path d="M220 200 L 260 160 L 300 240 L 340 180 L 380 200" fill="none" stroke="#1f77b4" stroke-width="3"/>
+<text x="100" y="270" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">scaled 4x wide, hairline kept</text><text x="300" y="270" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">reference</text>
+<text x="8" y="17" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">non-scaling-stroke</text>
+</svg>

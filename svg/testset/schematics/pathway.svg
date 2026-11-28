@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="640" height="360" viewBox="0 0 640 360" font-family="Arial">
+  <title>Flat pathway diagram: rounded-rect nodes with centred labels (dominant-baseline central and middle), many straight and curved arrows with marker-end, inhibition T-bar markers, dashed feedback curves, tspan with dy (superscript, subscript) and dx, multi-line text with tspan x/dy, rotated text (-90 and -20 degrees), text-anchor start, middle and end.</title>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#333333"/>
+    </marker>
+    <marker id="inh" viewBox="0 0 4 12" refX="2" refY="6" markerWidth="2" markerHeight="6" orient="auto">
+      <rect width="4" height="12" fill="#C0392B"/>
+    </marker>
+  </defs>
+  <rect x="20" y="58" width="600" height="18" fill="#F6D7A7"/>
+  <line x1="20" y1="58" x2="620" y2="58" stroke="#C99A4A" stroke-width="1.5"/>
+  <line x1="20" y1="76" x2="620" y2="76" stroke="#C99A4A" stroke-width="1.5"/>
+  <text x="14" y="200" font-size="10" fill="#7A5A1E" text-anchor="middle" transform="rotate(-90 14 200)">Cytoplasm</text>
+  <text x="320" y="22" font-size="13" fill="#000000" text-anchor="middle" font-weight="bold">Growth-factor signalling (flat pathway)</text>
+  <text x="630" y="71" font-size="8" fill="#7A5A1E" text-anchor="end">plasma membrane</text>
+  <rect x="82" y="25" width="56" height="22" rx="6" fill="#F4A261"/>
+  <text x="110" y="36" font-size="10" fill="#FFFFFF" font-weight="bold" text-anchor="middle" dominant-baseline="central">EGF</text>
+  <rect x="82" y="56" width="56" height="22" rx="6" fill="#E76F51"/>
+  <text x="110" y="67" font-size="10" fill="#FFFFFF" font-weight="bold" text-anchor="middle" dominant-baseline="central">EGFR</text>
+  <rect x="82" y="99" width="56" height="22" rx="6" fill="#90BE6D"/>
+  <text x="110" y="110" font-size="10" fill="#FFFFFF" font-weight="bold" text-anchor="middle" dominant-baseline="central">GRB2</text>
+  <rect x="162" y="99" width="56" height="22" rx="6" fill="#90BE6D"/>
+  <text x="190" y="110" font-size="10" fill="#FFFFFF" font-weight="bold" text-anchor="middle" dominant-baseline="central">SOS</text>
+  <rect x="162" y="139" width="56" height="22" rx="6" fill="#43AA8B"/>
+  <text x="190" y="150" font-size="10" fill="#FFFFFF" font-weight="bold" text-anchor="middle" dominant-baseline="central">RAS</text>
+  <rect x="162" y="179" width="56" height="22" rx="6" fill="#4D908E"/>
+  <text x="190" y="190" font-size="10" fill="#FFFFFF" font-weight="bold" text-anchor="middle" dominant-baseline="central">RAF</text>
+  <rect x="162" y="219" width="56" height="22" rx="6" fill="#577590"/>
+  <text x="190" y="230" font-size="10" fill="#FFFFFF" font-weight="bold" text-anchor="middle" dominant-baseline="central">MEK</text>
+  <rect x="162" y="259" width="56" height="22" rx="6" fill="#277DA1"/>
+  <text x="190" y="270" font-size="10" fill="#FFFFFF" font-weight="bold" text-anchor="middle" dominant-baseline="central">ERK</text>
+  <rect x="302" y="99" width="56" height="22" rx="6" fill="#F9C74F"/>
+  <text x="330" y="110" font-size="10" fill="#FFFFFF" font-weight="bold" text-anchor="middle" dominant-baseline="central">PI3K</text>
+  <rect x="402" y="139" width="56" height="22" rx="6" fill="#F8961E"/>
+  <text x="430" y="150" font-size="10" fill="#FFFFFF" font-weight="bold" text-anchor="middle" dominant-baseline="central">AKT</text>
+  <rect x="402" y="179" width="56" height="22" rx="6" fill="#F3722C"/>
+  <text x="430" y="190" font-size="10" fill="#FFFFFF" font-weight="bold" text-anchor="middle" dominant-baseline="central">mTOR</text>
+  <rect x="402" y="219" width="56" height="22" rx="6" fill="#F94144"/>
+  <text x="430" y="230" font-size="10" fill="#FFFFFF" font-weight="bold" text-anchor="middle" dominant-baseline="central">S6K</text>
+  <rect x="512" y="139" width="56" height="22" rx="6" fill="#B5838D"/>
+  <text x="540" y="150" font-size="10" fill="#FFFFFF" font-weight="bold" text-anchor="middle" dominant-baseline="central">FOXO</text>
+  <rect x="302" y="309" width="56" height="22" rx="6" fill="#6D597A"/>
+  <text x="330" y="320" font-size="10" fill="#FFFFFF" font-weight="bold" text-anchor="middle" dominant-baseline="central">MYC</text>
+  <line x1="110" y1="47" x2="110" y2="54" stroke="#333333" stroke-width="1.4" marker-end="url(#arr)"/>
+  <line x1="110" y1="78" x2="110" y2="97" stroke="#333333" stroke-width="1.4" marker-end="url(#arr)"/>
+  <line x1="138" y1="110" x2="160" y2="110" stroke="#333333" stroke-width="1.4" marker-end="url(#arr)"/>
+  <line x1="190" y1="121" x2="190" y2="137" stroke="#333333" stroke-width="1.4" marker-end="url(#arr)"/>
+  <line x1="190" y1="161" x2="190" y2="177" stroke="#333333" stroke-width="1.4" marker-end="url(#arr)"/>
+  <line x1="190" y1="201" x2="190" y2="217" stroke="#333333" stroke-width="1.4" marker-end="url(#arr)"/>
+  <line x1="190" y1="241" x2="190" y2="257" stroke="#333333" stroke-width="1.4" marker-end="url(#arr)"/>
+  <line x1="430" y1="161" x2="430" y2="177" stroke="#333333" stroke-width="1.4" marker-end="url(#arr)"/>
+  <line x1="430" y1="201" x2="430" y2="217" stroke="#333333" stroke-width="1.4" marker-end="url(#arr)"/>
+  <line x1="458" y1="150" x2="510" y2="150" stroke="#C0392B" stroke-width="1.4" marker-end="url(#inh)"/>
+  <path d="M218 150 C270 150 300 135 330 122" fill="none" stroke="#333333" stroke-width="1.4" marker-end="url(#arr)"/>
+  <path d="M358 110 C400 110 430 120 430 137" fill="none" stroke="#333333" stroke-width="1.4" marker-end="url(#arr)"/>
+  <path d="M218 270 C300 270 330 290 330 307" fill="none" stroke="#333333" stroke-width="1.4" marker-end="url(#arr)"/>
+  <path d="M162 270 C100 270 80 140 90 78" fill="none" stroke="#C0392B" stroke-width="1.4" marker-end="url(#inh)" stroke-dasharray="4 3"/>
+  <path d="M458 230 C520 230 540 110 520 80" fill="none" stroke="#C0392B" stroke-width="1.4" marker-end="url(#inh)" stroke-dasharray="4 3"/>
+  <rect x="250" y="216" width="50" height="18" rx="9" fill="#FFFFFF" stroke="#C0392B" stroke-width="1.2"/>
+  <text x="275" y="229" font-size="9" fill="#C0392B" text-anchor="middle">MEKi</text>
+  <line x1="250" y1="225" x2="222" y2="229" stroke="#C0392B" stroke-width="1.4" marker-end="url(#inh)"/>
+  <circle cx="218" cy="222" r="6" fill="#FFDD57" stroke="#333333" stroke-width="0.6"/>
+  <text x="218" y="222" font-size="7" font-weight="bold" text-anchor="middle" dominant-baseline="middle">P</text>
+  <circle cx="218" cy="262" r="6" fill="#FFDD57" stroke="#333333" stroke-width="0.6"/>
+  <text x="218" y="262" font-size="7" font-weight="bold" text-anchor="middle" dominant-baseline="middle">P</text>
+  <circle cx="458" cy="142" r="6" fill="#FFDD57" stroke="#333333" stroke-width="0.6"/>
+  <text x="458" y="142" font-size="7" font-weight="bold" text-anchor="middle" dominant-baseline="middle">P</text>
+  <circle cx="138" cy="60" r="6" fill="#FFDD57" stroke="#333333" stroke-width="0.6"/>
+  <text x="138" y="60" font-size="7" font-weight="bold" text-anchor="middle" dominant-baseline="middle">P</text>
+  <text x="330" y="150" font-size="10" fill="#333333" text-anchor="middle">PIP<tspan dy="3" font-size="7">3</tspan><tspan dy="-3" dx="2"> on membrane</tspan></text>
+  <text x="560" y="270" font-size="10" fill="#333333" text-anchor="middle">Ca<tspan dy="-4" font-size="7">2+</tspan><tspan dy="4"> release</tspan></text>
+  <text x="620" y="300" font-size="9" fill="#555555" text-anchor="end"><tspan x="620" dy="0">Dashed: negative</tspan><tspan x="620" dy="11">feedback loops</tspan></text>
+  <text x="40" y="330" font-size="9" fill="#333333" text-anchor="start">Arrow: activation</text>
+  <text x="40" y="344" font-size="9" fill="#C0392B" text-anchor="start">Bar: inhibition</text>
+  <text x="400" y="320" font-size="9" fill="#555555" text-anchor="start" transform="rotate(-20 400 320)">cell growth, proliferation</text>
+</svg>

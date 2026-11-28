@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#ffffff"/>
+<path d="M0 30 L0 0 L30 0" fill="none" stroke="#d62728" stroke-width="6"/>
+<path d="M370 0 L400 0 L400 30" fill="none" stroke="#d62728" stroke-width="6"/>
+<path d="M0 270 L0 300 L30 300" fill="none" stroke="#d62728" stroke-width="6"/>
+<path d="M370 300 L400 300 L400 270" fill="none" stroke="#d62728" stroke-width="6"/>
+<path d="M180 150 L220 150 M200 130 L200 170" stroke="#1f77b4" stroke-width="3"/>
+<circle cx="200" cy="150" r="60" fill="none" stroke="#2ca02c" stroke-width="3"/>
+<text x="200" y="260" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">red corners at the picture corners, cross and ring centred</text>
+<text x="40" y="20" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">no-size</text>
+</svg>

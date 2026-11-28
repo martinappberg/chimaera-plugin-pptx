@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <title>Filled icon: Erlenmeyer flask. Flat fills, one linear gradient (userSpaceOnUse, no transform).</title>
+  <defs>
+    <linearGradient id="liquid" gradientUnits="userSpaceOnUse" x1="0" y1="26" x2="0" y2="44">
+      <stop offset="0" stop-color="#5BC0EB"/>
+      <stop offset="1" stop-color="#1D6FA3"/>
+    </linearGradient>
+  </defs>
+  <path d="M18 4 H30 V16 L42 40 C43 42 42 44 40 44 H8 C6 44 5 42 6 40 L18 16 Z" fill="#EAF4FA" stroke="#33475B" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M12.5 27 H35.5 L41 39.5 C41.6 41 41 42 39.5 42 H8.5 C7 42 6.4 41 7 39.5 Z" fill="url(#liquid)"/>
+  <rect x="16" y="2" width="16" height="4" rx="1" fill="#33475B"/>
+  <circle cx="20" cy="35" r="2" fill="#FFFFFF" fill-opacity="0.7"/>
+  <circle cx="27" cy="31" r="1.4" fill="#FFFFFF" fill-opacity="0.7"/>
+  <circle cx="31" cy="37" r="1" fill="#FFFFFF" fill-opacity="0.7"/>
+</svg>

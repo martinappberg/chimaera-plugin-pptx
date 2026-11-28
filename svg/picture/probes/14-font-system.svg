@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#ffffff"/>
+<text x="20" y="60" font-family="Helvetica" font-size="22" fill="#000000">Helvetica Rg 0123</text>
+<text x="20" y="100" font-family="Arial" font-size="22" fill="#000000">Arial Rg 0123</text>
+<text x="20" y="140" font-family="Times New Roman" font-size="22" fill="#000000">Times New Roman 0123</text>
+<text x="20" y="180" font-family="Courier New" font-size="22" fill="#000000">Courier New 0123</text>
+<text x="20" y="220" font-family="Georgia" font-size="22" fill="#000000">Georgia 0123</text>
+<text x="20" y="260" font-family="Verdana" font-size="22" fill="#000000">Verdana 0123</text>
+<text x="8" y="17" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">font-system</text>
+</svg>
