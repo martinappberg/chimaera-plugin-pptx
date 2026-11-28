@@ -467,6 +467,8 @@ fn read_output(cx: &Context, path: &str, max: u64) -> Result<Vec<u8>, String> {
     loop {
         let got = platform::output_read(cx, path, out.len() as u64, READ_CHUNK)?;
         let done = (got.len() as u32) < READ_CHUNK;
+        // Grown to fit, never doubled: a large PDF must not need twice its size.
+        out.reserve_exact(got.len());
         out.extend_from_slice(&got);
         if out.len() as u64 > max {
             return Err(format!("the rendered PDF is over {} MiB", max >> 20));
@@ -966,8 +968,8 @@ fn deck_read(cx: &Context, path: &str, args: &Value) -> ToolResult {
 /// `frames/<deck key>/<hash>.png|-t.png|.json`; the hash covers the frame's
 /// XML, the parts it reaches and these versions, so a picture is drawn once.
 const THUMB_PX: u32 = 480;
-/// Frames a deck keeps (the least recently shown go first).
-const FRAMES_KEPT: usize = 400;
+/// A frames PDF larger than this is not drawn (the component has 64 MiB).
+const FRAMES_PDF_MAX: u64 = 24 << 20;
 
 /// The package in ranges: the file itself when one read takes it, else the
 /// copy in the output folder.
@@ -1035,11 +1037,14 @@ fn open_pkg<'a>(cx: &'a Context, path: &str, by: &str) -> Result<Opened<'a>, Str
     })))
 }
 
-/// One state of one slide, as drawn.
-struct Shot {
+/// The chosen slides, the frames to draw, lines about `clicks`.
+type Prepared = (Vec<Chosen>, Vec<Kept>, Vec<String>);
+
+/// A frame to draw: its key, the slide it comes from, its XML.
+struct Kept {
     hash: String,
-    xml: String,
     part: String,
+    xml: String,
 }
 
 /// A chosen slide, its states and what its pictures leave out.
@@ -1047,53 +1052,124 @@ struct Chosen {
     n: usize,
     states: Vec<timing::State>,
     notes: Vec<String>,
-    /// The hash of each state's frame.
+    /// The hash of each state's frame ("" outside the states considered).
     hashes: Vec<String>,
-    /// The Morph pair: the slide before's last state, this slide's first.
-    pair: Option<(usize, String)>,
+    /// `clicks`, when it applies to this slide.
+    asked: Option<(usize, usize)>,
+    /// States left for a later call: one drawing takes `JOB_FRAMES_MAX`
+    /// frames and `XML_MAX` of their XML.
+    capped: Vec<usize>,
+    /// States past the window this call considers.
+    beyond: bool,
+    /// The Morph pair: the slide before (position, last state, its hash).
+    pair: Option<(usize, usize, String)>,
 }
 
 fn frames_dir(path: &str) -> String {
     format!("frames/{}", key(path))
 }
 
-fn frames_present(cx: &Context, path: &str) -> std::collections::BTreeSet<String> {
-    platform::output_list(cx, &frames_dir(path), 8192)
-        .map(|v| {
-            v.into_iter()
-                .filter_map(|e| e.name.strip_suffix(".json").map(str::to_string))
-                .filter(|n| n.len() == 32)
-                .collect()
-        })
-        .unwrap_or_default()
+/// The deck's cached frames: drawn (a measurement is there) and failed
+/// (why). A folder drawn by another LibreOffice counts as empty.
+struct Cache {
+    listing: Vec<String>,
+    drawn: std::collections::BTreeSet<String>,
+    failed: std::collections::BTreeMap<String, String>,
 }
 
-/// Every frame the call needs, deduplicated by hash.
-fn shots_of(
+fn cache(cx: &Context, path: &str) -> Cache {
+    let dir = frames_dir(path);
+    let listing: Vec<String> = platform::output_list(cx, &dir, 4096)
+        .map(|v| v.into_iter().map(|e| e.name).collect())
+        .unwrap_or_default();
+    let mut c = Cache {
+        listing,
+        drawn: Default::default(),
+        failed: Default::default(),
+    };
+    let known = get(cx, "lo")["version"].as_str().unwrap_or("").to_string();
+    let drew = platform::output_read(cx, &format!("{dir}/lo.txt"), 0, 256)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    if !known.is_empty() && !drew.is_empty() && known != drew {
+        return c;
+    }
+    for name in &c.listing {
+        if let Some(h) = name.strip_suffix(".json").filter(|h| h.len() == 32) {
+            c.drawn.insert(h.to_string());
+        }
+    }
+    for name in c.listing.iter().filter(|n| n.ends_with(".fail")) {
+        let h = name.trim_end_matches(".fail");
+        if !c.drawn.contains(h) {
+            let why = platform::output_read(cx, &format!("{dir}/{name}"), 0, 512)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            c.failed.insert(h.to_string(), why);
+        }
+    }
+    c
+}
+
+/// The hash's version part: what else changes a picture.
+fn frame_version(cx: &Context) -> String {
+    let plain = get(cx, "lo")["plain"].as_bool() == Some(true);
+    format!(
+        "{}:{}:{SLIDE_PX}:{THUMB_PX}:{}",
+        frames::FRAMES_V,
+        RENDER_V,
+        if plain { "plain" } else { "json" }
+    )
+}
+
+/// Every chosen slide's states as frame keys; the XML of the frames not yet
+/// drawn (or failed) kept, up to `XML_MAX`. Each slide is read, parsed and
+/// followed through its relationships once.
+fn prepare(
     pkg: &Pkg,
     picks: &[usize],
-    window: Option<(usize, usize)>,
-) -> Result<(Vec<Chosen>, Vec<Shot>), String> {
+    clicks: Option<(usize, usize)>,
+    have: &dyn Fn(&str) -> bool,
+    version: &str,
+) -> Result<Prepared, String> {
     let deck = &pkg.deck;
     let mut chosen = Vec::new();
-    let mut shots: Vec<Shot> = Vec::new();
-    let frame_of = |slide: &pptx::Slide,
-                    st: &timing::State,
-                    shots: &mut Vec<Shot>|
-     -> Result<(String, Vec<String>), String> {
+    let mut kept: Vec<Kept> = Vec::new();
+    let mut kept_bytes = 0usize;
+    let mut lines = Vec::new();
+    // Frames of one slide: hashed as they are made; kept only when missing.
+    let mut run = |slide: &pptx::Slide,
+                   list: &[(usize, &timing::State)],
+                   hashes: &mut Vec<String>,
+                   notes: &mut Vec<String>,
+                   capped: &mut Vec<usize>|
+     -> Result<bool, String> {
         let xml = pkg.zip.read_text(&pkg.src, &slide.part)?;
-        let f = frames::frame_xml(&xml, st, deck.w, deck.h, slide)?;
-        let stamp = frames::stamp(&pkg.zip, &frames::reach(&pkg.zip, &pkg.src, &slide.part));
-        let v = format!("{}:{}:{SLIDE_PX}:{THUMB_PX}", frames::FRAMES_V, RENDER_V);
-        let hash = frames::hash(&[v.as_bytes(), f.xml.as_bytes(), &stamp]);
-        if !shots.iter().any(|s| s.hash == hash) {
-            shots.push(Shot {
-                hash: hash.clone(),
-                xml: f.xml,
-                part: slide.part.clone(),
-            });
-        }
-        Ok((hash, f.notes))
+        let reach = frames::reach(&pkg.zip, &pkg.src, &slide.part);
+        frames::each_frame(&xml, list, deck.w, deck.h, slide, |k, f| {
+            let h = frames::hash(&[version.as_bytes(), f.xml.as_bytes(), &reach.stamp]);
+            for m in f.notes {
+                if !notes.contains(&m) {
+                    notes.push(m);
+                }
+            }
+            if !have(&h) && !kept.iter().any(|x| x.hash == h) {
+                if kept_bytes + f.xml.len() > builds::XML_MAX
+                    || kept.len() >= builds::JOB_FRAMES_MAX
+                {
+                    capped.push(k);
+                } else {
+                    kept_bytes += f.xml.len();
+                    kept.push(Kept {
+                        hash: h.clone(),
+                        part: slide.part.clone(),
+                        xml: f.xml,
+                    });
+                }
+            }
+            hashes[k] = h;
+        })?;
+        Ok(reach.media)
     };
     for n in picks {
         let slide = &deck.slides[n - 1];
@@ -1104,19 +1180,18 @@ fn shots_of(
             ));
         }
         let states = timing::states(&slide.timeline);
-        let (a, b) = window
-            .map(|(a, b)| (a.min(states.len() - 1), b.min(states.len() - 1)))
-            .unwrap_or((0, states.len() - 1));
+        let name = format!("slide {}", slide.id);
+        let ((a, b), line, applies) = builds::window(states.len(), clicks, &name);
+        if let Some(l) = line {
+            lines.push(l);
+        }
         let mut hashes = vec![String::new(); states.len()];
         let mut notes = frames::not_drawn(slide);
-        for k in a..=b.min(a + builds::SHEET_STATES_MAX - 1) {
-            let (h, more) = frame_of(slide, &states[k], &mut shots)?;
-            hashes[k] = h;
-            for m in more {
-                if !notes.contains(&m) {
-                    notes.push(m);
-                }
-            }
+        let mut capped = Vec::new();
+        let list: Vec<(usize, &timing::State)> = (a..=b).map(|k| (k, &states[k])).collect();
+        let media = run(slide, &list, &mut hashes, &mut notes, &mut capped)?;
+        if media {
+            notes.push("video or audio is drawn as its poster picture".into());
         }
         let morph = slide
             .timeline
@@ -1127,24 +1202,34 @@ fn shots_of(
             (true, Some(prev)) if prev.unread.is_none() => {
                 let pst = timing::states(&prev.timeline);
                 let last = pst.len() - 1;
-                let (h, _) = frame_of(prev, &pst[last], &mut shots)?;
+                let mut ph = vec![String::new(); pst.len()];
+                let (mut pn, mut pc) = (Vec::new(), Vec::new());
+                run(prev, &[(last, &pst[last])], &mut ph, &mut pn, &mut pc)?;
                 if hashes[0].is_empty() {
-                    let (h0, _) = frame_of(slide, &states[0], &mut shots)?;
-                    hashes[0] = h0;
+                    run(
+                        slide,
+                        &[(0, &states[0])],
+                        &mut hashes,
+                        &mut notes,
+                        &mut capped,
+                    )?;
                 }
-                Some((prev.n, h))
+                (pc.is_empty()).then(|| (prev.n, last, ph[last].clone()))
             }
             _ => None,
         };
         chosen.push(Chosen {
             n: *n,
+            beyond: a > 0 || b + 1 < states.len(),
             states,
             notes,
             hashes,
+            asked: clicks.filter(|_| applies),
+            capped,
             pair,
         });
     }
-    Ok((chosen, shots))
+    Ok((chosen, kept, lines))
 }
 
 /// Starts LibreOffice on a deck of the missing frames. Err(text) when the
@@ -1153,7 +1238,7 @@ fn start_frames(
     cx: &Context,
     path: &str,
     pkg: &Pkg,
-    missing: &[&Shot],
+    missing: &[Kept],
 ) -> Result<Result<String, String>, String> {
     let ins: Vec<frames::FrameIn> = missing
         .iter()
@@ -1211,14 +1296,14 @@ fn start_frames(
         o.insert("fpack".into(), json!(true));
         o.insert("fdone".into(), json!(0));
         o.remove("ferror");
+        o.remove("ftries");
     });
     Ok(Ok(job))
 }
 
-/// Rasterizes the frames deck once its job ended, within `budget_ms`.
-/// Whether nothing is left to do.
-fn advance_frames(cx: &Context, path: &str, budget_ms: u64) -> bool {
-    let started = host::now_ms();
+/// Draws the frames deck once its job ended, starting no page that would
+/// end past `deadline` (absolute ms). Whether nothing is left to do.
+fn advance_frames(cx: &Context, path: &str, deadline: u64) -> bool {
     let r = render_of(cx, path);
     if r["fpack"] != true {
         return true;
@@ -1234,6 +1319,8 @@ fn advance_frames(cx: &Context, path: &str, budget_ms: u64) -> bool {
     }
     let dir = frames_dir(path);
     let fail = |why: String| {
+        let _ = platform::output_remove(cx, &format!("{dir}/pack.pptx"));
+        let _ = platform::output_remove(cx, &format!("{dir}/pack.pdf"));
         set_render(cx, path, |o| {
             o.remove("fpack");
             o.insert("ferror".into(), json!(why));
@@ -1251,16 +1338,48 @@ fn advance_frames(cx: &Context, path: &str, budget_ms: u64) -> bool {
             })
         })
         .unwrap_or_default();
-    let bytes = match read_output(cx, &format!("{dir}/pack.pdf"), PDF_MAX) {
+    // A drawing that stopped the component (memory) is not tried forever.
+    let tries = render_of(cx, path)["ftries"].as_u64().unwrap_or(0);
+    if tries >= 2 {
+        return fail("the PDF of these frames is too large to draw here".into());
+    }
+    set_render(cx, path, |o| {
+        o.insert("ftries".into(), json!(tries + 1));
+    });
+    let bytes = match read_output(cx, &format!("{dir}/pack.pdf"), FRAMES_PDF_MAX) {
         Ok(b) if !b.is_empty() => b,
+        Err(e) if e.contains(" is over ") => return fail(e),
         _ => {
             let job = render_of(cx, path)["flast"]
                 .as_str()
                 .unwrap_or("")
                 .to_string();
-            return fail(last_words(cx, &job));
+            let st = platform::job_status(cx, &job);
+            return fail(if st["timed_out"] == true {
+                format!(
+                    "it took longer than the time limit ({} s in settings) for {} pictures",
+                    platform::setting(cx, "timeout_s")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(120),
+                    hashes.len()
+                )
+            } else {
+                last_words(cx, &job)
+            });
         }
     };
+    // Which LibreOffice drew it: frames another one drew are not reused.
+    if let Some(v) = render::producer(&bytes) {
+        let drew = platform::output_read(cx, &format!("{dir}/lo.txt"), 0, 256)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        if drew != v {
+            let mut lo = get(cx, "lo");
+            lo["version"] = json!(v);
+            put(cx, "lo", &lo);
+            let _ = platform::output_write(cx, &format!("{dir}/lo.txt"), v.as_bytes());
+        }
+    }
     let doc = match render::Doc::open(bytes) {
         Ok(d) => d,
         Err(e) => return fail(e),
@@ -1272,47 +1391,54 @@ fn advance_frames(cx: &Context, path: &str, budget_ms: u64) -> bool {
             hashes.len()
         ));
     }
-    let mut done = render_of(cx, path)["fdone"].as_u64().unwrap_or(0) as usize;
-    while done < hashes.len() {
-        if host::now_ms().saturating_sub(started) > budget_ms {
-            set_render(cx, path, |o| {
-                o.insert("fdone".into(), json!(done));
-            });
-            return false;
-        }
-        let h = &hashes[done];
-        if let Ok((w, ht, rgba)) = doc.rgba(done, SLIDE_PX) {
-            if let Ok(png) = render::png(w, ht, &rgba) {
-                let _ = platform::output_write(cx, &format!("{dir}/{h}.png"), &png);
+    let from = render_of(cx, path)["fdone"].as_u64().unwrap_or(0) as usize;
+    let mut drawn = Vec::new();
+    let next = builds::draw_pages(from, hashes.len(), deadline, &host::now_ms, &mut |i| {
+        let h = &hashes[i];
+        let picture = doc.rgba(i, SLIDE_PX);
+        let (png, thumb) = match &picture {
+            Ok((w, ht, rgba)) => {
+                let (tw, th, t) = render::shrink(*w, *ht, rgba, THUMB_PX);
+                (render::png(*w, *ht, rgba), render::png(tw, th, &t))
             }
-            let (tw, th, t) = render::shrink(w, ht, &rgba, THUMB_PX);
-            if let Ok(png) = render::png(tw, th, &t) {
-                let _ = platform::output_write(cx, &format!("{dir}/{h}-t.png"), &png);
-            }
-        }
-        let page = doc.measure(done);
-        let lines: Vec<Value> = page
-            .lines
-            .iter()
-            .map(|l| {
-                json!([
-                    l.x0.round(),
-                    l.y0.round(),
-                    l.x1.round(),
-                    l.y1.round(),
-                    l.text
-                ])
-            })
-            .collect();
-        // Written last: a frame is drawn when its measurement is there.
-        let _ = platform::output_write(
-            cx,
-            &format!("{dir}/{h}.json"),
+            Err(e) => (Err(e.clone()), Err(e.clone())),
+        };
+        let measure = || {
+            let page = doc.measure(i);
+            let lines: Vec<Value> = page
+                .lines
+                .iter()
+                .map(|l| {
+                    json!([
+                        l.x0.round(),
+                        l.y0.round(),
+                        l.x1.round(),
+                        l.y1.round(),
+                        l.text
+                    ])
+                })
+                .collect();
             json!({"w": page.w, "h": page.h, "lines": lines})
                 .to_string()
-                .as_bytes(),
-        );
-        done += 1;
+                .into_bytes()
+        };
+        let mut write = |n: &str, b: &[u8]| platform::output_write(cx, &format!("{dir}/{n}"), b);
+        // Drawn or failed, it is kept in the order: a failure is remembered
+        // (and said), never drawn again and again.
+        if !builds::record_frame(h, png, thumb, &measure, &mut write) {
+            host::log(Level::Warn, &format!("pptx: frame {h} of {path} not drawn"));
+        }
+        drawn.push(h.clone());
+    });
+    remember_drawn(cx, path, &drawn);
+    set_render(cx, path, |o| {
+        o.remove("ftries");
+    });
+    if next < hashes.len() {
+        set_render(cx, path, |o| {
+            o.insert("fdone".into(), json!(next));
+        });
+        return false;
     }
     let _ = platform::output_remove(cx, &format!("{dir}/pack.pptx"));
     let _ = platform::output_remove(cx, &format!("{dir}/pack.pdf"));
@@ -1320,8 +1446,92 @@ fn advance_frames(cx: &Context, path: &str, budget_ms: u64) -> bool {
         o.remove("fpack");
         o.remove("fdone");
     });
+    prune_frames(cx, path);
     platform::invalidate(cx, "slides");
     true
+}
+
+fn read_seen(cx: &Context, path: &str) -> Value {
+    platform::output_read(cx, &format!("{}/seen.json", frames_dir(path)), 0, 1 << 20)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+fn write_seen(cx: &Context, path: &str, seen: &Value) {
+    let _ = platform::output_write(
+        cx,
+        &format!("{}/seen.json", frames_dir(path)),
+        seen.to_string().as_bytes(),
+    );
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Frames (and composed sheets) move to the newest end of the deck's order.
+fn touch(list: &mut Vec<String>, items: &[String]) {
+    for h in items.iter().filter(|h| !h.is_empty()) {
+        list.retain(|x| x != h);
+        list.push(h.clone());
+    }
+}
+
+fn remember_drawn(cx: &Context, path: &str, drawn: &[String]) {
+    if drawn.is_empty() {
+        return;
+    }
+    let mut seen = read_seen(cx, path);
+    let mut order = strings(&seen["order"]);
+    touch(&mut order, drawn);
+    seen["order"] = json!(order);
+    write_seen(cx, path, &seen);
+}
+
+/// Keeps the deck's folder to its newest frames and sheets, drops what the
+/// Slides tab lists from pruned frames, and removes the folders of decks no
+/// longer remembered.
+fn prune_frames(cx: &Context, path: &str) {
+    let dir = frames_dir(path);
+    let mut seen = read_seen(cx, path);
+    let listing: Vec<String> = platform::output_list(cx, &dir, 4096)
+        .map(|v| v.into_iter().map(|e| e.name).collect())
+        .unwrap_or_default();
+    let (gone, order, sheets) = builds::prune(
+        &listing,
+        &strings(&seen["order"]),
+        &strings(&seen["sheets"]),
+    );
+    if render_of(cx, path)["fpack"] == true {
+        // A drawing in progress keeps its pack.
+    }
+    for f in &gone {
+        let _ = platform::output_remove(cx, &format!("{dir}/{f}"));
+    }
+    let kept: std::collections::BTreeSet<&str> = order.iter().map(String::as_str).collect();
+    if let Some(slides) = seen["slides"].as_object_mut() {
+        slides.retain(|_, hs| strings(hs).iter().all(|h| kept.contains(h.as_str())));
+    }
+    seen["order"] = json!(order);
+    seen["sheets"] = json!(sheets);
+    write_seen(cx, path, &seen);
+    let decks: std::collections::BTreeSet<String> = renders(cx).keys().map(|p| key(p)).collect();
+    if let Ok(all) = platform::output_list(cx, "frames", 512) {
+        for e in all
+            .into_iter()
+            .filter(|e| e.is_dir && !decks.contains(&e.name))
+        {
+            let _ = platform::output_remove(cx, &format!("frames/{}", e.name));
+        }
+    }
 }
 
 fn frame_page(cx: &Context, path: &str, hash: &str) -> Option<Page> {
@@ -1346,8 +1556,8 @@ fn frame_page(cx: &Context, path: &str, hash: &str) -> Option<Page> {
     })
 }
 
-/// A labelled sheet of frames' thumbnails, `rows` of (labels, hashes) each
-/// starting a new row; written once under a name from its contents.
+/// A labelled sheet of frames, `rows` of (label, hash) each starting a new
+/// row; written once under a name from its contents. Its file name.
 fn compose(
     cx: &Context,
     path: &str,
@@ -1356,103 +1566,112 @@ fn compose(
     thumbs: bool,
 ) -> Option<String> {
     let dir = frames_dir(path);
-    let parts: Vec<&[u8]> = rows
-        .iter()
-        .flatten()
-        .flat_map(|(l, h)| [l.as_bytes(), h.as_bytes()])
-        .collect();
     let mut chunks: Vec<&[u8]> = vec![if thumbs { b"t" } else { b"f" }];
-    chunks.extend(parts);
-    let name = format!("{dir}/sheet-{}.png", frames::hash(&chunks));
-    if platform::output_read(cx, &name, 0, 1).is_ok_and(|b| !b.is_empty()) {
-        return Some(name);
+    for (l, h) in rows.iter().flatten() {
+        chunks.push(l.as_bytes());
+        chunks.push(h.as_bytes());
     }
-    let lines: u32 = rows
-        .iter()
-        .map(|r| (r.len() as u32).div_ceil(cols).max(1))
-        .sum();
-    let mut sheet: Option<render::Sheet> = None;
-    let mut slot = 0u32;
-    for row in rows {
-        for (i, (label, h)) in row.iter().enumerate() {
-            let file = if thumbs {
-                format!("{dir}/{h}-t.png")
-            } else {
-                format!("{dir}/{h}.png")
-            };
-            let Ok(bytes) = read_output(cx, &file, 8 << 20) else {
-                continue;
-            };
-            let Ok((w, ht, rgba)) = render::decode_png(&bytes) else {
-                continue;
-            };
-            let s = sheet.get_or_insert_with(|| {
-                render::Sheet::grid(SLIDE_PX, f64::from(w) / f64::from(ht.max(1)), cols, lines)
-            });
-            let (tw, th, t) = render::shrink(w, ht, &rgba, s.cell_width());
-            s.put_labelled(slot + i as u32, label, tw, th, &t);
+    let name = format!("sheet-{}.png", frames::hash(&chunks));
+    let file = format!("{dir}/{name}");
+    let exists = platform::output_read(cx, &file, 0, 1).is_ok_and(|b| !b.is_empty());
+    if !exists {
+        let lines: u32 = rows
+            .iter()
+            .map(|r| (r.len() as u32).div_ceil(cols).max(1))
+            .sum();
+        let mut sheet: Option<render::Sheet> = None;
+        let mut slot = 0u32;
+        for row in rows {
+            for (i, (label, h)) in row.iter().enumerate() {
+                let src = if thumbs {
+                    format!("{dir}/{h}-t.png")
+                } else {
+                    format!("{dir}/{h}.png")
+                };
+                let Ok(bytes) = read_output(cx, &src, 8 << 20) else {
+                    continue;
+                };
+                let Ok((w, ht, rgba)) = render::decode_png(&bytes) else {
+                    continue;
+                };
+                let s = sheet.get_or_insert_with(|| {
+                    render::Sheet::grid(SLIDE_PX, f64::from(w) / f64::from(ht.max(1)), cols, lines)
+                });
+                let (tw, th, t) = render::shrink(w, ht, &rgba, s.cell_width());
+                s.put_labelled(slot + i as u32, label, tw, th, &t);
+            }
+            slot += (row.len() as u32).div_ceil(cols).max(1) * cols;
         }
-        slot += (row.len() as u32).div_ceil(cols).max(1) * cols;
+        let s = sheet?;
+        let png = render::png(s.w, s.h, &s.rgba).ok()?;
+        platform::output_write(cx, &file, &png).ok()?;
     }
-    let s = sheet?;
-    let png = render::png(s.w, s.h, &s.rgba).ok()?;
-    platform::output_write(cx, &name, &png).ok()?;
-    Some(name)
+    let mut seen = read_seen(cx, path);
+    let mut sheets = strings(&seen["sheets"]);
+    touch(&mut sheets, &[name]);
+    seen["sheets"] = json!(sheets);
+    write_seen(cx, path, &seen);
+    Some(file)
 }
 
 /// Remembers what was shown (for the Slides tab and the cache's order).
-fn note_seen(cx: &Context, path: &str, stamp: &str, chosen: &[Chosen]) {
-    let dir = frames_dir(path);
-    let file = format!("{dir}/seen.json");
-    let mut seen: Value = platform::output_read(cx, &file, 0, 1 << 20)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_else(|| json!({}));
+fn note_seen(
+    cx: &Context,
+    path: &str,
+    stamp: &str,
+    chosen: &[Chosen],
+    drawn: &dyn Fn(&str) -> bool,
+) {
+    let mut seen = read_seen(cx, path);
     if seen["stamp"].as_str() != Some(stamp) {
-        seen = json!({"stamp": stamp, "slides": {}, "order": seen["order"].clone()});
+        seen["stamp"] = json!(stamp);
+        seen["slides"] = json!({});
     }
-    let mut order: Vec<String> = seen["order"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut order = strings(&seen["order"]);
     for c in chosen {
-        if c.hashes.iter().all(|h| !h.is_empty()) && c.hashes.len() > 1 {
+        if c.hashes.len() > 1 && c.hashes.iter().all(|h| !h.is_empty() && drawn(h)) {
             seen["slides"][c.n.to_string()] = json!(c.hashes);
         }
-        let used = c.hashes.iter().chain(c.pair.as_ref().map(|(_, h)| h));
-        for h in used.filter(|h| !h.is_empty()) {
-            order.retain(|x| x != h);
-            order.push(h.clone());
-        }
-    }
-    while order.len() > FRAMES_KEPT {
-        let old = order.remove(0);
-        for ext in [".png", "-t.png", ".json"] {
-            let _ = platform::output_remove(cx, &format!("{dir}/{old}{ext}"));
-        }
+        let used: Vec<String> = c
+            .hashes
+            .iter()
+            .chain(c.pair.as_ref().map(|(_, _, h)| h))
+            .filter(|h| drawn(h))
+            .cloned()
+            .collect();
+        touch(&mut order, &used);
     }
     seen["order"] = json!(order);
-    let _ = platform::output_write(cx, &file, seen.to_string().as_bytes());
+    write_seen(cx, path, &seen);
+    prune_frames(cx, path);
 }
 
 /// `render_slides` with `builds`: every state of each chosen slide.
-fn render_builds(cx: &Context, path: &str, args: &Value, resumed: bool) -> ToolResult {
+/// `started` is when this host call began: drawing stops in time for the
+/// answer. `carried` is a change block an earlier waiting call took.
+fn render_builds(
+    cx: &Context,
+    path: &str,
+    args: &Value,
+    resumed: bool,
+    started: u64,
+) -> ToolResult {
+    let carried = builds::carried(args);
     let pkg = match open_pkg(cx, path, "agent") {
         Ok(Opened::Pkg(p)) => p,
         Ok(Opened::Copying(job)) => {
-            remember_wait(cx, &job, args);
-            return ToolResult::wait(job, format!("{path} is large and is being copied to be read; call render_slides again in a moment."));
+            remember_wait(cx, &job, &builds::carry(args, ""));
+            return ToolResult::wait(
+                job,
+                format!("{carried}{path} is large and is being copied to be read; call render_slides again in a moment."),
+            );
         }
-        Err(e) => return ToolResult::error(e),
+        Err(e) => return ToolResult::error(format!("{carried}{e}")),
     };
-    let spec = args["builds"].as_str().unwrap_or("");
-    let mut picks = match read::pick(spec, &pkg.deck) {
+    let spec = builds::arg_text(&args["builds"]).unwrap_or_default();
+    let mut picks = match read::pick(&spec, &pkg.deck) {
         Ok(p) => p,
-        Err(e) => return ToolResult::error(format!("builds: {e}")),
+        Err(e) => return ToolResult::error(format!("{carried}builds: {e}")),
     };
     let mut head = String::new();
     if picks.len() > builds::SLIDES_MAX {
@@ -1463,117 +1682,159 @@ fn render_builds(cx: &Context, path: &str, args: &Value, resumed: bool) -> ToolR
         ));
         picks.truncate(builds::SLIDES_MAX);
     }
-    let clicks = match args["clicks"].as_str().filter(|s| !s.trim().is_empty()) {
-        Some(c) => match builds::parse_clicks(c) {
+    let clicks = match builds::arg_text(&args["clicks"]) {
+        Some(c) => match builds::parse_clicks(&c) {
             Ok(r) => Some(r),
-            Err(e) => return ToolResult::error(e),
+            Err(e) => return ToolResult::error(format!("{carried}{e}")),
         },
         None => None,
     };
-    let window = clicks.filter(|_| {
-        picks.iter().any(|n| {
-            timing::states(&pkg.deck.slides[n - 1].timeline).len() > builds::SHEET_STATES_MAX
-        })
-    });
-    let (chosen, shots) = match shots_of(&pkg, &picks, window) {
+    if let Some((a, b)) = clicks {
+        let fits: Vec<String> = picks
+            .iter()
+            .map(|n| {
+                let s = &pkg.deck.slides[n - 1];
+                (s.id, timing::states(&s.timeline).len())
+            })
+            .map(|(id, k)| format!("slide {id}: 0-{}", k - 1))
+            .collect();
+        let any = picks
+            .iter()
+            .any(|n| timing::states(&pkg.deck.slides[n - 1].timeline).len() > b);
+        if !any {
+            return ToolResult::error(format!(
+                "{carried}clicks {a}-{b} is past the last state of every slide asked for ({}); 0 is before click 1.",
+                fits.join("; ")
+            ));
+        }
+    }
+    // Finish a drawing that is under way first, within this call's budget.
+    if render_of(cx, path)["fpack"] == true {
+        advance_frames(cx, path, started + RESUME_BUDGET_MS);
+    }
+    let c = cache(cx, path);
+    let version = frame_version(cx);
+    let have = |h: &str| c.drawn.contains(h) || c.failed.contains_key(h);
+    let t0 = host::now_ms();
+    let (chosen, missing, lines) = match prepare(&pkg, &picks, clicks, &have, &version) {
         Ok(x) => x,
-        Err(e) => return ToolResult::error(e),
+        Err(e) => return ToolResult::error(format!("{carried}{e}")),
     };
-    let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
+    host::log(
+        Level::Info,
+        &format!(
+            "pptx: builds of {path}: {} frames hashed, {} to draw, {} ms",
+            chosen
+                .iter()
+                .map(|c| c.hashes.iter().filter(|h| !h.is_empty()).count())
+                .sum::<usize>(),
+            missing.len(),
+            host::now_ms().saturating_sub(t0)
+        ),
+    );
     let timelines = |t: &mut String| {
-        for c in &chosen {
-            let s = &pkg.deck.slides[c.n - 1];
-            t.push_str(&format!("\nslide {} (position {}):\n", s.id, c.n));
+        for ch in &chosen {
+            let s = &pkg.deck.slides[ch.n - 1];
+            t.push_str(&format!("\nslide {} (position {}):\n", s.id, ch.n));
             for l in read::timeline_lines(s) {
                 t.push_str(&format!("  {l}\n"));
             }
         }
     };
-    // What is drawn already; draw the rest.
-    let mut present = frames_present(cx, path);
-    let mut missing: Vec<&Shot> = shots
-        .iter()
-        .filter(|s| !present.contains(&s.hash))
-        .collect();
-    if !missing.is_empty() && render_of(cx, path)["fpack"] == true {
-        advance_frames(cx, path, RESUME_BUDGET_MS);
-        present = frames_present(cx, path);
-        missing.retain(|s| !present.contains(&s.hash));
-    }
     if !missing.is_empty() {
         let r = render_of(cx, path);
-        if let Some(job) = r["fjob"].as_str() {
-            if !resumed {
-                remember_wait(cx, job, args);
-                return ToolResult::wait(job.to_string(), format!("{path}: LibreOffice is drawing the builds; call render_slides again in a few seconds."));
-            }
+        let busy = r["fjob"].as_str().map(str::to_string);
+        if let (Some(job), false) = (&busy, resumed) {
+            let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
+            remember_wait(cx, job, &builds::carry(args, &block));
+            return ToolResult::wait(
+                job.clone(),
+                format!("{carried}{block}{path}: LibreOffice is drawing the builds; call render_slides again in a few seconds."),
+            );
         }
-        if r["fpack"] == true || r["fjob"].is_string() {
+        if busy.is_some() || r["fpack"] == true {
+            let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
+            let total = chosen
+                .iter()
+                .map(|c| c.hashes.iter().filter(|h| !h.is_empty()).count())
+                .sum::<usize>();
             return ToolResult::text(format!(
-                "{path}: {} of {} pictures of these builds are drawn so far; call render_slides with the same builds again in a few seconds.",
-                shots.len() - missing.len(),
-                shots.len()
+                "{carried}{block}{path}: {} of {total} pictures of these builds are drawn so far; call render_slides with the same builds again in a few seconds.",
+                total.saturating_sub(missing.len())
             ));
         }
         if resumed {
             if let Some(err) = r["ferror"].as_str() {
+                let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
                 return ToolResult::error(format!(
-                    "LibreOffice couldn't draw the builds of {path}: {err}"
+                    "{carried}{block}LibreOffice couldn't draw the builds of {path}: {err}"
                 ));
             }
         }
         return match start_frames(cx, path, &pkg, &missing) {
             Ok(Ok(job)) => {
-                remember_wait(cx, &job, args);
-                ToolResult::wait(job, format!("{path}: LibreOffice is drawing {} pictures of these builds; call render_slides again in a few seconds.", missing.len()))
+                let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
+                remember_wait(cx, &job, &builds::carry(args, &block));
+                ToolResult::wait(
+                    job,
+                    format!(
+                        "{carried}{block}{path}: LibreOffice is drawing {} pictures of these builds; call render_slides again in a few seconds.",
+                        missing.len()
+                    ),
+                )
             }
             Ok(Err(why)) => {
-                let mut t = format!("{block}{head}{path}: {why} Their timelines:\n");
+                let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
+                let mut t = format!("{carried}{block}{head}{path}: {why} Their timelines:\n");
                 timelines(&mut t);
                 ToolResult::text(read::bound(&t, read::ANSWER_MAX))
             }
-            Err(e) => ToolResult::error(e),
+            Err(e) => ToolResult::error(format!("{carried}{e}")),
         };
     }
-    note_seen(cx, path, &pkg.stamp, &chosen);
+    let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
+    let drawn = |h: &str| c.drawn.contains(h);
+    note_seen(cx, path, &pkg.stamp, &chosen, &drawn);
+    let mut body = builds_answer(cx, path, &pkg, &chosen, &c);
+    for l in lines {
+        body.insert_str(0, &format!("({l}.)\n"));
+    }
     ToolResult::text(read::bound(
-        &format!(
-            "{block}{head}{}",
-            builds_answer(cx, path, &pkg, &chosen, clicks)
-        ),
+        &format!("{carried}{block}{head}{body}"),
         read::ANSWER_MAX,
     ))
 }
 
-fn builds_answer(
-    cx: &Context,
-    path: &str,
-    pkg: &Pkg,
-    chosen: &[Chosen],
-    clicks: Option<(usize, usize)>,
-) -> String {
+fn builds_answer(cx: &Context, path: &str, pkg: &Pkg, chosen: &[Chosen], c: &Cache) -> String {
     let deck = &pkg.deck;
     let dir = frames_dir(path);
+    let drawn = |h: &str| !h.is_empty() && c.drawn.contains(h);
     let want: Vec<builds::Want> = chosen
         .iter()
-        .map(|c| builds::Want {
-            states: c.states.len(),
+        .map(|ch| builds::Want {
+            drawn: (0..ch.hashes.len())
+                .filter(|k| drawn(&ch.hashes[*k]))
+                .collect(),
+            asked: ch.asked,
         })
         .collect();
-    let pairs = chosen.iter().filter(|c| c.pair.is_some()).count();
-    let plan = builds::plan(&want, clicks, pairs);
+    let pairs = chosen
+        .iter()
+        .filter(|ch| ch.pair.as_ref().is_some_and(|(_, _, h)| drawn(h)) && drawn(&ch.hashes[0]))
+        .count();
+    let plan = builds::plan(&want, pairs);
     let mut t = format!(
         "{path}: the builds of {} slide{}, drawn by LibreOffice from the file as it is now. \"before click 1\" is the slide as it appears (after anything that starts by itself); \"after click k\" is what is on screen once click k has played.\n",
         chosen.len(),
         if chosen.len() == 1 { "" } else { "s" }
     );
-    for (i, c) in chosen.iter().enumerate() {
-        let s = &deck.slides[c.n - 1];
-        let n = c.states.len();
+    for (i, ch) in chosen.iter().enumerate() {
+        let s = &deck.slides[ch.n - 1];
+        let n = ch.states.len();
         t.push_str(&format!(
             "\nslide {} (position {}): {} state{}\n",
             s.id,
-            c.n,
+            ch.n,
             n,
             if n == 1 { "" } else { "s" }
         ));
@@ -1583,90 +1844,113 @@ fn builds_answer(
         if n == 1 && s.timeline.is_animated() {
             t.push_str("  (nothing on it changes on a click)\n");
         }
-        for note in &c.notes {
+        for note in &ch.notes {
             t.push_str(&format!("  Not shown: {note}\n"));
         }
-        if let (Some((pn, ph)), Some(prev)) = (&c.pair, deck.shown_before(s)) {
+        for (k, h) in ch.hashes.iter().enumerate() {
+            if let Some(why) = c.failed.get(h) {
+                t.push_str(&format!(
+                    "  {}: could not be drawn ({})\n",
+                    builds::label(s, k, n),
+                    why.trim()
+                ));
+            }
+        }
+        if !ch.capped.is_empty() {
+            t.push_str(&format!(
+                "  States {} are not drawn yet (one drawing takes so many); call render_slides with the same builds again to draw them.\n",
+                builds::ranges(&ch.capped)
+            ));
+        }
+        if ch.beyond {
+            let shown: Vec<usize> = (0..n).filter(|k| !ch.hashes[*k].is_empty()).collect();
+            t.push_str(&format!(
+                "  This call covers states {} of 0-{}; clicks picks others ({} at a time).\n",
+                builds::ranges(&shown),
+                n - 1,
+                builds::STATES_MAX
+            ));
+        }
+        if let (Some((pn, pk, ph)), Some(prev)) = (&ch.pair, deck.shown_before(s)) {
             for l in read::morph_lines(prev, s) {
                 t.push_str(&format!("{l}\n"));
             }
-            let pk = timing::states(&prev.timeline).len() - 1;
-            let row = vec![
-                (format!("{pn}·{pk}"), ph.clone()),
-                (format!("{}·0", c.n), c.hashes[0].clone()),
-            ];
-            if let Some(f) = compose(cx, path, &[row], 2, false) {
-                t.push_str(&format!(
-                    "![Morph: slide {} as it ends (left) · slide {} as it begins (right)](output:{f})\n",
-                    prev.id, s.id
-                ));
+            if drawn(ph) && drawn(&ch.hashes[0]) {
+                let row = vec![
+                    (format!("{pn}·{pk}"), ph.clone()),
+                    (format!("{}·0", ch.n), ch.hashes[0].clone()),
+                ];
+                if let Some(f) = compose(cx, path, &[row], 2, false) {
+                    t.push_str(&format!(
+                        "![Morph: slide {} as it ends (left) · slide {} as it begins (right)](output:{f})\n",
+                        prev.id, s.id
+                    ));
+                }
             }
         }
         for (_, k) in plan.full.iter().filter(|(si, _)| *si == i) {
             t.push_str(&format!(
                 "![{}](output:{dir}/{}.png)\n",
                 builds::label(s, *k, n),
-                c.hashes[*k]
+                ch.hashes[*k]
             ));
         }
-        // Problems at some builds only.
-        let pages: Vec<(usize, Page)> = c
-            .hashes
+        // Problems at every drawn state, or at some.
+        let pages: Vec<(usize, Page)> = want[i]
+            .drawn
             .iter()
-            .enumerate()
-            .filter(|(_, h)| !h.is_empty())
-            .filter_map(|(k, h)| Some((k, frame_page(cx, path, h)?)))
+            .filter_map(|k| Some((*k, frame_page(cx, path, &ch.hashes[*k])?)))
             .collect();
-        for (ks, who, msg) in builds::build_findings(deck, s, &c.states, &pages) {
-            let who = if who.is_empty() {
+        for f in builds::build_findings(deck, s, &ch.states, &pages) {
+            let who = if f.shape.is_empty() {
                 String::new()
             } else {
-                format!("\"{who}\": ")
+                format!("\"{}\": ", f.shape)
             };
-            t.push_str(&format!("  Only {}: {who}{msg}\n", builds::when(&ks, n)));
+            if f.every {
+                t.push_str(&format!("  At every state drawn: {who}{}\n", f.message));
+            } else {
+                t.push_str(&format!(
+                    "  Only {}: {who}{}\n",
+                    builds::when(&f.states, n),
+                    f.message
+                ));
+            }
         }
     }
     if !plan.sheet.is_empty() {
-        let max = plan
-            .sheet
-            .iter()
-            .map(|(_, a, b)| b - a + 1)
-            .max()
-            .unwrap_or(1);
+        let max = plan.sheet.iter().map(|(_, ks)| ks.len()).max().unwrap_or(1);
         let cols = (max as u32).clamp(2, 8);
         let rows: Vec<Vec<(String, String)>> = plan
             .sheet
             .iter()
-            .map(|(i, a, b)| {
-                let c = &chosen[*i];
-                (*a..=*b)
-                    .filter(|k| !c.hashes[*k].is_empty())
-                    .map(|k| (format!("{}·{k}", c.n), c.hashes[k].clone()))
+            .map(|(i, ks)| {
+                ks.iter()
+                    .map(|k| {
+                        (
+                            format!("{}·{k}", chosen[*i].n),
+                            chosen[*i].hashes[*k].clone(),
+                        )
+                    })
                     .collect()
             })
             .collect();
-        let names: Vec<String> = plan
+        let what: Vec<String> = plan
             .sheet
             .iter()
-            .map(|(i, _, _)| chosen[*i].n.to_string())
+            .map(|(i, ks)| format!("position {} states {}", chosen[*i].n, builds::ranges(ks)))
             .collect();
         if let Some(f) = compose(cx, path, &rows, cols, true) {
             t.push_str(&format!(
-                "\nEvery state, one slide a row, left to right (5·0 is position 5 before click 1, 5·2 after click 2):\n![states of slide{} {}](output:{f})\n",
-                if names.len() == 1 { "" } else { "s" },
-                names.join(", ")
+                "\nA contact sheet, one slide a row, left to right, each labelled position·state ({}):\n![{}](output:{f})\n",
+                what.join("; "),
+                what.join("; ")
             ));
         }
-        let id = chosen[plan.sheet[0].0].n;
+        let id = deck.slides[chosen[plan.sheet[0].0].n - 1].id;
         t.push_str(&format!(
-            "See states at full size with builds=\"id:{}\" clicks=\"3-6\" ({} at most at once{}).\n",
-            deck.slides[id - 1].id,
-            builds::PICTURES,
-            if plan.more {
-                "; the sheet shows 40 states at most: clicks picks where it starts"
-            } else {
-                ""
-            }
+            "See states at full size with builds=\"id:{id}\" clicks=\"3-6\" ({} at most at once).\n",
+            builds::PICTURES
         ));
     }
     t.push_str("\nNo picture shows motion (a path is drawn where it ends), emphasis (spin, grow, colour, transparency: shapes look as before it) or a chart built by series or category (drawn whole). LOOK at every state: what appears, leaves, covers or moves at each click.\n");
@@ -1768,11 +2052,13 @@ impl Plugin for Pptx {
                     Ok(p) => p,
                     Err(e) => return ToolResult::error(e),
                 };
-                if args["builds"]
-                    .as_str()
-                    .is_some_and(|b| !b.trim().is_empty())
-                {
-                    return render_builds(&cx, &path, &args, false);
+                if builds::arg_text(&args["builds"]).is_some() {
+                    return render_builds(&cx, &path, &args, false, host::now_ms());
+                }
+                if builds::arg_text(&args["clicks"]).is_some() {
+                    return ToolResult::error(
+                        "clicks picks states of a slide's builds: give builds too, e.g. builds=\"5\" clicks=\"3-6\"",
+                    );
                 }
                 match start_render(&cx, &path, "agent", false) {
                     Ok(Start::Ready) => answer(&cx, &path, &args),
@@ -1793,19 +2079,21 @@ impl Plugin for Pptx {
     }
 
     fn tool_resume(cx: Context, name: &str, job: &str) -> ToolResult {
+        let started = host::now_ms();
         let Some((path, kind)) = job_of(&cx, job) else {
             return ToolResult::error("that job is no longer known; call the tool again");
         };
         match (name, kind.as_str()) {
             ("render_slides", "frames") => {
-                advance_frames(&cx, &path, RESUME_BUDGET_MS);
                 let args = waited(&cx, job);
-                render_builds(&cx, &path, &args, true)
+                render_builds(&cx, &path, &args, true, started)
             }
-            ("render_slides", "copy") if waited(&cx, job)["builds"].is_string() => {
+            ("render_slides", "copy")
+                if builds::arg_text(&waited(&cx, job)["builds"]).is_some() =>
+            {
                 note_copy(&cx, &path, job);
                 let args = waited(&cx, job);
-                render_builds(&cx, &path, &args, true)
+                render_builds(&cx, &path, &args, true, started)
             }
             ("deck_read", _) => {
                 note_copy(&cx, &path, job);
@@ -1969,7 +2257,7 @@ fn finished(cx: &Context, end: &JobEnd) {
         return;
     };
     if kind == "frames" {
-        advance_frames(cx, &path, EVENT_BUDGET_MS);
+        advance_frames(cx, &path, host::now_ms() + EVENT_BUDGET_MS);
         return;
     }
     if kind == "copy" {
@@ -2171,5 +2459,111 @@ mod tests {
         }
         assert_eq!(m.len(), 16);
         assert!((14..30).all(|i| m[&format!("k{i}")]["v"] == i), "{m:?}");
+    }
+
+    /// A deck of `slides` slides, each about 0.5 MiB of XML with 39 shapes
+    /// that appear one a click (40 states).
+    pub fn synthetic(slides: usize) -> Vec<u8> {
+        let base = std::fs::read(format!(
+            "{}/tests/fixtures/timing/decks/triggers.pptx",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let z = zip::Zip::open(&base).unwrap();
+        let filler = "lorem ipsum dolor sit amet ".repeat(480);
+        let mut shapes = String::new();
+        let mut clicks = String::new();
+        for i in 0..39u32 {
+            let id = 10 + i;
+            shapes.push_str(&format!(
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="S{i}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{}" y="914400"/><a:ext cx="914400" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="800"/><a:t>{i} {filler}</a:t></a:r></a:p></p:txBody></p:sp>"#,
+                (i as i64 % 10) * 914_400
+            ));
+            clicks.push_str(&format!(
+                r#"<p:par><p:cTn id="{}" fill="hold"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="{}" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="{}" presetID="1" presetClass="entr" presetSubtype="0" fill="hold" nodeType="clickEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:set><p:cBhvr><p:cTn id="{}" dur="1" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="{id}"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>"#,
+                100 + 4 * i,
+                101 + 4 * i,
+                102 + 4 * i,
+                103 + 4 * i
+            ));
+        }
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{shapes}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr><p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>{clicks}</p:childTnLst></p:cTn><p:prevCondLst><p:cond evt="onPrev" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt="onNext" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing></p:sld>"#
+        );
+        let mut w = zip::Writer::new();
+        for e in &z.entries {
+            let slide = (1..=slides).any(|n| e.name == format!("ppt/slides/slide{n}.xml"));
+            if !slide {
+                w.raw(&e.name, &z.raw(&base, &e.name, 1 << 30).unwrap())
+                    .unwrap();
+            }
+        }
+        for n in 1..=slides {
+            let own = xml.replace("lorem", &format!("slide{n}"));
+            w.deflated(&format!("ppt/slides/slide{n}.xml"), own.as_bytes())
+                .unwrap();
+        }
+        w.finish()
+    }
+
+    /// Items 3 and 4: three 0.5 MiB slides of 40 states each, prepared as one
+    /// call prepares them (each slide parsed and followed once, frames hashed
+    /// as made, XML kept up to the cap), then packed.
+    #[test]
+    fn three_large_slides_of_forty_states_prepare_within_bounds() {
+        let bytes = synthetic(3);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/frames-check");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("synthetic.pptx"), &bytes).unwrap();
+        let zip = zip::Zip::open(&bytes).unwrap();
+        let deck = pptx::read(&zip, &bytes).unwrap();
+        let slide_bytes = zip.entry("ppt/slides/slide1.xml").unwrap().size;
+        assert!(slide_bytes > 500_000, "{slide_bytes}");
+        assert_eq!(timing::states(&deck.slides[0].timeline).len(), 40);
+        let pkg = Pkg {
+            src: Src::Bytes(bytes.clone()),
+            zip: zip::Zip::open(&bytes).unwrap(),
+            deck,
+            stamp: "s".into(),
+        };
+        let t = std::time::Instant::now();
+        let (chosen, kept, _) = prepare(&pkg, &[1, 2, 3], None, &|_| false, "v").unwrap();
+        let prep = t.elapsed();
+        let held: usize = kept.iter().map(|k| k.xml.len()).sum();
+        let capped: usize = chosen.iter().map(|c| c.capped.len()).sum();
+        // 118 distinct frames (the three empty first states are one), up
+        // to about 0.5 MiB each: one drawing takes some, the rest wait.
+        assert_eq!(
+            kept.len() + capped,
+            118,
+            "{} kept, {capped} capped",
+            kept.len()
+        );
+        assert!(held <= builds::XML_MAX && kept.len() <= builds::JOB_FRAMES_MAX && capped > 0);
+        assert!(chosen
+            .iter()
+            .all(|c| c.hashes.iter().all(|h| h.len() == 32)));
+        let t = std::time::Instant::now();
+        let ins: Vec<frames::FrameIn> = kept
+            .iter()
+            .map(|k| frames::FrameIn {
+                part: &k.part,
+                xml: &k.xml,
+            })
+            .collect();
+        let pack = frames::build(&pkg.zip, &pkg.src, &ins);
+        let packing = t.elapsed();
+        eprintln!(
+            "synthetic: slide {slide_bytes} B; prepare 3×40 states {} ms; {} frames held ({held} B), {capped} capped; pack {} ms, {} B",
+            prep.as_millis(),
+            kept.len(),
+            packing.as_millis(),
+            pack.as_ref().map(Vec::len).unwrap_or(0)
+        );
+        // With the first ones drawn, the next call takes the next ones.
+        let drawn: std::collections::BTreeSet<String> =
+            kept.iter().map(|k| k.hash.clone()).collect();
+        let (_, next, _) = prepare(&pkg, &[1, 2, 3], None, &|h| drawn.contains(h), "v").unwrap();
+        assert!(!next.is_empty() && next.iter().all(|k| !drawn.contains(&k.hash)));
     }
 }

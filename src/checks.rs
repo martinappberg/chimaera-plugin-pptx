@@ -10,6 +10,8 @@ use crate::pptx::{Deck, Kind, Rect, Shape, Slide, EMU_PT};
 pub struct Finding {
     pub slide: usize,
     pub shape: Option<String>,
+    /// The shape's id on its slide.
+    pub id: Option<u32>,
     /// Where the shape sits on its slide (EMU), for a link to it.
     pub rect: Option<Rect>,
     /// `error`, `warning` or `info`.
@@ -31,6 +33,7 @@ impl Finding {
         Finding {
             slide,
             shape: shape.map(|s| s.name.clone()).filter(|n| !n.is_empty()),
+            id: shape.map(|s| s.id),
             rect: shape.and_then(|s| s.rect),
             severity,
             code,

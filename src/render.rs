@@ -33,8 +33,16 @@ impl Doc {
         self.pdf.pages().len()
     }
 
-    /// Page `i` (0-based) `width` pixels wide, as straight RGBA.
+    /// Page `i` (0-based) `width` pixels wide, as straight RGBA. A page with
+    /// more text than `GLYPHS_DRAW_MAX` letters is refused: the rasterizer's
+    /// memory grows with them (about 170 MB at 60,000), past the component's.
     pub fn rgba(&self, i: usize, width: u32) -> Result<(u32, u32, Vec<u8>), String> {
+        let letters = self.letters(i);
+        if letters > GLYPHS_DRAW_MAX {
+            return Err(format!(
+                "too much text on the page to draw (about {letters} letters)"
+            ));
+        }
         let pages = self.pdf.pages();
         let page = pages.get(i).ok_or("no such page")?;
         let (w, _) = page.render_dimensions();
@@ -52,6 +60,15 @@ impl Doc {
             },
         );
         Ok(straight(pixmap))
+    }
+
+    /// How many letters page `i` draws (counted up to the collector's cap).
+    pub fn letters(&self, i: usize) -> usize {
+        self.measure(i)
+            .lines
+            .iter()
+            .map(|l| l.text.chars().count())
+            .sum()
     }
 
     /// The text lines LibreOffice drew on page `i`, in points (y down).
@@ -101,6 +118,47 @@ impl Doc {
         }
         out
     }
+}
+
+/// The program that wrote the PDF (`/Producer` in its info dictionary, as
+/// a literal or a UTF-16 hex string): `LibreOffice 26.8.2.2 (AARCH64)`.
+pub fn producer(bytes: &[u8]) -> Option<String> {
+    let key = b"/Producer";
+    let mut from = 0;
+    while let Some(at) = find(&bytes[from..], key) {
+        let mut i = from + at + key.len();
+        from = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        match bytes.get(i) {
+            Some(b'(') => {
+                let end = bytes[i..].iter().position(|b| *b == b')')?;
+                let s = String::from_utf8_lossy(&bytes[i + 1..i + end]).into_owned();
+                return Some(s.chars().take(80).collect());
+            }
+            Some(b'<') => {
+                let end = bytes[i..].iter().position(|b| *b == b'>')?;
+                let hex: Vec<u8> = bytes[i + 1..i + end]
+                    .chunks(2)
+                    .filter_map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok())
+                    .collect();
+                let s = if hex.starts_with(&[0xFE, 0xFF]) {
+                    let units: Vec<u16> = hex[2..]
+                        .chunks(2)
+                        .filter(|c| c.len() == 2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&units)
+                } else {
+                    String::from_utf8_lossy(&hex).into_owned()
+                };
+                return Some(s.chars().take(80).collect());
+            }
+            _ => continue,
+        }
+    }
+    None
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -368,6 +426,8 @@ struct Collector {
 }
 
 const GLYPHS_MAX: usize = 60_000;
+/// Letters a page may draw and still be rasterized in the component.
+pub const GLYPHS_DRAW_MAX: usize = 12_000;
 
 impl Collector {
     /// Glyphs joined into lines: the same run (or a neighbour on the same
@@ -498,6 +558,19 @@ mod tests {
         assert_eq!((w, h), (sheet.w, sheet.h));
         assert_eq!(rgba, sheet.rgba);
         assert_eq!(sheet.cols(), 3);
+    }
+
+    #[test]
+    fn the_producer_is_read_as_literal_or_utf16() {
+        assert_eq!(
+            producer(b"<</Producer (LibreOffice 7.6)>>").as_deref(),
+            Some("LibreOffice 7.6")
+        );
+        assert_eq!(
+            producer(b"<</Creator<FEFF0049>/Producer<FEFF004C004F002000320036>>>").as_deref(),
+            Some("LO 26")
+        );
+        assert_eq!(producer(b"no info"), None);
     }
 
     #[test]

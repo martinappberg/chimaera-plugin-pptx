@@ -5,7 +5,7 @@ import os, subprocess, sys, tempfile, time, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DIR = os.path.join(HERE, "..", "target", "frames-check")
-decks = sys.argv[1:] or ["entrances", "paragraphs", "triggers", "paths", "objects", "autofit"]
+decks = sys.argv[1:] or sorted(f[:-6] for f in os.listdir(DIR) if f.endswith(".count"))
 work = os.environ.get("FRAMES_CHECK_DIR") or tempfile.mkdtemp(prefix="frames-check-")
 os.makedirs(work, exist_ok=True)
 for name in decks:
