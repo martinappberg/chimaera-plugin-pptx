@@ -2,7 +2,8 @@
 //! directory from the tail, then single entries by name (stored or
 //! deflated), read through a `Source` that answers byte ranges — so a deck
 //! larger than one host read is read in pieces and its media are never
-//! inflated.
+//! inflated. `Writer` makes a package back: parts copied as their stored
+//! bytes (no inflate, no deflate) beside new ones deflated here; no zip64.
 
 /// Byte ranges of the package.
 #[allow(clippy::len_without_is_empty)]
@@ -40,6 +41,8 @@ pub struct Entry {
     compressed: u64,
     pub size: u64,
     local: u64,
+    /// The CRC-32 the directory gives: with the size, the part's stamp.
+    pub crc: u32,
 }
 
 pub struct Zip {
@@ -55,6 +58,13 @@ fn u16le(b: &[u8], at: usize) -> u16 {
 }
 fn u32le(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+impl Entry {
+    /// Its bytes as stored.
+    pub fn compressed_len(&self) -> u64 {
+        self.compressed
+    }
 }
 
 impl Zip {
@@ -88,6 +98,7 @@ impl Zip {
             }
             let flags = u16le(&cd, at + 8);
             let method = u16le(&cd, at + 10);
+            let crc = u32le(&cd, at + 16);
             let compressed = u32le(&cd, at + 20) as u64;
             let size = u32le(&cd, at + 24) as u64;
             let name_len = u16le(&cd, at + 28) as usize;
@@ -108,6 +119,7 @@ impl Zip {
                 compressed,
                 size,
                 local,
+                crc,
             });
             at = name_end + extra_len + comment_len;
         }
@@ -118,22 +130,51 @@ impl Zip {
         self.entries.iter().any(|e| e.name == name)
     }
 
-    /// One part's bytes, inflated; at most `PART_MAX`.
-    pub fn read(&self, src: &dyn Source, name: &str) -> Result<Vec<u8>, String> {
+    pub fn entry(&self, name: &str) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+
+    /// A part's stored bytes as the package keeps them (compressed or not),
+    /// with what a copy needs: method, CRC, size. At most `max` bytes.
+    pub fn raw(&self, src: &dyn Source, name: &str, max: u64) -> Result<Raw, String> {
         let e = self
-            .entries
-            .iter()
-            .find(|e| e.name == name)
+            .entry(name)
             .ok_or_else(|| format!("the package has no {name}"))?;
-        if e.size > PART_MAX || e.compressed > PART_MAX {
-            return Err(format!("{name} is over {} MiB", PART_MAX >> 20));
+        if e.compressed > max {
+            return Err(format!("{name} is over {} MiB", max >> 20));
         }
+        let data = self.stored(src, e)?;
+        Ok(Raw {
+            method: e.method,
+            crc: e.crc,
+            size: e.size,
+            data,
+        })
+    }
+
+    fn stored(&self, src: &dyn Source, e: &Entry) -> Result<Vec<u8>, String> {
+        let name = &e.name;
         let head = src.read(e.local, 30)?;
         if head.len() < 30 || head[..4] != [0x50, 0x4b, 0x03, 0x04] {
             return Err(format!("{name}: damaged local header"));
         }
         let data_at = e.local + 30 + u16le(&head, 26) as u64 + u16le(&head, 28) as u64;
         let raw = src.read(data_at, e.compressed as usize)?;
+        if raw.len() as u64 != e.compressed {
+            return Err(format!("{name}: cut short"));
+        }
+        Ok(raw)
+    }
+
+    /// One part's bytes, inflated; at most `PART_MAX`.
+    pub fn read(&self, src: &dyn Source, name: &str) -> Result<Vec<u8>, String> {
+        let e = self
+            .entry(name)
+            .ok_or_else(|| format!("the package has no {name}"))?;
+        if e.size > PART_MAX || e.compressed > PART_MAX {
+            return Err(format!("{name} is over {} MiB", PART_MAX >> 20));
+        }
+        let raw = self.stored(src, e)?;
         match e.method {
             0 => Ok(raw),
             8 => miniz_oxide::inflate::decompress_to_vec_with_limit(&raw, e.size as usize + 1)
@@ -145,5 +186,179 @@ impl Zip {
     pub fn read_text(&self, src: &dyn Source, name: &str) -> Result<String, String> {
         let bytes = self.read(src, name)?;
         String::from_utf8(bytes).map_err(|_| format!("{name} is not UTF-8 text"))
+    }
+}
+
+/// A part's bytes as stored, for a copy that never inflates them.
+pub struct Raw {
+    pub method: u16,
+    pub crc: u32,
+    pub size: u64,
+    pub data: Vec<u8>,
+}
+
+/// CRC-32 (IEEE), as zip keeps it.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, v) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *v = c;
+        }
+        t
+    });
+    let mut c = !0u32;
+    for b in bytes {
+        c = table[((c ^ u32::from(*b)) & 0xff) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
+/// A zip package written in memory: no zip64, so at most 65,535 entries
+/// and 4 GiB (callers stop far below, at what one output write takes).
+#[derive(Default)]
+pub struct Writer {
+    out: Vec<u8>,
+    cd: Vec<u8>,
+    count: usize,
+}
+
+impl Writer {
+    pub fn new() -> Writer {
+        Writer::default()
+    }
+
+    /// Bytes so far, without the directory still to come.
+    pub fn len(&self) -> usize {
+        self.out.len() + self.cd.len() + 22
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// A part copied as stored elsewhere: its bytes, method, CRC and size
+    /// as they were.
+    pub fn raw(&mut self, name: &str, raw: &Raw) -> Result<(), String> {
+        self.entry(name, raw.method, raw.crc, raw.size, &raw.data)
+    }
+
+    /// A new part, deflated here.
+    pub fn deflated(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let packed = miniz_oxide::deflate::compress_to_vec(bytes, 6);
+        self.entry(name, 8, crc32(bytes), bytes.len() as u64, &packed)
+    }
+
+    /// A new part, stored as is.
+    pub fn stored(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.entry(name, 0, crc32(bytes), bytes.len() as u64, bytes)
+    }
+
+    fn entry(
+        &mut self,
+        name: &str,
+        method: u16,
+        crc: u32,
+        size: u64,
+        data: &[u8],
+    ) -> Result<(), String> {
+        let offset = self.out.len() as u64;
+        if self.count >= 0xffff
+            || size >= 0xffff_ffff
+            || data.len() as u64 >= 0xffff_ffff
+            || offset + data.len() as u64 + 30 + name.len() as u64 >= 0xffff_ffff
+            || name.len() > 0xffff
+        {
+            return Err("the package would need zip64".into());
+        }
+        // Bit 11: the name is UTF-8. Time 00:00, date 1980-01-01.
+        let common = |h: &mut Vec<u8>| {
+            h.extend(20u16.to_le_bytes());
+            h.extend(0x0800u16.to_le_bytes());
+            h.extend(method.to_le_bytes());
+            h.extend(0u16.to_le_bytes());
+            h.extend(0x21u16.to_le_bytes());
+            h.extend(crc.to_le_bytes());
+            h.extend((data.len() as u32).to_le_bytes());
+            h.extend((size as u32).to_le_bytes());
+            h.extend((name.len() as u16).to_le_bytes());
+            h.extend(0u16.to_le_bytes());
+        };
+        self.out.extend(0x0403_4b50u32.to_le_bytes());
+        common(&mut self.out);
+        self.out.extend(name.as_bytes());
+        self.out.extend(data);
+        self.cd.extend(0x0201_4b50u32.to_le_bytes());
+        self.cd.extend(20u16.to_le_bytes());
+        common(&mut self.cd);
+        self.cd.extend([0u8; 8]); // comment, disk, internal, external (lo)
+        self.cd.extend(0u16.to_le_bytes()); // external (hi)
+        self.cd.extend((offset as u32).to_le_bytes());
+        self.cd.extend(name.as_bytes());
+        self.count += 1;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        let cd_off = self.out.len() as u32;
+        let cd_len = self.cd.len() as u32;
+        self.out.extend(&self.cd);
+        self.out.extend(0x0605_4b50u32.to_le_bytes());
+        self.out.extend([0u8; 4]);
+        self.out.extend((self.count as u16).to_le_bytes());
+        self.out.extend((self.count as u16).to_le_bytes());
+        self.out.extend(cd_len.to_le_bytes());
+        self.out.extend(cd_off.to_le_bytes());
+        self.out.extend(0u16.to_le_bytes());
+        self.out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc32_matches_the_standard_check_value() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn written_parts_read_back_stored_deflated_and_copied() {
+        let text = "<a>".repeat(500);
+        let mut w = Writer::new();
+        w.stored("s.txt", b"plain bytes").unwrap();
+        w.deflated("d.xml", text.as_bytes()).unwrap();
+        let first = w.finish();
+        let z = Zip::open(&first).unwrap();
+        assert_eq!(z.read(&first, "s.txt").unwrap(), b"plain bytes");
+        assert_eq!(z.read_text(&first, "d.xml").unwrap(), text);
+        let d = z.entry("d.xml").unwrap();
+        assert_eq!((d.method, d.crc), (8, crc32(text.as_bytes())));
+        assert!(d.compressed < d.size);
+        // Copied raw into a second package: the same stored bytes, still readable.
+        let mut w = Writer::new();
+        for name in ["d.xml", "s.txt"] {
+            let raw = z.raw(&first, name, 1 << 20).unwrap();
+            w.raw(name, &raw).unwrap();
+        }
+        let second = w.finish();
+        let z2 = Zip::open(&second).unwrap();
+        assert_eq!(z2.read_text(&second, "d.xml").unwrap(), text);
+        assert_eq!(z2.read(&second, "s.txt").unwrap(), b"plain bytes");
+        assert_eq!(
+            z.raw(&first, "d.xml", 1 << 20).unwrap().data,
+            z2.raw(&second, "d.xml", 1 << 20).unwrap().data
+        );
+        assert!(z.raw(&first, "d.xml", 4).is_err());
     }
 }
