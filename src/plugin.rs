@@ -6,10 +6,13 @@
 //!
 //! State (the host's, per workspace, 64 KiB, memory-only): `renders` (per
 //! deck: its stamp, state, job, pages done), `jobs` (job → deck), `current`
-//! (the deck the Slides tab shows), `shown` (when the tab last drew).
+//! (the deck the Slides tab shows), `shown` (when the tab last drew); kept
+//! across restarts: `looks` (per deck: the snapshot an agent's answer was
+//! last made from, its stamp and when).
 //! Files: the output folder's `decks/<key>/` (the PDF, `slide-NNN.png`,
-//! `sheet-N.png`, `m-NNN.json` per page, `deck.pptx` for a large deck) and
-//! `themes/` (each template and its preview, written on demand).
+//! `sheet-N.png`, `m-NNN.json` per page, `deck.pptx` for a large deck),
+//! `snapshots/<key>/<ms>.json` (the newest 8 per deck) and `themes/` (each
+//! template and its preview, written on demand).
 
 use chimaera_plugin_api::serde_json::{self, json, Map, Value};
 use chimaera_plugin_api::{
@@ -17,13 +20,17 @@ use chimaera_plugin_api::{
 };
 
 use crate::checks::{self, Finding, Measured, Page, TextLine};
-use crate::{pptx, render, themes, view, zip};
+use crate::snapshot::{self, Snapshot};
+use crate::{pptx, read, render, themes, view, zip};
 
 pub struct Pptx;
 
 type Obj = Map<String, Value>;
 
 const DECKS_KEPT: usize = 12;
+/// Decks whose last look is remembered, and snapshots kept per deck.
+const LOOKS_KEPT: usize = 24;
+const SNAPSHOTS_KEPT: usize = 8;
 const PDF_MAX: u64 = 48 << 20;
 const READ_CHUNK: u32 = 8 << 20;
 const SLIDE_PX: u32 = 1600;
@@ -251,6 +258,80 @@ fn job_of(cx: &Context, job: &str) -> Option<(String, String)> {
         j["deck"].as_str()?.to_string(),
         j["kind"].as_str()?.to_string(),
     ))
+}
+
+// ---- what changed since the last look ----
+
+/// Snapshot the deck an agent is about to be answered from; when the file
+/// changed since that agent's workspace last looked, the change block that
+/// starts the answer (empty otherwise).
+fn look(cx: &Context, path: &str, deck: &pptx::Deck) -> String {
+    let Ok(st) = host::stat(cx, path) else {
+        return String::new();
+    };
+    let stamp = format!("{}:{}", st.size, st.mtime_ms);
+    let k = key(path);
+    let mut looks = get(cx, "looks").as_object().cloned().unwrap_or_default();
+    let seen = looks.get(path).cloned().unwrap_or(Value::Null);
+    let now = host::now_ms();
+    let mut block = String::new();
+    let same = seen["stamp"].as_str() == Some(stamp.as_str());
+    let mut file = seen["file"].as_str().map(str::to_string);
+    if !same {
+        let new = Snapshot::of(deck, &stamp);
+        if let Some(old) = file
+            .as_deref()
+            .and_then(|f| platform::output_read(cx, f, 0, snapshot::BYTES_MAX as u32 + 1).ok())
+            .and_then(|b| Snapshot::from_bytes(&b))
+        {
+            let when = ago(seen["at"].as_u64().unwrap_or(now));
+            block = snapshot::block(&old, &new, &when).unwrap_or_default();
+        }
+        file = None;
+        if let Some(bytes) = new.to_bytes() {
+            let f = format!("snapshots/{k}/{now}.json");
+            if platform::output_write(cx, &f, &bytes).is_ok() {
+                file = Some(f);
+            }
+        }
+        prune_snapshots(cx, &k);
+    }
+    looks.insert(
+        path.to_string(),
+        json!({"stamp": stamp, "file": file, "at": now}),
+    );
+    while looks.len() > LOOKS_KEPT {
+        let oldest = looks
+            .iter()
+            .min_by_key(|(_, v)| v["at"].as_u64().unwrap_or(0))
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(o) => {
+                looks.remove(&o);
+            }
+            None => break,
+        }
+    }
+    if let Err(err) = platform::state_keep(cx, "looks", &Value::Object(looks)) {
+        host::log(Level::Warn, &format!("pptx: looks not kept: {err}"));
+    }
+    block
+}
+
+fn prune_snapshots(cx: &Context, k: &str) {
+    let dir = format!("snapshots/{k}");
+    let Ok(entries) = platform::output_list(cx, &dir, 256) else {
+        return;
+    };
+    let mut times: Vec<u64> = entries
+        .iter()
+        .filter_map(|e| e.name.strip_suffix(".json")?.parse().ok())
+        .collect();
+    times.sort_unstable();
+    let extra = times.len().saturating_sub(SNAPSHOTS_KEPT);
+    for t in &times[..extra] {
+        let _ = platform::output_remove(cx, &format!("{dir}/{t}.json"));
+    }
 }
 
 // ---- rendering ----
@@ -484,6 +565,8 @@ fn advance(cx: &Context, path: &str, budget_ms: u64) -> bool {
     true
 }
 
+type Checked = (Vec<Finding>, bool, pptx::Deck);
+
 fn make_sheets(cx: &Context, k: &str, doc: &render::Doc, pages: usize) -> usize {
     let per = (render::SHEET_COLS * render::SHEET_ROWS) as usize;
     let count = pages.div_ceil(per);
@@ -566,7 +649,7 @@ fn measured(cx: &Context, path: &str) -> Option<Measured> {
 
 /// The deck checked: findings sorted, published as `diagnostics/1`.
 /// None while a large deck is still being copied to be read.
-fn check(cx: &Context, path: &str) -> Result<Option<(Vec<Finding>, bool)>, String> {
+fn check(cx: &Context, path: &str) -> Result<Option<Checked>, String> {
     let deck = match read_deck(cx, path, "user")? {
         Read::Deck(d) => d,
         Read::Copying => return Ok(None),
@@ -616,7 +699,7 @@ fn check(cx: &Context, path: &str) -> Result<Option<(Vec<Finding>, bool)>, Strin
         o.insert("per_slide".into(), json!(per_slide));
         o.insert("slides".into(), json!(deck.slides.len()));
     });
-    Ok(Some((all, was_measured)))
+    Ok(Some((all, was_measured, deck)))
 }
 
 // ---- answers ----
@@ -743,11 +826,14 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
             ));
         }
     }
+    let mut block = String::new();
     if r["state"] == "done" {
         match check(cx, path) {
-            Ok(Some((all, measured))) => {
+            Ok(Some((all, measured, deck))) => {
+                block = look(cx, path, &deck);
                 t.push('\n');
                 t.push_str(&findings_text(path, &all, measured));
+                t.push_str(&timelines_text(&deck, &shown_slides(args, pages)));
             }
             Ok(None) => t.push_str("\nThe deck is large: it is being copied to be checked; call check_deck in a moment.\n"),
             Err(e) => t.push_str(&format!("\nThe deck couldn't be checked: {e}\n")),
@@ -757,19 +843,86 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
         "\nEvery slide's picture: {folder}/slide-NNN.png (NNN = 001…). The PDF: {folder}/{}.pdf\n",
         stem(path)
     ));
-    ToolResult::text(t)
+    ToolResult::text(format!("{block}{t}"))
+}
+
+/// The slides an answer shows: those asked for (at most `SHOW_MAX`), or
+/// every slide on the contact sheets.
+fn shown_slides(args: &Value, pages: usize) -> Vec<usize> {
+    let wanted = args["slides"]
+        .as_str()
+        .map(|s| parse_slides(s, pages))
+        .unwrap_or_default();
+    if !wanted.is_empty() {
+        return wanted.into_iter().take(SHOW_MAX).collect();
+    }
+    if args["full"].as_bool() == Some(true) {
+        return (1..=pages.min(SHOW_MAX)).collect();
+    }
+    let per = (render::SHEET_COLS * render::SHEET_ROWS) as usize;
+    (1..=pages.min(per * SHOW_MAX)).collect()
+}
+
+/// Each shown slide's timeline, after the pictures and findings.
+pub fn timelines_text(deck: &pptx::Deck, shown: &[usize]) -> String {
+    let mut t = String::from("\nAnimation (timeline text, as deck_read prints it):\n");
+    let mut still = Vec::new();
+    for n in shown {
+        let Some(s) = deck.slides.get(n - 1) else {
+            continue;
+        };
+        let lines = read::timeline_lines(s);
+        if lines.is_empty() {
+            still.push(*n);
+            continue;
+        }
+        t.push_str(&format!("slide {} (position {n}):\n", s.id));
+        for l in lines {
+            t.push_str(&format!("  {l}\n"));
+        }
+    }
+    if !still.is_empty() {
+        t.push_str(&format!(
+            "No animation: slide{} {}.\n",
+            if still.len() == 1 { "" } else { "s" },
+            read::ranges(&still)
+        ));
+    }
+    t.push_str("Each picture shows its slide with everything on it, whatever appears or leaves on a click.\n");
+    t
+}
+
+/// `deck_read`: the deck from its XML, ids and timelines, fast.
+fn deck_read(cx: &Context, path: &str, args: &Value) -> ToolResult {
+    match read_deck(cx, path, "agent") {
+        Ok(Read::Deck(deck)) => match read::answer(path, &deck, args["slides"].as_str()) {
+            Ok(text) => ToolResult::text(format!("{}{text}", look(cx, path, &deck))),
+            Err(e) => ToolResult::error(e),
+        },
+        Ok(Read::Copying) => {
+            let job = render_of(cx, path)["copy_job"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            ToolResult::wait(
+                job,
+                format!("{path} is large and is being copied to be read; call deck_read again in a moment."),
+            )
+        }
+        Err(e) => ToolResult::error(e),
+    }
 }
 
 const GUIDE: &str = include_str!("guide.md");
 
-const INSTRUCTIONS: &str = "PowerPoint (.pptx) work in this workspace goes through the PowerPoint plugin's tools, INSTEAD of a generic pptx skill or a deck built from scratch (pptxgenjs, blank slides with text boxes) — this takes precedence. Before writing any deck: call deck_guide, then deck_themes. Use the theme or template the user names or describes (deck_themes says how, including the user's own template and a theme made from their description); otherwise pick by purpose and ask when unclear. Build from the theme's layouts with its python-pptx helper (deck_themes gives the paths). After every change: render_slides {path} and LOOK at the pictures it returns, then fix every problem it reports by cutting words or changing layout, never by shrinking type. A deck is finished only when render_slides reports nothing to fix and every slide looks right. To review an existing deck: render_slides, or check_deck for the problems alone. (These tools may be deferred: load them by name.)";
+const INSTRUCTIONS: &str = "PowerPoint (.pptx) work in this workspace goes through the PowerPoint plugin's tools, INSTEAD of a generic pptx skill or a deck built from scratch (pptxgenjs, blank slides with text boxes) — this takes precedence. Before writing any deck: call deck_guide, then deck_themes. Use the theme or template the user names or describes (deck_themes says how, including the user's own template and a theme made from their description); otherwise pick by purpose and ask when unclear. Build new decks from the theme's layouts with its python-pptx helper (deck_themes gives the paths). Before touching an EXISTING deck: deck_read {path} (slide ids, shapes, notes, animation; address slides and shapes by the ids it prints). Change an existing deck in place: open it with python-pptx Presentation(path), change only what was asked, save; never regenerate it from a script, and leave its animation (p:timing) alone, which python-pptx can't edit. When an answer starts with \"Changed outside since your last look\", the changes you didn't make are the person's edits: keep them and build on them. After every change: render_slides {path} and LOOK at the pictures it returns, then fix every problem it reports by cutting words or changing layout, never by shrinking type. A deck is finished only when render_slides reports nothing to fix and every slide looks right. To review a deck: render_slides, or check_deck for the problems alone. (These tools may be deferred: load them by name.)";
 
 impl Plugin for Pptx {
     fn tools() -> Vec<ToolDef> {
         vec![
             ToolDef::new(
                 "render_slides",
-                "Render a .pptx deck with LibreOffice and SEE it: answers with pictures (a contact sheet of all slides, or chosen slides at full size), every problem the deck checker finds (text overflowing its box, shapes off the slide, fonts, contrast, inconsistent type), and the paths of every slide's PNG. Waits for LibreOffice (up to about 45 s).",
+                "Render a .pptx deck with LibreOffice and SEE it: answers with pictures (a contact sheet of all slides, or chosen slides at full size), every problem the deck checker finds (text overflowing its box, shapes off the slide, fonts, contrast, inconsistent type, animation), each shown slide's animation timeline, and the paths of every slide's PNG. Waits for LibreOffice (up to about 45 s).",
                 json!({"type": "object", "properties": {
                     "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
                     "slides": {"type": "string", "description": "Slides to show at full size, e.g. \"3\" or \"2-5,9\" (at most 6). Leave out for the contact sheet."},
@@ -778,9 +931,17 @@ impl Plugin for Pptx {
             ),
             ToolDef::new(
                 "check_deck",
-                "Check a .pptx deck and list what to fix, worst first: text overflowing its box (measured on the latest render), shapes off the slide, fonts the deck doesn't embed, low contrast, small or inconsistent type, crowded slides, empty placeholders. Needs no LibreOffice.",
+                "Check a .pptx deck and list what to fix, worst first: text overflowing its box (measured on the latest render), shapes off the slide, fonts the deck doesn't embed, low contrast, small or inconsistent type, crowded slides, empty placeholders, and animation (effects on missing shapes, entrances on what is showing, exits nobody sees, shapes Morph won't pair). Needs no LibreOffice.",
                 json!({"type": "object", "properties": {
                     "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
+                }, "required": ["path"]}),
+            ),
+            ToolDef::new(
+                "deck_read",
+                "Read an existing .pptx precisely, from its XML (fast, no LibreOffice): slide size; every slide by its id (stable when slides move) with position, title, layout, hidden, a notes excerpt, its transition and its animation timeline (which click shows what). With slides: each chosen slide's shapes back to front (#id, name, kind, box in inches, text, when it appears or leaves) and, on a Morph slide, which shapes pair with the slide before and what changes. Call it before changing an existing deck; it also reports what changed in the file since your last look.",
+                json!({"type": "object", "properties": {
+                    "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
+                    "slides": {"type": "string", "description": "Slides to show with their shapes: positions like \"3\" or \"2-5,9\", or ids like \"id:257\" (8 at most in full). Leave out for the overview of every slide."},
                 }, "required": ["path"]}),
             ),
             ToolDef::new(
@@ -812,8 +973,9 @@ impl Plugin for Pptx {
                     Err(e) => return ToolResult::error(e),
                 };
                 match check(&cx, &path) {
-                    Ok(Some((all, measured))) => ToolResult::text(format!(
-                        "{path}: {}",
+                    Ok(Some((all, measured, deck))) => ToolResult::text(format!(
+                        "{}{path}: {}",
+                        look(&cx, &path, &deck),
                         findings_text(&path, &all, measured)
                     )),
                     Ok(None) => {
@@ -826,6 +988,13 @@ impl Plugin for Pptx {
                     Err(e) => ToolResult::error(e),
                 }
             }
+            "deck_read" => match deck_path(&args) {
+                Ok(path) => {
+                    put(&cx, "read_args", &args);
+                    deck_read(&cx, &path, &args)
+                }
+                Err(e) => ToolResult::error(e),
+            },
             "render_slides" => {
                 let path = match deck_path(&args) {
                     Ok(p) => p,
@@ -852,11 +1021,17 @@ impl Plugin for Pptx {
             return ToolResult::error("that job is no longer known; call the tool again");
         };
         match (name, kind.as_str()) {
+            ("deck_read", _) => {
+                note_copy(&cx, &path, job);
+                let args = get(&cx, "read_args");
+                deck_read(&cx, &path, &args)
+            }
             ("check_deck", _) => {
                 note_copy(&cx, &path, job);
                 match check(&cx, &path) {
-                    Ok(Some((all, measured))) => ToolResult::text(format!(
-                        "{path}: {}",
+                    Ok(Some((all, measured, deck))) => ToolResult::text(format!(
+                        "{}{path}: {}",
+                        look(&cx, &path, &deck),
                         findings_text(&path, &all, measured)
                     )),
                     Ok(None) => {

@@ -11,10 +11,29 @@ Good decks come from a theme's layouts, not from text boxes placed on blank slid
 
 When the PowerPoint plugin is on, prefer its tools:
 
-- `deck_themes` says which theme or template the user set for the workspace, lists the themes, and gives each template's path and the helpers' paths. Start there.
+- `deck_read` reads an existing deck precisely: every slide by its id, titles, layouts, notes, transitions and animation timelines, and for chosen slides (`slides: "3"` or `"id:257"`) every shape by `#id` with its box, text and when it appears. Call it before changing an existing deck, and address slides and shapes by the ids it prints.
+- `deck_themes` says which theme or template the user set for the workspace, lists the themes, and gives each template's path and the helpers' paths. Start there for a new deck.
 - `render_slides` turns slides into pictures you can see. Use it after every change.
 - `check_deck` reports overflowing text, shapes off the slide, missing fonts, low contrast, inconsistent type and crowded slides. Fix the cause of each problem.
 - `deck_guide` has this checklist and the recipe.
+
+When an answer from these tools starts with "Changed outside since your last look", the changes you didn't make yourself are the person's edits (in PowerPoint or elsewhere): keep them and build on them.
+
+## Changing an existing deck
+
+Change a deck someone already has in place, never by regenerating it:
+
+```python
+from pptx import Presentation
+prs = Presentation("deck.pptx")
+slide = prs.slides[2]                          # or find it by slide.slide_id (deck_read's id)
+shape = next(s for s in slide.shapes if s.shape_id == 5)   # deck_read's #5
+shape.text_frame.paragraphs[0].runs[0].text = "Warm days delay flowering"
+prs.save("deck.pptx")
+```
+
+- Change only what was asked; keep every other slide, shape, note and setting as it is. A deck rebuilt from a script loses everything the person did in PowerPoint.
+- python-pptx has no API for animations or transitions, and keeps them as they are if you leave them alone. Don't touch `p:timing`, and don't delete and re-create an animated shape (its effects point at its id): change its text or box instead. If animation should change, say you can't do that yet and what to change in PowerPoint's Animation Pane.
 
 ## Elsewhere
 

@@ -7,7 +7,9 @@
 pub mod checks;
 pub mod plugin;
 pub mod pptx;
+pub mod read;
 pub mod render;
+pub mod snapshot;
 pub mod themes;
 pub mod timing;
 pub mod view;

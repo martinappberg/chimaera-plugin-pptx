@@ -192,6 +192,8 @@ pub fn static_checks(deck: &Deck) -> Vec<Finding> {
         small_type(slide, &mut out);
         crowded(slide, &mut out);
         placeholders(slide, &mut out);
+        animation(slide, &mut out);
+        morph(deck, slide, &mut out);
     }
     fonts(deck, &mut out);
     title_sizes(deck, &mut out);
@@ -486,6 +488,220 @@ fn title_sizes(deck: &Deck, out: &mut Vec<Finding>) {
                     "Remove the size set on the title's text so the layout's size applies.",
                 ));
             }
+        }
+    }
+}
+
+/// More clicks than this on one slide is worth a note.
+const CLICKS_NOTE: usize = 12;
+
+fn step_name(k: usize) -> String {
+    if k == 0 {
+        "On load".into()
+    } else {
+        format!("Click {k}")
+    }
+}
+
+const NO_ANIM_EDIT: &str =
+    "Ask the person to fix it in PowerPoint's Animation Pane: agents can't change animations yet.";
+
+/// What the slide's animation gets wrong: effects on shapes that aren't
+/// there, entrances on what is already showing, exits of what isn't, too
+/// many clicks, effects the viewer only approximates, an animated title.
+fn animation(slide: &Slide, out: &mut Vec<Finding>) {
+    let tl = &slide.timeline;
+    if let Some(code) = tl.skipped {
+        out.push(Finding::new(
+            slide.n,
+            None,
+            "info",
+            "anim-not-read",
+            format!(
+                "The animation wasn't read ({}): Chimaera's viewer shows the slide without it.",
+                crate::timing::skipped_reason(code)
+            ),
+            "Simplify the slide's animation, or split the slide.",
+        ));
+        return;
+    }
+    let mut missing = BTreeSet::new();
+    let all = tl
+        .effects()
+        .map(|(k, e)| (step_name(k), e))
+        .chain(tl.interactive.iter().flat_map(|i| {
+            i.clicks.iter().flatten().map(move |e| {
+                (
+                    i.trigger
+                        .as_ref()
+                        .map_or("A shape's click".to_string(), |t| {
+                            format!("A click on #{t}")
+                        }),
+                    e,
+                )
+            })
+        }));
+    for (when, e) in all {
+        let Some(t) = &e.target else { continue };
+        if t.id().and_then(|i| slide.shape(i)).is_none() && missing.insert(t.spid().to_string()) {
+            out.push(Finding::new(
+                slide.n,
+                None,
+                "warning",
+                "anim-missing-target",
+                format!(
+                    "{when}'s {} animates #{}, which isn't on this slide: PowerPoint drops or repairs that effect.",
+                    e.name,
+                    t.spid()
+                ),
+                NO_ANIM_EDIT,
+            ));
+        }
+    }
+    // Visibility, step by step as the show plays it.
+    let mut hidden = crate::timing::initially_hidden(tl);
+    let mut said = BTreeSet::new();
+    for (k, step) in tl.steps.iter().enumerate() {
+        let mut order: Vec<&crate::timing::Effect> = step.iter().collect();
+        order.sort_by_key(|e| e.start);
+        for e in order {
+            let (Some(t), Some(v)) = (&e.target, e.sets) else {
+                continue;
+            };
+            let key = t.key();
+            let shape = t.id().and_then(|i| slide.shape(i));
+            let label = format!("#{}", key.replace(":p", " ¶").replace(':', " "));
+            if v && !hidden.contains(&key) && e.class_str() == "entr" && said.insert(key.clone()) {
+                out.push(Finding::new(
+                    slide.n,
+                    shape,
+                    "warning",
+                    "anim-already-visible",
+                    format!("{} enters {label} ({}), but it is already on screen then: the entrance shows nothing new.", step_name(k), e.name),
+                    NO_ANIM_EDIT,
+                ));
+            }
+            if !v && hidden.contains(&key) && said.insert(key.clone()) {
+                out.push(Finding::new(
+                    slide.n,
+                    shape,
+                    "warning",
+                    "anim-exit-unseen",
+                    format!("{} takes {label} away ({}), but it isn't visible then: nobody sees it leave.", step_name(k), e.name),
+                    NO_ANIM_EDIT,
+                ));
+            }
+            if v {
+                hidden.remove(&key);
+            } else {
+                hidden.insert(key);
+            }
+        }
+    }
+    if tl.clicks() > CLICKS_NOTE {
+        out.push(Finding::new(
+            slide.n,
+            None,
+            "info",
+            "many-clicks",
+            format!(
+                "{} clicks on one slide: the audience waits through each.",
+                tl.clicks()
+            ),
+            "Split the slide, or bring things in together (with the previous effect).",
+        ));
+    }
+    let others: Vec<String> = tl
+        .effects()
+        .map(|(_, e)| e)
+        .chain(
+            tl.interactive
+                .iter()
+                .flat_map(|i| i.clicks.iter().flatten()),
+        )
+        .filter(|e| e.name == "other")
+        .map(|e| format!("{} {}", e.class_str(), e.preset))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !others.is_empty() {
+        out.push(Finding::new(
+            slide.n,
+            None,
+            "info",
+            "anim-outside-vocabulary",
+            format!(
+                "Effects outside Chimaera's vocabulary ({}): PowerPoint plays them; Chimaera's viewer plays each as a fade.",
+                others.join(", ")
+            ),
+            "Nothing to do for PowerPoint. For the same look everywhere, ask the person to use a common effect (fade, fly, wipe, zoom).",
+        ));
+    }
+    for s in slide.shapes.iter().filter(|s| s.is_title()) {
+        if tl
+            .effects()
+            .any(|(_, e)| e.target.as_ref().is_some_and(|t| t.id() == Some(s.id)))
+        {
+            out.push(Finding::new(
+                slide.n,
+                Some(s),
+                "info",
+                "animated-title",
+                "The title is animated: the audience reads the title first, and waits for it."
+                    .into(),
+                "Keep titles still and animate the content.",
+            ));
+        }
+    }
+}
+
+/// Morph pairs shapes by name only when they are the same kind (or both
+/// named `!!…`): a same-named partner of another kind fades instead.
+fn morph(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
+    let is_morph = slide
+        .timeline
+        .transition
+        .as_ref()
+        .is_some_and(|t| t.kind == "morph");
+    if !is_morph || slide.n < 2 {
+        return;
+    }
+    let Some(prev) = deck.slides.get(slide.n - 2) else {
+        return;
+    };
+    for p in prev
+        .shapes
+        .iter()
+        .filter(|s| s.group.is_none() && !s.name.starts_with("!!") && !s.name.is_empty())
+    {
+        if let Some(c) = slide
+            .shapes
+            .iter()
+            .find(|c| c.group.is_none() && c.name == p.name && c.morph_kind() != p.morph_kind())
+            .filter(|_| {
+                !slide
+                    .shapes
+                    .iter()
+                    .any(|c| c.name == p.name && c.morph_kind() == p.morph_kind())
+            })
+        {
+            out.push(Finding::new(
+                slide.n,
+                Some(c),
+                "warning",
+                "morph-kind",
+                format!(
+                    "\"{}\" is a {} here and a {} on slide {}: Morph won't turn one into the other, it fades one out and the other in.",
+                    c.name,
+                    c.what(),
+                    p.what(),
+                    prev.n
+                ),
+                &format!(
+                    "Name both shapes \"!!{}\" (python-pptx: shape.name = \"!!{}\") so Morph pairs them, or make them the same kind.",
+                    p.name, p.name
+                ),
+            ));
         }
     }
 }
@@ -940,5 +1156,116 @@ mod tests {
         let f = measured_checks(&deck(vec![a, b]), &measured);
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(f[0].message.contains("\"Inter\"") && !f[0].message.contains("Calibri"));
+    }
+
+    fn corpus(name: &str) -> Deck {
+        let bytes = std::fs::read(format!(
+            "{}/tests/fixtures/timing/decks/{name}.pptx",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let z = crate::zip::Zip::open(&bytes).unwrap();
+        crate::pptx::read(&z, &bytes).unwrap()
+    }
+
+    fn anim_codes(deck: &Deck) -> Vec<(usize, &'static str)> {
+        static_checks(deck)
+            .into_iter()
+            .filter(|f| {
+                f.code.starts_with("anim")
+                    || f.code.starts_with("morph")
+                    || f.code == "many-clicks"
+                    || f.code == "animated-title"
+            })
+            .map(|f| (f.slide, f.code))
+            .collect()
+    }
+
+    #[test]
+    fn powerpoints_own_animation_has_nothing_to_fix() {
+        for name in [
+            "entrances",
+            "exits-emphasis",
+            "interactive",
+            "morph",
+            "objects",
+            "paragraphs",
+            "paths",
+            "transitions",
+            "triggers",
+        ] {
+            let bad: Vec<String> = static_checks(&corpus(name))
+                .iter()
+                .filter(|f| {
+                    f.severity != "info"
+                        && (f.code.starts_with("anim") || f.code.starts_with("morph"))
+                })
+                .map(Finding::line)
+                .collect();
+            assert!(bad.is_empty(), "{name}: {bad:#?}");
+        }
+        assert_eq!(
+            anim_codes(&corpus("entrances")),
+            [(4, "anim-outside-vocabulary")]
+        );
+    }
+
+    #[test]
+    fn animation_mistakes_are_found() {
+        use crate::timing::parse_text;
+        let mut d = corpus("triggers");
+        // Shape D (#5) deleted, its fly-in left behind.
+        d.slides[0].shapes.retain(|s| s.id != 5);
+        // An entrance on what is showing, an exit of what has gone, and a title.
+        d.slides[1].timeline = parse_text(
+            "1 click: fade-in #2 0.5s\n2 click: fade-in #2 0.5s\n3 click: disappear #3\n4 click: disappear #3",
+        )
+        .unwrap();
+        d.slides[1].shapes[1].ph = Some("title".into());
+        let mut many = String::new();
+        for k in 1..=13 {
+            many.push_str(&format!("{k} click: appear #2\n{k} click: appear #2\n"));
+        }
+        d.slides[2].timeline = parse_text(&many).unwrap();
+        let codes = anim_codes(&d);
+        for want in [
+            (1, "anim-missing-target"),
+            (2, "anim-already-visible"),
+            (2, "anim-exit-unseen"),
+            (2, "animated-title"),
+            (3, "many-clicks"),
+        ] {
+            assert!(codes.contains(&want), "{want:?} in {codes:#?}");
+        }
+        let f = static_checks(&d)
+            .into_iter()
+            .find(|f| f.code == "anim-exit-unseen")
+            .unwrap();
+        assert!(
+            f.message.starts_with("Click 4 takes #3 away"),
+            "{}",
+            f.message
+        );
+        assert!(f.place("t.pptx").unwrap().contains("xywh="));
+    }
+
+    #[test]
+    fn a_same_named_partner_of_another_kind_wont_morph() {
+        let mut d = corpus("morph");
+        let box2 = d.slides[1]
+            .shapes
+            .iter_mut()
+            .find(|s| s.name == "Box")
+            .unwrap();
+        box2.geom = Some("ellipse".into());
+        let f: Vec<Finding> = static_checks(&d)
+            .into_iter()
+            .filter(|f| f.code == "morph-kind")
+            .collect();
+        assert_eq!(f.len(), 1, "{f:#?}");
+        assert_eq!(f[0].slide, 2);
+        assert!(f[0].fix.contains("\"!!Box\""), "{}", f[0].fix);
+        // The corpus's own !! pair (rect → ellipse) morphs.
+        assert!(anim_codes(&corpus("morph")).is_empty());
     }
 }
