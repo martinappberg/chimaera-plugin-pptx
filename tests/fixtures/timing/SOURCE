@@ -1,6 +1,5 @@
-Vendored from martinappberg/chimaera at commit c36fc5e0 (branch claude/pptx-motion, not yet on main):
+Vendored from martinappberg/chimaera at commit b3d0eac8 (main; martinappberg/chimaera#416):
 web-ui/src/lib/previews/fixtures/pptx-timing/ README.md, decks/, goldens/, cases/, fallbacks.json and colors.json.
 src/timing.rs (golden_parity) holds the Rust parser to every goldens/*.json, byte for byte;
 src/color.rs holds the colour model to colors.json; src/checks.rs reads fallbacks.json.
 A change here is a contract change: re-vendor them all together and update this commit.
-Before a release, point this at the commit that merged it into chimaera's main.
