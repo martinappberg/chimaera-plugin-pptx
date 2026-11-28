@@ -36,7 +36,7 @@ Themes: `.venv/bin/python themes/build.py --preview` (see [themes/README.md](the
 |---|---|
 | `src/plugin.rs` | Tools, the Check action, the Slides and Themes tabs, the render pipeline |
 | `src/pptx.rs` | The deck model: slide → layout → master → theme inheritance; slide and shape ids, notes |
-| `src/timing.rs`, `src/timing/` | Animation and transitions as PowerPoint writes them and the state after each click (hidden, moved, and what emphasis holds), held to Chimaera's timing contract (`tests/fixtures/timing`) byte for byte; `text.rs` the timeline text and its reader, `golden.rs` the golden writer (tests only), `js.rs` ECMAScript's number reading |
+| `src/timing.rs`, `src/timing/` | Animation and transitions as PowerPoint writes them and the state after each click (hidden, moved, and what emphasis holds), held to Chimaera's timing contract (`tests/fixtures/timing`) byte for byte; `text.rs` the timeline text and its reader, `golden.rs` the golden writer (tests only) |
 | `src/color.rs` | The viewer's colour model (scheme colours, modifiers, `hsl`/`rgb` offsets), held to vectors the viewer's TypeScript wrote (`tests/fixtures/color`, rebuilt by `make_vectors.py <pptxColor.ts> <commit>`) |
 | `src/read.rs` | `deck_read`'s answer: slides by id, shape inventory, Morph pairs |
 | `src/snapshot.rs` | Snapshots of a deck and what changed between two of them |

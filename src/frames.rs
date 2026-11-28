@@ -13,7 +13,7 @@
 //!   text after it keeps its place, and no glyph is drawn or measured);
 //! - a hidden `:bg` with every paragraph hidden cuts the shape; with any
 //!   paragraph showing the box is drawn and noted (R5);
-//! - a moved shape's `a:off` shifts by its summed path offset × the slide size
+//! - a moved shape's `a:off` shifts by its path offset from its layout place (R18) × the slide size
 //!   (in its group's child space when it sits in a group); a moved paragraph
 //!   or background is not drawn moved, and noted;
 //! - `p:timing`, `p:transition` and `show="0"` are cut, so LibreOffice draws
@@ -406,7 +406,7 @@ fn clamp_pos(v: i64, span: i64) -> i64 {
     v.clamp(-lim, lim)
 }
 
-/// Where a shape's own geometry lands in a frame: its summed path offset
+/// Where a shape's own geometry lands in a frame: its path offset (R18)
 /// (slide EMU), its held size factors about its centre and its held turn
 /// (degrees, clockwise on the slide, on top of its own rotation).
 #[derive(Debug, Clone, Copy, PartialEq)]

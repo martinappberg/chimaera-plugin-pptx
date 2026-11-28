@@ -148,8 +148,9 @@ pub struct Effect {
     pub path: Option<String>,
     /// Its visibility sets, in document order.
     pub vis: Vec<Vis>,
-    /// Its motion paths and their own targets (R18).
-    pub motions: Vec<(Option<Target>, String)>,
+    /// Its motion paths, each with its own target and its end in
+    /// thousandths of a ms from the effect's start (R10; None: never), R18.
+    pub motions: Vec<(Option<Target>, String, Option<i128>)>,
     /// The effect node's own timing modifiers and `fill`, as written
     /// (R24, R25): accel/decel in 100000ths, repeat in 1000ths (None:
     /// `indefinite`).
@@ -347,6 +348,10 @@ pub fn skipped_reason(code: &str) -> &'static str {
         "too-deep" => "its animation nests deeper than 32",
         "too-many-effects" => "it has more than 2,000 effects",
         "too-many-clicks" => "it has more than 300 clicks",
+        "colour-too-large" => {
+            "a colour change in it has more than 8 attributes or transforms, or one shape's colour changes more than 16 times"
+        }
+        "unexpected" => "what its emphasis holds would take more memory than a slide may",
         _ => "it couldn't be read",
     }
 }
@@ -672,6 +677,8 @@ struct Behaviour<'a, 'i> {
     end: Option<i128>,
     /// An `indefinite` repeatCount: the effect never ends (R11).
     forever: bool,
+    /// A colour past R21's cap.
+    too_large: bool,
     bhv: Bhv,
 }
 
@@ -724,7 +731,7 @@ fn behaviours<'a, 'i>(list: Option<Node<'a, 'i>>, base: i64, out: &mut Vec<Behav
                 .and_then(|c| el(c, "attrNameLst"))
                 .into_iter()
                 .flat_map(|l| els(l, "attrName"))
-                .map(|a| js_trim(&node_text(a)).to_string())
+                .map(element_text)
                 .collect(),
             end,
             kind: behaviour_kind(b),
@@ -735,22 +742,75 @@ fn behaviours<'a, 'i>(list: Option<Node<'a, 'i>>, base: i64, out: &mut Vec<Behav
             target,
             end,
             forever: rep.is_none(),
+            too_large: name == "animClr" && clr_too_large(b),
             bhv,
         });
     }
 }
 
-/// Every text inside `n`, as a string (entities decoded).
-fn node_text(n: Node) -> String {
-    n.descendants()
+/// An element's text as XML gives it (R23a): comments and processing
+/// instructions are not text, a CDATA section is its content as written,
+/// references are decoded (roxmltree does all three), then trimmed of
+/// XML's whitespace (space, tab, CR, LF).
+fn element_text(n: Node) -> String {
+    let t: String = n
+        .descendants()
         .filter(|d| d.is_text())
         .filter_map(|d| d.text())
-        .collect()
+        .collect();
+    t.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+        .to_string()
 }
 
-/// `numOf`: a number attribute that isn't blank, finite.
+/// R2a: a plain decimal (an optional sign, digits with an optional
+/// fraction or a fraction alone, an optional exponent), nothing around
+/// it; None for anything else and for a value that isn't finite.
+pub fn decimal(v: &str) -> Option<f64> {
+    let b = v.as_bytes();
+    let mut i = usize::from(matches!(b.first(), Some(b'+' | b'-')));
+    let digits = |i: &mut usize| {
+        let s = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        *i - s
+    };
+    let int = digits(&mut i);
+    let mut frac = 0;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        frac = digits(&mut i);
+    }
+    if int + frac == 0 {
+        return None;
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if digits(&mut i) == 0 {
+            return None;
+        }
+    }
+    if i != b.len() {
+        return None;
+    }
+    v.parse::<f64>().ok().filter(|x| x.is_finite())
+}
+
 fn num_of(v: Option<&str>) -> Option<f64> {
-    v.and_then(js_number)
+    v.and_then(decimal)
+}
+
+/// A time value as a number (R28): a `fltVal`/`intVal`, or a `strVal`
+/// whose text is an R2a decimal; a `boolVal` never is.
+pub fn decimal_of(v: Option<&Tv>) -> Option<f64> {
+    match v? {
+        Tv::Num(n) => n.is_finite().then_some(*n),
+        Tv::Str(s) => decimal(s),
+        Tv::Bool(_) => None,
+    }
 }
 
 /// A time value holder's first element (`p:to`, `p:val`).
@@ -774,26 +834,41 @@ fn qualified(n: Node, a: &roxmltree::Attribute) -> String {
 }
 
 /// The colour a holder (`p:to`, `p:by`, `p:from`) gives: its first element.
-pub(crate) fn clr_of(holder: Option<Node>) -> Option<Clr> {
+fn clr_of(holder: Option<Node>) -> Option<Clr> {
     let c = holder?.children().find(|c| c.is_element())?;
     Some(clr_el(c))
 }
 
-/// A colour element as written (`a:schemeClr val="accent2"` with its mods).
-/// What one colour keeps (a real one has a value or three and at most
-/// about six transforms) and how long a chain of `by` changes on one part
-/// grows: bounds on a state's size whatever the file says. Provisional:
-/// the contract will name the final numbers.
-pub const CLR_ATTRS_MAX: usize = 8;
-pub const CLR_MODS_MAX: usize = 8;
+/// R21's colour caps: a colour element in a `p:animClr` with more
+/// unprefixed attributes or child transforms than `CLR_PARTS_MAX`, or more
+/// `p:by` changes than `BY_MAX` for one target key and first `attrName`
+/// over the main sequence, makes the slide play plain (`colour-too-large`).
+pub const CLR_PARTS_MAX: usize = 8;
 pub const BY_MAX: usize = 16;
 
+/// Whether an `p:animClr`'s `p:to`, `p:by` or `p:from` colour is past R21's
+/// cap.
+fn clr_too_large(b: Node) -> bool {
+    ["to", "by", "from"].iter().any(|h| {
+        el(b, h)
+            .and_then(|h| h.children().find(|c| c.is_element()))
+            .is_some_and(|c| {
+                c.attributes().filter(|a| a.namespace().is_none()).count() > CLR_PARTS_MAX
+                    || c.children().filter(|m| m.is_element()).count() > CLR_PARTS_MAX
+            })
+    })
+}
+
+/// A colour element as written (`a:schemeClr val="accent2"` with its
+/// mods). A shape's own colours are read with this too: there, past
+/// `CLR_PARTS_MAX` the first ones are kept (a real colour carries a value or
+/// three and a handful of transforms).
 pub(crate) fn clr_el(c: Node) -> Clr {
-    // A prefixed attribute (another namespace) is not part of a colour.
+    // A prefixed attribute (another namespace) is never part of a colour.
     let mut attrs: Vec<(String, String)> = c
         .attributes()
         .filter(|a| a.namespace().is_none())
-        .take(CLR_ATTRS_MAX)
+        .take(CLR_PARTS_MAX)
         .map(|a| (qualified(c, &a), a.value().to_string()))
         .collect();
     attrs.sort_by(|x, y| {
@@ -807,7 +882,7 @@ pub(crate) fn clr_el(c: Node) -> Clr {
         mods: c
             .children()
             .filter(|m| m.is_element())
-            .take(CLR_MODS_MAX)
+            .take(CLR_PARTS_MAX)
             .map(|m| {
                 (
                     m.tag_name().name().to_string(),
@@ -873,11 +948,7 @@ fn visibility(b: &Behaviour) -> Option<bool> {
     if b.node.tag_name().name() != "set" {
         return None;
     }
-    let names_it = el(b.node, "cBhvr")
-        .and_then(|c| el(c, "attrNameLst"))
-        .into_iter()
-        .flat_map(|l| els(l, "attrName"))
-        .any(|a| a.text().map(str::trim) == Some("style.visibility"));
+    let names_it = b.bhv.attrs.iter().any(|a| a == "style.visibility");
     if !names_it {
         return None;
     }
@@ -897,7 +968,7 @@ fn round_div(n: i128, d: i128) -> Option<i64> {
     i64::try_from(n.checked_add(d / 2)? / d).ok()
 }
 
-fn effect(ctn: Node, start: i64, first: bool) -> Effect {
+fn effect(ctn: Node, start: i64, first: bool) -> Result<Effect, &'static str> {
     let class = ctn.attribute("presetClass").map(str::to_string);
     let preset = int(ctn.attribute("presetID")).unwrap_or(0);
     let subtype = int(ctn.attribute("presetSubtype")).unwrap_or(0);
@@ -910,6 +981,9 @@ fn effect(ctn: Node, start: i64, first: bool) -> Effect {
     };
     let mut bs = Vec::new();
     behaviours(el(ctn, "childTnLst"), 0, &mut bs);
+    if bs.iter().any(|b| b.too_large) {
+        return Err("colour-too-large");
+    }
     // R11: the latest finite end (thousandths), times the effect's own
     // repeat and reversal (millionths), rounded once.
     let latest = bs.iter().filter_map(|b| b.end).max();
@@ -951,17 +1025,17 @@ fn effect(ctn: Node, start: i64, first: bool) -> Effect {
         }
     }
     let (name, dir) = vocab(class.as_deref().unwrap_or(""), preset, subtype);
-    let motions: Vec<(Option<Target>, String)> = bs
+    let motions: Vec<(Option<Target>, String, Option<i128>)> = bs
         .iter()
         .filter(|b| b.node.tag_name().name() == "animMotion")
         .filter_map(|b| {
             b.node
                 .attribute("path")
-                .map(|p| (b.target.clone(), p.to_string()))
+                .map(|p| (b.target.clone(), p.to_string(), b.end))
         })
         .collect();
     let path = if name == "path" {
-        motions.first().map(|(_, p)| p.clone())
+        motions.first().map(|(_, p, _)| p.clone())
     } else {
         None
     };
@@ -984,7 +1058,7 @@ fn effect(ctn: Node, start: i64, first: bool) -> Effect {
             }),
         _ => None,
     };
-    Effect {
+    Ok(Effect {
         trigger,
         part,
         param,
@@ -1008,28 +1082,41 @@ fn effect(ctn: Node, start: i64, first: bool) -> Effect {
         repeat: rep.map(|r| r as i64),
         fill: ctn.attribute("fill").map(str::to_string),
         bhv: bs.into_iter().map(|b| b.bhv).collect(),
-    }
+    })
 }
 
 /// The effects under one click group, in document order, each started at
 /// the summed delays on its path below the group (R6, R9).
-fn click_group(group_ctn: Node) -> Vec<Effect> {
-    fn visit(list: Option<Node>, offset: i64, out: &mut Vec<Effect>) {
-        let Some(list) = list else { return };
+fn click_group(group_ctn: Node) -> Result<Vec<Effect>, &'static str> {
+    fn visit(list: Option<Node>, offset: i64, out: &mut Vec<Effect>) -> Result<(), &'static str> {
+        let Some(list) = list else { return Ok(()) };
         for n in list.children().filter(|c| is_container(*c)) {
             let Some(ctn) = el(n, "cTn") else { continue };
             let at = offset.saturating_add(delay_of(ctn));
             if is_effect(ctn) {
                 let first = out.is_empty();
-                out.push(effect(ctn, at, first));
+                out.push(effect(ctn, at, first)?);
             } else {
-                visit(el(ctn, "childTnLst"), at, out);
+                visit(el(ctn, "childTnLst"), at, out)?;
             }
         }
+        Ok(())
     }
     let mut out = Vec::new();
-    visit(el(group_ctn, "childTnLst"), 0, &mut out);
-    out
+    visit(el(group_ctn, "childTnLst"), 0, &mut out)?;
+    Ok(out)
+}
+
+/// Click groups' effects, empty groups dropped (R6).
+fn read_groups(groups: Vec<Node>) -> Result<Vec<Vec<Effect>>, &'static str> {
+    let mut out = Vec::new();
+    for g in groups {
+        let g = click_group(g)?;
+        if !g.is_empty() {
+            out.push(g);
+        }
+    }
+    Ok(out)
 }
 
 /// A sequence's click groups: its `cTn`'s child time nodes.
@@ -1092,11 +1179,7 @@ fn timing(tm: Node) -> Result<Steps, &'static str> {
         return Err("too-many-clicks");
     }
     // R6: a group with no effects isn't a click.
-    let mut steps: Vec<Vec<Effect>> = groups
-        .into_iter()
-        .map(click_group)
-        .filter(|g| !g.is_empty())
-        .collect();
+    let mut steps = read_groups(groups)?;
     // R8: a first group that doesn't open with a click runs on entry.
     let starts_itself = steps
         .first()
@@ -1105,23 +1188,35 @@ fn timing(tm: Node) -> Result<Steps, &'static str> {
     if !starts_itself {
         steps.insert(0, Vec::new());
     }
-    let interactive = seqs
+    let mut interactive = Vec::new();
+    for c in seqs
         .iter()
         .filter(|c| c.attribute("nodeType") == Some("interactiveSeq"))
-        .map(|c| Interactive {
+    {
+        interactive.push(Interactive {
             trigger: el(*c, "stCondLst")
                 .into_iter()
                 .flat_map(|l| els(l, "cond"))
                 .filter(|cd| cd.attribute("evt") == Some("onClick"))
                 .find_map(|cd| target_in(el(cd, "tgtEl")))
                 .map(|t| t.spid().to_string()),
-            clicks: groups_of(*c)
-                .into_iter()
-                .map(click_group)
-                .filter(|g| !g.is_empty())
-                .collect(),
-        })
-        .collect();
+            clicks: read_groups(groups_of(*c))?,
+        });
+    }
+    // R21: a `by` chain on one target key and first attribute is bounded
+    // over the main sequence.
+    let mut chains: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for b in steps.iter().flatten().flat_map(|e| &e.bhv) {
+        let (BKind::Color { by: Some(_), .. }, Some(t)) = (&b.kind, &b.target) else {
+            continue;
+        };
+        let first = b.attrs.first().map_or(String::new(), |a| a.to_lowercase());
+        let n = chains.entry((t.key(), first)).or_insert(0);
+        *n += 1;
+        if *n > BY_MAX {
+            return Err("colour-too-large");
+        }
+    }
     Ok((steps, interactive))
 }
 
@@ -1147,6 +1242,11 @@ pub fn parse_sized(sld: Node, part_bytes: usize) -> Timeline {
             }
             Err(code) => tl.skipped = Some(code),
         }
+    }
+    if held_total(&tl) > HELD_MAX {
+        tl.steps = vec![Vec::new()];
+        tl.interactive = Vec::new();
+        tl.skipped = Some("unexpected");
     }
     tl
 }
@@ -1289,40 +1389,83 @@ pub fn holds(e: &Effect, b: &Bhv) -> bool {
     matches!(b.fill.as_deref(), Some("hold" | "freeze"))
 }
 
-/// `p:anim`'s value at `q` when every value is a plain number (R28).
-fn anim_number(tav: &[Tav], q: f64) -> Option<f64> {
-    let n = tav.len();
-    if n == 0 {
+/// `p:anim`'s keyframes (R28): progress (0–1) → value, in document order;
+/// None when it has no value (a `valueType` other than `num`, `calcmode`
+/// `fmla`, a `tav` with a formula, a value that isn't a decimal, a time
+/// outside 0–1 or before the one before it). Without `tav`s, `from` (else
+/// `cur`, the value held so far) to `to`, or to `from + by`, or to `cur`.
+pub fn anim_keys(b: &Bhv, cur: f64) -> Option<Vec<(f64, f64)>> {
+    let BKind::Anim {
+        calcmode,
+        value_type,
+        by,
+        from,
+        to,
+        tav,
+    } = &b.kind
+    else {
+        return None;
+    };
+    if value_type.as_deref().is_some_and(|v| v != "num") || calcmode.as_deref() == Some("fmla") {
         return None;
     }
-    let mut keys: Vec<(f64, f64)> = Vec::with_capacity(n);
-    for (i, t) in tav.iter().enumerate() {
-        let Some(Tv::Num(v)) = t.val else { return None };
-        if t.fmla.as_deref().is_some_and(|f| !f.is_empty()) {
-            return None;
+    if !tav.is_empty() {
+        let n = tav.len();
+        let mut keys: Vec<(f64, f64)> = Vec::with_capacity(n);
+        for (i, t) in tav.iter().enumerate() {
+            if t.fmla.as_deref().is_some_and(|f| !f.is_empty()) {
+                return None;
+            }
+            let v = decimal_of(t.val.as_ref())?;
+            let at = match t.tm {
+                Some(tm) => tm as f64 / 100000.0,
+                None if n == 1 => 0.0,
+                None => i as f64 / (n - 1) as f64,
+            };
+            if !(0.0..=1.0).contains(&at) || keys.last().is_some_and(|k| at < k.0) {
+                return None;
+            }
+            keys.push((at, v));
         }
-        let at = match t.tm {
-            Some(tm) => tm as f64 / 100000.0,
-            None if n == 1 => 0.0,
-            None => i as f64 / (n - 1) as f64,
-        };
-        keys.push((at, v));
+        return Some(keys);
     }
-    if q <= keys[0].0 {
-        return Some(keys[0].1);
+    let from = match from {
+        None => cur,
+        Some(f) => decimal(f)?,
+    };
+    let to = match (to, by) {
+        (Some(t), _) => decimal(t)?,
+        (None, Some(by)) => from + decimal(by)?,
+        (None, None) => cur,
+    };
+    Some(vec![(0.0, from), (1.0, to)])
+}
+
+/// The keyframes' value at progress `q` (R28): the first before the
+/// first, the last after the last; at a time several share, the last of
+/// them; between two, linear (`discrete`: the earlier one).
+pub fn key_value(keys: &[(f64, f64)], q: f64, discrete: bool) -> f64 {
+    if q < keys[0].0 {
+        return keys[0].1;
     }
-    for i in 1..keys.len() {
-        let (a_at, a_v) = keys[i - 1];
-        let (z_at, z_v) = keys[i];
-        if q <= z_at {
-            return Some(if z_at == a_at {
-                z_v
-            } else {
-                a_v + ((z_v - a_v) * (q - a_at)) / (z_at - a_at)
-            });
+    let mut i = 0;
+    while i + 1 < keys.len() && keys[i + 1].0 <= q {
+        i += 1;
+    }
+    let (a_at, a_v) = keys[i];
+    match keys.get(i + 1) {
+        Some(&(z_at, z_v)) if q != a_at && !discrete => {
+            a_v + ((z_v - a_v) * (q - a_at)) / (z_at - a_at)
         }
+        _ => a_v,
     }
-    Some(keys[n - 1].1)
+}
+
+/// A held `p:anim`'s value at `q` from `cur`, the value held so far.
+fn anim_held(b: &Bhv, q: f64, cur: f64) -> Option<f64> {
+    let keys = anim_keys(b, cur)?;
+    let discrete = matches!(&b.kind, BKind::Anim { calcmode: Some(c), .. } if c == "discrete");
+    Some(key_value(&keys, q, discrete))
 }
 
 const ROTATION_ATTRS: &[&str] = &["r", "ppt_r", "style.rotation"];
@@ -1345,36 +1488,49 @@ struct Held {
     color: BTreeMap<String, HeldColors>,
 }
 
+impl Held {
+    /// How many values a state built from this holds (each `by` change
+    /// counted): what `HELD_MAX` bounds.
+    fn size(&self) -> usize {
+        self.scale.len()
+            + self.turn.len()
+            + self.opacity.len()
+            + self
+                .color
+                .values()
+                .flat_map(|c| [&c.fill, &c.line, &c.text])
+                .flatten()
+                .map(|p| 1 + p.by.len())
+                .sum::<usize>()
+    }
+}
+
 enum Change<'a> {
     Scale(&'a Bhv, f64),
     Rot(&'a Bhv, f64),
-    Turn(f64),
+    AnimTurn(&'a Bhv, f64),
+    AnimOpacity(&'a Bhv, f64),
     Opacity(f64),
     Color(&'static str, &'a Bhv),
     Switch(&'static str, bool, bool),
 }
 
-/// The held changes one behaviour makes, if any (R26–R29).
-fn change_of(b: &Bhv, q: f64) -> Option<Change<'_>> {
+/// The held change one behaviour makes, if any (R26–R29). `body`: it is on
+/// the whole of a split shape, whose text takes no colour (R32).
+fn change_of(b: &Bhv, q: f64, body: bool) -> Option<Change<'_>> {
     let has = |a: &str| b.attrs.iter().any(|x| x == a);
     match &b.kind {
         BKind::Scale { .. } => Some(Change::Scale(b, q)),
         BKind::Rot { .. } => Some(Change::Rot(b, q)),
-        BKind::Anim { tav, .. } if b.attrs.iter().any(|a| ROTATION_ATTRS.contains(&a.as_str())) => {
-            anim_number(tav, q).map(Change::Turn)
+        BKind::Anim { .. } if b.attrs.iter().any(|a| ROTATION_ATTRS.contains(&a.as_str())) => {
+            Some(Change::AnimTurn(b, q))
         }
-        BKind::Anim { tav, .. } if has("style.opacity") => anim_number(tav, q).map(Change::Opacity),
-        BKind::Set { to } if has("style.opacity") => {
-            let v = match to {
-                Some(Tv::Num(v)) => Some(*v),
-                Some(Tv::Str(s)) => js_number(s),
-                _ => None,
-            };
-            v.map(Change::Opacity)
-        }
+        BKind::Anim { .. } if has("style.opacity") => Some(Change::AnimOpacity(b, q)),
+        BKind::Set { to } if has("style.opacity") => decimal_of(to.as_ref()).map(Change::Opacity),
         BKind::Color { to, by, .. } if q == 1.0 => {
             let part = b.attrs.iter().find_map(|a| color_part(a))?;
-            (to.is_some() || by.is_some()).then_some(Change::Color(part, b))
+            (!(body && part == "text") && (to.is_some() || by.is_some()))
+                .then_some(Change::Color(part, b))
         }
         BKind::Set { to } if q == 1.0 => {
             let a = b.attrs.first().map(String::as_str).unwrap_or("");
@@ -1399,6 +1555,13 @@ fn change_of(b: &Bhv, q: f64) -> Option<Change<'_>> {
     }
 }
 
+/// Sets a held number unless it isn't finite (R31: the value stays).
+fn set_finite(m: &mut BTreeMap<String, f64>, key: &str, v: f64) {
+    if v.is_finite() {
+        m.insert(key.to_string(), v);
+    }
+}
+
 fn apply_change(key: &str, c: &Change, held: &mut Held) {
     match c {
         Change::Scale(b, q) => {
@@ -1419,7 +1582,10 @@ fn apply_change(key: &str, c: &Change, held: &mut Held) {
                     None => from,
                 }
             };
-            held.scale.insert(key.to_string(), (axis(0), axis(1)));
+            let next = (axis(0), axis(1));
+            if next.0.is_finite() && next.1.is_finite() {
+                held.scale.insert(key.to_string(), next);
+            }
         }
         Change::Rot(b, q) => {
             let BKind::Rot { by, from, to } = &b.kind else {
@@ -1428,19 +1594,28 @@ fn apply_change(key: &str, c: &Change, held: &mut Held) {
             let cur = held.turn.get(key).copied().unwrap_or(0.0);
             let from = from.map_or(cur, |f| f as f64 / 60000.0);
             if let Some(to) = to {
-                held.turn
-                    .insert(key.to_string(), from + (*to as f64 / 60000.0 - from) * q);
+                set_finite(
+                    &mut held.turn,
+                    key,
+                    from + (*to as f64 / 60000.0 - from) * q,
+                );
             } else if let Some(by) = by {
-                held.turn
-                    .insert(key.to_string(), from + (*by as f64 / 60000.0) * q);
+                set_finite(&mut held.turn, key, from + (*by as f64 / 60000.0) * q);
             }
         }
-        Change::Turn(v) => {
-            held.turn.insert(key.to_string(), *v);
+        Change::AnimTurn(b, q) => {
+            let cur = held.turn.get(key).copied().unwrap_or(0.0);
+            if let Some(v) = anim_held(b, *q, cur) {
+                set_finite(&mut held.turn, key, v);
+            }
         }
-        Change::Opacity(v) => {
-            held.opacity.insert(key.to_string(), *v);
+        Change::AnimOpacity(b, q) => {
+            let cur = held.opacity.get(key).copied().unwrap_or(1.0);
+            if let Some(v) = anim_held(b, *q, cur) {
+                set_finite(&mut held.opacity, key, v);
+            }
         }
+        Change::Opacity(v) => set_finite(&mut held.opacity, key, *v),
         Change::Color(part, b) => {
             let BKind::Color { to, by, .. } = &b.kind else {
                 return;
@@ -1451,11 +1626,7 @@ fn apply_change(key: &str, c: &Change, held: &mut Held) {
                 c.to = Some(to.clone());
                 c.by.clear();
             } else if let Some(by) = by {
-                // A chain past `BY_MAX` keeps its first changes (the cap
-                // bounds every state's size).
-                if c.by.len() < BY_MAX {
-                    c.by.push(by.clone());
-                }
+                c.by.push(by.clone());
             }
         }
         Change::Switch(part, solid, on) => {
@@ -1470,9 +1641,42 @@ fn apply_change(key: &str, c: &Change, held: &mut Held) {
     }
 }
 
+/// Most paragraphs one held change on a paragraph range reaches (R31).
+pub const HELD_PARAGRAPHS: u32 = 256;
+
+/// R32: the shapes whose text the main sequence animates by paragraph.
+/// PowerPoint draws their text apart from their body, and a change on the
+/// whole shape acts on the body alone.
+pub fn split_shapes(tl: &Timeline) -> BTreeSet<String> {
+    tl.steps
+        .iter()
+        .flatten()
+        .flat_map(|e| &e.bhv)
+        .filter_map(|b| match &b.target {
+            Some(Target::Paras(id, _, _)) => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The keys a held change on `t` is kept under (R31, R32): each paragraph
+/// of a range (the first `HELD_PARAGRAPHS`), a split shape's body for its
+/// whole, else its own key.
+pub fn held_keys(t: &Target, split: &BTreeSet<String>) -> Vec<String> {
+    match t {
+        Target::Paras(id, st, end) => (*st..=*end)
+            .take(HELD_PARAGRAPHS as usize)
+            .map(|n| format!("{id}:p{n}-{n}"))
+            .collect(),
+        Target::Shape(id) if split.contains(id) => vec![format!("{id}:bg")],
+        _ => vec![t.key()],
+    }
+}
+
 /// One step's held changes, in the order their behaviours end (R30).
-fn apply_held(step: &[Effect], held: &mut Held) {
+fn apply_held(step: &[Effect], held: &mut Held, split: &BTreeSet<String>) {
     let mut changes: Vec<(Option<i128>, usize, String, Change)> = Vec::new();
+    let mut order = 0;
     for e in step {
         for b in &e.bhv {
             let Some(t) = &b.target else { continue };
@@ -1485,17 +1689,17 @@ fn apply_held(step: &[Effect], held: &mut Held) {
                 end_progress(e, b)
             };
             let Some(q) = q else { continue };
-            let Some(c) = change_of(b, q) else { continue };
+            let body = matches!(t, Target::Shape(id) if split.contains(id));
             let at = b.end.map(|end| i128::from(e.start) * 1000 + end);
-            changes.push((at, changes.len(), t.key(), c));
+            order += 1;
+            for key in held_keys(t, split) {
+                if let Some(c) = change_of(b, q, body) {
+                    changes.push((at, order, key, c));
+                }
+            }
         }
     }
-    changes.sort_by(|a, b| match (a.0, b.0) {
-        (Some(x), Some(y)) => x.cmp(&y).then(a.1.cmp(&b.1)),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => a.1.cmp(&b.1),
-    });
+    changes.sort_by(|a, b| end_order((a.0, a.1), (b.0, b.1)));
     for (_, _, key, c) in &changes {
         apply_change(key, c, held);
     }
@@ -1644,21 +1848,6 @@ pub fn path_end(path: &str) -> (f64, f64) {
     (x, y)
 }
 
-/// How a path's end (R19) combines with the offset the target has from
-/// paths before it (R18). The contract at 787ec1eb sums them; PowerPoint's
-/// own rendering replaces (each path is an offset from the shape's layout
-/// position, the latest wins), and the contract will say so: flip
-/// `PATHS_REPLACE` when that wording and its goldens are vendored.
-pub const PATHS_REPLACE: bool = false;
-
-fn combine_paths(before: (f64, f64), end: (f64, f64)) -> (f64, f64) {
-    if PATHS_REPLACE {
-        end
-    } else {
-        (before.0 + end.0, before.1 + end.1)
-    }
-}
-
 /// R18: 4 decimals, half away from zero, never −0.
 fn round4(v: f64) -> f64 {
     let r = v.signum() * (v.abs() * 10_000.0).round() / 10_000.0;
@@ -1670,7 +1859,7 @@ fn round4(v: f64) -> f64 {
 }
 
 /// The slide after each step: the targets not on screen (sorted as
-/// strings), each target's summed path offset, and what emphasis holds
+/// strings), each target's path offset from its layout place, and what emphasis holds
 /// (R24–R31), each map only with targets away from the identity, rounded
 /// as the contract writes them.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1763,6 +1952,18 @@ pub fn initially_hidden(tl: &Timeline) -> BTreeSet<String> {
         .collect()
 }
 
+/// The order changes in a step apply in (R17, R18, R30): by when they end
+/// (thousandths of a ms into the step; None, never, goes last), ties in
+/// document order.
+fn end_order(a: (Option<i128>, usize), b: (Option<i128>, usize)) -> std::cmp::Ordering {
+    match (a.0, b.0) {
+        (Some(x), Some(y)) => x.cmp(&y).then(a.1.cmp(&b.1)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.1.cmp(&b.1),
+    }
+}
+
 /// A step's visibility sets in the order they end (R17): (key, visible).
 pub fn step_events(step: &[Effect]) -> Vec<(String, bool)> {
     let mut ev: Vec<(Option<i128>, usize, String, bool)> = Vec::new();
@@ -1774,19 +1975,55 @@ pub fn step_events(step: &[Effect]) -> Vec<(String, bool)> {
             }
         }
     }
-    ev.sort_by(|a, b| match (a.0, b.0) {
-        (Some(x), Some(y)) => x.cmp(&y).then(a.1.cmp(&b.1)),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => a.1.cmp(&b.1),
-    });
+    ev.sort_by(|a, b| end_order((a.0, a.1), (b.0, b.1)));
     ev.into_iter().map(|(_, _, k, v)| (k, v)).collect()
+}
+
+/// A step's motion paths in the order they end (R18; one that never ends
+/// goes last, ties in document order): (target key, end point).
+pub fn step_paths(step: &[Effect]) -> Vec<(String, (f64, f64))> {
+    type Path = (Option<i128>, usize, String, (f64, f64));
+    let mut ps: Vec<Path> = Vec::new();
+    for e in step.iter().filter(|e| e.name == "path") {
+        for (t, p, end) in &e.motions {
+            let Some(t) = t else { continue };
+            let at = end.map(|end| i128::from(e.start) * 1000 + end);
+            ps.push((at, ps.len(), t.key(), path_end(p)));
+        }
+    }
+    ps.sort_by(|a, b| end_order((a.0, a.1), (b.0, b.1)));
+    ps.into_iter().map(|(_, _, k, end)| (k, end)).collect()
+}
+
+/// Most held values a slide's states may carry in all (`Held::size` summed
+/// over its states). R31 keeps a change on a paragraph range per
+/// paragraph, up to 256 of them, so a small hostile part could otherwise
+/// hold hundreds of thousands of values in every one of 301 states. Real
+/// decks hold a few hundred; past this the slide plays plain, `unexpected`
+/// (R22: the implementation's own limit, never reached by the corpus).
+pub const HELD_MAX: usize = 250_000;
+
+/// What the slide's states would hold in all, counted without building
+/// them; stops counting once past `HELD_MAX`.
+fn held_total(tl: &Timeline) -> usize {
+    let split = split_shapes(tl);
+    let mut held = Held::default();
+    let mut total = 0usize;
+    for step in &tl.steps {
+        apply_held(step, &mut held, &split);
+        total = total.saturating_add(held.size());
+        if total > HELD_MAX {
+            break;
+        }
+    }
+    total
 }
 
 pub fn states(tl: &Timeline) -> Vec<State> {
     let mut hidden = initially_hidden(tl);
     let mut moved: BTreeMap<String, (f64, f64)> = BTreeMap::new();
     let mut held = Held::default();
+    let split = split_shapes(tl);
     let mut out = Vec::new();
     for step in &tl.steps {
         for (key, visible) in step_events(step) {
@@ -1796,15 +2033,12 @@ pub fn states(tl: &Timeline) -> Vec<State> {
                 hidden.insert(key);
             }
         }
-        for e in step.iter().filter(|e| e.name == "path") {
-            for (t, p) in &e.motions {
-                let Some(t) = t else { continue };
-                let end = path_end(p);
-                let m = moved.entry(t.key()).or_insert((0.0, 0.0));
-                *m = combine_paths(*m, end);
-            }
+        // A path is an offset from its target's layout place: the one that
+        // ends last replaces any before it (R18).
+        for (key, end) in step_paths(step) {
+            moved.insert(key, end);
         }
-        apply_held(step, &mut held);
+        apply_held(step, &mut held, &split);
         let mut st = State {
             hidden: hidden.iter().cloned().collect(),
             moved: moved
@@ -1824,8 +2058,6 @@ mod golden;
 #[cfg(test)]
 pub use golden::*;
 
-mod js;
-pub(crate) use js::{js_number, js_trim};
 mod text;
 pub use text::*;
 #[cfg(test)]
@@ -1850,9 +2082,11 @@ mod tests {
         "emphasis",
         "entrances",
         "exits-emphasis",
+        "filters",
         "interactive",
         "morph",
         "objects",
+        "order",
         "paragraphs",
         "paths",
         "transitions",
@@ -1967,7 +2201,7 @@ mod tests {
                 "{name}: bytes"
             );
         }
-        assert_eq!((decks.len(), cases.len()), (13, 10));
+        assert_eq!((decks.len(), cases.len()), (15, 15));
     }
 
     /// R9: PowerPoint wrote every `after` to start when all before it ended.
@@ -2046,10 +2280,16 @@ mod tests {
         assert_eq!(t.steps[3][0].name, "transparency");
         assert_eq!(t.steps[3][0].dur, None);
 
-        // paths 2: two paths add up on one shape.
+        // paths 2: a second path replaces the first (PowerPoint's film:
+        // the shape snaps back to its layout x and ends 0.25 below it).
         let t = &corpus("paths").slides[1].timeline;
         let last = states(t).pop().unwrap();
-        assert_eq!(last.moved["2"], (0.25, 0.25));
+        assert_eq!(last.moved["2"], (0.0, 0.25));
+        // order 3: `Chained` (its second path starts where the first
+        // ended) ends 0.25 right and down; `Restart` 0.25 down.
+        let st = states(&corpus("order").slides[2].timeline);
+        assert_eq!(st[2].moved["2"], (0.25, 0.25));
+        assert_eq!(st[4].moved["3"], (0.0, 0.25));
 
         // morph 2–4: by object, word, character.
         let d = corpus("morph");
@@ -2767,7 +3007,6 @@ mod tests {
         let f =
             anim(r##"<p:tav tm="0" fmla="#ppt_x"><p:val><p:fltVal val="0.3"/></p:val></p:tav>"##);
         assert!(!last(&clicks(&[vec![fx("", &f)]])).holds());
-        assert_eq!(anim_number(&[], 0.5), None);
     }
 
     #[test]
@@ -2917,80 +3156,457 @@ mod tests {
         assert_eq!(js_number_text(-0.0), "0");
         assert_eq!(js_number_text(1e-7), "1e-7");
         assert_eq!(js_number_text(1e21), "1e+21");
-        assert_eq!(js_number(" 0x10 "), Some(16.0));
-        assert_eq!(js_number("1e"), None);
-        assert_eq!(js_number("Infinity"), None);
-        assert_eq!(js_number(".5"), Some(0.5));
     }
 
-    /// A hostile part (one colour change with 60,000 empty transforms,
-    /// then 299 clicks) once took 846 MB in `states()`: a colour keeps at
-    /// most `CLR_MODS_MAX` transforms, a `by` chain at most `BY_MAX`, and
-    /// every later state shares the colours instead of copying them.
+    /// R2a: a number is a plain decimal and nothing else.
     #[test]
-    fn a_colour_with_many_transforms_stays_small_in_every_state() {
-        let mods = "<a:x/>".repeat(60_000);
-        let clr = bh(
-            "animClr",
-            r#"clrSpc="hsl""#,
-            r#"dur="1" fill="hold""#,
-            "2",
-            "fillcolor",
-            &format!(
-                r#"<p:by><p:hsl xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" h="0" s="0" l="-10000">{mods}</p:hsl></p:by>"#
-            ),
-        );
-        let mut groups = vec![vec![fx(r#"fill="hold""#, &clr)]];
-        for _ in 0..298 {
-            groups.push(vec![fx(
-                "",
-                &bh(
-                    "set",
-                    "",
-                    r#"dur="1" fill="hold""#,
-                    "3",
-                    "style.visibility",
-                    r#"<p:to><p:strVal val="visible"/></p:to>"#,
-                ),
-            )]);
+    fn r2a_numbers_are_plain_decimals() {
+        for (v, want) in [
+            ("1", Some(1.0)),
+            ("-2.5", Some(-2.5)),
+            ("+.5", Some(0.5)),
+            ("5.", Some(5.0)),
+            ("1e3", Some(1000.0)),
+            ("1E-2", Some(0.01)),
+            ("150000", Some(150000.0)),
+            ("", None),
+            (" 1", None),
+            ("1 ", None),
+            ("\u{a0}1", None),
+            ("0x10", None),
+            ("0o7", None),
+            ("0b1", None),
+            ("Infinity", None),
+            ("NaN", None),
+            ("1e", None),
+            (".", None),
+            ("+", None),
+            ("1e400", None),
+            ("1,5", None),
+        ] {
+            assert_eq!(decimal(v), want, "{v:?}");
         }
-        // Many `by` changes on one part: the chain stops at BY_MAX.
-        let small = bh(
-            "animClr",
+        // A blank or hexadecimal scale point is absent: the grow holds
+        // nothing.
+        for xy in ["", "0x30000", " 150000"] {
+            let g = bh(
+                "animScale",
+                "",
+                r#"dur="500" fill="hold""#,
+                "2",
+                "",
+                &format!(r#"<p:by x="{xy}" y="{xy}"/>"#),
+            );
+            assert!(
+                !last(&clicks(&[vec![fx(r#"fill="hold""#, &g)]])).holds(),
+                "{xy:?}"
+            );
+        }
+    }
+
+    /// R21: a colour past its caps, or a `by` chain past 16 on one target
+    /// and attribute, makes the slide plain; the transition stays.
+    #[test]
+    fn r21_a_colour_past_its_caps_makes_the_slide_plain() {
+        let clr = |inner: &str| {
+            bh(
+                "animClr",
+                r#"clrSpc="hsl""#,
+                r#"dur="500" fill="hold""#,
+                "2",
+                "fillcolor",
+                inner,
+            )
+        };
+        let a = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main""#;
+        let mods = |n: usize| r#"<a:lumMod val="50000"/>"#.repeat(n);
+        let attrs = |n: usize| (0..n).map(|i| format!(r#" k{i}="1""#)).collect::<String>();
+        let ok = clicks(&[vec![fx(
             "",
-            r#"dur="1" fill="hold""#,
-            "4",
-            "fillcolor",
-            r#"<p:by><p:hsl h="0" s="0" l="-100"/></p:by>"#,
-        );
-        groups.push((0..40).map(|_| fx("", &small)).collect());
+            &clr(&format!(
+                r#"<p:to><a:srgbClr {a} val="FF0000"{}>{}</a:srgbClr></p:to>"#,
+                attrs(7),
+                mods(8)
+            )),
+        )]]);
+        assert_eq!(ok.skipped, None);
+        // 8 own attributes and a prefixed one: under the cap.
+        let prefixed = clicks(&[vec![fx(
+            "",
+            &clr(&format!(
+                r#"<p:to><a:srgbClr {a} xmlns:x="urn:x" x:e="1" val="FF0000"{}/></p:to>"#,
+                attrs(7)
+            )),
+        )]]);
+        assert_eq!(prefixed.skipped, None);
+        let st = last(&prefixed);
+        let to = st.color["2"].fill.as_ref().unwrap().to.as_ref().unwrap();
+        assert!(to.attrs.iter().all(|(k, _)| !k.contains(':')), "{to:?}");
+        for inner in [
+            format!(r#"<p:to><a:srgbClr {a} val="FF0000"{}/></p:to>"#, attrs(8)),
+            format!(
+                r#"<p:by><a:srgbClr {a} val="FF0000">{}</a:srgbClr></p:by>"#,
+                mods(9)
+            ),
+            format!(
+                r#"<p:from><a:srgbClr {a} val="FF0000">{}</a:srgbClr></p:from>"#,
+                mods(9)
+            ),
+            // 60,000 transforms once took 846 MB in `states()`.
+            format!(
+                r#"<p:by><p:hsl {a} h="0" s="0" l="1">{}</p:hsl></p:by>"#,
+                "<a:x/>".repeat(60_000)
+            ),
+        ] {
+            assert_eq!(
+                clicks(&[vec![fx("", &clr(&inner))]]).skipped,
+                Some("colour-too-large")
+            );
+        }
+        // A `by` chain: 16 on one target and attribute is fine, 17 is not;
+        // other targets or another first attribute count apart.
+        let by = |spid: &str, attr: &str| {
+            bh(
+                "animClr",
+                "",
+                r#"dur="1" fill="hold""#,
+                spid,
+                attr,
+                r#"<p:by><p:hsl h="0" s="0" l="-100"/></p:by>"#,
+            )
+        };
+        let chain = |n: usize, other: &str| {
+            let mut g: Vec<String> = (0..n).map(|_| fx("", &by("4", "fillcolor"))).collect();
+            g.extend((0..16).map(|_| fx("", &by(other, "fill.color"))));
+            g.extend((0..16).map(|_| fx("", &by("4", "FILL.color"))));
+            clicks(&[g])
+        };
+        assert_eq!(chain(16, "5").skipped, None);
+        assert_eq!(chain(17, "5").skipped, Some("colour-too-large"));
+        let st = last(&chain(16, "5"));
+        // `fillcolor` and `fill.color` both colour the fill: one chain.
+        assert_eq!(st.color["4"].fill.as_ref().unwrap().by.len(), 32);
+        // In an on-shape-click sequence the colour caps hold too, and the
+        // transition is still read.
+        let big = clr(&format!(
+            r#"<p:to><a:srgbClr {a} val="FF0000">{}</a:srgbClr></p:to>"#,
+            mods(9)
+        ));
+        let tl = parse_xml(&slide_with(&format!(
+            r#"<p:transition spd="slow"><p:fade/></p:transition><p:timing><p:tnLst><p:par><p:cTn nodeType="tmRoot"><p:childTnLst><p:seq><p:cTn nodeType="interactiveSeq"><p:stCondLst><p:cond evt="onClick"><p:tgtEl><p:spTgt spid="2"/></p:tgtEl></p:cond></p:stCondLst><p:childTnLst><p:par><p:cTn><p:childTnLst>{}</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"#,
+            fx("", &big)
+        )));
+        assert_eq!(tl.skipped, Some("colour-too-large"));
+        assert_eq!(tl.transition.as_ref().map(|t| t.dur), Some(1000));
+        assert_eq!(tl.steps, vec![Vec::new()]);
+    }
+
+    /// R31 keeps a change on a range per paragraph: a part whose ranges
+    /// overlap could hold 256 values per behaviour in each of 301 states.
+    /// Past `HELD_MAX` the slide plays plain instead of taking the memory.
+    #[test]
+    fn what_a_slide_holds_is_bounded() {
+        let para = |spid: &str| {
+            format!(
+                r#"<p:par><p:cTn presetClass="emph" presetID="6" nodeType="clickEffect" fill="hold"><p:childTnLst><p:animScale><p:cBhvr><p:cTn dur="500" fill="hold"/><p:tgtEl><p:spTgt spid="{spid}"><p:txEl><p:pRg st="0" end="1000"/></p:txEl></p:spTgt></p:tgtEl></p:cBhvr><p:by x="150000" y="150000"/></p:animScale></p:childTnLst></p:cTn></p:par>"#
+            )
+        };
+        let mut groups: Vec<Vec<String>> = vec![(2..12).map(|s| para(&s.to_string())).collect()];
+        let st = last(&clicks(&groups));
+        // The first 256 paragraphs of each range.
+        assert_eq!(st.scale.len(), 10 * 256);
+        assert!(st.scale.contains_key("2:p255-255") && !st.scale.contains_key("2:p256-256"));
+        for _ in 0..299 {
+            groups.push(vec![fx("", &grow(r#"dur="1" fill="hold""#, "99", 150000))]);
+        }
         let t0 = std::time::Instant::now();
         let tl = clicks(&groups);
-        assert_eq!(tl.skipped, None, "under the caps");
-        let st = states(&tl);
+        assert_eq!(tl.skipped, Some("unexpected"));
+        assert_eq!(states(&tl).len(), 1);
         assert!(t0.elapsed().as_secs() < 5, "{:?}", t0.elapsed());
-        let first = st[1].color["2"].fill.as_ref().unwrap();
-        assert_eq!(first.by[0].mods.len(), CLR_MODS_MAX);
-        let mods: usize = st
-            .iter()
-            .flat_map(|s| s.color.values())
-            .flat_map(|c| c.parts().into_iter().flat_map(|(_, p)| p.into_iter()))
-            .map(|p| p.by.iter().map(|b| b.mods.len()).sum::<usize>())
-            .sum();
-        // 301 states × at most a few colours × BY_MAX × CLR_MODS_MAX.
-        assert!(mods < 301 * 2 * BY_MAX * CLR_MODS_MAX, "{mods}");
+    }
+
+    /// R18: a path is an offset from the layout place; within a step the
+    /// path that ends last decides, ties in document order.
+    #[test]
+    fn r18_the_path_that_ends_last_decides() {
+        let path = |p: &str, ctn: &str, spid: &str| {
+            format!(
+                r#"<p:par><p:cTn presetClass="path" presetID="0" nodeType="clickEffect"><p:childTnLst><p:animMotion origin="layout" path="{p}"><p:cBhvr><p:cTn {ctn}/><p:tgtEl><p:spTgt spid="{spid}"/></p:tgtEl></p:cBhvr></p:animMotion></p:childTnLst></p:cTn></p:par>"#
+            )
+        };
+        // Across steps: the second replaces the first.
+        let tl = clicks(&[
+            vec![path("M 0 0 L 0.25 0 E", r#"dur="500""#, "2")],
+            vec![path("M 0 0 L 0 0.25 E", r#"dur="500""#, "2")],
+        ]);
+        let st = states(&tl);
+        assert_eq!(st[1].moved["2"], (0.25, 0.0));
+        assert_eq!(st[2].moved["2"], (0.0, 0.25));
+        // Chained: written to start where the first ended.
+        let tl = clicks(&[
+            vec![path("M 0 0 L 0.25 0 E", r#"dur="500""#, "2")],
+            vec![path("M 0.25 0 L 0.25 0.25 E", r#"dur="500""#, "2")],
+        ]);
+        assert_eq!(last(&tl).moved["2"], (0.25, 0.25));
+        // Within a step: the later end wins, whatever the document order;
+        // one that never ends goes last; ties keep document order.
+        let tl = clicks(&[vec![
+            path("M 0 0 L 0.5 0 E", r#"dur="2000""#, "2"),
+            path("M 0 0 L 0 0.5 E", r#"dur="500""#, "2"),
+            path("M 0 0 L 0.1 0 E", r#"dur="indefinite""#, "3"),
+            path("M 0 0 L 0.2 0 E", r#"dur="500""#, "3"),
+            path("M 0 0 L 0.3 0 E", r#"dur="700""#, "4"),
+            path("M 0 0 L 0.4 0 E", r#"dur="700""#, "4"),
+        ]]);
+        let s = last(&tl);
+        assert_eq!(s.moved["2"], (0.5, 0.0));
+        assert_eq!(s.moved["3"], (0.1, 0.0));
+        assert_eq!(s.moved["4"], (0.4, 0.0));
+    }
+
+    /// R28: `p:anim`'s value at `q`, each branch.
+    #[test]
+    fn r28_anim_values_follow_their_keys() {
+        let k = |keys: &[(f64, f64)], q: f64| key_value(keys, q, false);
+        let keys = [(0.2, 1.0), (0.5, 2.0), (0.5, 3.0), (1.0, 5.0)];
+        assert_eq!(k(&keys, 0.0), 1.0);
+        assert_eq!(k(&keys, 0.35), 1.5);
+        // A time several keys share: the last of them.
+        assert_eq!(k(&keys, 0.5), 3.0);
+        assert_eq!(k(&keys, 0.75), 4.0);
+        assert_eq!(k(&keys, 2.0), 5.0);
+        assert_eq!(key_value(&keys, 0.35, true), 1.0);
+        let anim = |own: &str, tavs: &str| Bhv {
+            target: None,
+            delay: 0,
+            dur: Some(500),
+            repeat: Some(1000),
+            auto_rev: false,
+            accel: 0,
+            decel: 0,
+            fill: None,
+            attrs: vec!["style.opacity".into()],
+            end: None,
+            kind: {
+                let xml = format!(
+                    r#"<p:anim xmlns:p="{NS_P}" {own}><p:tavLst>{tavs}</p:tavLst></p:anim>"#
+                );
+                let doc = roxmltree::Document::parse(&xml).unwrap();
+                behaviour_kind(doc.root_element())
+            },
+        };
+        let tav = |tm: &str, v: &str| format!(r#"<p:tav {tm}><p:val>{v}</p:val></p:tav>"#);
+        let flt = |v: &str| format!(r#"<p:fltVal val="{v}"/>"#);
+        let two = format!(
+            "{}{}",
+            tav(r#"tm="0""#, &flt("0")),
+            tav(r#"tm="100000""#, &flt("1"))
+        );
+        assert_eq!(anim_held(&anim("", &two), 0.5, 9.0), Some(0.5));
         assert_eq!(
-            st.last().unwrap().color["4"]
+            anim_held(&anim(r#"valueType="num""#, &two), 0.5, 9.0),
+            Some(0.5)
+        );
+        assert_eq!(
+            anim_held(&anim(r#"calcmode="discrete""#, &two), 0.5, 9.0),
+            Some(0.0)
+        );
+        assert_eq!(anim_held(&anim(r#"valueType="clr""#, &two), 0.5, 9.0), None);
+        assert_eq!(anim_held(&anim(r#"calcmode="fmla""#, &two), 0.5, 9.0), None);
+        // A strVal decimal is a number; a boolVal never is.
+        let s = format!(
+            "{}{}",
+            tav(r#"tm="0""#, r#"<p:strVal val="0.2"/>"#),
+            tav(r#"tm="100000""#, &flt("0.4"))
+        );
+        assert!((anim_held(&anim("", &s), 0.5, 9.0).unwrap() - 0.3).abs() < 1e-12);
+        let b = format!(
+            "{}{}",
+            tav(r#"tm="0""#, r#"<p:boolVal val="1"/>"#),
+            tav(r#"tm="100000""#, &flt("1"))
+        );
+        assert_eq!(anim_held(&anim("", &b), 0.5, 9.0), None);
+        // Out of 0–1, or before the one before: no value.
+        let out = format!(
+            "{}{}",
+            tav(r#"tm="0""#, &flt("0")),
+            tav(r#"tm="100001""#, &flt("1"))
+        );
+        assert_eq!(anim_held(&anim("", &out), 0.5, 9.0), None);
+        let back = format!(
+            "{}{}",
+            tav(r#"tm="50000""#, &flt("0")),
+            tav(r#"tm="10000""#, &flt("1"))
+        );
+        assert_eq!(anim_held(&anim("", &back), 0.5, 9.0), None);
+        // Without times: spread evenly; a single one at 0.
+        let even = format!(
+            "{}{}{}",
+            tav("", &flt("0")),
+            tav("", &flt("1")),
+            tav("", &flt("0"))
+        );
+        assert_eq!(anim_held(&anim("", &even), 0.75, 9.0), Some(0.5));
+        assert_eq!(
+            anim_held(&anim("", &tav("", &flt("0.3"))), 0.5, 9.0),
+            Some(0.3)
+        );
+        // Without tavs: from/to/by, from the value held so far.
+        assert_eq!(
+            anim_held(&anim(r#"from="0" to="1""#, ""), 0.25, 9.0),
+            Some(0.25)
+        );
+        assert_eq!(anim_held(&anim(r#"to="1""#, ""), 0.5, 0.0), Some(0.5));
+        assert_eq!(
+            anim_held(&anim(r#"from="1" by="-0.5""#, ""), 0.5, 9.0),
+            Some(0.75)
+        );
+        assert_eq!(
+            anim_held(&anim(r#"by="-0.5""#, ""), 1.0, 0.8),
+            Some(0.30000000000000004)
+        );
+        assert_eq!(anim_held(&anim("", ""), 0.5, 0.6), Some(0.6));
+        assert_eq!(anim_held(&anim(r#"to="x""#, ""), 0.5, 0.6), None);
+        assert_eq!(anim_held(&anim(r#"from="0x1" to="1""#, ""), 0.5, 0.6), None);
+    }
+
+    /// R31: a change whose result isn't finite is dropped and the value
+    /// stays.
+    #[test]
+    fn r31_a_change_that_is_not_finite_is_dropped() {
+        let h = r#"dur="500" fill="hold""#;
+        let tl = clicks(&[
+            vec![fx(r#"fill="hold""#, &grow(h, "2", 150000))],
+            vec![fx(
+                r#"fill="hold""#,
+                &bh(
+                    "animScale",
+                    "",
+                    h,
+                    "2",
+                    "",
+                    r#"<p:by x="1e308" y="1e308"/>"#,
+                ),
+            )],
+            vec![fx(
+                r#"fill="hold""#,
+                &bh(
+                    "animScale",
+                    "",
+                    h,
+                    "2",
+                    "",
+                    r#"<p:by x="1e308" y="1e308"/>"#,
+                ),
+            )],
+        ]);
+        let st = states(&tl);
+        assert_eq!(st[1].scale["2"], (1.5, 1.5));
+        assert_eq!(st[2].scale["2"].0, round4(1.5 * (1.0 + (1e303 - 1.0))));
+        assert_eq!(st[3].scale["2"], st[2].scale["2"]);
+    }
+
+    /// R32: on a shape built by paragraph, a whole-shape change acts on its
+    /// body (`:bg`); its text colour holds nothing; paragraph keys are
+    /// kept per paragraph and the later change wins where ranges overlap.
+    #[test]
+    fn r32_a_split_shapes_whole_acts_on_its_body() {
+        let h = r#"dur="500" fill="hold""#;
+        let a = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main""#;
+        let tgt = |rng: &str| {
+            if rng.is_empty() {
+                r#"<p:spTgt spid="2"/>"#.to_string()
+            } else if rng == "bg" {
+                r#"<p:spTgt spid="2"><p:bg/></p:spTgt>"#.to_string()
+            } else {
+                format!(r#"<p:spTgt spid="2"><p:txEl><p:pRg {rng}/></p:txEl></p:spTgt>"#)
+            }
+        };
+        let b = |tag: &str, rng: &str, attr: &str, inner: &str| {
+            fx(
+                r#"fill="hold""#,
+                &format!(
+                    r#"<p:{tag}><p:cBhvr><p:cTn {h}/><p:tgtEl>{}</p:tgtEl><p:attrNameLst><p:attrName>{attr}</p:attrName></p:attrNameLst></p:cBhvr>{inner}</p:{tag}>"#,
+                    tgt(rng)
+                ),
+            )
+        };
+        let grow = r#"<p:by x="150000" y="150000"/>"#;
+        let red = format!(r#"<p:to><a:srgbClr {a} val="FF0000"/></p:to>"#);
+        let blue = format!(r#"<p:to><a:srgbClr {a} val="0000FF"/></p:to>"#);
+        let tl = clicks(&[
+            vec![b("animScale", "bg", "", grow)],
+            vec![b("animScale", r#"st="0" end="1""#, "", grow)],
+            vec![b("animScale", "", "", grow)],
+            vec![b("animClr", "", "style.color", &red)],
+            vec![b("animClr", "", "fillcolor", &red)],
+            vec![b("animClr", r#"st="0" end="2""#, "style.color", &red)],
+            vec![b("animClr", r#"st="1" end="1""#, "style.color", &blue)],
+        ]);
+        let st = states(&tl);
+        // The body grows twice; the paragraphs once; no key on the whole.
+        assert_eq!(st[3].scale["2:bg"], (2.25, 2.25));
+        assert_eq!(st[3].scale["2:p0-0"], (1.5, 1.5));
+        assert_eq!(st[3].scale["2:p1-1"], (1.5, 1.5));
+        assert!(!st[3].scale.contains_key("2") && !st[3].scale.contains_key("2:p0-1"));
+        // A whole-shape font colour holds nothing; its fill goes on the body.
+        assert!(!st[4].color.contains_key("2") && !st[4].color.contains_key("2:bg"));
+        assert!(st[5].color["2:bg"].fill.is_some());
+        let text = |s: &State, k: &str| {
+            s.color[k].text.as_ref().unwrap().to.as_ref().unwrap().attrs[0]
+                .1
+                .clone()
+        };
+        assert_eq!(text(&st[6], "2:p2-2"), "FF0000");
+        // The later, narrower range wins on the paragraph they share.
+        assert_eq!(text(&st[7], "2:p1-1"), "0000FF");
+        assert_eq!(text(&st[7], "2:p0-0"), "FF0000");
+        // A shape never built by paragraph keeps its own key.
+        let tl = clicks(&[vec![fx(r#"fill="hold""#, &grow_on("3"))]]);
+        assert_eq!(last(&tl).scale["3"], (1.5, 1.5));
+        assert_eq!(split_shapes(&tl).len(), 0);
+    }
+
+    fn grow_on(spid: &str) -> String {
+        grow(r#"dur="500" fill="hold""#, spid, 150000)
+    }
+
+    /// R23a: attribute values normalise literal whitespace, `&#10;` stays
+    /// a line feed; an attrName's comments and PIs are not text.
+    #[test]
+    fn r23a_xml_text_is_read_as_xml_gives_it() {
+        let x = |attr_name: &str, val: &str| {
+            let a = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main""#;
+            last(&clicks(&[vec![fx(
+                r#"fill="hold""#,
+                &bh(
+                    "animClr",
+                    "",
+                    r#"dur="500" fill="hold""#,
+                    "2",
+                    attr_name,
+                    &format!(r#"<p:to><a:schemeClr {a} val="{val}"/></p:to>"#),
+                ),
+            )]]))
+        };
+        let v = |s: &State| {
+            s.color["2"]
                 .fill
                 .as_ref()
                 .unwrap()
-                .by
-                .len(),
-            BY_MAX
-        );
-        // Shared, not copied.
-        let a = &st[1].color["2"].fill.as_ref().unwrap().by[0];
-        let b = &st[299].color["2"].fill.as_ref().unwrap().by[0];
-        assert!(Arc::ptr_eq(a, b));
+                .to
+                .as_ref()
+                .unwrap()
+                .attrs[0]
+                .1
+                .clone()
+        };
+        assert_eq!(v(&x("fillcolor", "accent2&#10;")), "accent2\n");
+        assert_eq!(v(&x("fillcolor", "accent2\n")), "accent2 ");
+        assert_eq!(v(&x("fillcolor", "accent2\r\n")), "accent2 ");
+        assert_eq!(v(&x("fill<!--c-->color<?p i?>", "a")), "a");
+        assert_eq!(v(&x(" <![CDATA[fillcolor]]> ", "a")), "a");
+        assert!(x("<![CDATA[ fillcolor]]>x", "a").color.is_empty());
     }
 }

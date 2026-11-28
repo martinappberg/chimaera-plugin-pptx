@@ -856,7 +856,9 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
         });
     }
     if let Some(p) = &e.path {
-        e.motions.push((e.target.clone(), p.clone()));
+        // The text carries no behaviour times: a path ends with its effect.
+        let end = e.dur.map(|d| i128::from(d) * 1000);
+        e.motions.push((e.target.clone(), p.clone(), end));
     }
     Ok(e)
 }
