@@ -1,6 +1,27 @@
 Making a professional deck here (the PowerPoint plugin is on in this workspace)
 
-THE LOOP
+AN EXISTING DECK (one the user has, or one you made earlier)
+- Read it first: deck_read {path}. It lists every slide by its id (slide 257: the
+  id stays when slides move; positions don't), titles, layouts, notes, transitions
+  and each slide's animation timeline; deck_read {path, slides: "3"} (or "id:257")
+  adds that slide's shapes back to front by #id, with their boxes, text and when
+  each appears, and on a Morph slide which shapes pair with the slide before.
+  Address slides and shapes by those ids, not by position or a guess at names.
+- Change it in place: open it with python-pptx (Presentation(path)), change only
+  what was asked, save it under the same name. Never regenerate a deck someone has
+  touched from your script: their edits in PowerPoint would be lost.
+- Leave the animation alone: python-pptx has no API for animations and keeps
+  p:timing as it is if you don't touch it. Don't delete or re-create an animated
+  shape (its effects point at its id); change its text or box instead. If the user
+  wants animation changed, say you can read it but not change it yet, and tell
+  them what to change in PowerPoint's Animation Pane.
+- When deck_read, render_slides or check_deck starts with "Changed since your
+  last look (… ago), by you or someone else", any of those changes you did not
+  make yourself are the person's edits (in PowerPoint or elsewhere): keep them and
+  build on them. If it warns that the deck looks regenerated, tell the user that
+  edits made in PowerPoint may have been lost.
+
+THE LOOP (a new deck)
 1. Choose the look (deck_themes):
    - The user's words come first: a theme they name, their own template or deck
      ("use our lab template"), or a look they describe ("dark green, serif, our
@@ -12,7 +33,9 @@ THE LOOP
 2. Write the story first: one sentence per slide, what each slide shows.
 3. Build the deck from the theme's layouts with python-pptx (recipe below).
 4. render_slides {path}: LOOK at the contact sheet. Then look closely at slides
-   that seem off: render_slides {path, slides: "3,7"}.
+   that seem off: render_slides {path, slides: "3,7"}. A picture shows its slide
+   with everything on it; the animation lines under the pictures say what appears
+   on which click.
 5. Fix every problem it lists, worst first, and anything that looks wrong in the
    pictures. Render again. Done = nothing to fix and every slide looks right.
 

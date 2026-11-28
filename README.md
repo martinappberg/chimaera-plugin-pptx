@@ -4,7 +4,8 @@ A [Chimaera](https://github.com/martinappberg/chimaera) workbench plugin that he
 
 - **Agents see their slides.** `render_slides` renders a deck with LibreOffice and answers with pictures (a contact sheet, or chosen slides at full size), so the agent sees overflowing text and broken layouts itself.
 - **Themes.** Four plain, curated themes: **Academic** (research talks and conferences), **Classic** (reports and reviews), **Business** (business updates and proposals) and **Dark** (keynotes). Each has the same eleven layouts (figures with captions, two figures side by side, tables, references, a presenter and venue footer), fonts every PowerPoint has, and colours checked for contrast and colour-blind-safe charts. None is the default: the agent uses the theme you name, your own template (`.pptx` or `.potx`), or a look you describe in your own words, which `themekit.py make` turns into a theme of its own. Otherwise it picks by what the deck is for, or asks. Settings can pin a theme or a template for a workspace.
-- **Deck checks.** `check_deck` finds text overflowing its box (measured on the render), shapes off the slide, fonts the deck doesn't embed, low contrast, small or inconsistent type, crowded slides and empty placeholders. **Check** on any `.pptx` opens the Slides tab: its rendered slides beside their problems.
+- **Agents read decks precisely.** `deck_read` reads an existing deck from its XML, fast and without LibreOffice: every slide by the id PowerPoint keeps (`slide 257`), its title, layout, notes, transition and animation timeline (`1 click: fly-in from-left #5 "Body" ¶1 0.5s ; with: fade-in #7 "Chart" 0.5s`), and for chosen slides every shape by `#id` with its box, text and when it appears, plus which shapes Morph pairs with the slide before. When the file changed since an agent last looked, the next `deck_read`, `render_slides` or `check_deck` answer starts with what changed (slides added, moved or hidden, text edits, moved shapes, timeline lines), so the person's edits in PowerPoint are kept. Agents change an existing deck in place with python-pptx and leave its animation as it is: this version reads animation, it doesn't write it.
+- **Deck checks.** `check_deck` finds text overflowing its box (measured on the render), shapes off the slide, fonts the deck doesn't embed, low contrast, small or inconsistent type, crowded slides and empty placeholders, and animation mistakes: effects on shapes that aren't there, entrances on what is already showing, exits nobody sees, shapes Morph won't pair, too many clicks. **Check** on any `.pptx` opens the Slides tab: its rendered slides beside their problems.
 
 The deck viewer and slide references are built into Chimaera; this plugin is the opt-in authoring half, because it brings LibreOffice.
 
@@ -34,12 +35,16 @@ Themes: `.venv/bin/python themes/build.py --preview` (see [themes/README.md](the
 | Path | What |
 |---|---|
 | `src/plugin.rs` | Tools, the Check action, the Slides and Themes tabs, the render pipeline |
-| `src/pptx.rs` | The deck model: slide → layout → master → theme inheritance |
+| `src/pptx.rs` | The deck model: slide → layout → master → theme inheritance; slide and shape ids, notes |
+| `src/timing.rs` | Animation and transitions as PowerPoint writes them, the timeline text and its parser, held to Chimaera's timing contract (`tests/fixtures/timing`) |
+| `src/read.rs` | `deck_read`'s answer: slides by id, shape inventory, Morph pairs |
+| `src/snapshot.rs` | Snapshots of a deck and what changed between two of them |
 | `src/checks.rs` | The checks (static, and measured on the render) |
 | `src/render.rs` | PDF → PNG, contact sheets, rendered text lines |
 | `src/zip.rs` | A small range-reading zip reader |
 | `src/view.rs`, `src/themes.rs`, `src/guide.md` | Screens, embedded themes, the agent guide |
 | `agent/skills/decks/scripts/themekit.py` | The layouts, the four theme specs, the generator and `make` (a theme from a description) |
+| `tests/fixtures/timing/` | Chimaera's timing contract, vendored at the commit in `SOURCE`: the corpus decks, cases and goldens both parsers must match |
 | `themes/` | Builds the curated themes and their previews; `themes/out/` is what ships |
 | `agent/` | The `decks` agent plugin (Claude Code and Codex) |
 
