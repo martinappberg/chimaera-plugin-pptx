@@ -20,7 +20,7 @@ chimaera_plugin_api::export!(Pptx);
 
 #[cfg(test)]
 mod fixture_tests {
-    use crate::{checks, pptx, render, zip};
+    use crate::{checks, pptx, read, render, snapshot, zip};
 
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(format!("{}/tests/decks/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -138,5 +138,164 @@ mod fixture_tests {
         std::fs::write(dir.join("slide-1.png"), &png).unwrap();
         std::fs::write(dir.join("sheet.png"), &sheet_png).unwrap();
         eprintln!("wrote {}", dir.display());
+    }
+
+    /// A corpus deck with some parts replaced, repacked stored.
+    fn repack(name: &str, replace: &[(&str, String)]) -> Vec<u8> {
+        let bytes = std::fs::read(format!(
+            "{}/tests/fixtures/timing/decks/{name}.pptx",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let z = zip::Zip::open(&bytes).unwrap();
+        let (mut out, mut cd) = (Vec::new(), Vec::new());
+        let n = z.entries.len();
+        for e in &z.entries {
+            let data = match replace.iter().find(|(p, _)| *p == e.name) {
+                Some((_, x)) => x.clone().into_bytes(),
+                None => z.read(&bytes, &e.name).unwrap(),
+            };
+            let off = out.len() as u32;
+            let name = e.name.as_bytes();
+            let head = |sig: u32, central: bool| {
+                let mut h = sig.to_le_bytes().to_vec();
+                if central {
+                    h.extend(20u16.to_le_bytes());
+                }
+                h.extend(20u16.to_le_bytes()); // version
+                h.extend([0u8; 4]); // flags, method (stored)
+                h.extend([0u8; 4]); // time, date
+                h.extend([0u8; 4]); // crc (not checked)
+                h.extend((data.len() as u32).to_le_bytes());
+                h.extend((data.len() as u32).to_le_bytes());
+                h.extend((name.len() as u16).to_le_bytes());
+                h.extend(0u16.to_le_bytes());
+                if central {
+                    h.extend([0u8; 10]); // comment, disk, attributes
+                    h.extend(off.to_le_bytes());
+                }
+                h.extend(name);
+                h
+            };
+            out.extend(head(0x0403_4b50, false));
+            out.extend(&data);
+            cd.extend(head(0x0201_4b50, true));
+        }
+        let cd_off = out.len() as u32;
+        out.extend(&cd);
+        out.extend(0x0605_4b50u32.to_le_bytes());
+        out.extend([0u8; 4]);
+        out.extend((n as u16).to_le_bytes());
+        out.extend((n as u16).to_le_bytes());
+        out.extend((cd.len() as u32).to_le_bytes());
+        out.extend(cd_off.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out
+    }
+
+    const NS: &str = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main""#;
+
+    fn sp(id: u32, name: &str, x: i64) -> String {
+        format!(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{x}" y="914400"/><a:ext cx="1828800" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>{name}</a:t></a:r></a:p></p:txBody></p:sp>"#
+        )
+    }
+
+    /// An equation as PowerPoint writes it: the shape in mc:Choice (a14),
+    /// a picture of it in mc:Fallback.
+    fn equation(x: i64) -> String {
+        format!(
+            r#"<mc:AlternateContent><mc:Choice Requires="a14">{}</mc:Choice><mc:Fallback><p:pic><p:nvPicPr><p:cNvPr id="6" name="Equation"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill/><p:spPr><a:xfrm><a:off x="{x}" y="0"/><a:ext cx="10" cy="10"/></a:xfrm></p:spPr></p:pic></mc:Fallback></mc:AlternateContent>"#,
+            sp(6, "Equation", x)
+        )
+    }
+
+    fn deep_groups(levels: usize) -> String {
+        let mut s = String::new();
+        for i in 0..levels {
+            s.push_str(&format!(r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="{}" name="G{i}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>"#, 100 + i));
+        }
+        s.push_str(&sp(99, "Deep", 0));
+        for _ in 0..levels {
+            s.push_str("</p:grpSp>");
+        }
+        s
+    }
+
+    fn slide(body: &str, timing: &str, transition: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld {NS}><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{body}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>{transition}{timing}</p:sld>"#
+        )
+    }
+
+    #[test]
+    fn shapes_in_alternate_content_are_in_the_model() {
+        let appear6 = r#"<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" nodeType="tmRoot"><p:childTnLst><p:seq><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst><p:par><p:cTn id="3"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="4"><p:childTnLst><p:par><p:cTn id="5" presetID="1" presetClass="entr" presetSubtype="0" nodeType="clickEffect"><p:childTnLst><p:set><p:cBhvr><p:cTn id="6" dur="1"/><p:tgtEl><p:spTgt spid="6"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"#;
+        let morph = r#"<mc:AlternateContent><mc:Choice xmlns:p159="http://schemas.microsoft.com/office/powerpoint/2015/09/main" Requires="p159"><p:transition><p159:morph option="byObject"/></p:transition></mc:Choice><mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"#;
+        let s1 = slide(
+            &format!(
+                "{}{}{}",
+                sp(2, "Title", 0),
+                equation(914_400),
+                deep_groups(20)
+            ),
+            appear6,
+            "",
+        );
+        let s2 = slide(
+            &format!("{}{}", sp(2, "Title", 0), equation(3 * 914_400)),
+            "",
+            morph,
+        );
+        let bytes = repack(
+            "triggers",
+            &[("ppt/slides/slide1.xml", s1), ("ppt/slides/slide2.xml", s2)],
+        );
+        let z = zip::Zip::open(&bytes).unwrap();
+        let deck = pptx::read(&z, &bytes).unwrap();
+        let s = &deck.slides[0];
+        let eq = s.shapes.iter().find(|x| x.id == 6).unwrap();
+        assert_eq!((eq.elem, eq.name.as_str()), ("sp", "Equation"));
+        // 16 groups listed; the rest (4 groups and the shape) counted.
+        assert_eq!(s.unlisted, 5);
+        assert!(s.shapes.iter().all(|x| x.depth < pptx::GROUP_DEPTH_MAX));
+        let codes: Vec<&str> = checks::static_checks(&deck)
+            .iter()
+            .map(|f| f.code)
+            .collect();
+        assert!(!codes.contains(&"anim-missing-target"), "{codes:?}");
+        let inv = read::inventory(s).join("\n");
+        assert!(
+            inv.contains("#6 \"Equation\" text") && inv.contains("— appears click 1"),
+            "{inv}"
+        );
+        assert!(
+            inv.contains("5 shapes in groups nested deeper than 16"),
+            "{inv}"
+        );
+        let m = read::morph_lines(&deck.slides[0], &deck.slides[1]).join("\n");
+        assert!(
+            m.contains("#6 \"Equation\" ← #6 \"Equation\": moved 2in right"),
+            "{m}"
+        );
+        let snap = snapshot::Snapshot::of(&deck, "x");
+        assert!(snap.slides[0].shapes.iter().any(|x| x.id == 6));
+    }
+
+    #[test]
+    fn a_slide_part_over_4_mib_keeps_its_place_and_isnt_parsed() {
+        let big = slide(&format!("<!--{}-->", "x".repeat(4 << 20)), "", "");
+        let bytes = repack("triggers", &[("ppt/slides/slide2.xml", big)]);
+        let z = zip::Zip::open(&bytes).unwrap();
+        let deck = pptx::read(&z, &bytes).unwrap();
+        assert_eq!(deck.slides.len(), 3);
+        assert_eq!((deck.slides[1].n, deck.slides[1].id), (2, 257));
+        assert_eq!(deck.slides[1].timeline.skipped, Some("part-too-large"));
+        assert_eq!(deck.slides[2].n, 3);
+        let t = read::answer("t.pptx", &deck, None, None, read::ANSWER_MAX).unwrap();
+        assert!(
+            t.contains("slide 257 · position 2 · not read: its XML is over 4 MiB"),
+            "{t}"
+        );
     }
 }

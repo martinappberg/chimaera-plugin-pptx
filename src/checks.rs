@@ -568,6 +568,11 @@ fn animation(slide: &Slide, out: &mut Vec<Finding>) {
             let (Some(t), Some(v)) = (&e.target, e.sets) else {
                 continue;
             };
+            // A chart series or a diagram node doesn't show or hide the
+            // whole shape.
+            if e.part {
+                continue;
+            }
             let key = t.key();
             let shape = t.id().and_then(|i| slide.shape(i));
             let label = format!("#{}", key.replace(":p", " ¶").replace(':', " "));
@@ -663,10 +668,10 @@ fn morph(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
         .transition
         .as_ref()
         .is_some_and(|t| t.kind == "morph");
-    if !is_morph || slide.n < 2 {
+    if !is_morph {
         return;
     }
-    let Some(prev) = deck.slides.get(slide.n - 2) else {
+    let Some(prev) = deck.shown_before(slide) else {
         return;
     };
     for p in prev
@@ -1224,7 +1229,7 @@ mod tests {
         d.slides[1].shapes[1].ph = Some("title".into());
         let mut many = String::new();
         for k in 1..=13 {
-            many.push_str(&format!("{k} click: appear #2\n{k} click: appear #2\n"));
+            many.push_str(&format!("{k} click: appear #2\n"));
         }
         d.slides[2].timeline = parse_text(&many).unwrap();
         let codes = anim_codes(&d);
@@ -1267,5 +1272,22 @@ mod tests {
         assert!(f[0].fix.contains("\"!!Box\""), "{}", f[0].fix);
         // The corpus's own !! pair (rect → ellipse) morphs.
         assert!(anim_codes(&corpus("morph")).is_empty());
+    }
+
+    #[test]
+    fn a_part_of_a_shape_never_counts_as_the_whole_showing_or_hiding() {
+        use crate::timing::parse_text;
+        let mut d = corpus("triggers");
+        // A chart's series build in on clicks 1 and 2: not two entrances of
+        // the whole shape, and a series leaving isn't the shape leaving.
+        d.slides[1].timeline = parse_text(
+            "1 click: fade-in #2 part 0.5s\n2 click: fade-in #2 part 0.5s\n3 click: fade-out #2 part 0.5s\n4 click: fade-out #2 part 0.5s",
+        )
+        .unwrap();
+        let codes = anim_codes(&d);
+        assert!(
+            !codes.iter().any(|(s, c)| *s == 2 && c.starts_with("anim-")),
+            "{codes:?}"
+        );
     }
 }

@@ -17,7 +17,7 @@ When the PowerPoint plugin is on, prefer its tools:
 - `check_deck` reports overflowing text, shapes off the slide, missing fonts, low contrast, inconsistent type and crowded slides. Fix the cause of each problem.
 - `deck_guide` has this checklist and the recipe.
 
-When an answer from these tools starts with "Changed outside since your last look", the changes you didn't make yourself are the person's edits (in PowerPoint or elsewhere): keep them and build on them.
+When an answer from these tools starts with "Changed since your last look (… ago), by you or someone else", any of those changes you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them and build on them.
 
 ## Changing an existing deck
 

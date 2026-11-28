@@ -8,10 +8,12 @@ use std::collections::HashMap;
 use crate::pptx::{Deck, Shape, Slide, EMU_IN};
 use crate::timing::{self, Target, Timeline};
 
+/// Every tool answer stays under this (the host's cap is 256 KiB).
+pub const ANSWER_MAX: usize = 96 << 10;
+
 /// Slides shown with their shapes in one answer.
 pub const FULL_MAX: usize = 8;
 /// The overview stops (and says how to page) past this much text.
-const OVERVIEW_BUDGET: usize = 64 << 10;
 const TEXT_MAX: usize = 60;
 const NOTES_EXCERPT: usize = 100;
 
@@ -42,25 +44,31 @@ pub fn excerpt(text: &str, n: usize) -> String {
     }
 }
 
+/// A name or text in quotes, escaped (names are cut at 80 characters).
 fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\\\""))
+    timing::label(s)
 }
 
-/// `"2-5,9"`, `"3"`, `"id:257"` (mixed, comma-separated) → positions.
+/// `"2-5,9"`, `"3"`, `"id:257"` (mixed, comma-separated) → positions in
+/// the show's order.
 pub fn pick(spec: &str, deck: &Deck) -> Result<Vec<usize>, String> {
     let n = deck.slides.len();
+    let valid = format!(
+        "give positions 1-{n} (\"3\", \"2-5,9\") or slide ids (\"id:{}\")",
+        deck.slides.first().map_or(256, |s| s.id)
+    );
     let mut out = Vec::new();
     for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         if let Some(id) = part.strip_prefix("id:") {
             let id: u32 = id
                 .trim()
                 .parse()
-                .map_err(|_| format!("{part}: a slide id is a number (id:257)"))?;
+                .map_err(|_| format!("{part}: a slide id is a number; {valid}"))?;
             let pos = deck
                 .slides
                 .iter()
                 .position(|s| s.id == id)
-                .ok_or_else(|| format!("no slide has id {id}"))?;
+                .ok_or_else(|| format!("no slide has id {id}; {valid}"))?;
             if !out.contains(&(pos + 1)) {
                 out.push(pos + 1);
             }
@@ -71,12 +79,10 @@ pub fn pick(spec: &str, deck: &Deck) -> Result<Vec<usize>, String> {
             None => (part.parse::<usize>(), part.parse::<usize>()),
         };
         let (Ok(a), Ok(b)) = (a, b) else {
-            return Err(format!(
-                "{part}: give positions (\"3\", \"2-5,9\") or ids (\"id:257\")"
-            ));
+            return Err(format!("{part}: {valid}"));
         };
-        if a == 0 || a > n {
-            return Err(format!("{part}: the deck has slides 1-{n}"));
+        if a == 0 || a > n || b < a {
+            return Err(format!("{part}: {valid}"));
         }
         for p in a..=b.min(n) {
             if !out.contains(&p) {
@@ -84,7 +90,43 @@ pub fn pick(spec: &str, deck: &Deck) -> Result<Vec<usize>, String> {
             }
         }
     }
+    if out.is_empty() {
+        return Err(format!("\"{spec}\" picks no slide: {valid}"));
+    }
     Ok(out)
+}
+
+/// Cut a text to `max` bytes at a line, saying what was cut.
+pub fn bound(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let room = max.saturating_sub(120);
+    let mut out = String::new();
+    let mut kept = 0;
+    for l in &lines {
+        if out.len() + l.len() + 1 > room {
+            break;
+        }
+        out.push_str(l);
+        out.push('\n');
+        kept += 1;
+    }
+    if kept == 0 {
+        // One line longer than everything: cut inside it.
+        let mut end = room.min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&text[..end]);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "… cut here: {} more lines; ask for fewer slides.\n",
+        lines.len() - kept.max(1)
+    ));
+    out
 }
 
 /// `[3, 4, 5, 9]` → `3-5,9`.
@@ -106,33 +148,36 @@ pub fn ranges(list: &[usize]) -> String {
     out.join(",")
 }
 
-/// How each shape is addressed on its slide: `5`; `2/Same` when the id
-/// repeats; `2/Same~2` when the name repeats too.
+/// How each shape is addressed on its slide: `#5`; when the id repeats,
+/// the name and order too: `#2 "Same" (1 of 2)`.
 pub fn labels(slide: &Slide) -> Vec<String> {
     let mut ids: HashMap<u32, usize> = HashMap::new();
-    let mut pairs: HashMap<(u32, &str), usize> = HashMap::new();
     for s in &slide.shapes {
         *ids.entry(s.id).or_default() += 1;
-        *pairs.entry((s.id, s.name.as_str())).or_default() += 1;
     }
-    let mut seen: HashMap<(u32, &str), usize> = HashMap::new();
+    let mut seen: HashMap<u32, usize> = HashMap::new();
     slide
         .shapes
         .iter()
         .map(|s| {
-            if ids[&s.id] < 2 {
-                return s.id.to_string();
+            let all = ids[&s.id];
+            if all < 2 {
+                return format!("#{}", s.id);
             }
-            let k = (s.id, s.name.as_str());
-            let nth = seen.entry(k).or_default();
+            let nth = seen.entry(s.id).or_default();
             *nth += 1;
-            if pairs[&k] > 1 {
-                format!("{}/{}~{}", s.id, s.name, nth)
-            } else {
-                format!("{}/{}", s.id, s.name)
-            }
+            format!("#{} {} ({nth} of {all})", s.id, quote(&s.name))
         })
         .collect()
+}
+
+/// A shape's label with its name: `#5 "Body"` (a repeated id's label has it).
+fn named(slide: &Slide, labels: &[String], i: usize) -> String {
+    if labels[i].contains('"') {
+        labels[i].clone()
+    } else {
+        format!("{} {}", labels[i], quote(&slide.shapes[i].name))
+    }
 }
 
 /// The ids that appear on more than one shape.
@@ -150,11 +195,16 @@ pub fn repeated(slide: &Slide) -> Vec<u32> {
     out
 }
 
-/// The slide's timeline as text, shape names from the slide.
+/// Timeline lines shown per slide (each at most 400 characters).
+pub const TIMELINE_LINES_MAX: usize = 60;
+
+/// The slide's timeline as text to read, shape names from the slide.
 pub fn timeline_lines(slide: &Slide) -> Vec<String> {
-    timing::render(&slide.timeline, &|id| {
-        slide.shape(id).map(|s| s.name.clone())
-    })
+    timing::render_display(
+        &slide.timeline,
+        &|id| slide.shape(id).map(|s| s.name.clone()),
+        TIMELINE_LINES_MAX,
+    )
 }
 
 /// `slide 257 · 2 · "Title" · layout "Title and Content" · hidden`.
@@ -165,6 +215,9 @@ pub fn slide_header(slide: &Slide) -> String {
     }
     if !slide.layout.is_empty() {
         s.push_str(&format!(" · layout {}", quote(&slide.layout)));
+    }
+    if let Some(why) = &slide.unread {
+        s.push_str(&format!(" · not read: {why}"));
     }
     if slide.hidden {
         s.push_str(" · hidden");
@@ -298,19 +351,22 @@ fn degrees(rot: i64) -> String {
     format!("{}°", s.trim_end_matches('0').trim_end_matches('.'))
 }
 
+/// Shape lines listed per slide.
+pub const SHAPES_MAX: usize = 200;
+
 /// One line per shape, back to front; group children indented under it.
 pub fn inventory(slide: &Slide) -> Vec<String> {
     let labels = labels(slide);
     let mut out = Vec::new();
-    for (s, label) in slide.shapes.iter().zip(&labels) {
+    for (i, s) in slide.shapes.iter().enumerate().take(SHAPES_MAX) {
         let mut l = format!(
-            "{}#{label} {} {}",
-            "  ".repeat(s.depth as usize + 1),
-            quote(&s.name),
+            "{}{} {}",
+            "  ".repeat(s.depth.min(8) as usize + 1),
+            named(slide, &labels, i),
             s.what()
         );
         if let Some(ph) = &s.ph {
-            l.push_str(&format!(" ph:{ph}"));
+            l.push_str(&format!(" ph:{}", excerpt(ph, 20)));
         }
         l.push(' ');
         l.push_str(&box_text(s));
@@ -324,9 +380,22 @@ pub fn inventory(slide: &Slide) -> Vec<String> {
         let ev = events(&slide.timeline, s.id);
         if !ev.is_empty() {
             l.push_str(" — ");
-            l.push_str(&ev);
+            l.push_str(&excerpt(&ev, 200));
         }
         out.push(l);
+    }
+    if slide.shapes.len() > SHAPES_MAX {
+        out.push(format!(
+            "  and {} more shapes",
+            slide.shapes.len() - SHAPES_MAX
+        ));
+    }
+    if slide.unlisted > 0 {
+        out.push(format!(
+            "  ({} shapes in groups nested deeper than {} aren't listed)",
+            slide.unlisted,
+            crate::pptx::GROUP_DEPTH_MAX
+        ));
     }
     out
 }
@@ -453,7 +522,7 @@ pub fn morph_lines(prev: &Slide, cur: &Slide) -> Vec<String> {
         "  morph from slide {} (position {}): pairs, back to front",
         prev.id, prev.n
     )];
-    for (a, b, rule) in &p.pairs {
+    for (a, b, rule) in p.pairs.iter().take(SHAPES_MAX) {
         let (sa, sb) = (&prev.shapes[*a], &cur.shapes[*b]);
         let why = match rule {
             Some(Rule::Bang) => " (!! name)",
@@ -465,11 +534,9 @@ pub fn morph_lines(prev: &Slide, cur: &Slide) -> Vec<String> {
             ch.push(format!("{} → {}", sa.what(), sb.what()));
         }
         out.push(format!(
-            "    #{} {} ← #{} {}{why}: {}",
-            cl[*b],
-            quote(&sb.name),
-            pl[*a],
-            quote(&sa.name),
+            "    {} ← {}{why}: {}",
+            named(cur, &cl, *b),
+            named(prev, &pl, *a),
             if ch.is_empty() {
                 "unchanged".to_string()
             } else {
@@ -482,7 +549,8 @@ pub fn morph_lines(prev: &Slide, cur: &Slide) -> Vec<String> {
             "    arrive (fade in): {}",
             p.arrive
                 .iter()
-                .map(|i| format!("#{} {}", cl[*i], quote(&cur.shapes[*i].name)))
+                .take(SHAPES_MAX)
+                .map(|i| named(cur, &cl, *i))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -492,7 +560,8 @@ pub fn morph_lines(prev: &Slide, cur: &Slide) -> Vec<String> {
             "    leave (fade out): {}",
             p.leave
                 .iter()
-                .map(|i| format!("#{} {}", pl[*i], quote(&prev.shapes[*i].name)))
+                .take(SHAPES_MAX)
+                .map(|i| named(prev, &pl, *i))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -517,48 +586,59 @@ pub fn full(deck: &Deck, slide: &Slide) -> Vec<String> {
     );
     if !rep.is_empty() {
         out.push(format!(
-            "  (ids repeat here: {}. Those shapes are addressed id/name, ~n telling apart ones that share the name too; PowerPoint gives the later one a new id when it saves.)",
-            rep.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+            "  (ids repeat here: {}. Those shapes are told apart by name and order, \"(1 of 2)\"; PowerPoint gives the later one a new id when it saves.)",
+            rep.iter().take(20).map(u32::to_string).collect::<Vec<_>>().join(", ")
         ));
     }
     out.extend(inventory(slide));
-    if is_morph(slide) && slide.n >= 2 {
-        if let Some(prev) = deck.slides.get(slide.n - 2) {
+    if is_morph(slide) {
+        if let Some(prev) = deck.shown_before(slide) {
             out.extend(morph_lines(prev, slide));
         }
     }
     out
 }
 
-/// `deck_read`'s answer. `slides` picks the slides it covers (the first
-/// `FULL_MAX` with their shapes); without it, every slide's overview.
-pub fn answer(path: &str, deck: &Deck, slides: Option<&str>) -> Result<String, String> {
+/// `deck_read`'s answer within `budget` bytes. `slides` picks the slides
+/// it covers (the first `FULL_MAX` with their shapes); without it, every
+/// slide's overview from position `from`.
+pub fn answer(
+    path: &str,
+    deck: &Deck,
+    slides: Option<&str>,
+    from: Option<usize>,
+    budget: usize,
+) -> Result<String, String> {
+    let n = deck.slides.len();
     let chosen = match slides.map(str::trim).filter(|s| !s.is_empty()) {
         Some(spec) => Some(pick(spec, deck)?),
         None => None,
     };
+    let start = from.unwrap_or(1);
+    if chosen.is_none() && n > 0 && (start == 0 || start > n) {
+        return Err(format!("overview_from={start}: the deck has slides 1-{n}"));
+    }
     let mut t = format!(
-        "{path}: {} slide{}, {} × {} in.",
-        deck.slides.len(),
-        if deck.slides.len() == 1 { "" } else { "s" },
+        "{path}: {n} slide{}, {} × {} in.",
+        if n == 1 { "" } else { "s" },
         inches(deck.w),
         inches(deck.h)
     );
     if deck.more > 0 {
         t.push_str(&format!(
-            " Only the first {} slides are read ({} more).",
-            deck.slides.len(),
+            " Only the first {n} slides are read ({} more).",
             deck.more
         ));
     }
     t.push_str(" A slide is addressed by its id (slide 257, or slides=\"id:257\"), which stays when slides move; a shape by #id on its slide.\n\n");
-    let list: Vec<usize> = chosen
-        .clone()
-        .unwrap_or_else(|| (1..=deck.slides.len()).collect());
+    let list: Vec<usize> = chosen.clone().unwrap_or_else(|| (start..=n).collect());
+    // Room for the paging line, the hint and the legend.
+    let room = budget.saturating_sub(t.len() + 1_500);
     let mut used = 0;
     let mut shown = 0;
     let mut legend_keep = false;
     let mut legend_trigger = false;
+    let mut cut_at = None;
     for (i, pos) in list.iter().enumerate() {
         let Some(slide) = deck.slides.get(pos - 1) else {
             continue;
@@ -568,23 +648,39 @@ pub fn answer(path: &str, deck: &Deck, slides: Option<&str>) -> Result<String, S
         } else {
             overview(slide)
         };
-        let block = lines.join("\n");
-        if used + block.len() > OVERVIEW_BUDGET && shown > 0 {
-            let rest = &list[i..];
-            t.push_str(&format!(
-                "\n{} more slide{}: deck_read slides=\"{}\"\n",
-                rest.len(),
-                if rest.len() == 1 { "" } else { "s" },
-                ranges(rest)
-            ));
-            break;
+        let mut block = lines.join("\n");
+        if used + block.len() > room {
+            if shown > 0 {
+                cut_at = Some(i);
+                break;
+            }
+            // The first block alone is too large: it is cut to fit.
+            block = bound(&block, room);
+            block.truncate(block.trim_end().len());
         }
         legend_keep |= block.contains("\n  keep ");
         legend_trigger |= block.contains("\n  trigger ");
-        used += block.len();
+        used += block.len() + 1;
         shown += 1;
         t.push_str(&block);
         t.push('\n');
+    }
+    if let Some(i) = cut_at {
+        let rest = &list[i..];
+        let s = if rest.len() == 1 { "" } else { "s" };
+        if chosen.is_some() {
+            t.push_str(&format!(
+                "\n{} more slide{s}: deck_read slides=\"{}\" (the first {FULL_MAX} of them with their shapes)\n",
+                rest.len(),
+                ranges(rest)
+            ));
+        } else {
+            t.push_str(&format!(
+                "\n{} more slide{s}: deck_read overview_from={}\n",
+                rest.len(),
+                rest[0]
+            ));
+        }
     }
     if let Some(c) = &chosen {
         if c.len() > FULL_MAX && shown > FULL_MAX {
@@ -594,7 +690,7 @@ pub fn answer(path: &str, deck: &Deck, slides: Option<&str>) -> Result<String, S
                 ranges(&c[FULL_MAX..])
             ));
         }
-    } else if !deck.slides.is_empty() {
+    } else if n > 0 {
         t.push_str(&format!(
             "\nShapes, boxes and Morph pairs of a slide: deck_read slides=\"3\" or \"id:{}\" (up to {FULL_MAX} at once).\n",
             deck.slides[0].id
@@ -605,16 +701,16 @@ pub fn answer(path: &str, deck: &Deck, slides: Option<&str>) -> Result<String, S
         .iter()
         .any(|s| s.timeline.is_animated() || s.timeline.transition.is_some())
     {
-        t.push_str("\nTimeline lines: \"N click\" plays on the Nth click, \"on-load\" when the slide appears; \"with\" starts with the effect before it, \"after\" when everything before it has ended (+ a delay); ¶ counts paragraphs from 1; a duration ends each effect.");
+        t.push_str("\nTimeline lines: \"N click\" plays on the Nth click, \"on-load\" when the slide appears; \"with\" starts with the effect before it, \"after\" when everything before it has ended (+ a delay); ¶ counts paragraphs from 1; a duration ends each effect; \"part\" is a part of the shape (a chart series, a diagram node).");
         if legend_keep {
-            t.push_str(" \"keep step.index\" lines are PowerPoint effects outside Chimaera's vocabulary (class preset/subtype as PowerPoint numbers them), kept as they are.");
+            t.push_str(" \"keep step.index\" lines are PowerPoint effects the text doesn't spell out (class preset/subtype as PowerPoint numbers them), kept as they are.");
         }
         if legend_trigger {
             t.push_str(" \"trigger #id\" lines play when that shape is clicked.");
         }
         t.push('\n');
     }
-    Ok(t)
+    Ok(bound(&t, budget))
 }
 
 #[cfg(test)]
@@ -639,6 +735,9 @@ mod tests {
         assert_eq!(pick("id:257, 1", &d).unwrap(), [2, 1]);
         assert!(pick("id:999", &d).is_err());
         assert!(pick("0", &d).is_err());
+        let e = pick("5-3", &d).unwrap_err();
+        assert!(e.contains("give positions 1-9"), "{e}");
+        assert!(pick(" , ", &d).unwrap_err().contains("picks no slide"));
         assert_eq!(ranges(&[3, 4, 5, 9, 11, 12]), "3-5,9,11-12");
     }
 
@@ -648,14 +747,18 @@ mod tests {
         let s = &raw.slides[1];
         assert_eq!(s.id, 257);
         assert_eq!(repeated(s), [2]);
-        assert_eq!(labels(s), ["2/Same~1", "2/Same~2", "4"]);
+        assert_eq!(
+            labels(s),
+            ["#2 \"Same\" (1 of 2)", "#2 \"Same\" (2 of 2)", "#4"]
+        );
         let text = full(&raw, s).join("\n");
-        assert!(text.contains("#2/Same~2 \"Same\""), "{text}");
+        assert!(text.contains("  #2 \"Same\" (2 of 2) text"), "{text}");
+        assert!(text.contains("  #4 \"Other\" text"), "{text}");
         assert!(text.contains("ids repeat here: 2"), "{text}");
         // PowerPoint repaired it on save: the later shape got id 3.
         let saved = corpus("agent-written");
         assert!(repeated(&saved.slides[1]).is_empty());
-        assert_eq!(labels(&saved.slides[1]), ["2", "3", "4"]);
+        assert_eq!(labels(&saved.slides[1]), ["#2", "#3", "#4"]);
         assert_eq!(saved.slides[1].id, 257);
     }
 
@@ -745,10 +848,10 @@ mod tests {
                 s
             })
             .collect();
-        let t = answer("big.pptx", &d, None).unwrap();
-        assert!(t.len() < 100 << 10, "{}", t.len());
+        let t = answer("big.pptx", &d, None, None, ANSWER_MAX).unwrap();
+        assert!(t.len() <= ANSWER_MAX, "{}", t.len());
         assert!(
-            t.contains("more slides: deck_read slides=\""),
+            t.contains("more slides: deck_read overview_from="),
             "{}",
             &t[t.len() - 400..]
         );
@@ -757,16 +860,122 @@ mod tests {
     #[test]
     fn the_triggers_deck_reads_as_documented() {
         let d = corpus("triggers");
-        let t = answer("talk/triggers.pptx", &d, None).unwrap();
+        let t = answer("talk/triggers.pptx", &d, None, None, ANSWER_MAX).unwrap();
         assert!(
             t.starts_with("talk/triggers.pptx: 3 slides, 13.33 × 7.5 in."),
             "{t}"
         );
         assert!(t.contains("\nslide 256 · position 1 · layout \"Blank\"\n  1 click: fade-in #2 \"A\" 0.5s ; with: fade-in #3 \"B\" 0.5s ; after: fade-in #4 \"C\" 0.5s\n"), "{t}");
         assert!(t.contains("  transition: fade 2s after 3s\n"), "{t}");
-        let full = answer("talk/triggers.pptx", &d, Some("id:257")).unwrap();
+        let full = answer("talk/triggers.pptx", &d, Some("id:257"), None, ANSWER_MAX).unwrap();
         assert!(full.contains("#2 \"OnLoad\" text "), "{full}");
         assert!(full.contains("— appears on load"), "{full}");
         eprintln!("{t}\n----\n{full}");
+    }
+
+    #[test]
+    fn paging_continues_the_overview() {
+        let mut d = corpus("transitions");
+        let one = d.slides[0].clone();
+        d.slides = (0..3000)
+            .map(|i| {
+                let mut s = one.clone();
+                s.n = i + 1;
+                s.id = 256 + i as u32;
+                s.notes = "n".repeat(90);
+                s
+            })
+            .collect();
+        let t = answer("big.pptx", &d, None, None, ANSWER_MAX).unwrap();
+        let from: usize = t
+            .split("overview_from=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let next = answer("big.pptx", &d, None, Some(from), ANSWER_MAX).unwrap();
+        assert!(
+            next.contains(&format!("\nslide {} · position {from} ", 255 + from)),
+            "{}",
+            &next[..400]
+        );
+        assert!(!next.contains("shapes, back to front"));
+        assert!(answer("big.pptx", &d, None, Some(9999), ANSWER_MAX).is_err());
+    }
+
+    #[test]
+    fn huge_slides_stay_within_the_budget() {
+        // 5,000 shapes with long names, and 2,000 effects.
+        let mut d = corpus("triggers");
+        let base = d.slides[0].shapes[0].clone();
+        d.slides[0].shapes = (0..5000)
+            .map(|i| {
+                let mut s = base.clone();
+                s.id = 2 + i;
+                s.name = format!("{i} {}", "x".repeat(300));
+                s.depth = i % 30;
+                s
+            })
+            .collect();
+        let mut text = String::from("1 click: appear #2");
+        for i in 3..2002 {
+            text.push_str(&format!(" ; with: fade-in #{i} 0.5s"));
+        }
+        for k in 2..120 {
+            text.push_str(&format!("\n{k} click: appear #2"));
+        }
+        d.slides[0].timeline = timing::parse_text(&text).unwrap();
+        let inv = inventory(&d.slides[0]);
+        assert_eq!(inv.len(), SHAPES_MAX + 1);
+        assert_eq!(inv[SHAPES_MAX], "  and 4800 more shapes");
+        assert!(
+            inv.iter().all(|l| l.len() < 900),
+            "{}",
+            inv.iter().map(|l| l.len()).max().unwrap()
+        );
+        assert!(inv.iter().all(|l| !l.starts_with(&" ".repeat(19))));
+        let tl = timeline_lines(&d.slides[0]);
+        assert_eq!(tl.len(), TIMELINE_LINES_MAX);
+        assert!(tl.iter().all(|l| l.len() < 520));
+        for spec in [None, Some("1"), Some("1-3")] {
+            let t = answer("big.pptx", &d, spec, None, ANSWER_MAX).unwrap();
+            assert!(t.len() <= ANSWER_MAX, "{spec:?}: {}", t.len());
+        }
+        let small = answer("big.pptx", &d, Some("1"), None, 20_000).unwrap();
+        assert!(small.len() <= 20_000);
+        eprintln!("{}", &small[small.len() - 900..]);
+        assert!(
+            small.contains("… cut here: "),
+            "{}",
+            &small[small.len() - 300..]
+        );
+    }
+
+    #[test]
+    fn morph_compares_with_the_previous_shown_slide() {
+        let mut d = corpus("morph");
+        // Slide 2 hidden: slide 3 (by word) compares with slide 1.
+        d.slides[1].hidden = true;
+        let t = full(&d, &d.slides[2]).join("\n");
+        assert!(t.contains("morph from slide 256 (position 1)"), "{t}");
+    }
+
+    #[test]
+    fn a_shape_without_a_preset_geometry_morphs_as_a_rectangle() {
+        let d = corpus("morph");
+        let mut prev = d.slides[0].clone();
+        let cur = d.slides[1].clone();
+        let b = prev.shapes.iter_mut().find(|s| s.name == "Box").unwrap();
+        b.geom = None;
+        let p = morph_pairs(&prev, &cur);
+        assert!(
+            p.pairs
+                .iter()
+                .any(|(_, c, r)| cur.shapes[*c].name == "Box" && *r == Some(Rule::SameName)),
+            "{p:?}"
+        );
     }
 }

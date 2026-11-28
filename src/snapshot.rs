@@ -1,9 +1,9 @@
 //! What a deck looked like when an agent last read it, and what changed
-//! since: a snapshot per answer (slide order by id; per slide hidden,
-//! notes, transition and timeline; per shape id, name, creation id, kind,
-//! box and text), and the diff that starts the next answer when the file
-//! changed. The plugin can't tell who changed it, so the report says what
-//! changed since the last look and leaves the who to the agent. Pure.
+//! since: a snapshot per answer (slide order by id; per slide its position,
+//! hidden, notes, transition and effects; per shape id, name, creation id,
+//! kind, box and text), and the diff that starts the next answer when the
+//! file changed. The plugin can't tell who changed it: the report says what
+//! changed since the last look, by the agent or someone else. Pure.
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,8 +16,12 @@ use crate::timing;
 pub const SLIDES_MAX: usize = 400;
 pub const BYTES_MAX: usize = 2 << 20;
 pub const LINES_MAX: usize = 40;
+/// Each line of the change block is cut at this many characters.
+pub const LINE_CHARS: usize = 300;
 const TEXT_MAX: usize = 60;
 const TINY: i64 = (0.05 * EMU_IN) as i64;
+/// Effects aligned per slide; past this the diff compares as sets.
+const ALIGN_MAX: usize = 4_000_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShapeSnap {
@@ -33,17 +37,24 @@ pub struct ShapeSnap {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlideSnap {
     pub id: u32,
+    /// Position in the show's order.
+    pub pos: usize,
+    pub cid: Option<String>,
     pub title: String,
     pub hidden: bool,
     pub notes: u64,
     pub transition: Option<String>,
-    pub timeline: Vec<String>,
+    /// `timing::effect_items`: each effect without step or labels, and
+    /// `» click` between steps.
+    pub effects: Vec<String>,
     pub shapes: Vec<ShapeSnap>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Snapshot {
     pub stamp: String,
+    /// The shapes' text excerpts were kept (dropped to fit 2 MiB).
+    pub texts: bool,
     pub slides: Vec<SlideSnap>,
 }
 
@@ -63,54 +74,54 @@ impl Snapshot {
             .slides
             .iter()
             .take(SLIDES_MAX)
-            .map(|s| {
-                let names = |id: u32| s.shape(id).map(|sh| sh.name.clone());
-                SlideSnap {
-                    id: s.id,
-                    title: s.title().map(|t| excerpt(&t, TEXT_MAX)).unwrap_or_default(),
-                    hidden: s.hidden,
-                    notes: hash(&s.notes),
-                    transition: s.timeline.transition.as_ref().map(timing::transition_text),
-                    timeline: timing::render(&s.timeline, &names)
-                        .into_iter()
-                        .filter(|l| !l.starts_with("transition:"))
-                        .collect(),
-                    shapes: s
-                        .shapes
-                        .iter()
-                        .map(|sh| {
-                            let text = sh.text();
-                            ShapeSnap {
-                                id: sh.id,
-                                name: sh.name.clone(),
-                                cid: sh.creation_id.clone(),
-                                kind: sh.what(),
-                                rect: sh.rect.map(|r| [r.x, r.y, r.w, r.h]),
-                                text_hash: hash(&text),
-                                text: excerpt(&text, TEXT_MAX),
-                            }
-                        })
-                        .collect(),
-                }
+            .map(|s| SlideSnap {
+                id: s.id,
+                pos: s.n,
+                cid: s.creation_id.clone(),
+                title: s.title().map(|t| excerpt(&t, TEXT_MAX)).unwrap_or_default(),
+                hidden: s.hidden,
+                notes: hash(&s.notes),
+                transition: s.timeline.transition.as_ref().map(timing::transition_text),
+                effects: timing::effect_items(&s.timeline),
+                shapes: s
+                    .shapes
+                    .iter()
+                    .map(|sh| {
+                        let text = sh.text();
+                        ShapeSnap {
+                            id: sh.id,
+                            name: sh.name.clone(),
+                            cid: sh.creation_id.clone(),
+                            kind: sh.what(),
+                            rect: sh.rect.map(|r| [r.x, r.y, r.w, r.h]),
+                            text_hash: hash(&text),
+                            text: excerpt(&text, TEXT_MAX),
+                        }
+                    })
+                    .collect(),
             })
             .collect();
         Snapshot {
             stamp: stamp.to_string(),
+            texts: true,
             slides,
         }
     }
 
     fn json(&self, with_text: bool) -> Value {
         json!({
-            "v": 1,
+            "v": 2,
             "stamp": self.stamp,
+            "texts": with_text && self.texts,
             "slides": self.slides.iter().map(|s| json!({
                 "id": s.id,
+                "pos": s.pos,
+                "cid": s.cid,
                 "title": s.title,
                 "hidden": s.hidden,
                 "notes": s.notes.to_string(),
                 "transition": s.transition,
-                "timeline": s.timeline,
+                "effects": s.effects,
                 "shapes": s.shapes.iter().map(|sh| json!([
                     sh.id, sh.name, sh.cid, sh.kind, sh.rect,
                     sh.text_hash.to_string(), if with_text { sh.text.as_str() } else { "" },
@@ -132,25 +143,29 @@ impl Snapshot {
 
     pub fn from_bytes(b: &[u8]) -> Option<Snapshot> {
         let v: Value = chimaera_plugin_api::serde_json::from_slice(b).ok()?;
-        if v["v"] != 1 {
+        if v["v"] != 2 {
             return None;
         }
         let num = |v: &Value| v.as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let strs = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l.as_str().map(str::to_string))
+                .collect()
+        };
         let slides = v["slides"]
             .as_array()?
             .iter()
             .map(|s| SlideSnap {
                 id: s["id"].as_u64().unwrap_or(0) as u32,
+                pos: s["pos"].as_u64().unwrap_or(0) as usize,
+                cid: s["cid"].as_str().map(str::to_string),
                 title: s["title"].as_str().unwrap_or("").to_string(),
                 hidden: s["hidden"].as_bool().unwrap_or(false),
                 notes: num(&s["notes"]),
                 transition: s["transition"].as_str().map(str::to_string),
-                timeline: s["timeline"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|l| l.as_str().map(str::to_string))
-                    .collect(),
+                effects: strs(&s["effects"]),
                 shapes: s["shapes"]
                     .as_array()
                     .into_iter()
@@ -172,13 +187,27 @@ impl Snapshot {
             .collect();
         Some(Snapshot {
             stamp: v["stamp"].as_str().unwrap_or("").to_string(),
+            texts: v["texts"].as_bool().unwrap_or(false),
             slides,
         })
+    }
+
+    /// Every creation id PowerPoint gave the deck's slides and shapes.
+    fn cids(&self) -> Vec<&str> {
+        self.slides
+            .iter()
+            .flat_map(|s| {
+                s.cid
+                    .iter()
+                    .chain(s.shapes.iter().filter_map(|sh| sh.cid.as_ref()))
+            })
+            .map(String::as_str)
+            .collect()
     }
 }
 
 fn q(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\\\""))
+    timing::label(s)
 }
 
 fn slide_label(s: &SlideSnap) -> String {
@@ -189,8 +218,8 @@ fn slide_label(s: &SlideSnap) -> String {
     }
 }
 
-/// The longest run of slides still in their old relative order: those
-/// outside it moved.
+/// The longest run of slides still in their old relative order (the first
+/// of the longest): those outside it moved.
 fn kept_in_order(old_pos: &[usize]) -> HashSet<usize> {
     let n = old_pos.len();
     let mut len = vec![1usize; n];
@@ -203,9 +232,8 @@ fn kept_in_order(old_pos: &[usize]) -> HashSet<usize> {
             }
         }
     }
-    let mut out = HashSet::new();
-    // The first of the longest runs: what moved is what came later.
     let best = len.iter().copied().max().unwrap_or(0);
+    let mut out = HashSet::new();
     let mut at = (0..n).find(|&i| len[i] == best);
     while let Some(i) = at {
         out.insert(i);
@@ -223,29 +251,29 @@ fn rect_of(r: [i64; 4]) -> Rect {
     }
 }
 
-/// Old shapes matched to new ones: by creation id, then (id, name) in order.
+/// Whether two shapes are the same by one matching pass.
+type SameShape = dyn Fn(&ShapeSnap, &ShapeSnap) -> bool;
+
+/// Old shapes matched to new ones: by creation id; then (id, name) in
+/// order; then, among what's left, the same name and kind in order (a
+/// repaired duplicate id is the same shape with a new id).
 fn match_shapes(old: &[ShapeSnap], new: &[ShapeSnap]) -> Vec<(Option<usize>, Option<usize>)> {
     let mut used_old = vec![false; old.len()];
     let mut pair: Vec<Option<usize>> = vec![None; new.len()];
-    for (j, n) in new.iter().enumerate() {
-        if let Some(c) = &n.cid {
-            if let Some(i) =
-                (0..old.len()).find(|&i| !used_old[i] && old[i].cid.as_ref() == Some(c))
-            {
+    let passes: [&SameShape; 3] = [
+        &|o, n| n.cid.is_some() && o.cid == n.cid,
+        &|o, n| o.id == n.id && o.name == n.name,
+        &|o, n| o.name == n.name && o.kind == n.kind,
+    ];
+    for same in passes {
+        for (j, n) in new.iter().enumerate() {
+            if pair[j].is_some() {
+                continue;
+            }
+            if let Some(i) = (0..old.len()).find(|&i| !used_old[i] && same(&old[i], n)) {
                 used_old[i] = true;
                 pair[j] = Some(i);
             }
-        }
-    }
-    for (j, n) in new.iter().enumerate() {
-        if pair[j].is_some() {
-            continue;
-        }
-        if let Some(i) =
-            (0..old.len()).find(|&i| !used_old[i] && old[i].id == n.id && old[i].name == n.name)
-        {
-            used_old[i] = true;
-            pair[j] = Some(i);
         }
     }
     let mut out: Vec<(Option<usize>, Option<usize>)> = pair
@@ -261,8 +289,11 @@ fn match_shapes(old: &[ShapeSnap], new: &[ShapeSnap]) -> Vec<(Option<usize>, Opt
     out
 }
 
-fn shape_changes(slide: &str, a: &ShapeSnap, b: &ShapeSnap, out: &mut Vec<String>) {
+fn shape_changes(slide: &str, texts: bool, a: &ShapeSnap, b: &ShapeSnap, out: &mut Vec<String>) {
     let who = format!("{slide} #{} {}", b.id, q(&b.name));
+    if a.id != b.id {
+        out.push(format!("{who}: id {} → {}", a.id, b.id));
+    }
     if a.name != b.name {
         out.push(format!(
             "{slide} #{} renamed {} → {}",
@@ -272,7 +303,11 @@ fn shape_changes(slide: &str, a: &ShapeSnap, b: &ShapeSnap, out: &mut Vec<String
         ));
     }
     if a.text_hash != b.text_hash {
-        out.push(format!("{who} text {} → {}", q(&a.text), q(&b.text)));
+        if texts {
+            out.push(format!("{who} text {} → {}", q(&a.text), q(&b.text)));
+        } else {
+            out.push(format!("{who} text changed, now {}", q(&b.text)));
+        }
     }
     if let (Some(r), Some(s)) = (a.rect, b.rect) {
         let (r, s) = (rect_of(r), rect_of(s));
@@ -310,6 +345,117 @@ fn shape_changes(slide: &str, a: &ShapeSnap, b: &ShapeSnap, out: &mut Vec<String
     }
 }
 
+const MARK: &str = "» click";
+
+/// The step of each item: markers counted before it (a marker is the step
+/// it opens).
+fn steps_of(items: &[String]) -> Vec<usize> {
+    let mut k = 0;
+    items
+        .iter()
+        .map(|it| {
+            if it == MARK {
+                k += 1;
+            }
+            k
+        })
+        .collect()
+}
+
+fn step_name(k: usize) -> String {
+    if k == 0 {
+        "on load".into()
+    } else {
+        format!("click {k}")
+    }
+}
+
+/// Which items of `a` and `b` stay (a longest common subsequence).
+fn align(a: &[String], b: &[String]) -> (Vec<bool>, Vec<bool>) {
+    let (n, m) = (a.len(), b.len());
+    if n.saturating_mul(m) > ALIGN_MAX {
+        let sa: HashSet<&String> = a.iter().collect();
+        let sb: HashSet<&String> = b.iter().collect();
+        return (
+            a.iter().map(|x| sb.contains(x)).collect(),
+            b.iter().map(|x| sa.contains(x)).collect(),
+        );
+    }
+    // Prefix table, walked back from the end: an item matches as late as
+    // it can, so a new click is reported where it was inserted.
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in 1..=n {
+        for j in 1..=m {
+            dp[i][j] = if a[i - 1] == b[j - 1] {
+                dp[i - 1][j - 1] + 1
+            } else {
+                dp[i - 1][j].max(dp[i][j - 1])
+            };
+        }
+    }
+    let (mut ka, mut kb) = (vec![false; n], vec![false; m]);
+    let (mut i, mut j) = (n, m);
+    while i > 0 && j > 0 {
+        if a[i - 1] == b[j - 1] {
+            ka[i - 1] = true;
+            kb[j - 1] = true;
+            i -= 1;
+            j -= 1;
+        } else if dp[i - 1][j] >= dp[i][j - 1] {
+            i -= 1;
+        } else {
+            j -= 1;
+        }
+    }
+    (ka, kb)
+}
+
+/// Effects inserted, removed and moved between clicks, not every line
+/// after an inserted click.
+fn effect_changes(label: &str, old: &[String], new: &[String], out: &mut Vec<String>) {
+    let (ko, kn) = align(old, new);
+    let (so, sn) = (steps_of(old), steps_of(new));
+    let mut removed: Vec<usize> = (0..old.len()).filter(|i| !ko[*i]).collect();
+    let mut added: Vec<usize> = (0..new.len()).filter(|j| !kn[*j]).collect();
+    // The same effect gone from one place and back in another: moved.
+    let mut moved = Vec::new();
+    removed.retain(|&i| {
+        if old[i] == MARK {
+            return true;
+        }
+        match added.iter().position(|&j| new[j] == old[i]) {
+            Some(at) => {
+                let j = added.remove(at);
+                moved.push((i, j));
+                false
+            }
+            None => true,
+        }
+    });
+    for i in removed {
+        if old[i] == MARK {
+            out.push(format!("{label} {} removed", step_name(so[i])));
+        } else {
+            out.push(format!("{label} {}: − {}", step_name(so[i]), old[i]));
+        }
+    }
+    for j in added {
+        if new[j] == MARK {
+            out.push(format!("{label} {} added", step_name(sn[j])));
+        } else {
+            out.push(format!("{label} {}: + {}", step_name(sn[j]), new[j]));
+        }
+    }
+    for (i, j) in moved {
+        out.push(format!(
+            "{label}: {} moved from {} to {}",
+            old[i],
+            step_name(so[i]),
+            step_name(sn[j])
+        ));
+    }
+}
+
 /// Every change from `old` to `new`, one line each, in deck order.
 pub fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
     let mut out = Vec::new();
@@ -320,12 +466,12 @@ pub fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
         .map(|(i, s)| (s.id, i))
         .collect();
     let new_ids: HashSet<u32> = new.slides.iter().map(|s| s.id).collect();
-    for (i, s) in old.slides.iter().enumerate() {
+    for s in &old.slides {
         if !new_ids.contains(&s.id) {
             out.push(format!(
                 "{} removed (was at position {})",
                 slide_label(s),
-                i + 1
+                s.pos
             ));
         }
     }
@@ -345,7 +491,7 @@ pub fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
     for (j, s) in new.slides.iter().enumerate() {
         let label = format!("slide {}", s.id);
         let Some(&i) = old_at.get(&s.id) else {
-            out.push(format!("{} added at position {}", slide_label(s), j + 1));
+            out.push(format!("{} added at position {}", slide_label(s), s.pos));
             continue;
         };
         let o = &old.slides[i];
@@ -353,8 +499,8 @@ pub fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
             out.push(format!(
                 "{} moved from position {} to {}",
                 slide_label(s),
-                i + 1,
-                j + 1
+                o.pos,
+                s.pos
             ));
         }
         if o.hidden != s.hidden {
@@ -373,15 +519,12 @@ pub fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
                 s.transition.as_deref().unwrap_or("no transition")
             ));
         }
-        for l in o.timeline.iter().filter(|l| !s.timeline.contains(l)) {
-            out.push(format!("{label} timeline: − {l}"));
-        }
-        for l in s.timeline.iter().filter(|l| !o.timeline.contains(l)) {
-            out.push(format!("{label} timeline: + {l}"));
-        }
+        effect_changes(&label, &o.effects, &s.effects, &mut out);
         for (a, b) in match_shapes(&o.shapes, &s.shapes) {
             match (a, b) {
-                (Some(a), Some(b)) => shape_changes(&label, &o.shapes[a], &s.shapes[b], &mut out),
+                (Some(a), Some(b)) => {
+                    shape_changes(&label, old.texts, &o.shapes[a], &s.shapes[b], &mut out)
+                }
                 (None, Some(b)) => {
                     let sh = &s.shapes[b];
                     out.push(format!(
@@ -402,44 +545,167 @@ pub fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
     out
 }
 
-/// Most slide ids are new while the count is about the same: a script
-/// rebuilt the deck instead of editing it.
+/// A deck rebuilt rather than edited: the old snapshot held at least 8
+/// creation ids (slides and shapes) and fewer than 20% are still there.
+/// (still there, of how many).
 pub fn regenerated(old: &Snapshot, new: &Snapshot) -> Option<(usize, usize)> {
-    if old.slides.is_empty() || new.slides.is_empty() {
+    let before = old.cids();
+    if before.len() < 8 {
         return None;
     }
-    let old_ids: HashSet<u32> = old.slides.iter().map(|s| s.id).collect();
-    let fresh = new
-        .slides
-        .iter()
-        .filter(|s| !old_ids.contains(&s.id))
-        .count();
-    let (a, b) = (old.slides.len() as i64, new.slides.len() as i64);
-    let similar = (a - b).abs() <= (a / 5).max(2);
-    (similar && fresh * 10 >= new.slides.len() * 6).then_some((fresh, new.slides.len()))
+    let now: HashSet<&str> = new.cids().into_iter().collect();
+    let kept = before.iter().filter(|c| now.contains(*c)).count();
+    (kept * 5 < before.len()).then_some((kept, before.len()))
+}
+
+fn cut(line: &str) -> String {
+    if line.chars().count() > LINE_CHARS {
+        format!("{}…", line.chars().take(LINE_CHARS - 1).collect::<String>())
+    } else {
+        line.to_string()
+    }
 }
 
 /// The block that starts an answer when the deck changed since the last
 /// look (`ago`: "12 min ago"); None when nothing the snapshot sees changed.
 pub fn block(old: &Snapshot, new: &Snapshot, ago: &str) -> Option<String> {
-    if let Some((fresh, all)) = regenerated(old, new) {
-        return Some(format!(
-            "Changed outside since your last look ({ago}): the deck was regenerated rather than edited ({fresh} of {all} slides have new ids). Edits made in PowerPoint since then may have been lost: tell the person, and from now on change the deck in place (open it with python-pptx, change only what was asked, save) instead of rebuilding it.\n\n"
-        ));
-    }
+    let regen = regenerated(old, new);
     let all = changes(old, new);
-    if all.is_empty() {
+    if all.is_empty() && regen.is_none() {
         return None;
     }
-    let mut t = format!("Changed outside since your last look ({ago}):\n");
+    let mut t = format!("Changed since your last look ({ago}), by you or someone else:\n");
+    if let Some((kept, before)) = regen {
+        t.push_str(&format!(
+            "- The deck looks regenerated rather than edited: {kept} of the {before} ids PowerPoint gave its slides and shapes are still there, so edits made in PowerPoint may have been lost. Tell the person, and change decks in place (python-pptx Presentation(path)) instead of rebuilding them.\n"
+        ));
+    }
     for l in all.iter().take(LINES_MAX) {
-        t.push_str(&format!("- {l}\n"));
+        t.push_str(&format!("- {}\n", cut(l)));
     }
     if all.len() > LINES_MAX {
         t.push_str(&format!("- and {} more\n", all.len() - LINES_MAX));
     }
-    t.push_str("Changes you didn't make yourself are the person's edits (in PowerPoint or elsewhere): keep them and build on them.\n\n");
+    t.push_str("Any of these you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them and build on them.\n\n");
     Some(t)
+}
+
+// ---- remembering looks ----
+
+/// Where looks and snapshots are kept (the host's output folder and kept
+/// state in the plugin; memory in tests).
+pub trait Store {
+    fn read(&self, file: &str) -> Option<Vec<u8>>;
+    fn write(&mut self, file: &str, bytes: &[u8]) -> bool;
+    fn remove(&mut self, path: &str);
+    /// File names in a folder.
+    fn list(&self, dir: &str) -> Vec<String>;
+    fn looks(&self) -> Value;
+    fn keep_looks(&mut self, looks: &Value) -> bool;
+}
+
+/// (session, deck) pairs remembered, and snapshots kept per pair.
+pub const LOOKS_KEPT: usize = 24;
+pub const SNAPSHOTS_KEPT: usize = 2;
+
+pub const NOT_RECORDED: &str =
+    "(Couldn't record this look; the next answer may repeat these changes.)\n\n";
+
+/// The key of one agent session's look at one deck (the deck's path alone
+/// when the call has no session).
+pub fn look_key(session: Option<&str>, path: &str) -> String {
+    match session {
+        Some(s) => format!("{s}\u{1f}{path}"),
+        None => path.to_string(),
+    }
+}
+
+/// Snapshot `deck` for this session's answer; when the file changed since
+/// that session last looked, the change block to start the answer with.
+/// The snapshot and the look are stored together or not at all.
+#[allow(clippy::too_many_arguments)]
+pub fn look(
+    store: &mut dyn Store,
+    session: Option<&str>,
+    path: &str,
+    deck_key: &str,
+    deck: &Deck,
+    stamp: &str,
+    now: u64,
+    ago: &dyn Fn(u64) -> String,
+) -> String {
+    let lk = look_key(session, path);
+    let dir = format!("snapshots/{deck_key}/{:016x}", hash(session.unwrap_or("")));
+    let mut looks = store.looks().as_object().cloned().unwrap_or_default();
+    let seen = looks.get(&lk).cloned().unwrap_or(Value::Null);
+    if seen["stamp"].as_str() == Some(stamp) {
+        if let Some(o) = looks.get_mut(&lk).and_then(Value::as_object_mut) {
+            o.insert("at".into(), json!(now));
+        }
+        let _ = store.keep_looks(&Value::Object(looks));
+        return String::new();
+    }
+    let new = Snapshot::of(deck, stamp);
+    let mut text = seen["file"]
+        .as_str()
+        .and_then(|f| store.read(f))
+        .and_then(|b| Snapshot::from_bytes(&b))
+        .and_then(|old| block(&old, &new, &ago(seen["at"].as_u64().unwrap_or(now))))
+        .unwrap_or_default();
+    let file = format!("{dir}/{now}.json");
+    let Some(bytes) = new.to_bytes() else {
+        text.push_str(NOT_RECORDED);
+        return text;
+    };
+    if !store.write(&file, &bytes) {
+        text.push_str(NOT_RECORDED);
+        return text;
+    }
+    looks.insert(
+        lk,
+        json!({"stamp": stamp, "file": file, "at": now, "dir": dir}),
+    );
+    let mut evicted = Vec::new();
+    while looks.len() > LOOKS_KEPT {
+        let oldest = looks
+            .iter()
+            .min_by_key(|(_, v)| v["at"].as_u64().unwrap_or(0))
+            .map(|(k, _)| k.clone());
+        match oldest.and_then(|o| looks.remove(&o)) {
+            Some(v) => evicted.push(v),
+            None => break,
+        }
+    }
+    if !store.keep_looks(&Value::Object(looks.clone())) {
+        store.remove(&file);
+        text.push_str(NOT_RECORDED);
+        return text;
+    }
+    // Snapshots no look refers to go: an evicted pair's folder, and in this
+    // pair's folder all but the newest two.
+    let live: HashSet<String> = looks
+        .values()
+        .filter_map(|v| v["dir"].as_str().map(str::to_string))
+        .collect();
+    for v in evicted {
+        if let Some(d) = v["dir"].as_str().filter(|d| !live.contains(*d)) {
+            store.remove(d);
+        }
+    }
+    let mut times: Vec<u64> = store
+        .list(&dir)
+        .iter()
+        .filter_map(|n| n.strip_suffix(".json")?.parse().ok())
+        .collect();
+    times.sort_unstable();
+    let extra = times.len().saturating_sub(SNAPSHOTS_KEPT);
+    for t in &times[..extra] {
+        let f = format!("{dir}/{t}.json");
+        if f != file {
+            store.remove(&f);
+        }
+    }
+    text
 }
 
 #[cfg(test)]
@@ -479,8 +745,10 @@ mod tests {
         extra.shapes.clear();
         extra.timeline = Default::default();
         d.slides.insert(1, extra);
+        for (i, s) in d.slides.iter_mut().enumerate() {
+            s.n = i + 1;
+        }
         d.slides[0].hidden = true;
-        // On slide 256: a text edit, a move, a deleted shape, a new effect.
         let s = &mut d.slides[0];
         s.shapes[0].paras[0].runs[0].text = "Warm days".into();
         if let Some(r) = s.shapes[1].rect.as_mut() {
@@ -488,8 +756,6 @@ mod tests {
         }
         s.shapes.remove(3);
         s.notes = "new notes".into();
-        s.timeline =
-            timing::parse_text("1 click: fade-in #2 0.5s\n2 click: fade-in #4 1s").unwrap();
         let new = Snapshot::of(&d, "b");
         let all = changes(&old, &new);
         let has = |want: &str| all.iter().any(|l| l.contains(want));
@@ -504,52 +770,143 @@ mod tests {
         assert!(has("slide 256 #3 \"B\" moved 1.2in right"), "{all:#?}");
         assert!(has("slide 256 #5 \"D\" deleted"), "{all:#?}");
         assert!(has("slide 256 speaker notes changed"), "{all:#?}");
-        assert!(
-            has("slide 256 timeline: + 2 click: fade-in #4 \"C\" 1s"),
-            "{all:#?}"
-        );
-        assert!(
-            has("slide 256 timeline: − 2 click: fly-in from-left #5 \"D\" 2s"),
-            "{all:#?}"
-        );
         let b = block(&old, &new, "3 min ago").unwrap();
         assert!(
-            b.starts_with("Changed outside since your last look (3 min ago):\n- "),
+            b.starts_with("Changed since your last look (3 min ago), by you or someone else:\n- "),
             "{b}"
         );
-        assert!(b.contains("keep them and build on them"), "{b}");
+        eprintln!("{b}");
+        assert!(b.contains("\nAny of these you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them and build on them.\n"), "{b}");
     }
 
     #[test]
-    fn shapes_match_by_creation_id_then_id_and_name() {
+    fn an_inserted_click_is_one_change_not_every_later_line() {
+        let mut d = corpus("triggers");
+        d.slides[0].timeline = timing::parse_text(
+            "1 click: fade-in #2 0.5s\n2 click: fade-in #3 0.5s\n3 click: fade-in #4 0.5s",
+        )
+        .unwrap();
+        let old = Snapshot::of(&d, "a");
+        d.slides[0].timeline = timing::parse_text(
+            "1 click: fade-in #2 0.5s\n2 click: zoom-in #5 1s\n3 click: fade-in #3 0.5s\n4 click: fade-in #4 0.5s",
+        )
+        .unwrap();
+        let all = changes(&old, &Snapshot::of(&d, "b"));
+        assert_eq!(
+            all,
+            [
+                "slide 256 click 2 added",
+                "slide 256 click 2: + click: zoom-in #5 1s"
+            ],
+            "{all:#?}"
+        );
+        // An effect taken from click 1 to click 3.
+        d.slides[0].timeline = timing::parse_text(
+            "1 click: fade-in #2 0.5s\n2 click: fade-in #3 0.5s ; with: fade-in #4 0.5s",
+        )
+        .unwrap();
+        let old = Snapshot::of(&d, "a");
+        d.slides[0].timeline = timing::parse_text(
+            "1 click: fade-in #2 0.5s ; with: fade-in #4 0.5s\n2 click: fade-in #3 0.5s",
+        )
+        .unwrap();
+        let all = changes(&old, &Snapshot::of(&d, "b"));
+        assert_eq!(
+            all,
+            ["slide 256: with: fade-in #4 0.5s moved from click 2 to click 1"],
+            "{all:#?}"
+        );
+    }
+
+    #[test]
+    fn shapes_match_by_creation_id_then_id_and_name_then_name_and_kind() {
         let mut deck = corpus("morph");
         deck.slides.truncate(1);
         for (i, sh) in deck.slides[0].shapes.iter_mut().enumerate() {
             sh.creation_id = Some(format!("{{C{i}}}"));
         }
         let old = Snapshot::of(&deck, "a");
-        // PowerPoint changed an id and the person renamed it: still the same shape.
         let sh = &mut deck.slides[0].shapes[0];
         sh.id = 77;
         sh.name = "Renamed".into();
         let all = changes(&old, &Snapshot::of(&deck, "b"));
         assert_eq!(
             all,
-            ["slide 256 #77 renamed \"Box\" → \"Renamed\""],
+            [
+                "slide 256 #77 \"Renamed\": id 2 → 77",
+                "slide 256 #77 renamed \"Box\" → \"Renamed\""
+            ],
+            "{all:#?}"
+        );
+        // PowerPoint repairing a script's duplicated id: an id change at most.
+        let raw = corpus("agent-written-raw");
+        let saved = corpus("agent-written");
+        let all = changes(&Snapshot::of(&raw, "a"), &Snapshot::of(&saved, "b"));
+        assert!(
+            all.iter()
+                .all(|l| !l.contains("added") && !l.contains("deleted")),
+            "{all:#?}"
+        );
+        assert!(
+            all.contains(&"slide 257 #3 \"Same\": id 2 → 3".to_string()),
             "{all:#?}"
         );
     }
 
+    fn with_cids(mut d: pptx::Deck, prefix: &str) -> pptx::Deck {
+        for (i, s) in d.slides.iter_mut().enumerate() {
+            s.creation_id = Some(format!("{prefix}-s{i}"));
+            for (j, sh) in s.shapes.iter_mut().enumerate() {
+                sh.creation_id = Some(format!("{prefix}-{i}-{j}"));
+            }
+        }
+        d
+    }
+
     #[test]
-    fn a_rebuilt_deck_is_called_regenerated_and_long_reports_are_cut() {
-        let deck = corpus("transitions");
-        let old = Snapshot::of(&deck, "a");
-        let mut d = deck.clone();
+    fn regenerated_is_said_from_creation_ids_and_changes_still_listed() {
+        // A PowerPoint-made deck (ids 256…) replaced by a python-pptx one:
+        // same slide ids, no creation ids left.
+        let made = with_cids(corpus("triggers"), "pp");
+        let old = Snapshot::of(&made, "a");
+        let mut rebuilt = corpus("triggers");
+        rebuilt.slides[0].shapes[0].paras[0].runs[0].text = "Rebuilt".into();
+        let b = block(&old, &Snapshot::of(&rebuilt, "b"), "now").unwrap();
+        let lines: Vec<&str> = b.lines().collect();
+        assert!(
+            lines[1]
+                .starts_with("- The deck looks regenerated rather than edited: 0 of the 14 ids"),
+            "{b}"
+        );
+        assert!(b.contains("text \"A\" → \"Rebuilt\""), "{b}");
+        // A 1-slide deck that gains two slides: no warning.
+        let mut one = with_cids(corpus("triggers"), "pp");
+        one.slides.truncate(1);
+        let old = Snapshot::of(&one, "a");
+        let mut more = one.clone();
+        for k in 0..2 {
+            let mut s = one.slides[0].clone();
+            s.id = 300 + k;
+            s.n = 2 + k as usize;
+            s.creation_id = Some(format!("new{k}"));
+            more.slides.push(s);
+        }
+        let b = block(&old, &Snapshot::of(&more, "b"), "now").unwrap();
+        assert!(!b.contains("regenerated"), "{b}");
+        assert!(b.contains("slide 300 added at position 2"), "{b}");
+        // Few creation ids: never a warning.
+        let plain = Snapshot::of(&corpus("transitions"), "a");
+        let mut d = corpus("transitions");
         for (i, s) in d.slides.iter_mut().enumerate() {
             s.id = 1000 + i as u32;
         }
-        let b = block(&old, &Snapshot::of(&d, "b"), "now").unwrap();
-        assert!(b.contains("regenerated rather than edited (9 of 9"), "{b}");
+        assert!(regenerated(&plain, &Snapshot::of(&d, "b")).is_none());
+    }
+
+    #[test]
+    fn long_reports_are_cut_and_lines_bounded() {
+        let deck = corpus("transitions");
+        let old = Snapshot::of(&deck, "a");
         let mut d = deck.clone();
         for s in d.slides.iter_mut() {
             for sh in s.shapes.iter_mut() {
@@ -557,6 +914,15 @@ mod tests {
                     r.y += EMU_IN as i64;
                     r.w += EMU_IN as i64;
                 }
+                sh.name = "n".repeat(500);
+            }
+            let first = s.shapes[0].clone();
+            for k in 0..6 {
+                let mut c = first.clone();
+                c.id = 100 + k;
+                s.shapes.push(c);
+            }
+            for sh in s.shapes.iter_mut() {
                 for p in sh.paras.iter_mut() {
                     for r in p.runs.iter_mut() {
                         r.text.push('!');
@@ -573,5 +939,184 @@ mod tests {
             "{b}"
         );
         assert!(b.contains("- and "), "{b}");
+        assert!(
+            b.lines().all(|l| l.chars().count() <= LINE_CHARS + 2),
+            "{b}"
+        );
+    }
+
+    #[test]
+    fn without_text_excerpts_a_change_says_so_plainly() {
+        let deck = corpus("triggers");
+        let mut old = Snapshot::of(&deck, "a");
+        old.texts = false;
+        for s in old.slides.iter_mut() {
+            for sh in s.shapes.iter_mut() {
+                sh.text.clear();
+            }
+        }
+        let mut d = deck.clone();
+        d.slides[0].shapes[0].paras[0].runs[0].text = "New".into();
+        let all = changes(&old, &Snapshot::of(&d, "b"));
+        assert_eq!(
+            all,
+            ["slide 256 #2 \"A\" text changed, now \"New\""],
+            "{all:#?}"
+        );
+    }
+
+    #[derive(Default)]
+    struct Mem {
+        files: std::collections::BTreeMap<String, Vec<u8>>,
+        looks: Value,
+        refuse_looks: bool,
+    }
+
+    impl Store for Mem {
+        fn read(&self, f: &str) -> Option<Vec<u8>> {
+            self.files.get(f).cloned()
+        }
+        fn write(&mut self, f: &str, b: &[u8]) -> bool {
+            self.files.insert(f.to_string(), b.to_vec());
+            true
+        }
+        fn remove(&mut self, p: &str) {
+            self.files
+                .retain(|k, _| k != p && !k.starts_with(&format!("{p}/")));
+        }
+        fn list(&self, dir: &str) -> Vec<String> {
+            self.files
+                .keys()
+                .filter_map(|k| k.strip_prefix(&format!("{dir}/")).map(str::to_string))
+                .collect()
+        }
+        fn looks(&self) -> Value {
+            self.looks.clone()
+        }
+        fn keep_looks(&mut self, v: &Value) -> bool {
+            if self.refuse_looks {
+                return false;
+            }
+            self.looks = v.clone();
+            true
+        }
+    }
+
+    fn edited(n: usize) -> pptx::Deck {
+        let mut d = corpus("triggers");
+        d.slides[0].shapes[0].paras[0].runs[0].text = format!("Edit {n}");
+        d
+    }
+
+    #[test]
+    fn each_session_has_its_own_last_look() {
+        let mut m = Mem::default();
+        let ago = |_| "1 min ago".to_string();
+        let call = |m: &mut Mem, who: Option<&str>, n: usize, t: u64| {
+            look(
+                m,
+                who,
+                "d.pptx",
+                "d-1",
+                &edited(n),
+                &format!("s{n}"),
+                t,
+                &ago,
+            )
+        };
+        assert_eq!(call(&mut m, Some("A"), 0, 1), "");
+        assert_eq!(call(&mut m, Some("B"), 0, 2), "");
+        // The file changes; A reads: A is told.
+        assert!(call(&mut m, Some("A"), 1, 3).contains("\"Edit 0\" → \"Edit 1\""));
+        // B hasn't looked since: B is told too, not robbed by A's read.
+        assert!(call(&mut m, Some("B"), 1, 4).contains("\"Edit 0\" → \"Edit 1\""));
+        // A again, nothing new.
+        assert_eq!(call(&mut m, Some("A"), 1, 5), "");
+        // No session: its own look, keyed by the path.
+        assert_eq!(call(&mut m, None, 1, 6), "");
+        assert!(m.looks.get("d.pptx").is_some());
+        // Two snapshots per (session, deck) at most.
+        for n in 2..6 {
+            call(&mut m, Some("A"), n, 10 + n as u64);
+        }
+        let a_dir = format!("snapshots/d-1/{:016x}", hash("A"));
+        assert_eq!(m.list(&a_dir).len(), SNAPSHOTS_KEPT);
+    }
+
+    #[test]
+    fn the_map_is_bounded_and_unreferenced_snapshots_go() {
+        let mut m = Mem::default();
+        let ago = |_| "now".to_string();
+        for i in 0..30u64 {
+            let who = format!("S{i}");
+            look(
+                &mut m,
+                Some(&who),
+                "d.pptx",
+                "d-1",
+                &edited(0),
+                "s0",
+                i,
+                &ago,
+            );
+        }
+        let looks = m.looks.as_object().unwrap();
+        assert_eq!(looks.len(), LOOKS_KEPT);
+        assert!(looks.get(&look_key(Some("S0"), "d.pptx")).is_none());
+        let referenced: HashSet<String> = looks
+            .values()
+            .map(|v| v["file"].as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            m.files.keys().all(|f| referenced.contains(f)),
+            "{:?}",
+            m.files.keys()
+        );
+    }
+
+    #[test]
+    fn a_look_that_cant_be_kept_leaves_nothing_half_done() {
+        let mut m = Mem::default();
+        let ago = |_| "now".to_string();
+        look(
+            &mut m,
+            Some("A"),
+            "d.pptx",
+            "d-1",
+            &edited(0),
+            "s0",
+            1,
+            &ago,
+        );
+        let before = (m.files.clone(), m.looks.clone());
+        m.refuse_looks = true;
+        let t = look(
+            &mut m,
+            Some("A"),
+            "d.pptx",
+            "d-1",
+            &edited(1),
+            "s1",
+            2,
+            &ago,
+        );
+        assert!(
+            t.contains("\"Edit 0\" → \"Edit 1\"") && t.ends_with(NOT_RECORDED),
+            "{t}"
+        );
+        assert_eq!((m.files.clone(), m.looks.clone()), before);
+        // So the next answer reports the same changes again, from the old look.
+        m.refuse_looks = false;
+        let t = look(
+            &mut m,
+            Some("A"),
+            "d.pptx",
+            "d-1",
+            &edited(1),
+            "s1",
+            3,
+            &ago,
+        );
+        assert!(t.contains("\"Edit 0\" → \"Edit 1\""), "{t}");
     }
 }

@@ -175,12 +175,12 @@ impl Shape {
 
     /// What Morph compares: the element, its geometry and a frame's content.
     pub fn morph_kind(&self) -> String {
-        format!(
-            "{}:{}:{}",
-            self.elem,
-            self.geom.as_deref().unwrap_or(""),
-            self.frame.unwrap_or("")
-        )
+        // A shape without a preset geometry draws as a rectangle.
+        let geom = match (self.elem, self.geom.as_deref()) {
+            ("sp", None) => "rect",
+            (_, g) => g.unwrap_or(""),
+        };
+        format!("{}:{geom}:{}", self.elem, self.frame.unwrap_or(""))
     }
 }
 
@@ -202,6 +202,12 @@ pub struct Slide {
     /// The speaker notes' text (the notes slide's body), capped.
     pub notes: String,
     pub timeline: Timeline,
+    /// Shapes in groups nested deeper than `GROUP_DEPTH_MAX`: counted only.
+    pub unlisted: usize,
+    /// Why the slide's part wasn't read (it keeps its position).
+    pub unread: Option<String>,
+    /// `p14:creationId@val`: PowerPoint gives one to slides made in it.
+    pub creation_id: Option<String>,
 }
 
 impl Slide {
@@ -216,6 +222,17 @@ impl Slide {
     /// The shape with this id (the first, when a script repeated it).
     pub fn shape(&self, id: u32) -> Option<&Shape> {
         self.shapes.iter().find(|s| s.id == id)
+    }
+}
+
+impl Deck {
+    /// The slide Morph compares this one with: the previous slide in the
+    /// show that isn't hidden.
+    pub fn shown_before(&self, slide: &Slide) -> Option<&Slide> {
+        self.slides[..slide.n.saturating_sub(1).min(self.slides.len())]
+            .iter()
+            .rev()
+            .find(|s| !s.hidden)
     }
 }
 
@@ -675,8 +692,22 @@ fn identity(nv: Option<Node>) -> (u32, String, Option<String>) {
     (id, name, creation_id)
 }
 
-fn raw_shapes(tree: Node, map: Map, colors: &Colors, out: &mut Vec<RawShape>) {
-    raw_shapes_in(tree, map, colors, None, 0, out);
+/// Groups nested deeper than this are counted, not listed.
+pub const GROUP_DEPTH_MAX: u32 = 16;
+
+/// The shapes of a tree; returns how many sat too deep to list.
+fn raw_shapes(tree: Node, map: Map, colors: &Colors, out: &mut Vec<RawShape>) -> usize {
+    let mut unlisted = 0;
+    raw_shapes_in(tree, map, colors, None, 0, out, &mut unlisted);
+    unlisted
+}
+
+fn is_shape(n: Node) -> bool {
+    n.is_element()
+        && matches!(
+            n.tag_name().name(),
+            "sp" | "pic" | "graphicFrame" | "cxnSp" | "grpSp" | "contentPart"
+        )
 }
 
 fn raw_shapes_in(
@@ -686,9 +717,29 @@ fn raw_shapes_in(
     group: Option<u32>,
     depth: u32,
     out: &mut Vec<RawShape>,
+    unlisted: &mut usize,
 ) {
     for n in tree.children().filter(|c| c.is_element()) {
         let tag = n.tag_name().name();
+        if tag == "AlternateContent" {
+            // Equations, ink, 3D models: the first Choice's shapes, or the
+            // Fallback's when the Choice has none.
+            let mut tmp = Vec::new();
+            if let Some(c) = children(n, "Choice").next() {
+                raw_shapes_in(c, map, colors, group, depth, &mut tmp, unlisted);
+            }
+            if tmp.is_empty() {
+                if let Some(f) = child(n, "Fallback") {
+                    raw_shapes_in(f, map, colors, group, depth, &mut tmp, unlisted);
+                }
+            }
+            out.extend(tmp);
+            continue;
+        }
+        if tag == "grpSp" && depth >= GROUP_DEPTH_MAX {
+            *unlisted += 1 + n.descendants().filter(|d| *d != n && is_shape(*d)).count();
+            continue;
+        }
         if tag == "grpSp" {
             let (id, name, creation_id) = identity(child(n, "nvGrpSpPr"));
             let xfrm = path(n, &["grpSpPr", "xfrm"]);
@@ -733,7 +784,7 @@ fn raw_shapes_in(
                     })
                 })
                 .unwrap_or(map);
-            raw_shapes_in(n, inner, colors, Some(id), depth + 1, out);
+            raw_shapes_in(n, inner, colors, Some(id), depth + 1, out, unlisted);
             continue;
         }
         let (kind, elem, nv, xfrm) = match tag {
@@ -862,6 +913,7 @@ fn background(csld: Node, colors: &Colors) -> Option<Option<Rgb>> {
 }
 
 struct Part {
+    unlisted: usize,
     shapes: Vec<RawShape>,
     bg: Option<Option<Rgb>>,
     show_master: bool,
@@ -885,10 +937,12 @@ fn part(text: &str, colors: &Colors) -> Result<Part, String> {
         },
     };
     let mut shapes = Vec::new();
-    if let Some(tree) = child(csld, "spTree") {
-        raw_shapes(tree, Map::ID, &local, &mut shapes);
-    }
+    let unlisted = match child(csld, "spTree") {
+        Some(tree) => raw_shapes(tree, Map::ID, &local, &mut shapes),
+        None => 0,
+    };
     Ok(Part {
+        unlisted,
         shapes,
         bg: background(csld, &local),
         show_master: root.attribute("showMasterSp") != Some("0"),
@@ -988,9 +1042,31 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
 
     for (i, (slide_id, slide_part)) in slide_parts.iter().take(SLIDES_MAX).enumerate() {
         let srels = rels(zip, src, slide_part);
+        // A slide that can't be read keeps its place: positions are the
+        // show's order everywhere.
+        let unread = |why: &str| Slide {
+            n: i + 1,
+            id: *slide_id,
+            part: slide_part.clone(),
+            unread: Some(why.to_string()),
+            ..Slide::default()
+        };
         let Some(layout_part) = rel_of_kind(&srels, "slideLayout") else {
+            deck.slides.push(unread("it has no layout"));
             continue;
         };
+        // R21: a part over 4 MiB isn't handed to the XML parser.
+        if zip
+            .entries
+            .iter()
+            .find(|e| e.name == *slide_part)
+            .is_some_and(|e| e.size > timing::PART_MAX as u64)
+        {
+            let mut s = unread("its XML is over 4 MiB");
+            s.timeline.skipped = Some("part-too-large");
+            deck.slides.push(s);
+            continue;
+        }
         if !layouts.contains_key(&layout_part) {
             let lrels = rels(zip, src, &layout_part);
             let master_part = rel_of_kind(&lrels, "slideMaster").unwrap_or_default();
@@ -1060,6 +1136,12 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
         let sdoc = Document::parse(&stext).map_err(|e| format!("{slide_part}: {e}"))?;
         let hidden = matches!(sdoc.root_element().attribute("show"), Some("0" | "false"));
         let timeline = timing::parse_sized(sdoc.root_element(), stext.len());
+        let slide_cid = child(sdoc.root_element(), "extLst").and_then(|l| {
+            l.descendants()
+                .find(|d| d.tag_name().name() == "creationId")
+                .and_then(|d| d.attribute("val"))
+                .map(str::to_string)
+        });
         let notes = rel_of_kind(&srels, "notesSlide")
             .map(|p| notes_text(zip, src, &p))
             .unwrap_or_default();
@@ -1200,6 +1282,9 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             bg,
             notes,
             timeline,
+            unlisted: slide.unlisted,
+            unread: None,
+            creation_id: slide_cid,
         });
     }
     Ok(deck)
