@@ -408,12 +408,15 @@ fn clamp_pos(v: i64, span: i64) -> i64 {
 
 /// Where a shape's own geometry lands in a frame: its path offset (R18)
 /// (slide EMU), its held size factors about its centre and its held turn
-/// (degrees, clockwise on the slide, on top of its own rotation).
+/// (degrees, clockwise on the slide, on top of its own rotation), and its
+/// body's own size factors (`spid:bg`, R32): the box grows by those too,
+/// its text doesn't.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Place {
     pub d: (i64, i64),
     pub scale: (f64, f64),
     pub turn: f64,
+    pub body: (f64, f64),
 }
 
 impl Place {
@@ -421,7 +424,13 @@ impl Place {
         d: (0, 0),
         scale: (1.0, 1.0),
         turn: 0.0,
+        body: (1.0, 1.0),
     };
+
+    /// The box's factors: the shape's and its body's.
+    fn box_scale(&self) -> (f64, f64) {
+        (self.scale.0 * self.body.0, self.scale.1 * self.body.1)
+    }
 }
 
 /// A rotation (60000ths of a degree, any size the file gives) turned by
@@ -487,7 +496,7 @@ fn placed_xfrm(
         )),
         None => base.map(|r| (r.w, r.h)),
     };
-    let (sx, sy) = p.scale;
+    let (sx, sy) = p.box_scale();
     let ok = |v: f64| v.is_finite() && v >= 0.0;
     let lim = span.saturating_mul(10) as f64;
     let new_size = size.map(|(w, h)| {
@@ -867,11 +876,6 @@ fn split_key(key: &str) -> Option<(u32, &str)> {
     Some((id.parse().ok()?, rest))
 }
 
-fn para_range(rest: &str) -> Option<(u32, u32)> {
-    let (a, b) = rest.strip_prefix('p')?.split_once('-')?;
-    Some((a.parse().ok()?, b.parse().ok()?))
-}
-
 /// A held scale as one factor for text, which can't be stretched: the
 /// factor itself when uniform, else the smaller.
 pub fn text_factor((sx, sy): (f64, f64)) -> f64 {
@@ -942,44 +946,16 @@ fn look_of(n: Node, id: u32, state: &State) -> Look {
     }
 }
 
-/// Paragraph `i`'s own held text colour and opacity (keys `id:pA-B`).
-/// Paragraph `i`'s own held text colour, opacity and size factor.
+/// Paragraph `i`'s own held text colour, opacity and size factor: the
+/// state keeps a change on a range per paragraph (`id:pI-I`, R31), so the
+/// change that applied later already won where ranges overlapped.
 fn para_hold(state: &State, id: u32, i: u32) -> (Option<HeldColor>, f64, f64) {
-    let mut text = None;
-    let mut op = 1.0;
-    let mut f = 1.0;
-    let pre = format!("{id}:p");
-    for (k, c) in state.color.range(pre.clone()..) {
-        if !k.starts_with(&pre) {
-            break;
-        }
-        if let Some((a, b)) = split_key(k).and_then(|(_, r)| para_range(r)) {
-            if a <= i && i <= b && c.text.is_some() {
-                text = c.text.clone();
-            }
-        }
-    }
-    for (k, o) in state.opacity.range(pre.clone()..) {
-        if !k.starts_with(&pre) {
-            break;
-        }
-        if let Some((a, b)) = split_key(k).and_then(|(_, r)| para_range(r)) {
-            if a <= i && i <= b {
-                op *= o;
-            }
-        }
-    }
-    for (k, sc) in state.scale.range(pre.clone()..) {
-        if !k.starts_with(&pre) {
-            break;
-        }
-        if let Some((a, b)) = split_key(k).and_then(|(_, r)| para_range(r)) {
-            if a <= i && i <= b {
-                f *= text_factor(*sc);
-            }
-        }
-    }
-    (text, op, f)
+    let key = format!("{id}:p{i}-{i}");
+    (
+        state.color.get(&key).and_then(|c| c.text.clone()),
+        state.opacity.get(&key).copied().unwrap_or(1.0),
+        state.scale.get(&key).copied().map_or(1.0, text_factor),
+    )
 }
 
 /// A held grow, colour or transparency on a table: LibreOffice sizes a
@@ -1153,9 +1129,13 @@ const PPR_ORDER: &[&str] = &[
 ];
 
 /// A paragraph's lengths in points and EMU (resolved through its list
-/// styles) scaled by `f` and written into its `a:pPr`, where it has its
-/// own value or inherits one; percentages scale by themselves.
-fn ppr_edit(text: &str, p: Node, sp: pptx::Spacing, f: f64, edits: &mut Vec<Edit>) {
+/// styles) scaled by `f`, the shape's own factor, and written into its
+/// `a:pPr`, where it has its own value or inherits one; percentages scale
+/// by themselves. `line` is the paragraph's own held size: PowerPoint grows
+/// each of its lines about the line's own centre, so the lines keep their
+/// spacing (the `order` deck's film: two paragraphs grown 150% keep their
+/// 43 px pitch): a line spacing in percent is divided by it.
+fn ppr_edit(text: &str, p: Node, sp: pptx::Spacing, f: f64, line: f64, edits: &mut Vec<Edit>) {
     let pct = pptx::Spacing::PERCENT;
     let sc = |v: i64| {
         ((v as f64) * f)
@@ -1164,12 +1144,28 @@ fn ppr_edit(text: &str, p: Node, sp: pptx::Spacing, f: f64, edits: &mut Vec<Edit
     };
     let a = prefix_of(qname(text, p));
     let pts = |v: Option<i64>| v.filter(|v| *v != pct).map(|v| sc(v).clamp(0, 158_400));
+    // The paragraph's line spacing in percent (its own, else 100%), when
+    // its own size grew and its spacing isn't in points.
+    let ln_pct = (line != 1.0
+        && line.is_finite()
+        && line > 0.0
+        && !matches!(sp.ln_spc, Some(v) if v != pct))
+    .then(|| {
+        let own = kid(p, NS_A, "pPr")
+            .and_then(|x| kid(x, NS_A, "lnSpc"))
+            .and_then(|l| kid(l, NS_A, "spcPct"))
+            .and_then(|c| attr_i64(c, "val"))
+            .unwrap_or(100_000);
+        ((own as f64) / line).round().clamp(1.0, 13_200_000.0) as i64
+    });
     let spacing = [
         ("lnSpc", pts(sp.ln_spc)),
         ("spcBef", pts(sp.spc_bef)),
         ("spcAft", pts(sp.spc_aft)),
     ];
-    let bu = sp.bu_sz.map(|v| sc(v).clamp(100, 400_000));
+    let bu = sp
+        .bu_sz
+        .map(|v| ((sc(v) as f64) * line).round().clamp(100.0, 400_000.0) as i64);
     let mut attrs: Vec<(&str, i64)> = Vec::new();
     if let Some(m) = sp.mar_l {
         attrs.push(("marL", sc(m).clamp(0, 51_206_400)));
@@ -1177,9 +1173,14 @@ fn ppr_edit(text: &str, p: Node, sp: pptx::Spacing, f: f64, edits: &mut Vec<Edit
     if let Some(m) = sp.indent {
         attrs.push(("indent", sc(m).clamp(-51_206_400, 51_206_400)));
     }
-    if attrs.is_empty() && spacing.iter().all(|(_, v)| v.is_none()) && bu.is_none() {
+    if attrs.is_empty()
+        && spacing.iter().all(|(_, v)| v.is_none())
+        && bu.is_none()
+        && ln_pct.is_none()
+    {
         return;
     }
+    let ln_xml = |v: i64| format!(r#"<{a}lnSpc><{a}spcPct val="{v}"/></{a}lnSpc>"#);
     let ppr = kid(p, NS_A, "pPr");
     let mut open = match ppr {
         Some(x) => open_tag(text, x),
@@ -1207,6 +1208,7 @@ fn ppr_edit(text: &str, p: Node, sp: pptx::Spacing, f: f64, edits: &mut Vec<Edit
                 .iter()
                 .find(|(n, v)| *n == name && v.is_some())
                 .map(|(n, v)| format!(r#"<{a}{n}><{a}spcPts val="{}"/></{a}{n}>"#, v.unwrap()))
+                .or_else(|| (name == "lnSpc").then_some(ln_pct).flatten().map(ln_xml))
                 .or_else(|| {
                     (name == "buSzPts" && bu.is_some())
                         .then(|| format!(r#"<{a}buSzPts val="{}"/>"#, bu.unwrap()))
@@ -1229,6 +1231,9 @@ fn ppr_edit(text: &str, p: Node, sp: pptx::Spacing, f: f64, edits: &mut Vec<Edit
                 format!(r#"<{a}{n}><{a}spcPts val="{v}"/></{a}{n}>"#),
             ));
         }
+    }
+    if let (Some(v), false) = (ln_pct, seen.contains(&"lnSpc")) {
+        kids.push((order("lnSpc"), ln_xml(v)));
     }
     if let (Some(v), false) = (bu, seen.contains(&"buSzPts")) {
         kids.push((order("buSzPts"), format!(r#"<{a}buSzPts val="{v}"/>"#)));
@@ -1323,17 +1328,20 @@ fn end_edit(text: &str, p: Node, sz: i64, edits: &mut Vec<Edit>) {
     ));
 }
 
-/// The body's insets scaled with its text (they are points on the box).
-fn body_edit(text: &str, body: Node, f: f64, edits: &mut Vec<Edit>) {
+/// The body's insets scaled with its text (they are points on the box),
+/// and widened by `extra` (EMU, each side: x for left and right, y for top
+/// and bottom) where the box grew without its text (R32), so the text
+/// keeps the place and width it had.
+fn body_edit(text: &str, body: Node, f: f64, extra: (f64, f64), edits: &mut Vec<Edit>) {
     let Some(bp) = kid(body, NS_A, "bodyPr") else {
         return;
     };
     let mut open = open_tag(text, bp);
-    for (name, def) in [
-        ("lIns", 91440i64),
-        ("tIns", 45720),
-        ("rIns", 91440),
-        ("bIns", 45720),
+    for (name, def, more) in [
+        ("lIns", 91440i64, extra.0),
+        ("tIns", 45720, extra.1),
+        ("rIns", 91440, extra.0),
+        ("bIns", 45720, extra.1),
     ] {
         let v = attr_i64(bp, name).unwrap_or(def);
         if let Some((s, e)) = find_attr(&open, name) {
@@ -1342,7 +1350,7 @@ fn body_edit(text: &str, body: Node, f: f64, edits: &mut Vec<Edit>) {
         open = format!(
             r#"{} {name}="{}">"#,
             open.trim_end_matches('>').trim_end(),
-            ((v as f64) * f).round().clamp(0.0, COORD_MAX as f64) as i64
+            ((v as f64) * f + more).round().clamp(0.0, COORD_MAX as f64) as i64
         );
     }
     let end = tag_end(text, bp.range().start);
@@ -1377,6 +1385,26 @@ fn held_edits(
     let who = label(slide, id);
     let palette = &slide.palette;
     let mut pe = PrEdit::default();
+    // A body grown on its own (R32): how far each side of the box moves out
+    // past where the shape's own size puts it, so its text can stay put.
+    let body_grow = place.map_or((1.0, 1.0), |p| p.body);
+    let extra = place.filter(|p| p.body != (1.0, 1.0)).and_then(|p| {
+        let (w, h) = xfrm_of(n)
+            .and_then(|x| kid(x, NS_A, "ext"))
+            .map(|e| {
+                (
+                    attr_i64(e, "cx").unwrap_or(0),
+                    attr_i64(e, "cy").unwrap_or(0),
+                )
+            })
+            .or_else(|| slide.shape(id).and_then(|s| s.rect).map(|r| (r.w, r.h)))?;
+        let (sx, sy) = p.scale;
+        let e = (
+            w as f64 * sx * (p.body.0 - 1.0) / 2.0,
+            h as f64 * sy * (p.body.1 - 1.0) / 2.0,
+        );
+        (e.0.is_finite() && e.1.is_finite()).then_some(e)
+    });
     if let Some(p) = place.filter(|p| *p != Place::NONE) {
         let inherited = slide.shape(id).and_then(|s| s.rect);
         match placed_xfrm(text, n, p, inherited, span) {
@@ -1525,13 +1553,11 @@ fn held_edits(
                 }
             }
         }
-        if look.font != 1.0 && drawn_line {
+        // An outline grows with its box.
+        let line_f = look.font * text_factor(body_grow);
+        if line_f != 1.0 && drawn_line {
             if let Some(w) = width {
-                new_w = Some(
-                    ((w as f64) * look.font)
-                        .round()
-                        .clamp(0.0, LINE_W_MAX as f64) as i64,
-                );
+                new_w = Some(((w as f64) * line_f).round().clamp(0.0, LINE_W_MAX as f64) as i64);
             }
         }
         if new_paint.is_some() || new_w.is_some() {
@@ -1611,14 +1637,32 @@ fn held_edits(
         });
         if let Some(body) = kid(n, NS_P, "txBody") {
             let model = slide.shape(id);
-            if look.font != 1.0 {
-                body_edit(text, body, look.font, edits);
+            match extra {
+                Some(e) => body_edit(text, body, look.font, e, edits),
+                None if look.font != 1.0 => body_edit(text, body, look.font, (0.0, 0.0), edits),
+                None => {}
             }
+            if body_grow != (1.0, 1.0) && extra.is_none() {
+                notes.insert(format!(
+                    "{who}: its box's held size is not drawn (the box has no size of its own)"
+                ));
+            }
+            let mut off_centre: Vec<String> = Vec::new();
             for (i, p) in paragraphs(n).into_iter().enumerate() {
                 if keys.para_hidden(id, i as u32) {
                     continue;
                 }
                 let (ptext, pop, pf) = para_hold(state, id, i as u32);
+                // PowerPoint grows a paragraph's lines about their own
+                // centres; LibreOffice lays the larger text out from where
+                // the line starts, which is the same place only for
+                // centred text.
+                if pf != 1.0
+                    && has_runs(p)
+                    && kid(p, NS_A, "pPr").and_then(|x| x.attribute("algn")) != Some("ctr")
+                {
+                    off_centre.push(format!("¶{}", i + 1));
+                }
                 let held = ptext.or_else(|| look.text.clone());
                 let op = look.opacity * pop;
                 // The text's size factor: the shape's (and its groups'),
@@ -1631,7 +1675,7 @@ fn held_edits(
                 let mruns = mpara.map(|m| &m.runs);
                 if font != 1.0 && font.is_finite() {
                     if let Some(mp) = mpara {
-                        ppr_edit(text, p, mp.spacing, font, edits);
+                        ppr_edit(text, p, mp.spacing, look.font, pf, edits);
                     }
                 }
                 let runs: Vec<Node> = elems(p)
@@ -1693,6 +1737,12 @@ fn held_edits(
                 }) {
                     end_edit(text, p, sz, edits);
                 }
+            }
+            if !off_centre.is_empty() {
+                notes.insert(format!(
+                    "{who} {}: its held size is drawn from where its lines start (PowerPoint grows each line about its own centre, so there it spreads both ways)",
+                    off_centre.join(" ")
+                ));
             }
             if let Some(s) = state.scale.get(&id.to_string()) {
                 if (s.0 - s.1).abs() >= 1e-9 && model.is_some_and(Shape::has_text) {
@@ -1904,7 +1954,7 @@ fn frame_of(p: &Prepared, state: &State, w: i64, h: i64, slide: &Slide) -> Frame
     let part_note = |key: &str, what: &str, notes: &mut Vec<String>| {
         if let Some((id, rest)) = split_key(key) {
             notes.push(format!(
-                "{} {}: its held {what} is not drawn (only whole shapes turn, and a text box's box grows only with its shape, in the pictures)",
+                "{} {}: its held {what} is not drawn (in the pictures a box turns only with its text, and a paragraph grows but doesn't turn)",
                 label(slide, id),
                 if rest == "bg" {
                     "box".to_string()
@@ -1920,7 +1970,12 @@ fn frame_of(p: &Prepared, state: &State, w: i64, h: i64, slide: &Slide) -> Frame
                 placed.entry(id).or_insert(Place::NONE).scale = *s;
                 moved_only.remove(&id);
             }
-            Some((_, "")) => {}
+            // The body alone (R32): the box grows, its text doesn't.
+            Some((id, "bg")) if !cut.contains(&id) => {
+                placed.entry(id).or_insert(Place::NONE).body = *s;
+                moved_only.remove(&id);
+            }
+            Some((_, "" | "bg")) => {}
             // A paragraph's held size scales its text (held_edits).
             Some((_, r)) if r.starts_with('p') => {}
             _ => part_note(key, "size", &mut notes),
@@ -2101,11 +2156,17 @@ fn hold_on_model(orig: &Slide, out: &mut Slide, state: &State, span: i64) {
     let palette = orig.palette.clone();
     for s in &mut out.shapes {
         let (mut sx, mut sy) = state.scale.get(&key(s.id)).copied().unwrap_or((1.0, 1.0));
+        // The body's own grow (R32) sizes the box, not its text.
+        let body = state
+            .scale
+            .get(&format!("{}:bg", s.id))
+            .copied()
+            .unwrap_or((1.0, 1.0));
         let mut turn = state.turn.get(&key(s.id)).copied().unwrap_or(0.0);
         let mut font = text_factor((sx, sy));
         if let Some(r) = s.rect {
             let (mut cx, mut cy) = centre(&r);
-            let (mut w, mut h) = (r.w as f64 * sx, r.h as f64 * sy);
+            let (mut w, mut h) = (r.w as f64 * sx * body.0, r.h as f64 * sy * body.1);
             for gid in orig.ancestors(s.id) {
                 if let Some(gr) = boxes.get(&gid) {
                     let (gx, gy) = centre(gr);
@@ -2128,7 +2189,7 @@ fn hold_on_model(orig: &Slide, out: &mut Slide, state: &State, span: i64) {
                 }
             }
             let ok = [cx, cy, w, h].iter().all(|v| v.is_finite());
-            if ok && ((sx, sy) != (1.0, 1.0) || turn != 0.0) {
+            if ok && ((sx, sy) != (1.0, 1.0) || body != (1.0, 1.0) || turn != 0.0) {
                 let lim = span.saturating_mul(10) as f64;
                 s.rect = Some(Rect {
                     x: clamp_pos((cx - w / 2.0).round().clamp(-lim, lim) as i64, span),
@@ -2142,6 +2203,7 @@ fn hold_on_model(orig: &Slide, out: &mut Slide, state: &State, span: i64) {
             s.rot = turned(s.rot, turn);
         }
         let held = state.color.get(&key(s.id));
+        let body_held = state.color.get(&format!("{}:bg", s.id));
         let rgb = |c: Rgba| {
             crate::pptx::Rgb(
                 color::byte(c.r) as u8,
@@ -2149,7 +2211,10 @@ fn hold_on_model(orig: &Slide, out: &mut Slide, state: &State, span: i64) {
                 color::byte(c.b) as u8,
             )
         };
-        if let Some(f) = held.and_then(|c| c.fill.as_ref()) {
+        if let Some(f) = held
+            .and_then(|c| c.fill.as_ref())
+            .or_else(|| body_held.and_then(|c| c.fill.as_ref()))
+        {
             if f.on == Some(false) && f.to.is_none() && f.by.is_empty() {
                 s.fill = None;
                 s.fill_rgbs.clear();
@@ -2224,6 +2289,8 @@ pub fn not_drawn(slide: &Slide) -> Vec<String> {
         )
     };
     let mut passing: Vec<String> = Vec::new();
+    let mut text_only: Vec<String> = Vec::new();
+    let split = timing::split_shapes(tl);
     for (k, step) in tl.steps.iter().enumerate() {
         for e in step.iter().filter(|e| e.class_str() == "emph") {
             let (Some(t), Some(id)) = (
@@ -2232,23 +2299,45 @@ pub fn not_drawn(slide: &Slide) -> Vec<String> {
             ) else {
                 continue;
             };
-            let key = t.key();
-            let before = if k == 0 {
-                held_of(&State::default(), &key)
+            // Where the state keeps what it holds (R31, R32).
+            let keys = timing::held_keys(t, &split);
+            let empty = State::default();
+            let before = if k == 0 { &empty } else { &states[k - 1] };
+            if keys
+                .iter()
+                .any(|key| held_of(before, key) != held_of(&states[k], key))
+            {
+                continue;
+            }
+            // A text colour on the whole of a shape built by paragraph:
+            // PowerPoint leaves its text as it was (R32).
+            let whole_text = matches!(t, timing::Target::Shape(i) if split.contains(i))
+                && e.bhv.iter().any(|b| {
+                    matches!(b.kind, timing::BKind::Color { .. })
+                        && b.attrs
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case("style.color"))
+                });
+            let x = format!("{} {}", e.name, label(slide, id));
+            let list = if whole_text {
+                &mut text_only
             } else {
-                held_of(&states[k - 1], &key)
+                &mut passing
             };
-            if before == held_of(&states[k], &key) {
-                let x = format!("{} {}", e.name, label(slide, id));
-                if !passing.contains(&x) {
-                    passing.push(x);
-                }
+            if !list.contains(&x) {
+                list.push(x);
             }
         }
     }
+    if !text_only.is_empty() {
+        out.push(format!(
+            "a font colour on the whole of a shape built by paragraph changes nothing in PowerPoint, which leaves its text as it was (colour its paragraphs instead): {}",
+            text_only.join(", ")
+        ));
+    }
     if !passing.is_empty() {
         out.push(format!(
-            "emphasis that ends where it began plays only during its click, so no picture shows it: {}",
+            "emphasis that ends where it began, or sets what is already held, shows only while its click plays, so no picture shows it: {}",
             passing.join(", ")
         ));
     }
@@ -2784,9 +2873,11 @@ mod tests {
         "emphasis",
         "entrances",
         "exits-emphasis",
+        "filters",
         "interactive",
         "morph",
         "objects",
+        "order",
         "paragraphs",
         "paths",
         "transitions",
@@ -2903,6 +2994,13 @@ mod tests {
             .get(&o.id.to_string())
             .copied()
             .unwrap_or((1.0, 1.0));
+        // Its body's own grow (R32) sizes the box too.
+        let (bx, by) = st
+            .scale
+            .get(&format!("{}:bg", o.id))
+            .copied()
+            .unwrap_or((1.0, 1.0));
+        let (sx, sy) = (sx * bx, sy * by);
         let (mut cx, mut cy) = (
             r.x as f64 + r.w as f64 / 2.0 + (fx * w as f64).round(),
             r.y as f64 + r.h as f64 / 2.0 + (fy * h as f64).round(),
@@ -3614,7 +3712,16 @@ mod tests {
             std::fs::write(dir.join(format!("emph-{deck}.pptx")), frames).unwrap();
             std::fs::write(dir.join(format!("emph-{deck}-control.pptx")), controls).unwrap();
             for c in &cases {
-                names.push(format!("{deck}\t{}", c.what));
+                // Text laid out in another shape than its control's (the
+                // control draws body and text apart) lands its glyphs a
+                // fraction of a pixel apart: a few letters' antialiasing,
+                // allowed up to 0.1% of pixels for these cases alone.
+                let allow = if c.what.contains("two shapes") {
+                    "\t0.001"
+                } else {
+                    ""
+                };
+                names.push(format!("{deck}\t{}{allow}", c.what));
             }
         }
         let (frames, controls, synth) = synth_proof();
@@ -3641,6 +3748,26 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("film-emphasis-3-6.pptx"), pack).unwrap();
+        // R32 against PowerPoint's film: order.pptx slide 2 after clicks 5
+        // and 12.
+        let bytes = corpus("order");
+        let z = Zip::open(&bytes).unwrap();
+        let d = pptx::read(&z, &bytes).unwrap();
+        let s = &d.slides[1];
+        let xml = z.read_text(&bytes, &s.part).unwrap();
+        for k in [5, 12] {
+            let f = frame_xml(&xml, &s.states()[k], d.w, d.h, s).unwrap();
+            let pack = build(
+                &z,
+                &bytes,
+                &[FrameIn {
+                    part: &s.part,
+                    xml: &f.xml,
+                }],
+            )
+            .unwrap();
+            std::fs::write(dir.join(format!("film-order-2-{k}.pptx")), pack).unwrap();
+        }
     }
 
     /// Hidden text whose look comes from its master (outline, shadow,
@@ -4121,7 +4248,114 @@ mod tests {
             },
             control: filled,
         });
-        vec![("emphasis", emphasis), ("objects", objects)]
+        vec![
+            ("emphasis", emphasis),
+            ("objects", objects),
+            ("order", order_proof()),
+        ]
+    }
+
+    /// R32 on the `order` deck: a shape built by paragraph keeps its text
+    /// apart from its body. Each control draws the body and the text as two
+    /// shapes, as PowerPoint does, written by hand.
+    fn order_proof() -> Vec<EmphCase> {
+        let o1 = corpus_text("order", "ppt/slides/slide1.xml");
+        let o2 = corpus_text("order", "ppt/slides/slide2.xml");
+        let st = |n: usize| {
+            let bytes = corpus("order");
+            let z = Zip::open(&bytes).unwrap();
+            let d = pptx::read(&z, &bytes).unwrap();
+            timing::states(&d.slides[n - 1].timeline)
+        };
+        let (s1, s2) = (st(1), st(2));
+        let only = |s: &State, id: &str| State {
+            scale: s
+                .scale
+                .iter()
+                .filter(|(k, _)| k.split(':').next() == Some(id))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            opacity: s
+                .opacity
+                .iter()
+                .filter(|(k, _)| k.split(':').next() == Some(id))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            color: s
+                .color
+                .iter()
+                .filter(|(k, _)| k.split(':').next() == Some(id))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            ..State::default()
+        };
+        // The theme's third fill style with accent1 (as `emph_proof`).
+        let grad = |alpha: &str| {
+            format!(
+                r#"<a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="accent1"><a:tint val="100000"/><a:shade val="100000"/><a:satMod val="130000"/><a:alpha val="{alpha}"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="accent1"><a:tint val="50000"/><a:shade val="100000"/><a:satMod val="350000"/><a:alpha val="{alpha}"/></a:schemeClr></a:gs></a:gsLst><a:lin ang="16200000" scaled="0"/></a:gradFill>"#
+            )
+        };
+        let no_shadow = r#"<a:effectLst><a:outerShdw blurRad="0" dist="0"><a:srgbClr val="000000"><a:alpha val="0"/></a:srgbClr></a:outerShdw></a:effectLst>"#;
+        let style = r#"<p:style><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="2"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style>"#;
+        // GrowParaThenBox after all 12 clicks: its body grown 150% then
+        // 150% again (2.25 times, about its centre; its outline with it), its
+        // two paragraphs 150% each.
+        let (x, y, w, h) = (7955280i64, 1097280i64, 3383280i64, 2011680i64);
+        let (bw, bh) = (
+            ((w as f64) * 2.25).round() as i64,
+            ((h as f64) * 2.25).round() as i64,
+        );
+        let body = format!(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="4" name="GrowParaThenBox"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{}" y="{}"/><a:ext cx="{bw}" cy="{bh}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="21431"/></p:spPr>{style}<p:txBody><a:bodyPr rtlCol="0" anchor="ctr"/><a:lstStyle/><a:p><a:endParaRPr/></a:p></p:txBody></p:sp>"#,
+            x - (bw - w) / 2,
+            y - (bh - h) / 2
+        );
+        let words = r#"<p:txBody><a:bodyPr rtlCol="0" anchor="ctr"/><a:lstStyle/><a:p><a:pPr><a:lnSpc><a:spcPct val="66667"/></a:lnSpc></a:pPr><a:r><a:rPr sz="2700"/><a:t>First</a:t></a:r></a:p><a:p><a:pPr><a:lnSpc><a:spcPct val="66667"/></a:lnSpc></a:pPr><a:r><a:rPr sz="2700"/><a:t>Second</a:t></a:r></a:p></p:txBody>"#;
+        let text_shape = format!(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="40" name="GrowParaThenBox text"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="{h}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln>{no_shadow}</p:spPr>{style}{words}</p:sp>"#
+        );
+        let grow_ctl = {
+            let x0 = by_hand(&o2, &[]);
+            let at = x0.find(r#"<p:sp><p:nvSpPr><p:cNvPr id="4""#).unwrap();
+            let end = at + x0[at..].find("</p:sp>").unwrap() + "</p:sp>".len();
+            format!("{}{body}{text_shape}{}", &x0[..at], &x0[end..])
+        };
+        vec![
+            EmphCase {
+                what: "R32 grow on a box built by paragraph: its body 2.25 times, its text 1.5, its lines' centres said so (control: body and text as two shapes)",
+                part: "ppt/slides/slide2.xml",
+                state: only(&s2[12], "4"),
+                control: grow_ctl,
+            },
+            EmphCase {
+                what: "R32 transparency on the whole of a box built by paragraph fades its fill and outline, not its text (its shadow left out)",
+                part: "ppt/slides/slide2.xml",
+                state: only(&s2[5], "3"),
+                control: by_hand(
+                    &o2,
+                    &[(
+                        "FadeBoxThenPara",
+                        "</a:prstGeom>",
+                        &format!(
+                            r#"</a:prstGeom>{}<a:ln><a:solidFill><a:schemeClr val="accent1"><a:shade val="95000"/><a:satMod val="105000"/><a:alpha val="50000"/></a:schemeClr></a:solidFill></a:ln>{no_shadow}"#,
+                            grad("50000")
+                        ),
+                    )],
+                ),
+            },
+            EmphCase {
+                what: "R32 font colour on the whole of a box built by paragraph holds nothing: its paragraphs' own red shows",
+                part: "ppt/slides/slide1.xml",
+                state: s1[3].clone(),
+                control: by_hand(
+                    &o1,
+                    &[
+                        ("ParaThenBox", r#"<a:rPr sz="2800"/><a:t>First"#, r#"<a:rPr sz="2800"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:rPr><a:t>First"#),
+                        ("ParaThenBox", r#"<a:rPr sz="2800"/><a:t>Second"#, r#"<a:rPr sz="2800"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:rPr><a:t>Second"#),
+                    ],
+                ),
+            },
+        ]
     }
 
     /// The frames and controls packs of one deck's cases.
@@ -4136,7 +4370,8 @@ mod tests {
             let f = frame_xml(&xml, &c.state, d.w, d.h, s).unwrap();
             // A shift in saturation on a picture can't be drawn: said so.
             let said = c.what.contains("(not drawn, and said so)")
-                || c.what.contains("its shadow left out");
+                || c.what.contains("its shadow left out")
+                || c.what.contains("said so");
             assert_eq!(
                 f.notes.len(),
                 usize::from(said),
@@ -4161,6 +4396,58 @@ mod tests {
             build(&z, &bytes, &ins).unwrap(),
             build(&z, &bytes, &ctl).unwrap(),
         )
+    }
+
+    /// R32 in what the pictures say: emphasis on a split box's whole that
+    /// holds on its body is not "passing"; a font colour on its whole is
+    /// said to change nothing, as PowerPoint's film shows.
+    #[test]
+    fn a_split_boxs_whole_is_read_as_powerpoint_plays_it() {
+        let bytes = corpus("order");
+        let z = Zip::open(&bytes).unwrap();
+        let d = pptx::read(&z, &bytes).unwrap();
+        let n1 = not_drawn(&d.slides[0]).join("\n");
+        assert!(
+            n1.contains("a font colour on the whole of a shape built by paragraph changes nothing")
+                && n1.contains(r#"#2 "ParaThenBox""#)
+                && n1.contains(r#"#3 "BoxThenPara""#),
+            "{n1}"
+        );
+        assert!(!n1.contains("ends where it began"), "{n1}");
+        // The grows hold something new at each click (the box's on its
+        // body); a transparency set again to what its body already holds
+        // leaves nothing new.
+        let n2 = not_drawn(&d.slides[1]).join("\n");
+        assert!(!n2.contains("grow-shrink"), "{n2}");
+        assert!(n2.contains(r#"transparency #3 "FadeBoxThenPara""#), "{n2}");
+        // Click 12's frame: the body grows, the text keeps its paragraphs'
+        // size, and nothing says the box's size isn't drawn.
+        let s = &d.slides[1];
+        let xml = z.read_text(&bytes, &s.part).unwrap();
+        let f = frame_xml(&xml, &s.states()[12], d.w, d.h, s).unwrap();
+        assert!(
+            !f.notes.iter().any(|n| n.contains("not drawn")),
+            "{:?}",
+            f.notes
+        );
+        assert!(
+            f.xml.contains(r#"<a:ext cx="7612380" cy="4526280"/>"#),
+            "the body 2.25 times"
+        );
+        assert!(
+            f.xml.contains(r#"lIns="2205990""#),
+            "the text keeps its place"
+        );
+        assert_eq!(
+            f.xml.matches(r#"sz="2700""#).count(),
+            2,
+            "the text 1.5 times"
+        );
+        assert_eq!(
+            f.xml.matches(r#"<a:spcPct val="66667"/>"#).count(),
+            2,
+            "its lines' pitch kept"
+        );
     }
 
     #[test]

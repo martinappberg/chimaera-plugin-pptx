@@ -91,16 +91,18 @@ def compare(a, b):
     return worst, off / (wa * ha)
 
 
-cases = [l.split("\t") for l in open(os.path.join(DIR, "emph-cases.tsv")).read().splitlines() if l]
-for deck in dict.fromkeys(d for d, _ in cases):
-    names = [c for d, c in cases if d == deck]
+# deck, case and, for a case whose text is laid out in another shape than
+# its control's, the share of pixels its glyphs' antialiasing may differ.
+cases = [(l.split("\t") + [""])[:3] for l in open(os.path.join(DIR, "emph-cases.tsv")).read().splitlines() if l]
+for deck in dict.fromkeys(d for d, _, _ in cases):
+    names = [(c, float(f) if f else TOLERANCE[1]) for d, c, f in cases if d == deck]
     convert(f"emph-{deck}"); convert(f"emph-{deck}-control")
-    for i, what in enumerate(names):
+    for i, (what, share) in enumerate(names):
         a = page(f"emph-{deck}", i + 1, len(names)); b = page(f"emph-{deck}-control", i + 1, len(names))
         r = compare(a, b)
-        good = r is not None and r[1] <= TOLERANCE[1]
+        good = r is not None and r[1] <= share
         ok &= good
-        print(f"{deck} · {what}: " + ("size differs" if r is None else f"largest channel difference {r[0]}, {r[1] * 100:.3f}% of pixels beyond {TOLERANCE[0]}") + (" · ok" if good else " · FAIL"))
+        print(f"{deck} · {what}: " + ("size differs" if r is None else f"largest channel difference {r[0]}, {r[1] * 100:.3f}% of pixels beyond {TOLERANCE[0]}") + (f" (glyphs: {share * 100:.2f}% allowed)" if share != TOLERANCE[1] else "") + (" · ok" if good else " · FAIL"))
 
 # Against PowerPoint's own film (tests/fixtures/film): mean colour of a 9×9
 # patch at each point (1920×1080 pixels), within FILM_TOLERANCE per channel
@@ -109,7 +111,29 @@ FILM_TOLERANCE = 8
 FILM = [("film-emphasis-3-6", "emphasis-slide3-after-click6.png", [
     ("Darken", 300, 450), ("Lighten", 900, 450), ("Desaturate", 1500, 450), ("Complementary", 300, 850),
     ("DarkenGradient", 1100, 850), ("Transparency top", 1700, 610), ("Transparency middle", 1700, 750),
-    ("Transparency bottom", 1700, 895), ("past Transparency's lower edge", 1500, 912, 25), ("background", 1500, 1000), ("Transparency's text (white)", 1290, 752)])]
+    ("Transparency bottom", 1700, 895), ("past Transparency's lower edge", 1500, 912, 25), ("background", 1500, 1000), ("Transparency's text (white)", 1290, 752)]),
+    # R32: a box built by paragraph. After click 5 FadeParaThenBox (its box
+    # and both paragraphs) and FadeBoxThenPara (the whole box, which fades
+    # its body alone) are half transparent; after click 12 GrowParaThenBox's
+    # body is 2.25 times its size (713 of 317 px high), its text 1.5.
+    ("film-order-2-5", "order-slide2-after-click5.png", [
+        ("FadeParaThenBox top", 330, 200), ("FadeParaThenBox bottom", 330, 470), ("FadeBoxThenPara top", 930, 200),
+        ("FadeBoxThenPara middle", 930, 420), ("FadeBoxThenPara bottom", 930, 470), ("GrowParaThenBox, untouched", 1519, 200),
+        ("background", 1000, 800)]),
+    ("film-order-2-12", "order-slide2-after-click12.png", [
+        ("GrowParaThenBox top, off the slide's top", 1500, 30), ("GrowParaThenBox inside its lower edge", 1500, 672),
+        ("below GrowParaThenBox (past its shadow)", 1500, 720), ("GrowParaThenBox inside its left edge", 935, 600),
+        ("left of GrowParaThenBox", 905, 600), ("FadeBoxThenPara, partly covered", 800, 250)])]
+# Where white text sits, row by row (first and last row with a pixel whose
+# every channel is over 235, inside a box): within ROWS_TOLERANCE pixels of
+# the film. White text on FadeBoxThenPara stays white (R32); the grown
+# paragraphs keep their lines' spacing.
+ROWS_TOLERANCE = 4
+ROWS = [("film-order-2-5", "order-slide2-after-click5.png", [("FadeBoxThenPara's text (white)", 665, 280, 900, 390)]),
+        # LibreOffice spaces lines in percent from its own font metrics: the
+        # grown lines land up to 6 px (of 1080) from PowerPoint's (their
+        # spacing grown 150% would put the second 21 px lower).
+        ("film-order-2-12", "order-slide2-after-click12.png", [("GrowParaThenBox's text, two lines at 150%", 1180, 260, 1460, 400, 6)])]
 
 
 def png_rgb(path):
@@ -141,5 +165,19 @@ for pack, film, points in FILM:
         ok &= good
         print(f"film {pack} · {name}: ours {a}, PowerPoint's {b}, difference {d}"
               + (f" (known, said in the answer; bound {bound})" if known else "") + (" · ok" if good else " · FAIL"))
+def white_rows(rows, x0, y0, x1, y1):
+    hit = [y for y in range(y0, y1) if any(min(rows[y][3 * x:3 * x + 3]) > 235 for x in range(x0, x1))]
+    return (hit[0], hit[-1]) if hit else None
+
+
+for pack, film, boxes in ROWS:
+    _, _, ours = png_rgb(os.path.join(work, pack + ".png"))
+    _, _, theirs = png_rgb(os.path.join(HERE, "fixtures", "film", film))
+    for name, x0, y0, x1, y1, *known in boxes:
+        a, b = white_rows(ours, x0, y0, x1, y1), white_rows(theirs, x0, y0, x1, y1)
+        bound = known[0] if known else ROWS_TOLERANCE
+        good = a is not None and b is not None and max(abs(p - q) for p, q in zip(a, b)) <= bound
+        ok &= good
+        print(f"film {pack} · {name}: rows ours {a}, PowerPoint's {b}" + (f" (bound {bound})" if known else "") + (" · ok" if good else " · FAIL"))
 print("pictures in", work, "->", "ok" if ok else "FAIL")
 sys.exit(0 if ok else 1)

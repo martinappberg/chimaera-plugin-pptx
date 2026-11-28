@@ -483,6 +483,54 @@ fn key_label(slide: &Slide, key: &str) -> String {
     format!("#{id}{name}{part}")
 }
 
+/// Held keys in reading order: by shape id, the shape, its box, then its
+/// paragraphs by number.
+fn key_order(key: &str) -> (u64, u8, u64) {
+    let (id, rest) = key.split_once(':').unwrap_or((key, ""));
+    let id = id.parse().unwrap_or(u64::MAX);
+    match rest {
+        "" => (id, 0, 0),
+        "bg" => (id, 1, 0),
+        r => (
+            id,
+            2,
+            r.strip_prefix('p')
+                .and_then(|r| r.split('-').next()?.parse().ok())
+                .unwrap_or(u64::MAX),
+        ),
+    }
+}
+
+/// (key, words) in reading order with neighbouring paragraphs that hold
+/// the same folded into one range key (`7:p0-3`): the state keeps a change
+/// on a range per paragraph (R31), the reader wants it once.
+fn fold_paras(mut items: Vec<(String, String)>) -> Vec<(String, String)> {
+    items.sort_by_key(|(k, _)| key_order(k));
+    // (key, words, the paragraph range it stands for: id, first, last).
+    type Run = (String, String, Option<(u64, u64, u64)>);
+    let mut out: Vec<Run> = Vec::new();
+    for (k, w) in items {
+        let (id, kind, n) = key_order(&k);
+        if kind == 2 && n != u64::MAX {
+            if let Some((_, lw, Some((lid, _, b)))) = out.last_mut() {
+                if *lid == id && *b + 1 == n && *lw == w {
+                    *b = n;
+                    continue;
+                }
+            }
+            out.push((k, w, Some((id, n, n))));
+        } else {
+            out.push((k, w, None));
+        }
+    }
+    out.into_iter()
+        .map(|(k, w, r)| match r {
+            Some((id, a, b)) if a != b => (format!("{id}:p{a}-{b}"), w),
+            _ => (k, w),
+        })
+        .collect()
+}
+
 /// Per step, the derived lines saying what emphasis holds once it has
 /// played: one line per target whose held values changed in it, with all
 /// it holds then.
@@ -510,13 +558,13 @@ pub fn held_lines(slide: &Slide) -> Vec<Vec<String>> {
         } else {
             format!("after click {k}")
         };
-        let mut lines = Vec::new();
+        let mut changed = Vec::new();
         for key in keys {
-            let changed = st.scale.get(key) != prev.scale.get(key)
+            let differs = st.scale.get(key) != prev.scale.get(key)
                 || st.turn.get(key) != prev.turn.get(key)
                 || st.opacity.get(key) != prev.opacity.get(key)
                 || st.color.get(key) != prev.color.get(key);
-            if !changed {
+            if !differs {
                 continue;
             }
             let w = held_words(st, key, slide);
@@ -525,10 +573,15 @@ pub fn held_lines(slide: &Slide) -> Vec<Vec<String>> {
             } else {
                 w.join(" · ")
             };
-            // Bounded, as every display line is.
-            let line = format!("= {when}: {} {what}", key_label(slide, key));
-            lines.push(excerpt(&line, 400));
+            changed.push((key.clone(), what));
         }
+        let lines = fold_paras(changed)
+            .into_iter()
+            // Bounded, as every display line is.
+            .map(|(key, what)| {
+                excerpt(&format!("= {when}: {} {what}", key_label(slide, &key)), 400)
+            })
+            .collect();
         out.push(lines);
     }
     out
@@ -552,7 +605,7 @@ pub fn held_note(slide: &Slide, id: u32) -> Option<String> {
         .collect();
     keys.sort();
     keys.dedup();
-    let mut parts = Vec::new();
+    let mut items = Vec::new();
     for key in keys {
         let w = held_words(last, key, slide);
         if w.is_empty() {
@@ -575,24 +628,30 @@ pub fn held_note(slide: &Slide, id: u32) -> Option<String> {
             .map(|x| x.strip_prefix("stays ").unwrap_or(x).to_string())
             .collect::<Vec<_>>()
             .join(" · ");
-        let label = key_label(slide, key);
-        let sub = label
-            .split_once(' ')
-            .filter(|_| *key != own)
-            .map(|(_, r)| r);
+        items.push((
+            key.clone(),
+            format!(
+                "{what} {}",
+                if since == 0 {
+                    "from the start".to_string()
+                } else {
+                    format!("from click {since}")
+                }
+            ),
+        ));
+    }
+    let mut parts = Vec::new();
+    for (key, what) in fold_paras(items) {
+        let label = key_label(slide, &key);
+        let sub = label.split_once(' ').filter(|_| key != own).map(|(_, r)| r);
         let sub = sub.and_then(|r| {
             r.rsplit_once(' ')
                 .map(|(_, p)| p.to_string())
                 .or(Some(r.to_string()))
         });
         parts.push(format!(
-            "{}{what} {}",
-            sub.map(|p| format!("{p} ")).unwrap_or_default(),
-            if since == 0 {
-                "from the start".to_string()
-            } else {
-                format!("from click {since}")
-            }
+            "{}{what}",
+            sub.map(|p| format!("{p} ")).unwrap_or_default()
         ));
     }
     (!parts.is_empty()).then(|| format!("holds {}", parts.join(", ")))
@@ -1447,5 +1506,47 @@ mod tests {
             .unwrap();
         assert!(held.contains(r#"fill → "accent2\n2 click"#), "{held}");
         assert!(!lines.iter().any(|l| l.starts_with("2 click: appear #9")));
+    }
+
+    /// R31/R32 in the derived lines: a split box's whole holds on its body
+    /// (`box`), its paragraphs' changes fold into one range where they hold
+    /// the same, and a font colour on its whole holds nothing.
+    #[test]
+    fn held_lines_fold_paragraphs_and_name_a_split_boxs_body() {
+        let d = corpus("order");
+        let s2 = held_lines(&d.slides[1]);
+        let all2 = s2.concat().join("\n");
+        assert!(
+            all2.contains(r#"= after click 12: #4 "GrowParaThenBox" box stays 225%"#),
+            "{all2}"
+        );
+        assert!(!all2.contains(r#"#4 "GrowParaThenBox" stays"#), "{all2}");
+        let s1 = held_lines(&d.slides[0]);
+        // Click 3 is a font colour on the whole box: nothing changes.
+        assert!(s1[3].is_empty(), "{:?}", s1[3]);
+        assert_eq!(s1[2].len(), 1);
+        assert!(s1[2][0].contains("¶2 text →"), "{:?}", s1[2]);
+        // Two paragraphs holding the same fold into one range.
+        let items = vec![
+            ("7:p1-1".to_string(), "x".to_string()),
+            ("7:p0-0".to_string(), "x".to_string()),
+            ("7:p10-10".to_string(), "x".to_string()),
+            ("7:p2-2".to_string(), "y".to_string()),
+            ("7".to_string(), "z".to_string()),
+        ];
+        assert_eq!(
+            fold_paras(items),
+            [
+                ("7".to_string(), "z".to_string()),
+                ("7:p0-1".to_string(), "x".to_string()),
+                ("7:p2-2".to_string(), "y".to_string()),
+                ("7:p10-10".to_string(), "x".to_string()),
+            ]
+        );
+        let note = held_note(&d.slides[1], 4).unwrap();
+        assert_eq!(
+            note,
+            "holds box 225% from click 12, ¶1 150% from click 10, ¶2 150% from click 11"
+        );
     }
 }

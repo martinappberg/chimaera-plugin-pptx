@@ -1070,10 +1070,12 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
         }
         let frame = crate::frames::frame_slide(slide, st, deck.w, deck.h);
         let held_geo = |id: u32| {
-            std::iter::once(id).chain(slide.ancestors(id)).any(|x| {
-                let key = x.to_string();
-                st.scale.contains_key(&key) || st.turn.contains_key(&key)
-            })
+            // A body grown on its own (R32) counts as the shape's.
+            st.scale.contains_key(&format!("{id}:bg"))
+                || std::iter::once(id).chain(slide.ancestors(id)).any(|x| {
+                    let key = x.to_string();
+                    st.scale.contains_key(&key) || st.turn.contains_key(&key)
+                })
         };
         let size_words = |id: u32| {
             let key = id.to_string();
@@ -1088,6 +1090,21 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
                 } else {
                     format!(
                         "held at {}% × {}%",
+                        (x * 100.0).round(),
+                        (y * 100.0).round()
+                    )
+                });
+            }
+            if let Some((x, y)) = st
+                .scale
+                .get(&format!("{id}:bg"))
+                .filter(|(x, y)| x.is_finite() && y.is_finite())
+            {
+                w.push(if x == y {
+                    format!("its box held at {}%", (x * 100.0).round())
+                } else {
+                    format!(
+                        "its box held at {}% × {}%",
                         (x * 100.0).round(),
                         (y * 100.0).round()
                     )
