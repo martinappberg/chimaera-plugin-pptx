@@ -2,19 +2,20 @@
 //! R29), the same model as Chimaera's viewer (`pptxColor.ts`): a colour
 //! PowerPoint wrote (`schemeClr`, `srgbClr`, … with its child transforms)
 //! resolved against the slide's theme, an `hsl`/`rgb` offset (`by`) applied
-//! to a drawn colour, and the CSS colours both sides read and write.
+//! to a drawn colour. Colours are read from the file only: six-digit hex
+//! (the viewer's CSS reading of the page has no counterpart here).
 //!
 //! Every function computes in IEEE doubles in the TypeScript's order of
 //! operations, so both give the same numbers: `tests/fixtures/color/`
 //! holds vectors the TypeScript functions wrote, and the tests compare
 //! every component exactly (bit for bit) — no tolerance. Rounding happens
 //! only where the TypeScript rounds: `byte` (`Math.round` of a clamped
-//! 0–255 value, half towards +∞) in `parse_css`, `apply_by`'s `rgb` branch
-//! and `to_css`; alpha in `to_css` to 3 decimals.
+//! 0–255 value, half towards +∞) in `apply_by`'s `rgb` branch, and `hex`
+//! when a computed colour is written.
 
 use std::collections::HashMap;
 
-use crate::timing::{js_number, js_ws, Clr, HeldColor};
+use crate::timing::{Clr, HeldColor};
 
 /// A colour: r, g, b in 0–255 (unrounded), alpha 0–1.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,126 +73,21 @@ pub fn js_round(x: f64) -> f64 {
     }
 }
 
-fn hex_val(s: &str) -> Option<u32> {
-    if s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        u32::from_str_radix(s, 16).ok()
-    } else {
-        None
-    }
-}
-
-/// `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb()`/`rgba()`; None otherwise.
-pub fn parse_css(css: &str) -> Option<Rgba> {
-    let s = crate::timing::js_trim(css).to_lowercase();
-    if let Some(h) = s.strip_prefix('#') {
-        if h.len() == 3 && h.is_ascii() {
-            let d: Vec<f64> = h
-                .chars()
-                .map(|c| hex_val(&format!("{c}{c}")).map(f64::from))
-                .collect::<Option<_>>()?;
-            return Some(Rgba {
-                r: d[0],
-                g: d[1],
-                b: d[2],
-                a: 1.0,
-            });
-        }
-        if (h.len() == 6 || h.len() == 8) && h.is_ascii() {
-            let n = hex_val(&h[..6])?;
-            let a = if h.len() == 8 {
-                f64::from(hex_val(&h[6..])?) / 255.0
-            } else {
-                1.0
-            };
-            return Some(Rgba {
-                r: f64::from((n >> 16) & 255),
-                g: f64::from((n >> 8) & 255),
-                b: f64::from(n & 255),
-                a,
-            });
-        }
+/// A six-digit hex colour (`#4F81BD`; a theme's and `srgbClr`'s form),
+/// or None. (The viewer reads CSS colours from the page too; this side
+/// reads only the file.)
+pub fn parse_hex(hex: &str) -> Option<Rgba> {
+    let h = hex.strip_prefix('#')?;
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    parse_rgb_fn(&s)
-}
-
-/// `rgb(r, g, b)` / `rgba(r g b / a%)`, as the TypeScript's pattern
-/// (`^rgba?\(\s*([0-9.]+)[\s,]+([0-9.]+)[\s,]+([0-9.]+)(?:\s*[,/]\s*([0-9.]+)(%?))?\s*\)$`)
-/// reads it; its classes are disjoint, so reading greedily is the match.
-fn parse_rgb_fn(s: &str) -> Option<Rgba> {
-    let ws = |c: char| js_ws(c);
-    let num_ch = |c: char| c.is_ascii_digit() || c == '.';
-    let body = s.strip_prefix("rgba(").or_else(|| s.strip_prefix("rgb("))?;
-    let take = |t: &str, f: &dyn Fn(char) -> bool| -> usize {
-        t.char_indices()
-            .find(|(_, c)| !f(*c))
-            .map_or(t.len(), |(i, _)| i)
-    };
-    let mut rest = body;
-    rest = &rest[take(rest, &ws)..];
-    let mut nums = Vec::new();
-    for i in 0..3 {
-        let n = take(rest, &num_ch);
-        if n == 0 {
-            return None;
-        }
-        // `Number("1.2.3")` is NaN, which fails the finite check below.
-        nums.push(js_number(&rest[..n]).unwrap_or(f64::NAN));
-        rest = &rest[n..];
-        if i < 2 {
-            let sep = take(rest, &|c| ws(c) || c == ',');
-            if sep == 0 {
-                return None;
-            }
-            rest = &rest[sep..];
-        }
-    }
-    let mut alpha: Option<f64> = None;
-    let after = &rest[take(rest, &ws)..];
-    if let Some(r) = after.strip_prefix([',', '/']) {
-        let r = &r[take(r, &ws)..];
-        let n = take(r, &num_ch);
-        if n == 0 {
-            return None;
-        }
-        let v = js_number(&r[..n]).unwrap_or(f64::NAN);
-        let r = &r[n..];
-        let (v, r) = match r.strip_prefix('%') {
-            Some(r) => (v / 100.0, r),
-            None => (v, r),
-        };
-        alpha = Some(v);
-        rest = r;
-    }
-    let rest = &rest[take(rest, &ws)..];
-    if rest != ")" {
-        return None;
-    }
-    let c = Rgba {
-        r: nums[0],
-        g: nums[1],
-        b: nums[2],
-        a: clamp01(alpha.unwrap_or(1.0)),
-    };
-    if !(c.r.is_finite() && c.g.is_finite() && c.b.is_finite()) {
-        return None;
-    }
+    let n = u32::from_str_radix(h, 16).ok()?;
     Some(Rgba {
-        r: byte(c.r),
-        g: byte(c.g),
-        b: byte(c.b),
-        a: c.a,
+        r: f64::from((n >> 16) & 255),
+        g: f64::from((n >> 8) & 255),
+        b: f64::from(n & 255),
+        a: 1.0,
     })
-}
-
-pub fn to_css(c: Rgba) -> String {
-    let (r, g, b) = (byte(c.r), byte(c.g), byte(c.b));
-    if c.a >= 1.0 {
-        format!("rgb({r}, {g}, {b})")
-    } else {
-        let a = js_round(c.a * 1000.0) / 1000.0;
-        format!("rgba({r}, {g}, {b}, {})", crate::timing::js_number_text(a))
-    }
 }
 
 /// `#RRGGBB` of the rounded channels, for XML (`srgbClr val`).
@@ -307,7 +203,7 @@ const MAPPED: &[&str] = &["bg1", "bg2", "tx1", "tx2"];
 pub fn resolve(c: &Clr, palette: &Palette) -> Option<Rgba> {
     let at = |k: &str| c.attr(k);
     let base = match c.ty.as_str() {
-        "srgbClr" => parse_css(&format!("#{}", at("val").unwrap_or(""))),
+        "srgbClr" => parse_hex(&format!("#{}", at("val").unwrap_or(""))),
         "schemeClr" => {
             let name = at("val").unwrap_or("");
             let mapped = if MAPPED.contains(&name) {
@@ -316,7 +212,7 @@ pub fn resolve(c: &Clr, palette: &Palette) -> Option<Rgba> {
                 Some(name)
             };
             mapped.and_then(|m| palette.scheme.get(m)).and_then(|hex| {
-                parse_css(&if hex.starts_with('#') {
+                parse_hex(&if hex.starts_with('#') {
                     hex.clone()
                 } else {
                     format!("#{hex}")
@@ -324,14 +220,14 @@ pub fn resolve(c: &Clr, palette: &Palette) -> Option<Rgba> {
             })
         }
         "sysClr" => match at("lastClr") {
-            Some(last) => parse_css(&format!("#{last}")),
-            None => parse_css(match at("val").unwrap_or("") {
+            Some(last) => parse_hex(&format!("#{last}")),
+            None => parse_hex(match at("val").unwrap_or("") {
                 "window" => "#ffffff",
                 "windowText" => "#000000",
                 _ => "",
             }),
         },
-        "prstClr" => parse_css(match at("val").unwrap_or("") {
+        "prstClr" => parse_hex(match at("val").unwrap_or("") {
             "black" => "#000000",
             "white" => "#ffffff",
             "red" => "#ff0000",
@@ -586,14 +482,6 @@ mod tests {
             assert_eq!(bits(got), bits(rgba(&c["out"])), "held {c}");
             n += 1;
         }
-        for c in v["css"].as_array().unwrap() {
-            let got = parse_css(c["in"].as_str().unwrap());
-            assert_eq!(bits(got), bits(rgba(&c["out"])), "css {c}");
-            if let Some(css) = c["back"].as_str() {
-                assert_eq!(to_css(got.unwrap()), css, "to_css {c}");
-            }
-            n += 1;
-        }
         for c in v["hsl"].as_array().unwrap() {
             let i = rgba(&c["in"]).unwrap();
             let (h, s, l) = to_hsl(i);
@@ -610,6 +498,7 @@ mod tests {
         }
         assert_eq!(n, v["count"].as_u64().unwrap() as usize);
         assert!(n > 3000, "{n}");
+        assert!(v.get("css").is_none());
     }
 
     #[test]

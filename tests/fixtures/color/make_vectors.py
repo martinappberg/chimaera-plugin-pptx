@@ -7,7 +7,7 @@ theme in the timing corpus and the curated themes, each bare and with each
 modifier at a spread of values (the corpus's own combinations included);
 every other colour type with edge values; every `by` transform in the
 corpus's animClr elements plus edges, on every scheme colour; `to`/`by`
-held parts; CSS strings; an RGB grid through HSL and back.
+held parts; an RGB grid through HSL and back.
 
 Usage (Node 23.6+, which runs TypeScript with its types stripped):
   python3 tests/fixtures/color/make_vectors.py <path to pptxColor.ts> <chimaera commit>

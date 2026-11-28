@@ -3530,7 +3530,7 @@ mod tests {
             &darker,
         )
         .unwrap();
-        let text_dk = color::apply_by(color::parse_css("#ffffff").unwrap(), &darker).unwrap();
+        let text_dk = color::apply_by(color::parse_hex("#FFFFFF").unwrap(), &darker).unwrap();
         let emphasis = vec![
             EmphCase {
                 what: "held grow 225% (two grows), text with it",

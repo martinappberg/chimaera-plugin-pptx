@@ -48,7 +48,7 @@ const COMBOS = [
 const SWEPT = ["dk1", "lt1", "accent1", "accent2", "accent6", "bg1", "tx2", "phClr"];
 const SLOTS = ["dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink", "bg1", "tx1", "bg2", "tx2", "phClr", "nope"];
 
-const out = { source: `web-ui/src/lib/previews/pptxColor.ts at chimaera ${input.commit}`, rounding: "none: every component is compared as the same IEEE double (bits)", palettes: input.palettes, resolve: [], by: [], held: [], css: [], hsl: [], count: 0 };
+const out = { source: `web-ui/src/lib/previews/pptxColor.ts at chimaera ${input.commit}`, rounding: "none: every component is compared as the same IEEE double (bits)", palettes: input.palettes, resolve: [], by: [], held: [], hsl: [], count: 0 };
 
 // resolve: scheme slots × modifiers
 pals.forEach((p, pi) => {
@@ -118,21 +118,13 @@ pals.forEach((p, pi) => {
     out.held.push({ palette: pi, drawn: rgba(d), to: to ?? null, by: by ?? null, out: rgba(C.heldColor(d, held, p)) });
   }
 });
-// CSS
-const CSS = ["#fff", "#FFF", "#4f81bd", "#4F81BD80", "#12", "#ggg", " #ABCDEF ", "rgb(1, 2, 3)", "rgba(10,20,30,0.5)",
-  "rgb(300 -1 2)", "rgb(255 128 0 / 50%)", "rgba(1, 2, 3, 2)", "rgb(1.5, 2.5, 3.5)", "rgb(1..2, 3, 4)", "RGB( 4 , 5 , 6 )",
-  "rgb(4,5)", "rgba(1, 2, 3, .)", "rgb(254.5, 0.5, 1)", "hsl(0, 0%, 0%)", "", "transparent"];
-for (const s of CSS) {
-  const c = C.parseCss(s);
-  out.css.push({ in: s, out: rgba(c), back: c === null || !Number.isFinite(c.a) ? null : C.toCss(c) });
-}
 // RGB grid through HSL and back
 for (const r of [0, 1, 51, 102, 127.5, 153, 204, 254.6, 255]) for (const g of [0, 85, 170, 255]) for (const b of [0, 33.3, 128, 255]) {
   const c = { r, g, b, a: 0.75 };
   const h = C.toHsl(c);
   out.hsl.push({ in: rgba(c), hsl: [bits(h.h), bits(h.s), bits(h.l)], back: rgba(C.fromHsl(h.h, h.s, h.l, c.a)) });
 }
-out.count = out.resolve.length + out.by.length + out.held.length + out.css.length + out.hsl.length;
+out.count = out.resolve.length + out.by.length + out.held.length + out.hsl.length;
 // One vector per line: diffs stay readable.
 const lines = Object.entries(out).map(([k, v]) =>
   Array.isArray(v) ? `"${k}": [\n${v.map((x) => JSON.stringify(x)).join(",\n")}\n]` : `"${k}": ${JSON.stringify(v)}`,
