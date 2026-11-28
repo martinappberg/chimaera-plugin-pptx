@@ -234,7 +234,7 @@ pub fn static_checks(deck: &Deck) -> Vec<Finding> {
         held(deck, slide, &mut out);
         morph(deck, slide, &mut out);
     }
-    out = fold_theme_contrast(fold_contrast(deck, out));
+    out = fold_theme_contrast(deck, fold_contrast(deck, out));
     fonts(deck, &mut out);
     title_sizes(deck, &mut out);
     if deck.more > 0 {
@@ -395,19 +395,7 @@ fn behind_text(slide: &Slide, s: &Shape) -> Option<Vec<crate::pptx::Rgb>> {
                 ((r.w - li - ri).max(1)) as f64,
                 ((r.h - ti - bi).max(1)) as f64,
             );
-            let mut th = 0.0;
-            for p in &s.paras {
-                let size = p
-                    .runs
-                    .iter()
-                    .map(|r| f64::from(r.size))
-                    .fold(0.0, f64::max)
-                    .max(1.0);
-                let chars = p.text().chars().count().max(1) as f64;
-                let per_line = (w / EMU_PT / (size * 0.5)).max(1.0);
-                th += (chars / per_line).ceil().max(1.0) * size * 1.2 * EMU_PT;
-            }
-            let th = th.min(h);
+            let th = text_height(s, w).min(h);
             let top = match s.anchor.as_str() {
                 "ctr" => y0 + (h - th) / 2.0,
                 "b" => y0 + h - th,
@@ -448,6 +436,9 @@ fn contrast(slide: &Slide, out: &mut Vec<Finding>) {
         let Some(behind) = behind_text(slide, s).filter(|b| !b.is_empty()) else {
             continue;
         };
+        // The theme's look: the fill is the theme's fill style in a theme
+        // colour, and the text stays on it.
+        let theme_fill = s.style_fill.as_ref().is_some_and(|f| f.themed()) && !spills(s);
         let lows: Vec<(f64, f64, crate::pptx::Rgb, crate::pptx::Rgb, bool)> = s
             .paras
             .iter()
@@ -467,7 +458,7 @@ fn contrast(slide: &Slide, out: &mut Vec<Finding>) {
         // A run coloured by hand decides over the theme's own.
         let by_hand = lows
             .iter()
-            .filter(|l| !l.4 || s.style_fill.is_none())
+            .filter(|l| !(l.4 && theme_fill))
             .min_by(|a, b| a.0.total_cmp(&b.0));
         let worst = by_hand
             .or_else(|| lows.iter().min_by(|a, b| a.0.total_cmp(&b.0)))
@@ -476,8 +467,9 @@ fn contrast(slide: &Slide, out: &mut Vec<Finding>) {
             // Rounded down, so a ratio under the mark never reads as it.
             let ratio = (low * 10.0).floor() / 10.0;
             // Text and fill both untouched from the theme's shape style:
-            // the theme's look, not a mistake (folded into one note).
-            if themed && s.style_fill.is_some() {
+            // the theme's look, not a mistake (folded into one note), unless
+            // the text can hardly be told from its fill at all.
+            if themed && theme_fill && low >= THEME_FLOOR {
                 out.push(Finding::new(
                     slide.n,
                     Some(s),
@@ -510,6 +502,41 @@ fn contrast(slide: &Slide, out: &mut Vec<Finding>) {
     }
 }
 
+/// Under this ratio text is a warning whoever chose its colours: white on a
+/// yellow theme fill reads as nothing.
+const THEME_FLOOR: f64 = 1.5;
+
+/// Whether a shape's text likely runs past its box (estimated from its
+/// lines' sizes and the box's width; a shape that shrinks its text to fit
+/// never does): that text sits on whatever is behind the box.
+fn spills(s: &Shape) -> bool {
+    let Some(r) = s.rect else { return false };
+    if s.autofit {
+        return false;
+    }
+    let (li, ti, ri, bi) = s.insets;
+    let (w, h) = ((r.w - li - ri).max(1) as f64, (r.h - ti - bi).max(1) as f64);
+    text_height(s, w) > h
+}
+
+/// The height (EMU) a shape's paragraphs take in a column `w` EMU wide,
+/// estimated: half an em a letter, 1.2 lines a size.
+fn text_height(s: &Shape, w: f64) -> f64 {
+    let mut th = 0.0;
+    for p in &s.paras {
+        let size = p
+            .runs
+            .iter()
+            .map(|r| f64::from(r.size))
+            .fold(0.0, f64::max)
+            .max(1.0);
+        let chars = p.text().chars().count().max(1) as f64;
+        let per_line = (w / EMU_PT / (size * 0.5)).max(1.0);
+        th += (chars / per_line).ceil().max(1.0) * size * 1.2 * EMU_PT;
+    }
+    th
+}
+
 /// The same contrast problem on several shapes painted alike (a shared
 /// style, or the same fill) with the same text colour: one finding naming
 /// how many, the style, and the worst ratio, not one per shape.
@@ -519,8 +546,8 @@ const THEME_CONTRAST_FIX: &str =
     "Nothing to change: it is the theme's look. Change it only if the person asks.";
 
 /// The theme-style contrast notes, folded into one for the deck: how many
-/// shapes, on which slides, and the lowest ratio.
-fn fold_theme_contrast(all: Vec<Finding>) -> Vec<Finding> {
+/// shapes, the styles they use, on which slides, and the lowest ratio.
+fn fold_theme_contrast(deck: &Deck, all: Vec<Finding>) -> Vec<Finding> {
     let (mut theme, mut rest): (Vec<Finding>, Vec<Finding>) =
         all.into_iter().partition(|f| f.code == "contrast-theme");
     if theme.is_empty() {
@@ -538,33 +565,41 @@ fn fold_theme_contrast(all: Vec<Finding>) -> Vec<Finding> {
     let mut slides: Vec<usize> = theme.iter().map(|f| f.slide).collect();
     slides.sort_unstable();
     slides.dedup();
+    // The styles, as each shape names its own.
+    let styles: BTreeSet<String> = theme
+        .iter()
+        .filter_map(|f| {
+            deck.slides
+                .get(f.slide.wrapping_sub(1))
+                .and_then(|s| f.id.and_then(|i| s.shape(i)))
+                .and_then(|s| s.style_fill.as_ref())
+                .map(|st| st.name())
+        })
+        .collect();
     let worst = &theme[0];
-    // "Text #FFFFFF over …": the text colour, and the style in brackets.
+    // "Text #FFFFFF over …": the text colour.
     let text = worst.message.split(' ').nth(1).unwrap_or("").to_string();
-    let style = worst
-        .message
-        .rsplit_once("shape style (")
-        .map(|(_, r)| r.trim_end_matches(").").to_string())
-        .unwrap_or_default();
     let n = theme.len();
-    let mut f = if n == 1 {
-        worst.clone()
-    } else {
-        let mut f = worst.clone();
+    let mut f = worst.clone();
+    if n > 1 {
         f.shape = None;
         f.id = None;
         f.rect = None;
         f.slide = slides[0];
-        f
+    }
+    let named = match styles.len() {
+        0 => String::new(),
+        1..=3 => format!(" ({})", styles.into_iter().collect::<Vec<_>>().join("; ")),
+        k => format!(" ({k} of them)"),
     };
     f.message = format!(
-        "{} use{} the theme's default shape style ({style}), on slide{} {}, where {text} text sits on {:.1}:1 at the lowest: that is the theme's look.",
+        "{} styled by the theme's shape style{}{named}, on slide{} {}, where {text} text sits on {:.1}:1 at the lowest: that is the theme's look.",
         if n == 1 {
             "1 shape".to_string()
         } else {
             format!("{n} shapes")
         },
-        if n == 1 { "s" } else { "" },
+        if named.contains(';') || named.contains(" of them") { "s" } else { "" },
         if slides.len() == 1 { "" } else { "s" },
         crate::read::ranges(&slides),
         ratio(worst)
@@ -2396,7 +2431,7 @@ mod tests {
         assert_eq!(theme[0].severity, "info");
         assert_eq!(
             theme[0].message,
-            "11 shapes use the theme's default shape style (fill style 3, accent1), on slides 1-3, where #FFFFFF text sits on 2.4:1 at the lowest: that is the theme's look."
+            "11 shapes styled by the theme's shape style (fill style 3, accent1), on slides 1-3, where #FFFFFF text sits on 2.4:1 at the lowest: that is the theme's look."
         );
         assert_eq!(theme[0].fix, THEME_CONTRAST_FIX);
         // The same shapes with a colour set by hand on a run warn as before.
@@ -2430,6 +2465,68 @@ mod tests {
             all.iter().filter(|f| f.code == "contrast").count(),
             1,
             "{all:#?}"
+        );
+        // The theme's look only where both colours are the theme's and the
+        // text stays on its fill, and never under 1.5:1.
+        let lone = |f: &dyn Fn(&mut Shape)| {
+            let mut d = corpus("triggers");
+            let s = d.slides[0]
+                .shapes
+                .iter_mut()
+                .find(|s| s.style_fill.is_some() && s.has_text())
+                .unwrap();
+            f(s);
+            let id = s.id;
+            static_checks(&d)
+                .into_iter()
+                .find(|f| f.id == Some(id) && f.code == "contrast")
+                .map(|f| f.severity)
+        };
+        // A colour the author wrote on the style's reference.
+        let written = |s: &mut Shape| {
+            s.style_fill.as_mut().unwrap().clr = Some(crate::timing::Clr {
+                ty: "srgbClr".into(),
+                attrs: vec![("val".into(), "4F81BD".into())],
+                mods: Vec::new(),
+            })
+        };
+        assert_eq!(lone(&written), Some("warning"));
+        // White on a yellow theme fill: 1.0:1.
+        assert_eq!(
+            lone(&|s: &mut Shape| {
+                let y = crate::pptx::Rgb(255, 255, 0);
+                s.fill_rgbs = vec![y];
+                s.paint = Some(crate::pptx::XEl {
+                    name: "solidFill".into(),
+                    drawing: true,
+                    ..Default::default()
+                });
+            }),
+            Some("warning")
+        );
+        // Text that runs out of its box, onto the slide.
+        assert_eq!(
+            lone(&|s: &mut Shape| {
+                let r = s.rect.unwrap();
+                s.rect = Some(Rect { h: r.h / 20, ..r });
+                s.autofit = false;
+            }),
+            Some("warning")
+        );
+        // Two styles are named as two.
+        let mut d = corpus("triggers");
+        let s = d.slides[0]
+            .shapes
+            .iter_mut()
+            .find(|s| s.style_fill.is_some() && s.has_text())
+            .unwrap();
+        s.style_fill.as_mut().unwrap().idx = 2;
+        let all = static_checks(&d);
+        let theme = all.iter().find(|f| f.code == "contrast-theme").unwrap();
+        assert!(
+            theme.message.starts_with("11 shapes styled by the theme's shape styles (fill style 2, accent1; fill style 3, accent1)"),
+            "{}",
+            theme.message
         );
     }
 

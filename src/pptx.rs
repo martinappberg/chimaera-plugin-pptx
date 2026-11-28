@@ -1650,7 +1650,8 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 let runs = runs
                     .iter()
                     .map(|(text, own)| {
-                        let themed = s.font_ref.is_some()
+                        // The style's text colour, and one of the theme's.
+                        let themed = s.font_ref.as_ref().is_some_and(|c| c.ty == "schemeClr")
                             && !own_lst
                             && own.color.is_none()
                             && own.clr.is_none();
