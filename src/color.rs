@@ -193,12 +193,42 @@ fn num(v: Option<&str>) -> Option<f64> {
     v.parse::<i64>().ok().map(|n| n as f64)
 }
 
+/// An sRGB channel (0–255) as linear light (0–1).
+fn to_linear(v: f64) -> f64 {
+    let x = clamp01(v / 255.0);
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linear light (0–1) as an sRGB channel (0–255).
+fn to_srgb(x: f64) -> f64 {
+    let x = clamp01(x);
+    (if x <= 0.0031308 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }) * 255.0
+}
+
+/// A change made to each channel in linear light (R33).
+fn linearly(c: Rgba, f: impl Fn(f64) -> f64) -> Rgba {
+    Rgba {
+        r: to_srgb(f(to_linear(c.r))),
+        g: to_srgb(f(to_linear(c.g))),
+        b: to_srgb(f(to_linear(c.b))),
+        a: c.a,
+    }
+}
+
 /// The scheme names the colour map routes (`bg1` → `lt1`, …).
 const MAPPED: &[&str] = &["bg1", "bg2", "tx1", "tx2"];
 
 /// The colour `c` names, with its child transforms (ECMA-376 20.1.2.3: the
 /// luminance, saturation and hue ones in HSL, tint and shade towards white
-/// and black, alpha), or None when it names something this can't resolve
+/// and black in linear light (R33), alpha), or None when it names something this can't resolve
 /// (`phClr`, an unknown preset or system colour).
 pub fn resolve(c: &Clr, palette: &Palette) -> Option<Rgba> {
     resolve_in(c, &palette.scheme, &palette.map)
@@ -287,26 +317,10 @@ pub fn resolve_in(
             "satOff" => from_hsl(h, s + f, l, out.a),
             "hueMod" => from_hsl(h * f, s, l, out.a),
             "hueOff" => from_hsl(h + v / 60000.0, s, l, out.a),
-            "tint" => mix(
-                Rgba {
-                    r: 255.0,
-                    g: 255.0,
-                    b: 255.0,
-                    a: out.a,
-                },
-                out,
-                f,
-            ),
-            "shade" => mix(
-                Rgba {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: out.a,
-                },
-                out,
-                f,
-            ),
+            // R33: tint and shade in linear light (PowerPoint's film of
+            // flat accent fills; in sRGB they were up to 53 levels off).
+            "tint" => linearly(out, |x| 1.0 - clamp01(f) * (1.0 - x)),
+            "shade" => linearly(out, |x| clamp01(f) * x),
             "alpha" => Rgba {
                 a: clamp01(f),
                 ..out
@@ -447,6 +461,48 @@ mod tests {
 
     fn bits(c: Option<Rgba>) -> Option<[u64; 4]> {
         c.map(|c| [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()])
+    }
+
+    /// R33: the contract's colour-modifier vectors (`colors.json`):
+    /// accent1 with each transform, the model's sRGB to 3 decimals and
+    /// PowerPoint's own film of the flat fill.
+    #[test]
+    fn the_contracts_modifier_vectors_match_the_model_and_powerpoints_film() {
+        let v: Value = serde_json::from_slice(
+            &std::fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/timing/colors.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let scheme: HashMap<String, String> = v["palette"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, x)| (k.clone(), x.as_str().unwrap().to_string()))
+            .collect();
+        let vectors = v["vectors"].as_array().unwrap();
+        assert!(vectors.len() >= 16);
+        for t in vectors {
+            let name = t["name"].as_str().unwrap();
+            let got = resolve_in(&clr(&t["color"]), &scheme, &HashMap::new()).unwrap();
+            let got = [got.r, got.g, got.b];
+            for k in 0..3 {
+                let want = t["rgb"][k].as_f64().unwrap();
+                let film = t["film"][k].as_f64().unwrap();
+                // `rgb` is written to 3 decimals: the model agrees to its
+                // last digit; the film within 4 of 255, as the contract says.
+                assert!(
+                    (got[k] - want).abs() <= 0.0005 + 1e-9,
+                    "{name} {k}: {got:?} vs {want}"
+                );
+                assert!(
+                    (got[k] - film).abs() <= 4.0,
+                    "{name} {k}: {got:?} vs film {film}"
+                );
+            }
+        }
     }
 
     #[test]
