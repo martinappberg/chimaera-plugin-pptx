@@ -943,26 +943,69 @@ const NO_ANIM_EDIT: &str =
 /// The filters (`p:animEffect filter`, by the name before any
 /// parenthesis) Chimaera's viewer plays as a fade, each with why: the
 /// timing contract's `fallbacks.json`, vendored as it is. A new viewer
-/// release changes the file, never code here.
+/// release changes the file, never code here. A test holds the file to
+/// its shape (`fallbacks_parse`), so the empty list a broken file would
+/// give at run time never ships.
 fn viewer_fallbacks() -> &'static [(String, String)] {
     static LIST: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
     LIST.get_or_init(|| {
-        use chimaera_plugin_api::serde_json::{self, Value};
-        let v: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/timing/fallbacks.json"))
-                .unwrap_or(Value::Null);
-        v["filters"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|f| {
-                Some((
-                    f["filter"].as_str()?.to_string(),
-                    f["reason"].as_str().unwrap_or("").to_string(),
-                ))
-            })
-            .collect()
+        parse_fallbacks(include_str!("../tests/fixtures/timing/fallbacks.json")).unwrap_or_default()
     })
+}
+
+/// The filters an ECMA-376 `p:animEffect filter` names (the part before
+/// any parenthesis).
+const FILTERS: &[&str] = &[
+    "barn",
+    "blinds",
+    "box",
+    "checkerboard",
+    "circle",
+    "diamond",
+    "dissolve",
+    "fade",
+    "plus",
+    "randombar",
+    "slide",
+    "strips",
+    "wedge",
+    "wheel",
+    "wipe",
+];
+
+/// `fallbacks.json` → (filter, reason), every entry checked: a filter the
+/// grammar has, a reason, and the effects that use it as names the
+/// timeline gives. The effects aren't matched on: the viewer falls back by
+/// filter whatever effect carries it, so they only say, for people, which
+/// effects PowerPoint writes the filter for.
+fn parse_fallbacks(json: &str) -> Result<Vec<(String, String)>, String> {
+    use chimaera_plugin_api::serde_json::{self, Value};
+    let v: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let list = v["filters"].as_array().ok_or("no \"filters\" list")?;
+    list.iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let filter = f["filter"]
+                .as_str()
+                .filter(|n| FILTERS.contains(n))
+                .ok_or(format!("entry {i}: no filter the grammar has"))?;
+            let reason = f["reason"]
+                .as_str()
+                .filter(|r| !r.trim().is_empty())
+                .ok_or(format!("entry {i}: no reason"))?;
+            let effects = f["effects"]
+                .as_array()
+                .filter(|e| !e.is_empty())
+                .ok_or(format!("entry {i}: no effects"))?;
+            if !effects
+                .iter()
+                .all(|e| e.as_str().is_some_and(crate::timing::known_name))
+            {
+                return Err(format!("entry {i}: an effect the timeline never names"));
+            }
+            Ok((filter.to_string(), reason.to_string()))
+        })
+        .collect()
 }
 
 /// The entrances and exits on a slide whose filter the viewer plays as a
@@ -2373,6 +2416,25 @@ mod tests {
                 .any(|f| f.code == "anim-emphasis-unseen" && f.id == Some(4)),
             "{all:#?}"
         );
+    }
+
+    /// The vendored `fallbacks.json` parses, every entry whole; a broken
+    /// file or entry is refused, not read as an empty list.
+    #[test]
+    fn fallbacks_parse() {
+        let all = parse_fallbacks(include_str!("../tests/fixtures/timing/fallbacks.json")).unwrap();
+        assert!(!all.is_empty());
+        assert_eq!(viewer_fallbacks(), all.as_slice());
+        for bad in [
+            "{",
+            r#"{"filters": [{"reason": "x", "effects": ["other"]}]}"#,
+            r#"{"filters": [{"filter": "slidey", "reason": "x", "effects": ["other"]}]}"#,
+            r#"{"filters": [{"filter": "slide", "effects": ["other"]}]}"#,
+            r#"{"filters": [{"filter": "slide", "reason": "x", "effects": ["sliding"]}]}"#,
+            r#"{"filters": [{"filter": "slide", "reason": "x"}]}"#,
+        ] {
+            assert!(parse_fallbacks(bad).is_err(), "{bad}");
+        }
     }
 
     /// What the viewer plays as a fade comes from the contract's

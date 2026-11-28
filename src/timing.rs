@@ -459,6 +459,12 @@ pub fn vocab(class: &str, preset: i64, subtype: i64) -> (String, Option<&'static
     }
 }
 
+/// A name the timeline gives an effect: one of the vocabulary's, or
+/// `other`.
+pub(crate) fn known_name(name: &str) -> bool {
+    name == "other" || unvocab(name).is_some()
+}
+
 /// A vocabulary name → (class, preset); `path` keeps the preset it's given.
 fn unvocab(name: &str) -> Option<(&'static str, i64)> {
     match name {
