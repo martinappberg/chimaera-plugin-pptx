@@ -42,7 +42,10 @@ THE LOOP (a new deck)
    PowerPoint keeps them until the slide is left); LOOK at every state (what
    appears, leaves, grows, covers, moves or changes colour). clicks: "3-6"
    picks states at full size when there are many. Timeline lines starting "="
-   are derived: what emphasis holds once that click has played.
+   are derived: what emphasis holds once that click has played. A "Not shown:"
+   line names what a picture draws differently from PowerPoint in a way that
+   matters (a held colour not drawn, text at another size, emphasis no picture
+   shows); the rest is as PowerPoint shows it after that click.
 5. Fix every problem it lists, worst first, and anything that looks wrong in the
    pictures. Render again. Done = nothing to fix and every slide looks right.
 

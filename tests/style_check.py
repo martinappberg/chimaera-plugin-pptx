@@ -161,13 +161,13 @@ for pack, film, points in FILM:
         a, b = mean(ours, x, y), mean(theirs, x, y)
         d = max(abs(p - q) for p, q in zip(a, b))
         # A point with a stated bound is a difference the plugin knows and
-        # tells the agent: a transparent shape is drawn without its shadow,
-        # whose faded edge PowerPoint shows.
+        # leaves unsaid (it decides nothing): a transparent shape is drawn
+        # without its shadow, whose faint edge PowerPoint shows.
         bound = known[0] if known else FILM_TOLERANCE
         good = d <= bound
         ok &= good
         print(f"film {pack} · {name}: ours {a}, PowerPoint's {b}, difference {d}"
-              + (f" (known, said in the answer; bound {bound})" if known else "") + (" · ok" if good else " · FAIL"))
+              + (f" (known; bound {bound})" if known else "") + (" · ok" if good else " · FAIL"))
 def white_rows(rows, x0, y0, x1, y1):
     hit = [y for y in range(y0, y1) if any(min(rows[y][3 * x:3 * x + 3]) > WHITE for x in range(x0, x1))]
     return (hit[0], hit[-1]) if hit else None

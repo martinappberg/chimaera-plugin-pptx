@@ -1189,10 +1189,9 @@ fn prepare(
         let mut notes = frames::not_drawn(slide);
         let mut capped = Vec::new();
         let list: Vec<(usize, &timing::State)> = (a..=b).map(|k| (k, &states[k])).collect();
-        let media = run(slide, &list, &mut hashes, &mut notes, &mut capped)?;
-        if media {
-            notes.push("video or audio is drawn as its poster picture".into());
-        }
+        // Video and audio are drawn as their poster pictures, as PowerPoint
+        // shows them until they play: not said.
+        run(slide, &list, &mut hashes, &mut notes, &mut capped)?;
         let morph = slide
             .timeline
             .transition

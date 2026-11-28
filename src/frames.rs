@@ -1727,7 +1727,8 @@ fn held_edits(
         // Effects: a transparent shape's shadow. PowerPoint fades the
         // shape as one layer, so its shadow shows only past its edge (its
         // film); LibreOffice draws a shadow under a see-through fill. The
-        // shadow is left out (its other effects fade) and said.
+        // shadow is left out (its other effects fade); not said: a faint
+        // edge decides nothing.
         if fill_op < 1.0 {
             let own = pr_of(n).and_then(|p| elems(p).find(|c| is(*c, NS_A, "effectLst")));
             let list = own.map(XEl::of).or_else(|| {
@@ -1764,11 +1765,6 @@ fn held_edits(
                 if had || out != list {
                     pe.effect = Some(out.xml(&a));
                 }
-                if had {
-                    notes.insert(format!(
-                        "{who}: drawn without its shadow while it is transparent (PowerPoint shows only the shadow's edge, faded)"
-                    ));
-                }
             }
         }
         // Text: over its own fill (and a known slide colour behind) it is
@@ -1796,22 +1792,15 @@ fn held_edits(
                     "{who}: its box's held size is not drawn (the box has no size of its own)"
                 ));
             }
-            let mut off_centre = false;
             for (i, p) in paragraphs(n).into_iter().enumerate() {
                 if keys.para_hidden(id, i as u32) {
                     continue;
                 }
-                let (ptext, pop, pf) = para_hold(state, id, i as u32);
                 // PowerPoint grows a paragraph's lines about their own
                 // centres; LibreOffice lays the larger text out from where
-                // the line starts, which is the same place only for
-                // centred text.
-                if pf != 1.0
-                    && has_runs(p)
-                    && kid(p, NS_A, "pPr").and_then(|x| x.attribute("algn")) != Some("ctr")
-                {
-                    off_centre = true;
-                }
+                // the line starts (the same place only for centred text).
+                // Not said: a few pixels of place decide nothing.
+                let (ptext, pop, pf) = para_hold(state, id, i as u32);
                 let held = ptext.or_else(|| look.text.clone());
                 let op = look.opacity * pop;
                 // The text's size factor: the shape's (and its groups'),
@@ -1891,11 +1880,6 @@ fn held_edits(
                 }) {
                     end_edit(text, p, sz, edits);
                 }
-            }
-            if off_centre {
-                notes.insert(format!(
-                    "{who}: a paragraph's held size is drawn from where its lines start (PowerPoint grows each line about its own centre, so there it spreads both ways)"
-                ));
             }
             if let Some(s) = state.scale.get(&id.to_string()) {
                 if (s.0 - s.1).abs() >= 1e-9 && model.is_some_and(Shape::has_text) {
@@ -2413,7 +2397,11 @@ fn hold_on_model(orig: &Slide, out: &mut Slide, state: &State, span: i64) {
     }
 }
 
-/// What the pictures of this slide do not show, one line each.
+/// What the pictures of this slide show differently from PowerPoint in a
+/// way that could change what an agent decides, one line each. A line
+/// costs the agent's attention: a difference of a few pixels, a faint
+/// edge, or what any still picture leaves out (motion between clicks) is
+/// not said.
 pub fn not_drawn(slide: &Slide) -> Vec<String> {
     let tl = &slide.timeline;
     let mut out = Vec::new();
@@ -2424,16 +2412,14 @@ pub fn not_drawn(slide: &Slide) -> Vec<String> {
         ));
         return out;
     }
-    let mut paths: Vec<String> = Vec::new();
+    // A path is drawn where it ends, as PowerPoint shows it after its
+    // click: not said (the timeline says it moves).
     let mut parts: Vec<String> = Vec::new();
     for (_, e) in tl.effects() {
         let Some(id) = e.target.as_ref().and_then(timing::Target::id) else {
             continue;
         };
         let who = label(slide, id);
-        if e.class_str() == "path" && !paths.contains(&who) {
-            paths.push(who.clone());
-        }
         if e.part && !parts.contains(&who) {
             parts.push(who);
         }
@@ -2505,12 +2491,6 @@ pub fn not_drawn(slide: &Slide) -> Vec<String> {
         out.push(format!(
             "emphasis that ends where it began, or sets what is already held, shows only while its click plays, so no picture shows it: {}",
             passing.join(", ")
-        ));
-    }
-    if !paths.is_empty() {
-        out.push(format!(
-            "motion is not drawn, only where each path ends: {}",
-            paths.join(", ")
         ));
     }
     if !parts.is_empty() {
@@ -4504,7 +4484,7 @@ mod tests {
         };
         vec![
             EmphCase {
-                what: "R32 grow on a box built by paragraph: its body 2.25 times, its text 1.5, its lines' centres said so (control: body and text as two shapes)",
+                what: "R32 grow on a box built by paragraph: its body 2.25 times, its text 1.5, its lines from where they start (control: body and text as two shapes)",
                 part: "ppt/slides/slide2.xml",
                 state: only(&s2[12], "4"),
                 control: grow_ctl,
@@ -4557,9 +4537,7 @@ mod tests {
             };
             let f = frame_xml(&xml, &c.state, d.w, d.h, s).unwrap();
             // A shift in saturation on a picture can't be drawn: said so.
-            let said = c.what.contains("(not drawn, and said so)")
-                || c.what.contains("its shadow left out")
-                || c.what.contains("said so");
+            let said = c.what.contains("(not drawn, and said so)") || c.what.contains("said so");
             assert_eq!(
                 f.notes.len(),
                 usize::from(said),
