@@ -661,24 +661,10 @@ fn animation(slide: &Slide, out: &mut Vec<Finding>) {
             "info",
             "anim-outside-vocabulary",
             format!(
-                "Effects outside the timeline text's vocabulary ({}): PowerPoint and Chimaera's viewer play them from what the file says; deck_read prints them as keep lines.",
+                "Effects outside the timing contract's vocabulary ({}): PowerPoint plays them as written; Chimaera's viewer plays them from their behaviours as far as it can (it may play one as a fade), and deck_read prints them as keep lines.",
                 others.join(", ")
             ),
-            "Nothing to fix.",
-        ));
-    }
-    let notes = crate::viewer::motion_notes(tl);
-    if !notes.is_empty() {
-        out.push(Finding::new(
-            slide.n,
-            None,
-            "info",
-            "anim-viewer-approximates",
-            format!(
-                "Chimaera's viewer plays these other than PowerPoint does (PowerPoint plays them as written): {}.",
-                notes.join("; ")
-            ),
-            "Nothing to fix for PowerPoint. For the same look in Chimaera, ask the person to use a common effect (fade, fly, wipe, zoom, grow, spin).",
+            "Nothing to fix for PowerPoint. For the same look in Chimaera, use an effect in the vocabulary (fade, fly, wipe, zoom, grow, spin).",
         ));
     }
     for s in slide.shapes.iter().filter(|s| s.is_title()) {
@@ -1452,19 +1438,7 @@ mod tests {
         }
         assert_eq!(
             anim_codes(&corpus("entrances")),
-            [
-                (1, "anim-viewer-approximates"),
-                (4, "anim-outside-vocabulary")
-            ]
-        );
-        let notes: Vec<String> = static_checks(&corpus("entrances"))
-            .into_iter()
-            .filter(|f| f.code == "anim-viewer-approximates")
-            .map(|f| f.message)
-            .collect();
-        assert!(
-            notes[0].contains("dissolve-in: plays as a fade (dissolve)"),
-            "{notes:?}"
+            [(4, "anim-outside-vocabulary")]
         );
     }
 
@@ -1585,11 +1559,6 @@ mod tests {
                 .starts_with("After click 1, held at 150%, turned 90°, it runs off the slide"),
             "{}",
             off.message
-        );
-        // Emphasis is no longer on the viewer's fallback list.
-        assert!(
-            !codes.iter().any(|c| c.1 == "anim-viewer-approximates"),
-            "{codes:?}"
         );
         // A held colour that makes text unreadable, and emphasis nobody sees.
         let mut d = corpus("emphasis");
