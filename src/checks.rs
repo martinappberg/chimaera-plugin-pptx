@@ -804,7 +804,7 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
             let mut f = f;
             f.code = "anim-held-off-slide";
             f.message = format!(
-                "{}, {} it {}",
+                "{}, {}, it {}",
                 held_step(k),
                 size_words(id),
                 f.message.trim_start_matches("This shape ")
@@ -858,7 +858,7 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
                         "warning",
                         "anim-held-covers",
                         format!(
-                            "{}, {} it is drawn over #{} {}'s text.",
+                            "{}, {}, it is drawn over #{} {}'s text.",
                             held_step(k),
                             size_words(s.id),
                             o.id,
@@ -1582,7 +1582,7 @@ mod tests {
             .unwrap();
         assert!(
             off.message
-                .starts_with("After click 1, held at 150%, turned 90° it runs off the slide"),
+                .starts_with("After click 1, held at 150%, turned 90°, it runs off the slide"),
             "{}",
             off.message
         );

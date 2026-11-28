@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Decks for agents: curated PowerPoint themes, a design checklist and a python-pptx helper.",
-    "version": "0.2.1"
+    "version": "0.2.2"
   },
   "plugins": [
     {
