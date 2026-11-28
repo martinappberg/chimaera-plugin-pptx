@@ -223,6 +223,8 @@ pub struct Slide {
     pub palette: Palette,
     /// Its theme's fill and line styles (`p:style` refers to them).
     pub styles: Arc<Styles>,
+    /// The state after each step, worked out once (`Slide::states`).
+    pub states_cache: std::sync::OnceLock<Arc<Vec<timing::State>>>,
 }
 
 /// A small owned XML element (DrawingML): the theme's styles, written into
@@ -357,6 +359,8 @@ pub struct Styles {
     pub fills: Vec<XEl>,
     pub bg_fills: Vec<XEl>,
     pub lines: Vec<XEl>,
+    /// `effectStyleLst`: each style's `effectStyle` (its `effectLst`).
+    pub effects: Vec<XEl>,
 }
 
 impl Styles {
@@ -372,6 +376,12 @@ impl Styles {
     pub fn line(&self, idx: u32) -> Option<&XEl> {
         idx.checked_sub(1).and_then(|i| self.lines.get(i as usize))
     }
+    /// `effectRef@idx`: its style's effect list (0 is none).
+    pub fn effect(&self, idx: u32) -> Option<&XEl> {
+        idx.checked_sub(1)
+            .and_then(|i| self.effects.get(i as usize))
+            .and_then(|s| s.kid("effectLst"))
+    }
 }
 
 /// A style's colour placeholder (`phClr`) replaced by the reference's
@@ -386,6 +396,15 @@ pub fn subst_ph(c: &Clr, by: &Clr) -> Clr {
 }
 
 impl Slide {
+    /// The state after each step of its timeline, worked out the first time
+    /// it is asked for and shared after (every answer reads it several
+    /// times). Change `timeline` only before asking.
+    pub fn states(&self) -> Arc<Vec<timing::State>> {
+        self.states_cache
+            .get_or_init(|| Arc::new(timing::states(&self.timeline)))
+            .clone()
+    }
+
     /// The title placeholder's text, on one line.
     pub fn title(&self) -> Option<String> {
         self.shapes
@@ -583,6 +602,7 @@ fn parse_theme(text: &str) -> Theme {
             fills: list("fillStyleLst"),
             bg_fills: list("bgFillStyleLst"),
             lines: list("lnStyleLst"),
+            effects: list("effectStyleLst"),
         });
     }
     let face = |which: &str| {
@@ -1628,6 +1648,7 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 map: colors.map.clone(),
             },
             styles: theme.styles.clone(),
+            states_cache: std::sync::OnceLock::new(),
         });
     }
     Ok(deck)

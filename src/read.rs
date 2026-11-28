@@ -350,7 +350,7 @@ fn held_color_words(
         }
     }
     if !h.by.is_empty() {
-        let words: Vec<String> = h.by.iter().map(by_words).collect();
+        let words: Vec<String> = h.by.iter().map(|b| by_words(b)).collect();
         let from = match &h.to {
             Some(_) => None,
             None => drawn.and_then(|d| color::resolve(d, pal)),
@@ -454,8 +454,7 @@ fn key_label(slide: &Slide, key: &str) -> String {
 /// played: one line per target whose held values changed in it, with all
 /// it holds then.
 pub fn held_lines(slide: &Slide) -> Vec<Vec<String>> {
-    let tl = &slide.timeline;
-    let states = timing::states(tl);
+    let states = slide.states();
     let empty = timing::State::default();
     let mut out = Vec::new();
     for (k, st) in states.iter().enumerate() {
@@ -504,7 +503,7 @@ pub fn held_lines(slide: &Slide) -> Vec<Vec<String>> {
 /// click: `holds 225% · turned 90° from click 8`; a paragraph's colour
 /// too (`¶2 text → accent2 from click 7`).
 pub fn held_note(slide: &Slide, id: u32) -> Option<String> {
-    let states = timing::states(&slide.timeline);
+    let states = slide.states();
     let last = states.last()?;
     let own = id.to_string();
     let pre = format!("{id}:");

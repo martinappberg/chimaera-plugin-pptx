@@ -1050,7 +1050,7 @@ struct Kept {
 /// A chosen slide, its states and what its pictures leave out.
 struct Chosen {
     n: usize,
-    states: Vec<timing::State>,
+    states: std::sync::Arc<Vec<timing::State>>,
     notes: Vec<String>,
     /// The hash of each state's frame ("" outside the states considered).
     hashes: Vec<String>,
@@ -1179,7 +1179,7 @@ fn prepare(
                 slide.id
             ));
         }
-        let states = timing::states(&slide.timeline);
+        let states = slide.states();
         let name = format!("slide {}", slide.id);
         let ((a, b), line, applies) = builds::window(states.len(), clicks, &name);
         if let Some(l) = line {
@@ -1200,7 +1200,7 @@ fn prepare(
             .is_some_and(|t| t.kind == "morph");
         let pair = match (morph, deck.shown_before(slide)) {
             (true, Some(prev)) if prev.unread.is_none() => {
-                let pst = timing::states(&prev.timeline);
+                let pst = prev.states();
                 let last = pst.len() - 1;
                 let mut ph = vec![String::new(); pst.len()];
                 let (mut pn, mut pc) = (Vec::new(), Vec::new());
@@ -1694,13 +1694,13 @@ fn render_builds(
             .iter()
             .map(|n| {
                 let s = &pkg.deck.slides[n - 1];
-                (s.id, timing::states(&s.timeline).len())
+                (s.id, s.timeline.steps.len())
             })
             .map(|(id, k)| format!("slide {id}: 0-{}", k - 1))
             .collect();
         let any = picks
             .iter()
-            .any(|n| timing::states(&pkg.deck.slides[n - 1].timeline).len() > b);
+            .any(|n| pkg.deck.slides[n - 1].timeline.steps.len() > b);
         if !any {
             return ToolResult::error(format!(
                 "{carried}clicks {a}-{b} is past the last state of every slide asked for ({}); 0 is before click 1.",

@@ -11,6 +11,7 @@
 //! malformed XML — past a cap a slide reads as not animated, with a reason.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 use chimaera_plugin_api::serde_json::{json, Value};
 use roxmltree::Node;
@@ -229,9 +230,9 @@ pub enum BKind {
         path: Option<String>,
     },
     Color {
-        by: Option<Clr>,
-        from: Option<Clr>,
-        to: Option<Clr>,
+        by: Option<Arc<Clr>>,
+        from: Option<Arc<Clr>>,
+        to: Option<Arc<Clr>>,
     },
     /// `p:cmd`, `p:audio`, `p:video`.
     Other,
@@ -863,9 +864,20 @@ pub(crate) fn clr_of(holder: Option<Node>) -> Option<Clr> {
 }
 
 /// A colour element as written (`a:schemeClr val="accent2"` with its mods).
+/// What one colour keeps (a real one has a value or three and at most
+/// about six transforms) and how long a chain of `by` changes on one part
+/// grows: bounds on a state's size whatever the file says. Provisional:
+/// the contract will name the final numbers.
+pub const CLR_ATTRS_MAX: usize = 8;
+pub const CLR_MODS_MAX: usize = 8;
+pub const BY_MAX: usize = 16;
+
 pub(crate) fn clr_el(c: Node) -> Clr {
+    // A prefixed attribute (another namespace) is not part of a colour.
     let mut attrs: Vec<(String, String)> = c
         .attributes()
+        .filter(|a| a.namespace().is_none())
+        .take(CLR_ATTRS_MAX)
         .map(|a| (qualified(c, &a), a.value().to_string()))
         .collect();
     attrs.sort_by(|x, y| {
@@ -879,6 +891,7 @@ pub(crate) fn clr_el(c: Node) -> Clr {
         mods: c
             .children()
             .filter(|m| m.is_element())
+            .take(CLR_MODS_MAX)
             .map(|m| {
                 (
                     m.tag_name().name().to_string(),
@@ -932,9 +945,9 @@ fn behaviour_kind(b: Node) -> BKind {
         },
         "animMotion" => BKind::Motion { path: s("path") },
         "animClr" => BKind::Color {
-            by: clr_of(el(b, "by")),
-            from: clr_of(el(b, "from")),
-            to: clr_of(el(b, "to")),
+            by: clr_of(el(b, "by")).map(Arc::new),
+            from: clr_of(el(b, "from")).map(Arc::new),
+            to: clr_of(el(b, "to")).map(Arc::new),
         },
         _ => BKind::Other,
     }
@@ -1521,7 +1534,11 @@ fn apply_change(key: &str, c: &Change, held: &mut Held) {
                 c.to = Some(to.clone());
                 c.by.clear();
             } else if let Some(by) = by {
-                c.by.push(by.clone());
+                // A chain past `BY_MAX` keeps its first changes (the cap
+                // bounds every state's size).
+                if c.by.len() < BY_MAX {
+                    c.by.push(by.clone());
+                }
             }
         }
         Change::Switch(part, solid, on) => {
@@ -1767,8 +1784,8 @@ impl State {
 /// of it in order, and the fill/line switches set with them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HeldColor {
-    pub to: Option<Clr>,
-    pub by: Vec<Clr>,
+    pub to: Option<Arc<Clr>>,
+    pub by: Vec<Arc<Clr>>,
     /// `fill.type` set to `solid`.
     pub solid: bool,
     /// `fill.on` / `stroke.on`, as set.
@@ -2068,7 +2085,7 @@ fn held_color_json(c: &HeldColor) -> J {
         m.push(("to", clr_json(to)));
     }
     if !c.by.is_empty() {
-        m.push(("by", J::Arr(c.by.iter().map(clr_json).collect())));
+        m.push(("by", J::Arr(c.by.iter().map(|b| clr_json(b)).collect())));
     }
     if c.solid {
         m.push(("solid", J::Bool(true)));
@@ -4445,5 +4462,76 @@ mod tests {
         assert_eq!(js_number("1e"), None);
         assert_eq!(js_number("Infinity"), None);
         assert_eq!(js_number(".5"), Some(0.5));
+    }
+
+    /// A hostile part (one colour change with 60,000 empty transforms,
+    /// then 299 clicks) once took 846 MB in `states()`: a colour keeps at
+    /// most `CLR_MODS_MAX` transforms, a `by` chain at most `BY_MAX`, and
+    /// every later state shares the colours instead of copying them.
+    #[test]
+    fn a_colour_with_many_transforms_stays_small_in_every_state() {
+        let mods = "<a:x/>".repeat(60_000);
+        let clr = bh(
+            "animClr",
+            r#"clrSpc="hsl""#,
+            r#"dur="1" fill="hold""#,
+            "2",
+            "fillcolor",
+            &format!(
+                r#"<p:by><p:hsl xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" h="0" s="0" l="-10000">{mods}</p:hsl></p:by>"#
+            ),
+        );
+        let mut groups = vec![vec![fx(r#"fill="hold""#, &clr)]];
+        for _ in 0..298 {
+            groups.push(vec![fx(
+                "",
+                &bh(
+                    "set",
+                    "",
+                    r#"dur="1" fill="hold""#,
+                    "3",
+                    "style.visibility",
+                    r#"<p:to><p:strVal val="visible"/></p:to>"#,
+                ),
+            )]);
+        }
+        // Many `by` changes on one part: the chain stops at BY_MAX.
+        let small = bh(
+            "animClr",
+            "",
+            r#"dur="1" fill="hold""#,
+            "4",
+            "fillcolor",
+            r#"<p:by><p:hsl h="0" s="0" l="-100"/></p:by>"#,
+        );
+        groups.push((0..40).map(|_| fx("", &small)).collect());
+        let t0 = std::time::Instant::now();
+        let tl = clicks(&groups);
+        assert_eq!(tl.skipped, None, "under the caps");
+        let st = states(&tl);
+        assert!(t0.elapsed().as_secs() < 5, "{:?}", t0.elapsed());
+        let first = st[1].color["2"].fill.as_ref().unwrap();
+        assert_eq!(first.by[0].mods.len(), CLR_MODS_MAX);
+        let mods: usize = st
+            .iter()
+            .flat_map(|s| s.color.values())
+            .flat_map(|c| c.parts().into_iter().flat_map(|(_, p)| p.into_iter()))
+            .map(|p| p.by.iter().map(|b| b.mods.len()).sum::<usize>())
+            .sum();
+        // 301 states × at most a few colours × BY_MAX × CLR_MODS_MAX.
+        assert!(mods < 301 * 2 * BY_MAX * CLR_MODS_MAX, "{mods}");
+        assert_eq!(
+            st.last().unwrap().color["4"]
+                .fill
+                .as_ref()
+                .unwrap()
+                .by
+                .len(),
+            BY_MAX
+        );
+        // Shared, not copied.
+        let a = &st[1].color["2"].fill.as_ref().unwrap().by[0];
+        let b = &st[299].color["2"].fill.as_ref().unwrap().by[0];
+        assert!(Arc::ptr_eq(a, b));
     }
 }

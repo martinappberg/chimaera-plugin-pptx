@@ -570,10 +570,12 @@ mod tests {
         }
         for c in v["held"].as_array().unwrap() {
             let held = HeldColor {
-                to: c["to"].as_object().map(|_| clr(&c["to"])),
-                by: c["by"]
-                    .as_array()
-                    .map_or(Vec::new(), |a| a.iter().map(clr).collect()),
+                to: c["to"]
+                    .as_object()
+                    .map(|_| std::sync::Arc::new(clr(&c["to"]))),
+                by: c["by"].as_array().map_or(Vec::new(), |a| {
+                    a.iter().map(|x| std::sync::Arc::new(clr(x))).collect()
+                }),
                 ..HeldColor::default()
             };
             let got = held_color(

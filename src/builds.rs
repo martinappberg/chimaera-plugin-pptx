@@ -477,7 +477,7 @@ mod tests {
         let z = crate::zip::Zip::open(&bytes).unwrap();
         let deck = crate::pptx::read(&z, &bytes).unwrap();
         let slide = &deck.slides[1];
-        let mut states = crate::timing::states(&slide.timeline);
+        let mut states = (*slide.states()).clone();
         // As if the last two paths ran the shape off the right edge, by
         // different amounts (different words, one problem).
         states[2].moved.insert("2".into(), (0.9, 0.0));

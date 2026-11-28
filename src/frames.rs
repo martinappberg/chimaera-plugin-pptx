@@ -534,6 +534,7 @@ struct PrEdit {
     xfrm: Option<String>,
     fill: Option<String>,
     ln: Option<String>,
+    effect: Option<String>,
 }
 
 const FILLS: &[&str] = &[
@@ -559,7 +560,7 @@ fn explicit_fill<'a, 'i>(pr: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
 }
 
 fn pr_edits(text: &str, n: Node, pe: PrEdit, edits: &mut Vec<Edit>) {
-    if pe.xfrm.is_none() && pe.fill.is_none() && pe.ln.is_none() {
+    if pe.xfrm.is_none() && pe.fill.is_none() && pe.ln.is_none() && pe.effect.is_none() {
         return;
     }
     // A graphic frame's transform is its own child.
@@ -572,7 +573,7 @@ fn pr_edits(text: &str, n: Node, pe: PrEdit, edits: &mut Vec<Edit>) {
     let Some(pr) = pr_of(n) else { return };
     if self_closing(text, pr) {
         let open = open_tag(text, pr);
-        let body = [pe.xfrm, pe.fill, pe.ln]
+        let body = [pe.xfrm, pe.fill, pe.ln, pe.effect]
             .into_iter()
             .flatten()
             .collect::<String>();
@@ -602,6 +603,10 @@ fn pr_edits(text: &str, n: Node, pe: PrEdit, edits: &mut Vec<Edit>) {
             None => edits.push((fill_at, fill_at, s)),
         }
     }
+    let ln_end = ln
+        .map(|l| l.range().end)
+        .or(fill.map(|f| f.range().end))
+        .unwrap_or(fill_at);
     if let Some(s) = pe.ln {
         match ln {
             Some(l) => edits.push((l.range().start, l.range().end, s)),
@@ -609,6 +614,13 @@ fn pr_edits(text: &str, n: Node, pe: PrEdit, edits: &mut Vec<Edit>) {
                 let at = fill.map_or(fill_at, |f| f.range().end);
                 edits.push((at, at, s));
             }
+        }
+    }
+    if let Some(s) = pe.effect {
+        // The effect list follows the outline.
+        match elems(pr).find(|c| is(*c, NS_A, "effectLst") || is(*c, NS_A, "effectDag")) {
+            Some(e) => edits.push((e.range().start, e.range().end, s)),
+            None => edits.push((ln_end, ln_end, s)),
         }
     }
 }
@@ -1231,7 +1243,64 @@ fn held_edits(
             }
             pe.ln = Some(ln.xml(&a));
         }
-        // Text.
+        // Effects: a transparent shape's shadow. PowerPoint fades the
+        // shape as one layer, so its shadow shows only past its edge (its
+        // film); LibreOffice draws a shadow under a see-through fill. The
+        // shadow is left out (its other effects fade) and said.
+        if fill_op < 1.0 {
+            let own = pr_of(n).and_then(|p| elems(p).find(|c| is(*c, NS_A, "effectLst")));
+            let list = own.map(XEl::of).or_else(|| {
+                let r = kid(n, NS_P, "style").and_then(|s| kid(s, NS_A, "effectRef"))?;
+                let idx: u32 = r.attribute("idx")?.parse().ok()?;
+                let ph = elems(r).next().map(timing::clr_el);
+                let x = slide.styles.effect(idx)?;
+                Some(match ph {
+                    Some(ph) => with_ph(x, &ph),
+                    None => x.clone(),
+                })
+            });
+            if let Some(list) = list {
+                const SHADOWS: &[&str] = &["outerShdw", "innerShdw", "prstShdw"];
+                let had = list.kids.iter().any(|k| SHADOWS.contains(&k.name.as_str()));
+                let mut out = list.clone();
+                out.kids.retain(|k| !SHADOWS.contains(&k.name.as_str()));
+                let mut fine = true;
+                out = map_colors(&out, &|c| Some(faded(c, fill_op)), &mut fine);
+                if had && out.kids.is_empty() {
+                    // An empty list doesn't override a style's shadow in
+                    // LibreOffice: a clear one does.
+                    out.kids.push(XEl {
+                        name: "outerShdw".into(),
+                        drawing: true,
+                        attrs: vec![("blurRad".into(), "0".into()), ("dist".into(), "0".into())],
+                        kids: vec![clr_el(&Clr {
+                            ty: "srgbClr".into(),
+                            attrs: vec![("val".into(), "000000".into())],
+                            mods: vec![("alpha".into(), Some("0".into()))],
+                        })],
+                    });
+                }
+                if had || out != list {
+                    pe.effect = Some(out.xml(&a));
+                }
+                if had {
+                    notes.insert(format!(
+                        "{who}: drawn without its shadow while it is transparent (PowerPoint shows only the shadow's edge, faded)"
+                    ));
+                }
+            }
+        }
+        // Text: over its own fill (and a known slide colour behind) it is
+        // faded as part of one layer.
+        let layered = drawn_fill(n, &slide.styles)
+            .is_some_and(|d| d.name != "noFill" && d.name != "grpFill")
+            || look.fill.as_ref().is_some_and(|h| h.to.is_some());
+        let behind = slide.bg.map(|b| Rgba {
+            r: f64::from(b.0),
+            g: f64::from(b.1),
+            b: f64::from(b.2),
+            a: 1.0,
+        });
         if let Some(body) = kid(n, NS_P, "txBody") {
             let model = slide.shape(id);
             if look.font != 1.0 {
@@ -1258,10 +1327,13 @@ fn held_edits(
                         ((pt * 100.0 * look.font).round() as i64).clamp(100, 400_000)
                     });
                     let drawn = mrun.and_then(|m| m.clr.clone());
-                    let fill = match held.as_ref() {
-                        Some(h) if h.to.is_some() => {
-                            Some(solid(&faded(h.to.as_ref().unwrap(), op), &a))
-                        }
+                    // The colour the run shows, then how it fades: over its
+                    // own fill, PowerPoint fades shape and text as one layer
+                    // (its film: white text on a half-transparent box stays
+                    // white), so the text is mixed with the slide behind
+                    // and drawn opaque; with nothing under it, its alpha.
+                    let shown: Option<Clr> = match held.as_ref() {
+                        Some(h) if h.to.is_some() => h.to.as_deref().cloned(),
                         Some(h) if !h.by.is_empty() => {
                             let c = drawn.as_ref().and_then(|d| {
                                 color::held_color(color::resolve(d, palette), h, palette)
@@ -1269,11 +1341,26 @@ fn held_edits(
                             if c.is_none() {
                                 ok = false;
                             }
-                            c.map(|c| solid(&srgb(c, op), &a))
+                            c.map(|c| srgb(c, 1.0))
                         }
-                        _ if op < 1.0 => drawn.as_ref().map(|d| solid(&faded(d, op), &a)),
+                        _ if op < 1.0 => drawn.clone(),
                         _ => None,
                     };
+                    let fill = shown.map(|c| {
+                        if op >= 1.0 {
+                            return solid(&c, &a);
+                        }
+                        match (
+                            layered.then_some(()).and(behind),
+                            color::resolve(&c, palette),
+                        ) {
+                            (Some(bg), Some(rgb)) => {
+                                let m = color::mix(bg, rgb, op * rgb.a);
+                                solid(&srgb(Rgba { a: 1.0, ..m }, 1.0), &a)
+                            }
+                            _ => solid(&faded(&c, op), &a),
+                        }
+                    });
                     let fill = if is(*r, NS_A, "br") { None } else { fill };
                     run_edit(text, *r, sz, fill.as_deref(), edits);
                 }
@@ -1811,7 +1898,7 @@ pub fn not_drawn(slide: &Slide) -> Vec<String> {
     }
     // Emphasis that leaves nothing held (a pulse, a teeter, a full turn)
     // plays only during its click: no picture shows it.
-    let states = timing::states(tl);
+    let states = slide.states();
     let held_of = |st: &State, k: &str| {
         (
             st.scale.get(k).copied(),
@@ -2460,10 +2547,10 @@ mod tests {
         let part = |p: &Value| -> Option<HeldColor> {
             p.as_object()?;
             Some(HeldColor {
-                to: p.get("to").map(json_clr),
-                by: p["by"]
-                    .as_array()
-                    .map_or(Vec::new(), |a| a.iter().map(json_clr).collect()),
+                to: p.get("to").map(|x| std::sync::Arc::new(json_clr(x))),
+                by: p["by"].as_array().map_or(Vec::new(), |a| {
+                    a.iter().map(|x| std::sync::Arc::new(json_clr(x))).collect()
+                }),
                 solid: p["solid"].as_bool().unwrap_or(false),
                 on: p["on"].as_bool(),
             })
@@ -3215,6 +3302,23 @@ mod tests {
             }
         }
         std::fs::write(dir.join("emph-cases.tsv"), names.join("\n") + "\n").unwrap();
+        // Against PowerPoint's own film: emphasis.pptx slide 3 after click 6.
+        let bytes = corpus("emphasis");
+        let z = Zip::open(&bytes).unwrap();
+        let d = pptx::read(&z, &bytes).unwrap();
+        let s = &d.slides[2];
+        let xml = z.read_text(&bytes, &s.part).unwrap();
+        let f = frame_xml(&xml, &s.states()[6], d.w, d.h, s).unwrap();
+        let pack = build(
+            &z,
+            &bytes,
+            &[FrameIn {
+                part: &s.part,
+                xml: &f.xml,
+            }],
+        )
+        .unwrap();
+        std::fs::write(dir.join("film-emphasis-3-6.pptx"), pack).unwrap();
     }
 
     /// Hidden text whose look comes from its master (outline, shadow,
@@ -3511,7 +3615,7 @@ mod tests {
                 control: by_hand(&e2, &[("FontParagraphs", r#"<a:rPr sz="2800"/><a:t>First"#, &format!(r#"<a:rPr sz="2800">{accent2}</a:rPr><a:t>First"#))]),
             },
             EmphCase {
-                what: "darken on a style gradient (solid from its first stop), its outline and its text; transparency 50%",
+                what: "darken on a style gradient (solid from its first stop), its outline and its text; transparency 50%, its shadow left out",
                 part: "ppt/slides/slide3.xml",
                 state: {
                     let mut s = State::default();
@@ -3546,14 +3650,16 @@ mod tests {
                             "Transparency",
                             "</a:prstGeom>",
                             &format!(
-                                r#"</a:prstGeom>{}<a:ln><a:solidFill><a:schemeClr val="accent1"><a:shade val="95000"/><a:satMod val="105000"/><a:alpha val="50000"/></a:schemeClr></a:solidFill></a:ln>"#,
+                                r#"</a:prstGeom>{}<a:ln><a:solidFill><a:schemeClr val="accent1"><a:shade val="95000"/><a:satMod val="105000"/><a:alpha val="50000"/></a:schemeClr></a:solidFill></a:ln><a:effectLst><a:outerShdw blurRad="0" dist="0"><a:srgbClr val="000000"><a:alpha val="0"/></a:srgbClr></a:outerShdw></a:effectLst>"#,
                                 grad("50000")
                             ),
                         ),
                         (
                             "Transparency",
                             "<a:r><a:t>",
-                            r#"<a:r><a:rPr><a:solidFill><a:schemeClr val="lt1"><a:alpha val="50000"/></a:schemeClr></a:solidFill></a:rPr><a:t>"#,
+                            // White text at half over its own box on a white slide: white
+                            // (one layer, as PowerPoint's film shows).
+                            r#"<a:r><a:rPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:rPr><a:t>"#,
                         ),
                     ],
                 ),
@@ -3567,7 +3673,7 @@ mod tests {
                         "4".into(),
                         timing::HeldColors {
                             fill: Some(HeldColor {
-                                by: vec![darker.clone()],
+                                by: vec![std::sync::Arc::new(darker.clone())],
                                 ..HeldColor::default()
                             }),
                             ..Default::default()
@@ -3617,7 +3723,7 @@ mod tests {
                     "2".into(),
                     timing::HeldColors {
                         fill: Some(HeldColor {
-                            by: vec![by],
+                            by: vec![std::sync::Arc::new(by)],
                             ..HeldColor::default()
                         }),
                         ..Default::default()
@@ -3645,7 +3751,8 @@ mod tests {
             let xml = z.read_text(&bytes, c.part).unwrap();
             let f = frame_xml(&xml, &c.state, d.w, d.h, s).unwrap();
             // A shift in saturation on a picture can't be drawn: said so.
-            let said = c.what.contains("(not drawn, and said so)");
+            let said = c.what.contains("(not drawn, and said so)")
+                || c.what.contains("its shadow left out");
             assert_eq!(
                 f.notes.len(),
                 usize::from(said),

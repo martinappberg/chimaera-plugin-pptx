@@ -716,7 +716,7 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
     if tl.skipped.is_some() || tl.clicks() == 0 && tl.steps[0].is_empty() {
         return;
     }
-    let states = crate::timing::states(tl);
+    let states = slide.states();
     // Emphasis on what is never on screen.
     let mut said: BTreeSet<String> = BTreeSet::new();
     for (k, step) in tl.steps.iter().enumerate() {
@@ -1598,7 +1598,7 @@ mod tests {
         let tl = &mut s.timeline;
         for b in tl.steps[5][0].bhv.iter_mut() {
             if let crate::timing::BKind::Color { to: Some(c), .. } = &mut b.kind {
-                c.attrs = vec![("val".into(), "bg1".into())];
+                std::sync::Arc::make_mut(c).attrs = vec![("val".into(), "bg1".into())];
             }
         }
         s.bg = Some(crate::pptx::Rgb(255, 255, 255));
@@ -1633,5 +1633,36 @@ mod tests {
                 .any(|f| f.code == "anim-emphasis-unseen" && f.id == Some(4)),
             "{all:#?}"
         );
+    }
+
+    /// By hand: finding counts by code for the corpus and any decks named
+    /// in FINDING_DECKS (paths, colon-separated).
+    #[test]
+    #[ignore]
+    fn finding_counts() {
+        let mut paths: Vec<String> = std::fs::read_dir(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/timing/decks"
+        ))
+        .unwrap()
+        .map(|e| e.unwrap().path().display().to_string())
+        .collect();
+        paths.sort();
+        if let Ok(more) = std::env::var("FINDING_DECKS") {
+            paths.extend(more.split(':').map(str::to_string));
+        }
+        for p in paths {
+            let bytes = std::fs::read(&p).unwrap();
+            let z = crate::zip::Zip::open(&bytes).unwrap();
+            let d = crate::pptx::read(&z, &bytes).unwrap();
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for f in static_checks(&d) {
+                *counts
+                    .entry(format!("{}:{}", f.code, f.severity))
+                    .or_default() += 1;
+            }
+            let name = p.rsplit('/').next().unwrap().to_string();
+            println!("COUNT {name} {counts:?}");
+        }
     }
 }

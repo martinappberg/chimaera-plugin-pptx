@@ -101,5 +101,45 @@ for deck in dict.fromkeys(d for d, _ in cases):
         good = r is not None and r[1] <= TOLERANCE[1]
         ok &= good
         print(f"{deck} · {what}: " + ("size differs" if r is None else f"largest channel difference {r[0]}, {r[1] * 100:.3f}% of pixels beyond {TOLERANCE[0]}") + (" · ok" if good else " · FAIL"))
+
+# Against PowerPoint's own film (tests/fixtures/film): mean colour of a 9×9
+# patch at each point (1920×1080 pixels), within FILM_TOLERANCE per channel
+# (the film is lossy and runs about 3 levels low).
+FILM_TOLERANCE = 8
+FILM = [("film-emphasis-3-6", "emphasis-slide3-after-click6.png", [
+    ("Darken", 300, 450), ("Lighten", 900, 450), ("Desaturate", 1500, 450), ("Complementary", 300, 850),
+    ("DarkenGradient", 1100, 850), ("Transparency top", 1700, 610), ("Transparency middle", 1700, 750),
+    ("Transparency bottom", 1700, 895), ("past Transparency's lower edge", 1500, 912, 25), ("background", 1500, 1000), ("Transparency's text (white)", 1290, 752)])]
+
+
+def png_rgb(path):
+    w, h, rows = rgb_rows(path)
+    return w, h, rows
+
+
+def mean(rows, x, y, r=4):
+    px = [(rows[j][3 * i], rows[j][3 * i + 1], rows[j][3 * i + 2]) for j in range(y - r, y + r + 1) for i in range(x - r, x + r + 1)]
+    return tuple(round(sum(p[k] for p in px) / len(px)) for k in range(3))
+
+
+for pack, film, points in FILM:
+    convert_at = os.path.join(DIR, pack + ".pptx")
+    subprocess.run(["soffice", "--headless", "--norestore", "--nologo", "--nodefault", "--nolockcheck",
+                    f"-env:UserInstallation=file://{work}/lo-profile", "--convert-to", "pdf", "--outdir", work, convert_at], capture_output=True)
+    subprocess.run(["pdftoppm", "-png", "-singlefile", "-scale-to-x", "1920", "-scale-to-y", "1080", os.path.join(work, pack + ".pdf"),
+                    os.path.join(work, pack)])
+    _, _, ours = png_rgb(os.path.join(work, pack + ".png"))
+    _, _, theirs = png_rgb(os.path.join(HERE, "fixtures", "film", film))
+    for name, x, y, *known in points:
+        a, b = mean(ours, x, y), mean(theirs, x, y)
+        d = max(abs(p - q) for p, q in zip(a, b))
+        # A point with a stated bound is a difference the plugin knows and
+        # tells the agent: a transparent shape is drawn without its shadow,
+        # whose faded edge PowerPoint shows.
+        bound = known[0] if known else FILM_TOLERANCE
+        good = d <= bound
+        ok &= good
+        print(f"film {pack} · {name}: ours {a}, PowerPoint's {b}, difference {d}"
+              + (f" (known, said in the answer; bound {bound})" if known else "") + (" · ok" if good else " · FAIL"))
 print("pictures in", work, "->", "ok" if ok else "FAIL")
 sys.exit(0 if ok else 1)
