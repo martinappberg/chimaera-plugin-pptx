@@ -106,6 +106,61 @@ pub struct Run {
 pub struct Para {
     pub level: u32,
     pub runs: Vec<Run>,
+    /// Its spacing in absolute units, resolved through the list styles:
+    /// what grows with a held grow.
+    pub spacing: Spacing,
+}
+
+/// A paragraph's lengths that are absolute (not percentages): margin and
+/// indent (EMU), line spacing and space before and after (`spcPts`, 100ths
+/// of a point), bullet size (`buSzPts`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Spacing {
+    pub mar_l: Option<i64>,
+    pub indent: Option<i64>,
+    pub ln_spc: Option<i64>,
+    pub spc_bef: Option<i64>,
+    pub spc_aft: Option<i64>,
+    pub bu_sz: Option<i64>,
+}
+
+impl Spacing {
+    pub const PERCENT: i64 = i64::MIN;
+
+    /// A paragraph properties element's (`a:pPr`, `a:lvl1pPr`): a length
+    /// given as a percentage is "none" here (it scales by itself), and
+    /// stops an inherited one in points.
+    fn of(n: Node) -> Spacing {
+        // Given in points: Some(points); given another way (a percentage):
+        // Some(PERCENT), which stops what it inherits and is not scaled.
+        let pts = |name: &str| -> Option<i64> {
+            let e = child(n, name)?;
+            Some(
+                child(e, "spcPts")
+                    .and_then(|p| int(p, "val"))
+                    .unwrap_or(Spacing::PERCENT),
+            )
+        };
+        Spacing {
+            mar_l: int(n, "marL"),
+            indent: int(n, "indent"),
+            ln_spc: pts("lnSpc"),
+            spc_bef: pts("spcBef"),
+            spc_aft: pts("spcAft"),
+            bu_sz: child(n, "buSzPts").and_then(|b| int(b, "val")),
+        }
+    }
+
+    fn under(self, more: &Spacing) -> Spacing {
+        Spacing {
+            mar_l: self.mar_l.or(more.mar_l),
+            indent: self.indent.or(more.indent),
+            ln_spc: self.ln_spc.or(more.ln_spc),
+            spc_bef: self.spc_bef.or(more.spc_bef),
+            spc_aft: self.spc_aft.or(more.spc_aft),
+            bu_sz: self.bu_sz.or(more.bu_sz),
+        }
+    }
 }
 
 impl Para {
@@ -652,6 +707,8 @@ struct RunStyle {
     color: Option<Rgb>,
     clr: Option<Clr>,
     bold: Option<bool>,
+    /// A level's paragraph spacing (list styles only).
+    sp: Spacing,
 }
 
 impl RunStyle {
@@ -667,6 +724,7 @@ impl RunStyle {
             color: colors.solid(n),
             clr: solid_clr(n),
             bold: n.attribute("b").map(|b| b == "1" || b == "true"),
+            sp: Spacing::default(),
         }
     }
 
@@ -677,6 +735,7 @@ impl RunStyle {
             color: self.color.or(more.color),
             clr: self.clr.or_else(|| more.clr.clone()),
             bold: self.bold.or(more.bold),
+            sp: self.sp.under(&more.sp),
         }
     }
 }
@@ -847,14 +906,19 @@ fn list_style(n: Option<Node>, colors: &Colors) -> ListStyle {
         else {
             continue;
         };
-        if let Some(def) = child(lvl, "defRPr") {
-            out.insert(level, RunStyle::from_rpr(def, colors));
-        }
+        let mut st = child(lvl, "defRPr")
+            .map(|d| RunStyle::from_rpr(d, colors))
+            .unwrap_or_default();
+        st.sp = Spacing::of(lvl);
+        out.insert(level, st);
     }
     out
 }
 
 // ---- shapes in a part ----
+
+/// A paragraph as declared: level, own spacing, runs with their own style.
+type RawPara = (u32, Spacing, Vec<(String, RunStyle)>);
 
 /// A shape as a part declares it, before inheritance.
 #[derive(Debug, Clone)]
@@ -873,7 +937,7 @@ struct RawShape {
     rect: Option<Rect>,
     lst: ListStyle,
     /// Paragraphs: level and runs' own properties.
-    paras: Vec<(u32, Vec<(String, RunStyle)>)>,
+    paras: Vec<RawPara>,
     /// Its fill as drawn from its own part (own fill element, else style).
     paint: Option<XEl>,
     line_clr: Option<Clr>,
@@ -1110,7 +1174,8 @@ fn raw_shapes_in(
                         _ => {}
                     }
                 }
-                paras.push((level, runs));
+                let sp = child(p, "pPr").map(Spacing::of).unwrap_or_default();
+                paras.push((level, sp, runs));
             }
         }
         let sp_pr = child(n, "spPr");
@@ -1480,7 +1545,7 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 Some("title" | "ctrTitle")
             );
             let mut paras = Vec::new();
-            for (level, runs) in &s.paras {
+            for (level, own_sp, runs) in &s.paras {
                 let lvl = level + 1;
                 let mut chain = RunStyle::default();
                 if let Some(st) = s.lst.get(&lvl) {
@@ -1543,6 +1608,7 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 paras.push(Para {
                     level: *level,
                     runs,
+                    spacing: own_sp.under(&chain.sp),
                 });
             }
             // The paint: its own, else its layout's or master's placeholder's;

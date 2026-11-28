@@ -1218,6 +1218,7 @@ mod tests {
                         clr: None,
                         bold: false,
                     }],
+                    spacing: Default::default(),
                 })
                 .collect(),
             fill: None,
