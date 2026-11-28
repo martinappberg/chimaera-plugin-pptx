@@ -337,9 +337,13 @@ pub fn off_slide(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
 /// The colours behind a shape's text where the text sits: a solid fill's
 /// colour; a linear gradient evaluated over the span its lines occupy
 /// (estimated from their sizes and the box's width, placed by its
-/// anchoring and insets, along the gradient's angle); a pattern's two
-/// colours; with no fill, the slide's background. None when it can't be
-/// told (a picture, a path gradient): nothing is said then.
+/// anchoring and insets, along the gradient's angle, scaled with the box
+/// when it says so, its stops' transparency over the slide); a pattern's
+/// two colours; with no fill, the slide's background; and the slide's
+/// background too where the text runs out of its box. None when it can't
+/// be told (a picture, a path gradient, a gradient on a turned or mirrored
+/// box or vertical text, a slide colour that isn't known): nothing is said
+/// then rather than a wrong ratio.
 fn behind_text(slide: &Slide, s: &Shape) -> Option<Vec<crate::pptx::Rgb>> {
     use crate::pptx::Rgb;
     let paint = match &s.paint {
@@ -347,82 +351,139 @@ fn behind_text(slide: &Slide, s: &Shape) -> Option<Vec<crate::pptx::Rgb>> {
         Some(p) if p.name == "noFill" => return slide.bg.map(|b| vec![b]),
         Some(p) => p,
     };
-    match paint.name.as_str() {
-        "solidFill" | "pattFill" => (!s.fill_rgbs.is_empty()).then(|| s.fill_rgbs.clone()),
-        "gradFill" if paint.kid("path").is_none() => {
-            let r = s.rect?;
-            let mut stops: Vec<(f64, crate::color::Rgba)> = paint
-                .kid("gsLst")?
-                .kids
-                .iter()
-                .filter(|g| g.name == "gs")
-                .filter_map(|g| {
-                    let pos = g.attr("pos")?.parse::<f64>().ok()? / 100000.0;
-                    let c = crate::pptx::paint_clrs(&crate::pptx::XEl {
-                        name: "solidFill".into(),
-                        drawing: true,
-                        attrs: Vec::new(),
-                        kids: g.kids.clone(),
-                    })
-                    .into_iter()
-                    .next()?;
-                    Some((pos, crate::color::resolve(&c, &slide.palette)?))
-                })
-                .collect();
-            if stops.is_empty() {
-                return None;
-            }
-            stops.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let at = |t: f64| -> Rgb {
-                let t = t.clamp(0.0, 1.0);
-                let i = stops
-                    .iter()
-                    .position(|(p, _)| *p >= t)
-                    .unwrap_or(stops.len() - 1);
-                let c = if i == 0 || stops[i].0 <= t {
-                    stops[i].1
-                } else {
-                    let (p0, c0) = stops[i - 1];
-                    let (p1, c1) = stops[i];
-                    crate::color::mix(c0, c1, (t - p0) / (p1 - p0))
-                };
-                Rgb::of(c)
-            };
-            // The text's span in the box.
-            let (li, ti, ri, bi) = s.insets;
-            let (x0, y0) = ((r.x + li) as f64, (r.y + ti) as f64);
-            let (w, h) = (
-                ((r.w - li - ri).max(1)) as f64,
-                ((r.h - ti - bi).max(1)) as f64,
-            );
-            let th = text_height(s, w).min(h);
-            let top = match s.anchor.as_str() {
-                "ctr" => y0 + (h - th) / 2.0,
-                "b" => y0 + h - th,
-                _ => y0,
-            };
-            let ang = paint
-                .kid("lin")
-                .and_then(|l| l.attr("ang"))
-                .and_then(|a| a.parse::<f64>().ok())
-                .unwrap_or(0.0)
-                / 60000.0;
-            let (dx, dy) = (ang.to_radians().cos(), ang.to_radians().sin());
-            let (cx, cy) = (r.x as f64 + r.w as f64 / 2.0, r.y as f64 + r.h as f64 / 2.0);
-            let extent = (r.w as f64 * dx).abs() + (r.h as f64 * dy).abs();
-            let mut out = Vec::new();
-            for i in 0..=6 {
-                for j in 0..=4 {
-                    let px = x0 + w * f64::from(i) / 6.0;
-                    let py = top + th * f64::from(j) / 4.0;
-                    let t = ((px - cx) * dx + (py - cy) * dy) / extent.max(1.0) + 0.5;
-                    out.push(at(t));
-                }
-            }
-            Some(out)
-        }
-        _ => None,
+    let mut out = match paint.name.as_str() {
+        "solidFill" | "pattFill" => (!s.fill_rgbs.is_empty()).then(|| s.fill_rgbs.clone())?,
+        "gradFill" if paint.kid("path").is_none() => gradient_behind(slide, s, paint)?,
+        _ => return None,
+    };
+    if spills(s) {
+        out.push(slide.bg?);
     }
+    Some(out)
+}
+
+/// A linear gradient's colours where a shape's text sits (see
+/// `behind_text`).
+fn gradient_behind(
+    slide: &Slide,
+    s: &Shape,
+    paint: &crate::pptx::XEl,
+) -> Option<Vec<crate::pptx::Rgb>> {
+    use crate::pptx::Rgb;
+    let r = s.rect?;
+    // The gradient turns with the box when it says so (`rotWithShape`),
+    // and is then read in the box's own frame, as the text is. One that
+    // stays still while the box (or a group) turns, a mirrored box, and
+    // lines that run down rather than across are not read.
+    let frame = std::iter::once(s.id)
+        .chain(slide.ancestors(s.id))
+        .filter_map(|i| slide.shape(i));
+    let mut turned = false;
+    for x in frame {
+        if x.flip {
+            return None;
+        }
+        turned |= x.rot.rem_euclid(21_600_000) != 0;
+    }
+    let with_shape = matches!(paint.attr("rotWithShape"), Some("1" | "true"));
+    if (turned && !with_shape) || s.vert {
+        return None;
+    }
+    let bg = slide.bg.map(|b| crate::color::Rgba {
+        r: f64::from(b.0),
+        g: f64::from(b.1),
+        b: f64::from(b.2),
+        a: 1.0,
+    });
+    let mut stops: Vec<(f64, crate::color::Rgba)> = Vec::new();
+    for g in paint.kid("gsLst")?.kids.iter().filter(|g| g.name == "gs") {
+        let Some(pos) = g.attr("pos").and_then(|p| p.parse::<f64>().ok()) else {
+            continue;
+        };
+        let Some(c) = crate::pptx::paint_clrs(&crate::pptx::XEl {
+            name: "solidFill".into(),
+            drawing: true,
+            attrs: Vec::new(),
+            kids: g.kids.clone(),
+        })
+        .into_iter()
+        .next() else {
+            continue;
+        };
+        let mut c = crate::color::resolve(&c, &slide.palette)?;
+        // A see-through stop shows the slide through it.
+        if c.a < 1.0 {
+            c = crate::color::Rgba {
+                a: 1.0,
+                ..crate::color::mix(bg?, crate::color::Rgba { a: 1.0, ..c }, c.a)
+            };
+        }
+        stops.push((pos / 100000.0, c));
+    }
+    if stops.is_empty() {
+        return None;
+    }
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let at = |t: f64| -> Rgb {
+        let t = t.clamp(0.0, 1.0);
+        let i = stops
+            .iter()
+            .position(|(p, _)| *p >= t)
+            .unwrap_or(stops.len() - 1);
+        let c = if i == 0 || stops[i].0 <= t {
+            stops[i].1
+        } else {
+            let (p0, c0) = stops[i - 1];
+            let (p1, c1) = stops[i];
+            crate::color::mix(c0, c1, (t - p0) / (p1 - p0))
+        };
+        Rgb::of(c)
+    };
+    // The text's span in the box.
+    let (li, ti, ri, bi) = s.insets;
+    let (x0, y0) = ((r.x + li) as f64, (r.y + ti) as f64);
+    let (w, h) = (
+        ((r.w - li - ri).max(1)) as f64,
+        ((r.h - ti - bi).max(1)) as f64,
+    );
+    let th = text_height(s, w).min(h);
+    let top = match s.anchor.as_str() {
+        "ctr" => y0 + (h - th) / 2.0,
+        "b" => y0 + h - th,
+        _ => y0,
+    };
+    let lin = paint.kid("lin");
+    let ang = lin
+        .and_then(|l| l.attr("ang"))
+        .and_then(|a| a.parse::<f64>().ok())
+        .unwrap_or(0.0)
+        / 60000.0;
+    let (dx, dy) = (ang.to_radians().cos(), ang.to_radians().sin());
+    // `scaled`: the angle is a square's, stretched with the box, so the
+    // gradient runs along the box's own proportions.
+    let scaled = lin
+        .and_then(|l| l.attr("scaled"))
+        .is_some_and(|v| v == "1" || v == "true");
+    let (cx, cy) = (r.x as f64 + r.w as f64 / 2.0, r.y as f64 + r.h as f64 / 2.0);
+    let (bw, bh) = ((r.w as f64).max(1.0), (r.h as f64).max(1.0));
+    let t_of = |px: f64, py: f64| {
+        if scaled {
+            let (u, v) = ((px - cx) / bw, (py - cy) / bh);
+            (u * dx + v * dy) / (dx.abs() + dy.abs()).max(1e-9) + 0.5
+        } else {
+            let extent = (bw * dx).abs() + (bh * dy).abs();
+            ((px - cx) * dx + (py - cy) * dy) / extent.max(1.0) + 0.5
+        }
+    };
+    let mut out = Vec::new();
+    for i in 0..=6 {
+        for j in 0..=4 {
+            let px = x0 + w * f64::from(i) / 6.0;
+            let py = top + th * f64::from(j) / 4.0;
+            out.push(at(t_of(px, py)));
+        }
+    }
+    Some(out)
 }
 
 /// Text read against the colours behind it where it sits. Large text (18
@@ -2394,8 +2455,8 @@ mod tests {
                 Rect {
                     x: 0,
                     y: 0,
-                    w: 100,
-                    h: 100,
+                    w: 2 * INCH,
+                    h: INCH,
                 },
                 "Text",
                 18.0,
@@ -2528,6 +2589,77 @@ mod tests {
             "{}",
             theme.message
         );
+    }
+
+    /// Where the contrast span can't be read right it isn't read: a
+    /// gradient that stays still on a turned box, a mirrored box, vertical
+    /// text. Read right: a gradient that turns with its box, one scaled
+    /// with the box, see-through stops over the slide, text that runs out
+    /// of its box onto the slide.
+    #[test]
+    fn the_contrast_span_is_read_right_or_not_at_all() {
+        let grad = |attrs: &str, lin: &str, alpha: &str| {
+            let x = format!(
+                r#"<a:gradFill xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" {attrs}><a:gsLst><a:gs pos="0"><a:srgbClr val="000000">{alpha}</a:srgbClr></a:gs><a:gs pos="100000"><a:srgbClr val="FF0000">{alpha}</a:srgbClr></a:gs></a:gsLst>{lin}</a:gradFill>"#
+            );
+            let d = roxmltree::Document::parse(&x).unwrap();
+            crate::pptx::XEl::of(d.root_element())
+        };
+        let lin45 = r#"<a:lin ang="2700000" scaled="0"/>"#;
+        let base = |paint: crate::pptx::XEl| {
+            let mut s = shape(
+                "G",
+                None,
+                Rect {
+                    x: INCH,
+                    y: INCH,
+                    w: 4 * INCH,
+                    h: INCH,
+                },
+                "Hi",
+                18.0,
+            );
+            s.paint = Some(paint);
+            s.insets = (0, 0, 0, 0);
+            s
+        };
+        let behind = |s: Shape| {
+            let d = deck(vec![s]);
+            behind_text(&d.slides[0], &d.slides[0].shapes[0])
+        };
+        let plain = behind(base(grad("", lin45, ""))).unwrap();
+        // Turned: still only with the box.
+        let mut s = base(grad(r#"rotWithShape="1""#, lin45, ""));
+        s.rot = 1_800_000;
+        assert_eq!(behind(s).as_ref(), Some(&plain));
+        let mut s = base(grad(r#"rotWithShape="0""#, lin45, ""));
+        s.rot = 1_800_000;
+        assert_eq!(behind(s), None);
+        let mut s = base(grad(r#"rotWithShape="1""#, lin45, ""));
+        s.flip = true;
+        assert_eq!(behind(s), None);
+        let mut s = base(grad("", lin45, ""));
+        s.vert = true;
+        assert_eq!(behind(s), None);
+        // Scaled with a 4:1 box, a 45° gradient runs further across.
+        let scaled = behind(base(grad("", r#"<a:lin ang="2700000" scaled="1"/>"#, ""))).unwrap();
+        assert_ne!(scaled, plain);
+        // The text sits in the middle of the box: its left end is darker
+        // than its right whichever way.
+        assert!(scaled[0].0 < scaled[30].0 && plain[0].0 < plain[30].0);
+        // See-through stops: the white slide through them.
+        let clear = behind(base(grad("", lin45, r#"<a:alpha val="0"/>"#))).unwrap();
+        assert!(clear.iter().all(|c| *c == Rgb(255, 255, 255)), "{clear:?}");
+        // Text past its box: the slide behind counts too.
+        let mut s = base(grad("", lin45, ""));
+        s.rect = Some(Rect {
+            x: INCH,
+            y: INCH,
+            w: INCH / 4,
+            h: INCH / 8,
+        });
+        let past = behind(s).unwrap();
+        assert_eq!(past.last(), Some(&Rgb(255, 255, 255)));
     }
 
     /// A turned ellipse reaches only as far as its curve, not its box.

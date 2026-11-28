@@ -229,6 +229,11 @@ pub struct Shape {
     /// defaults: where its text sits in its box.
     pub anchor: String,
     pub insets: (i64, i64, i64, i64),
+    /// It is mirrored (`flipH` or `flipV` on its own box).
+    pub flip: bool,
+    /// Its text runs vertically (`bodyPr vert` other than `horz`), its own
+    /// else its placeholder's.
+    pub vert: bool,
     /// Its fill comes from its style (`p:style/a:fillRef`): the index and
     /// colour, so shapes sharing a style can be named together.
     pub style_fill: Option<StyleFill>,
@@ -1009,6 +1014,8 @@ struct RawShape {
     has_body: bool,
     anchor: Option<String>,
     insets: [Option<i64>; 4],
+    flip: bool,
+    vert: Option<String>,
     style_fill: Option<StyleFill>,
 }
 
@@ -1036,6 +1043,13 @@ impl Map {
             h: (r.h as f64 * self.sy).round() as i64,
         }
     }
+}
+
+/// A transform that mirrors (`flipH` or `flipV`).
+fn flipped(x: Node) -> bool {
+    ["flipH", "flipV"]
+        .iter()
+        .any(|a| matches!(x.attribute(*a), Some("1" | "true")))
 }
 
 fn xfrm_rect(x: Node) -> Option<Rect> {
@@ -1142,6 +1156,8 @@ fn raw_shapes_in(
                 has_body: false,
                 anchor: None,
                 insets: [None; 4],
+                flip: xfrm.is_some_and(flipped),
+                vert: None,
                 style_fill: None,
             });
             let inner = xfrm
@@ -1216,6 +1232,7 @@ fn raw_shapes_in(
         let mut autofit = false;
         let mut anchor: Option<String> = None;
         let mut insets: [Option<i64>; 4] = [None; 4];
+        let mut vert: Option<String> = None;
         if let Some(body) = body {
             lst = list_style(child(body, "lstStyle"), colors);
             autofit = child(body, "bodyPr")
@@ -1224,6 +1241,7 @@ fn raw_shapes_in(
             if let Some(bp) = child(body, "bodyPr") {
                 anchor = bp.attribute("anchor").map(str::to_string);
                 insets = ["lIns", "tIns", "rIns", "bIns"].map(|a| int(bp, a));
+                vert = bp.attribute("vert").map(str::to_string);
             }
             for p in children(body, "p") {
                 let level = child(p, "pPr")
@@ -1312,6 +1330,8 @@ fn raw_shapes_in(
             has_body: body.is_some(),
             anchor,
             insets,
+            flip: xfrm.is_some_and(flipped),
+            vert,
             style_fill: if sp_pr.and_then(own_fill).is_none() {
                 style_ref(n, "fillRef")
                     .filter(|(idx, _)| *idx > 0)
@@ -1770,6 +1790,13 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                         pick(3, 45720),
                     )
                 },
+                flip: s.flip,
+                vert: s
+                    .vert
+                    .as_deref()
+                    .or(lay.and_then(|l| l.vert.as_deref()))
+                    .or(mas.and_then(|m| m.vert.as_deref()))
+                    .is_some_and(|v| v != "horz"),
                 style_fill: s.style_fill.clone(),
             });
         }
