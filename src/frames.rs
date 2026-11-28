@@ -1099,7 +1099,10 @@ fn table_edits(
                     .and_then(|x| elems(x).next())
                     .map(timing::clr_el);
                 let fill = match look.text.as_ref() {
-                    Some(h) if h.to.is_some() => Some(solid(&faded(h.to.as_ref().unwrap(), op), a)),
+                    Some(h) if h.to.is_some() => Some(solid(
+                        &faded(&color::held_to(h.to.as_ref().unwrap()), op),
+                        a,
+                    )),
                     Some(h) if !h.by.is_empty() => match own
                         .as_ref()
                         .and_then(|c| color::held_color(color::resolve(c, palette), h, palette))
@@ -1127,7 +1130,10 @@ fn table_edits(
         let tcpr = kid(tc, NS_A, "tcPr");
         let own_fill = tcpr.and_then(explicit_fill);
         let new_fill = match look.fill.as_ref() {
-            Some(h) if h.to.is_some() => Some(solid(&faded(h.to.as_ref().unwrap(), op), a)),
+            Some(h) if h.to.is_some() => Some(solid(
+                &faded(&color::held_to(h.to.as_ref().unwrap()), op),
+                a,
+            )),
             held => match own_fill.map(XEl::of) {
                 Some(x) => repaint(&x, held, op, palette, ok).map(|x| x.xml(a)),
                 None => {
@@ -1181,7 +1187,10 @@ fn table_edits(
             let x = XEl::of(ln);
             let paint = paint_fill(&x).cloned();
             let np = match look.line.as_ref() {
-                Some(h) if h.to.is_some() => Some(solid_el(&faded(h.to.as_ref().unwrap(), op))),
+                Some(h) if h.to.is_some() => Some(solid_el(&faded(
+                    &color::held_to(h.to.as_ref().unwrap()),
+                    op,
+                ))),
                 held => paint
                     .as_ref()
                     .and_then(|p| repaint(p, held, op, palette, ok)),
@@ -1615,7 +1624,10 @@ fn held_edits(
             Some(h) if h.to.as_deref().is_some_and(|c| !writable(c)) => ok = false,
             Some(h) if h.to.is_some() => {
                 if real || h.solid || h.on == Some(true) || elem == "pic" {
-                    pe.fill = Some(solid(&faded(h.to.as_ref().unwrap(), fill_op), &a));
+                    pe.fill = Some(solid(
+                        &faded(&color::held_to(h.to.as_ref().unwrap()), fill_op),
+                        &a,
+                    ));
                 }
             }
             // Switched off (`fill.on` false): no fill.
@@ -1688,7 +1700,10 @@ fn held_edits(
             }
             Some(h) if h.to.is_some() => {
                 if drawn_line || h.on == Some(true) {
-                    new_paint = Some(solid_el(&faded(h.to.as_ref().unwrap(), fill_op)));
+                    new_paint = Some(solid_el(&faded(
+                        &color::held_to(h.to.as_ref().unwrap()),
+                        fill_op,
+                    )));
                     if !drawn_line && width.is_none() {
                         new_w = Some(12700);
                     }
@@ -1836,7 +1851,9 @@ fn held_edits(
                             ok = false;
                             None
                         }
-                        Some(h) if h.to.is_some() => h.to.as_deref().cloned(),
+                        Some(h) if h.to.is_some() => {
+                            h.to.as_deref().map(|c| color::held_to(c).into_owned())
+                        }
                         Some(h) if !h.by.is_empty() => {
                             let c = drawn.as_ref().and_then(|d| {
                                 color::held_color(color::resolve(d, palette), h, palette)
@@ -3016,6 +3033,7 @@ mod tests {
         "agent-written",
         "agent-written-raw",
         "autofit",
+        "colours",
         "emphasis",
         "entrances",
         "exits-emphasis",
@@ -3324,7 +3342,7 @@ mod tests {
                         g.id
                     );
                     assert_eq!(g.text(), o.text(), "the text itself stays");
-                    // Held colours: a `to` is the colour as written; a `by` the
+                    // Held colours: a `to` is the colour as PowerPoint holds it (R33); a `by` the
                     // colour model's on what was drawn; transparency an alpha.
                     let key = g.id.to_string();
                     let op = st.opacity.get(&key).copied().unwrap_or(1.0);
@@ -3351,7 +3369,7 @@ mod tests {
                         let now = pr_of(fnode).and_then(explicit_fill).map(XEl::of);
                         let mut ok = true;
                         let want = match &f.to {
-                            Some(to) => Some(solid_el(&faded(to, op))),
+                            Some(to) => Some(solid_el(&faded(&color::held_to(to), op))),
                             None => before
                                 .as_ref()
                                 .and_then(|b| repaint(b, Some(f), op, pal, &mut ok)),
@@ -3369,7 +3387,7 @@ mod tests {
                                     continue;
                                 }
                                 let want = match &t.to {
-                                    Some(to) => Some(faded(to, op)),
+                                    Some(to) => Some(faded(&color::held_to(to), op)),
                                     None => ro.clr.as_ref().and_then(|d| {
                                         color::held_color(color::resolve(d, pal), t, pal)
                                             .map(|c| srgb(c, op))
@@ -4414,6 +4432,81 @@ mod tests {
             ("emphasis", emphasis),
             ("objects", objects),
             ("order", order_proof()),
+            ("colours", colours_proof()),
+        ]
+    }
+
+    /// R33's exception: a held `to` that is a theme colour with a tint, a
+    /// shade or luminance changes draws as the plain theme colour, on a
+    /// fill, a line and text (PowerPoint's film of the corpus `colours`
+    /// deck); an sRGB colour keeps its shade. The controls write plain
+    /// accent2 by hand.
+    fn colours_proof() -> Vec<EmphCase> {
+        let c1 = corpus_text("colours", "ppt/slides/slide1.xml");
+        let c2 = corpus_text("colours", "ppt/slides/slide2.xml");
+        let last = |n: usize| {
+            let bytes = corpus("colours");
+            let z = Zip::open(&bytes).unwrap();
+            let d = pptx::read(&z, &bytes).unwrap();
+            timing::states(&d.slides[n - 1].timeline).pop().unwrap()
+        };
+        let solid = |c: &str| format!("<a:solidFill>{c}</a:solidFill>");
+        let accent2 = solid(r#"<a:schemeClr val="accent2"/>"#);
+        let accent3 = solid(r#"<a:schemeClr val="accent3"/>"#);
+        let rgb = solid(r#"<a:srgbClr val="00A000"><a:shade val="50000"/></a:srgbClr>"#);
+        let fill = |name: &'static str, paint: &str| {
+            (name, "</a:prstGeom>", format!("</a:prstGeom>{paint}"))
+        };
+        let line = |name: &'static str, paint: &str| {
+            (
+                name,
+                r#"<a:ln w="304800"/>"#,
+                format!(r#"<a:ln w="304800">{paint}</a:ln>"#),
+            )
+        };
+        let text = |name: &'static str, paint: &str| {
+            (
+                name,
+                r#"<a:rPr sz="7200"/><a:t>Colour"#,
+                format!(r#"<a:rPr sz="7200">{paint}</a:rPr><a:t>Colour"#),
+            )
+        };
+        let edits1 = [
+            fill("FillTint", &accent2),
+            fill("FillShade", &accent2),
+            fill("FillLum", &accent2),
+            fill("FillLum75", &accent2),
+            fill("FillRgbShade", &rgb),
+            fill("FillPlain", &accent3),
+        ];
+        let edits2 = [
+            line("LineTint", &accent2),
+            line("LineShade", &accent2),
+            line("LineLum", &accent2),
+            line("LineRgbShade", &rgb),
+            text("FontTint", &accent2),
+            text("FontShade", &accent2),
+            text("FontLum", &accent2),
+            text("FontRgbShade", &rgb),
+        ];
+        fn refs<'a>(
+            e: &'a [(&'static str, &'static str, String)],
+        ) -> Vec<(&'a str, &'a str, &'a str)> {
+            e.iter().map(|(a, b, c)| (*a, *b, c.as_str())).collect()
+        }
+        vec![
+            EmphCase {
+                what: "held fill to a theme colour with tint, shade, lumMod + lumOff, lumMod: plain accent2; an sRGB shade kept",
+                part: "ppt/slides/slide1.xml",
+                state: last(1),
+                control: by_hand(&c1, &refs(&edits1)),
+            },
+            EmphCase {
+                what: "held line and text to a theme colour with tint, shade, lumMod + lumOff: plain accent2; an sRGB shade kept",
+                part: "ppt/slides/slide2.xml",
+                state: last(2),
+                control: by_hand(&c2, &refs(&edits2)),
+            },
         ]
     }
 

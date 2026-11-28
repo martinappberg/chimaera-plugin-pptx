@@ -1,4 +1,4 @@
-Vendored from martinappberg/chimaera at commit ae597c30 (branch claude/pptx-motion, not yet on main):
+Vendored from martinappberg/chimaera at commit c36fc5e0 (branch claude/pptx-motion, not yet on main):
 web-ui/src/lib/previews/fixtures/pptx-timing/ README.md, decks/, goldens/, cases/, fallbacks.json and colors.json.
 src/timing.rs (golden_parity) holds the Rust parser to every goldens/*.json, byte for byte;
 src/color.rs holds the colour model to colors.json; src/checks.rs reads fallbacks.json.

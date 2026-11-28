@@ -758,10 +758,13 @@ fn behaviours<'a, 'i>(list: Option<Node<'a, 'i>>, base: i64, out: &mut Vec<Behav
     }
 }
 
-/// An element's text as XML gives it (R23a): comments and processing
-/// instructions are not text, a CDATA section is its content as written,
-/// references are decoded (roxmltree does all three), then trimmed of
-/// XML's whitespace (space, tab, CR, LF).
+/// An element's text as XML gives it (R23a): XML's end-of-line handling
+/// first (a literal CR LF pair or lone CR is a line feed; roxmltree does
+/// it, and keeps `&#13;` a carriage return), comments and processing
+/// instructions are not text, a child element's tags drop and its own text
+/// stays in place (`textContent`), a CDATA section is its content as
+/// written, references are decoded, then trimmed of XML's whitespace
+/// (space, tab, CR, LF).
 fn element_text(n: Node) -> String {
     let t: String = n
         .descendants()
@@ -823,15 +826,30 @@ pub fn decimal_of(v: Option<&Tv>) -> Option<f64> {
     }
 }
 
-/// A time value holder's first element (`p:to`, `p:val`).
-fn time_value(holder: Option<Node>) -> Option<Tv> {
+/// PresentationML's namespaces, transitional and strict.
+const NS_PML: [&str; 2] = [NS_P, "http://purl.oclc.org/ooxml/presentationml/main"];
+
+/// A holder's (`p:to`, `p:val`) value element (R28): its first element,
+/// when that is a PresentationML `strVal`, `fltVal`, `intVal` or `boolVal`
+/// under any prefix; any other element is no value.
+fn value_element<'a, 'i>(holder: Option<Node<'a, 'i>>) -> Option<Node<'a, 'i>> {
     let v = holder?.children().find(|c| c.is_element())?;
+    let ns = v.tag_name().namespace()?;
+    let named = matches!(
+        v.tag_name().name(),
+        "strVal" | "fltVal" | "intVal" | "boolVal"
+    );
+    (named && NS_PML.contains(&ns)).then_some(v)
+}
+
+/// A time value holder's value (R28).
+fn time_value(holder: Option<Node>) -> Option<Tv> {
+    let v = value_element(holder)?;
     let val = v.attribute("val");
     match v.tag_name().name() {
         "strVal" => Some(Tv::Str(val.unwrap_or("").to_string())),
         "fltVal" | "intVal" => num_of(val).map(Tv::Num),
-        "boolVal" => Some(Tv::Bool(matches!(val, Some("1" | "true")))),
-        _ => val.map(|s| Tv::Str(s.to_string())),
+        _ => Some(Tv::Bool(matches!(val, Some("1" | "true")))),
     }
 }
 
@@ -962,8 +980,7 @@ fn visibility(b: &Behaviour) -> Option<bool> {
     if !names_it {
         return None;
     }
-    match el(b.node, "to")
-        .and_then(|t| t.children().find(|c| c.is_element()))
+    match value_element(el(b.node, "to"))
         .filter(|v| v.tag_name().name() == "strVal")
         .and_then(|v| v.attribute("val"))
     {
@@ -1230,14 +1247,14 @@ fn timing(tm: Node) -> Result<Steps, &'static str> {
         }
     }
     // R21: what the states would hold, bounded before any is built: each
-    // main-sequence behaviour's keys (its effect's target when it has
-    // none) times the states from its step on.
+    // main-sequence behaviour's keys times the states from its step on. A
+    // behaviour without its own target writes nothing (R3) and counts 0.
     let mut values: u64 = 0;
     for (k, step) in steps.iter().enumerate() {
         let left = (steps.len() - k) as u64;
         for e in step {
             for b in &e.bhv {
-                let keys = match b.target.as_ref().or(e.target.as_ref()) {
+                let keys = match b.target.as_ref() {
                     None => continue,
                     Some(Target::Paras(_, st, end)) => u64::from(
                         (end.saturating_sub(*st) + 1).min(HELD_PARAGRAPHS) * u32::from(end >= st),
@@ -1754,60 +1771,17 @@ fn held_out(held: &Held, st: &mut State) {
 
 // ---- states ----
 
-/// Numbers and command letters, as the contract tokenizes a path.
+/// R19's words: the path split at XML whitespace and commas, empty words
+/// dropped; each is one ASCII letter (a command) or an R2a decimal. The
+/// first word that is neither, or a number that isn't finite (`decimal`
+/// refuses both), ends the string there.
 fn path_tokens(path: &str) -> Vec<&str> {
-    let b = path.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c.is_ascii_alphabetic() {
-            out.push(&path[i..i + 1]);
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut j = i;
-        if b[j] == b'-' {
-            j += 1;
-        }
-        let int_start = j;
-        while j < b.len() && b[j].is_ascii_digit() {
-            j += 1;
-        }
-        let mut ok = j > int_start;
-        if j < b.len() && b[j] == b'.' {
-            let frac = j + 1;
-            let mut k = frac;
-            while k < b.len() && b[k].is_ascii_digit() {
-                k += 1;
-            }
-            if ok || k > frac {
-                ok = true;
-                j = k;
-            }
-        }
-        if ok {
-            if j < b.len() && (b[j] == b'e' || b[j] == b'E') {
-                let mut k = j + 1;
-                if k < b.len() && (b[k] == b'-' || b[k] == b'+') {
-                    k += 1;
-                }
-                let d = k;
-                while k < b.len() && b[k].is_ascii_digit() {
-                    k += 1;
-                }
-                if k > d {
-                    j = k;
-                }
-            }
-            out.push(&path[start..j]);
-            i = j;
-        } else {
-            i = start + 1;
-        }
-    }
-    out
+    path.split([' ', '\t', '\n', '\r', ','])
+        .filter(|w| !w.is_empty())
+        .take_while(|w| {
+            (w.len() == 1 && w.as_bytes()[0].is_ascii_alphabetic()) || decimal(w).is_some()
+        })
+        .collect()
 }
 
 /// Where a motion path ends, in slide fractions (R19).
@@ -1837,7 +1811,7 @@ pub fn path_end(path: &str) -> (f64, f64) {
             _ => break,
         };
         let vals: Option<Vec<f64>> = (0..arity)
-            .map(|k| toks.get(i + k).and_then(|v| v.parse::<f64>().ok()))
+            .map(|k| toks.get(i + k).and_then(|v| decimal(v)))
             .collect();
         let Some(v) = vals else { break };
         i += arity;
@@ -2067,6 +2041,7 @@ mod tests {
     const DECKS: &[&str] = &[
         "agent-written-raw",
         "agent-written",
+        "colours",
         "emphasis",
         "entrances",
         "exits-emphasis",
@@ -2189,7 +2164,7 @@ mod tests {
                 "{name}: bytes"
             );
         }
-        assert_eq!((decks.len(), cases.len()), (15, 23));
+        assert_eq!((decks.len(), cases.len()), (16, 27));
     }
 
     /// R9: PowerPoint wrote every `after` to start when all before it ended.
@@ -3313,6 +3288,114 @@ mod tests {
         assert_eq!(tl.skipped, Some("too-many-values"));
         assert_eq!(states(&tl).len(), 1);
         assert!(t0.elapsed().as_secs() < 5, "{:?}", t0.elapsed());
+    }
+
+    /// R21 with R3: a behaviour without its own `p:tgtEl` writes nothing,
+    /// so it counts nothing towards the values cap, whatever its effect
+    /// targets.
+    #[test]
+    fn r21_an_untargeted_behaviour_counts_no_values() {
+        let untargeted = r#"<p:animScale><p:cBhvr><p:cTn dur="500" fill="hold"/></p:cBhvr><p:by x="150000" y="150000"/></p:animScale>"#;
+        // An entrance on 256 paragraphs (256 × 300 values), then 1000
+        // behaviours with no target of their own: counted by the effect's
+        // target they would be far past 250,000.
+        let show = r#"<p:set><p:cBhvr><p:cTn dur="1" fill="hold"/><p:tgtEl><p:spTgt spid="2"><p:txEl><p:pRg st="0" end="255"/></p:txEl></p:spTgt></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set>"#;
+        let fx_para = format!(
+            r#"<p:par><p:cTn presetClass="entr" presetID="1" nodeType="clickEffect" fill="hold"><p:childTnLst>{show}{}</p:childTnLst></p:cTn></p:par>"#,
+            untargeted.repeat(1000)
+        );
+        let mut groups = vec![vec![fx_para]];
+        for _ in 0..299 {
+            groups.push(vec![fx("", &grow(r#"dur="1" fill="hold""#, "9", 150000))]);
+        }
+        let tl = clicks(&groups);
+        assert_eq!(tl.skipped, None);
+        assert_eq!(tl.clicks(), 300);
+        // And they hold nothing either.
+        assert!(!last(&tl).scale.keys().any(|k| k.starts_with("2")));
+    }
+
+    /// R28/R29: only PresentationML `strVal`, `fltVal`, `intVal` and
+    /// `boolVal` are values, under any prefix.
+    #[test]
+    fn r28_only_presentationml_value_elements_are_values() {
+        let set = |spid: &str, attr: &str, to: &str| {
+            fx(
+                "",
+                &bh(
+                    "set",
+                    "",
+                    r#"dur="1" fill="hold""#,
+                    spid,
+                    attr,
+                    &format!("<p:to>{to}</p:to>"),
+                ),
+            )
+        };
+        let tl = clicks(&[vec![
+            set("2", "style.opacity", r#"<p:clrVal val="0.5"/>"#),
+            set(
+                "3",
+                "style.opacity",
+                r#"<x:fltVal xmlns:x="urn:x" val="0.5"/>"#,
+            ),
+            set(
+                "4",
+                "style.opacity",
+                r#"<q:fltVal xmlns:q="http://schemas.openxmlformats.org/presentationml/2006/main" val="0.5"/>"#,
+            ),
+            set("5", "style.opacity", r#"<p:intVal val="0"/>"#),
+            set("6", "fill.on", r#"<p:foo val="true"/>"#),
+            set("7", "fill.on", r#"<p:boolVal val="false"/>"#),
+            set(
+                "8",
+                "stroke.on",
+                r#"<x:strVal xmlns:x="urn:x" val="true"/>"#,
+            ),
+            set("9", "stroke.on", r#"<p:strVal val="true"/>"#),
+        ]]);
+        let s = last(&tl);
+        assert_eq!(s.opacity.keys().collect::<Vec<_>>(), ["4", "5"]);
+        assert_eq!(s.opacity["4"], 0.5);
+        assert_eq!(s.color.keys().collect::<Vec<_>>(), ["7", "9"]);
+        assert_eq!(s.color["7"].fill.as_ref().unwrap().on, Some(false));
+        assert_eq!(s.color["9"].line.as_ref().unwrap().on, Some(true));
+    }
+
+    /// R19's grammar: words at XML whitespace and commas, each a letter or
+    /// an R2a decimal; the first other word, or a non-finite number, ends
+    /// the string.
+    #[test]
+    fn r19_a_path_is_words_of_letters_and_decimals() {
+        assert_eq!(path_end("M 0 0 L 0.5 ? 0.5"), (0.0, 0.0));
+        assert_eq!(path_end("M0 0L.5.5"), (0.0, 0.0));
+        assert_eq!(path_end("M 0 0 L 1e999 1 L 0.2 0.2"), (0.0, 0.0));
+        assert_eq!(path_end("M 0,0 L 0.25,0.1 E"), (0.25, 0.1));
+        assert_eq!(path_end("M\t0\r\n0\nL ,, .5 +.25"), (0.5, 0.25));
+        assert_eq!(path_end("M 0 0 L 0.1 0.1 L 0.2 0.2x L 1 1"), (0.1, 0.1));
+        assert_eq!(path_end("M 0 0 L 0.1 0.1 L 1. 0.3"), (1.0, 0.3));
+        assert_eq!(path_end("M 0 0 L 0.1 0.1 L 0.3 0.3\u{a0}"), (0.1, 0.1));
+    }
+
+    /// R23a: a CR LF pair or lone CR in an element's text is a line feed; a
+    /// child element's tags drop and its text stays.
+    #[test]
+    fn r23a_element_text_is_its_text_content() {
+        let doc = roxmltree::Document::parse(
+            "<a>  style.<x:b xmlns:x=\"u\">visi</x:b>bility<!-- c --><?pi x?>\r\n</a>",
+        )
+        .unwrap();
+        assert_eq!(element_text(doc.root_element()), "style.visibility");
+        for (src, want) in [
+            ("<a>x\r\ny</a>", "x\ny"),
+            ("<a>x\ry</a>", "x\ny"),
+            ("<a>x&#13;y</a>", "x\ry"),
+            ("<a><![CDATA[x\r\ny]]></a>", "x\ny"),
+            ("<a>&#xa0;x </a>", "\u{a0}x"),
+        ] {
+            let doc = roxmltree::Document::parse(src).unwrap();
+            assert_eq!(element_text(doc.root_element()), want, "{src:?}");
+        }
     }
 
     /// R18: a path is an offset from the layout place; within a step the

@@ -13,6 +13,7 @@
 //! 0–255 value, half towards +∞) in `apply_by`'s `rgb` branch, and `hex`
 //! when a computed colour is written.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::timing::{Clr, HeldColor};
@@ -368,12 +369,29 @@ pub fn apply_by(c: Rgba, by: &Clr) -> Option<Rgba> {
     }
 }
 
+/// The colour a held `to` really holds (R33's exception): an `a:schemeClr`
+/// is the scheme colour alone, its child transforms not applied, on a
+/// fill, a line and text alike (PowerPoint's film of the corpus `colours`
+/// deck holds plain accent2 for accent2 with a tint, a shade or
+/// lumMod/lumOff); any other colour keeps them (00A000 with a 50 % shade
+/// holds 0,113,0).
+pub fn held_to(to: &Clr) -> Cow<'_, Clr> {
+    if to.ty == "schemeClr" && !to.mods.is_empty() {
+        Cow::Owned(Clr {
+            mods: Vec::new(),
+            ..to.clone()
+        })
+    } else {
+        Cow::Borrowed(to)
+    }
+}
+
 /// The colour a held part shows over a drawn colour (None: no drawn
 /// colour, a `to` then stands alone), or None when it can't be resolved.
 pub fn held_color(drawn: Option<Rgba>, held: &HeldColor, palette: &Palette) -> Option<Rgba> {
     let mut c = match &held.to {
         None => drawn,
-        Some(to) => resolve(to, palette),
+        Some(to) => resolve(&held_to(to), palette),
     }?;
     for by in &held.by {
         c = apply_by(c, by)?;
@@ -670,5 +688,68 @@ mod film_check {
             let r = apply_by(base, &c("hsl", &[("h", h), ("l", l), ("s", s)], &[])).unwrap();
             assert!(near(r, film), "{h} {s} {l}: {r:?}");
         }
+    }
+
+    /// R33's exception, against PowerPoint's film of the corpus `colours`
+    /// deck (4.5 s, 9.5 s; the film reads about 3 low): a held accent2 with
+    /// a tint, a shade, lumMod + lumOff or lumMod holds plain C0504D (film
+    /// 189,77,74); 00A000 with a 50 % shade holds 0,113,0 (linear-light
+    /// shade 0,116.6,0, within 4).
+    #[test]
+    fn a_held_theme_colour_drops_its_changes_and_an_srgb_one_keeps_them() {
+        let mut p = Palette::default();
+        p.scheme.insert("accent2".into(), "C0504D".into());
+        let c = |ty: &str, v: &str, m: &[(&str, &str)]| Clr {
+            ty: ty.into(),
+            attrs: vec![("val".into(), v.into())],
+            mods: m
+                .iter()
+                .map(|(k, v)| (k.to_string(), Some(v.to_string())))
+                .collect(),
+        };
+        let held = |to: Clr, drawn: Option<Rgba>| {
+            let h = HeldColor {
+                to: Some(std::sync::Arc::new(to)),
+                ..HeldColor::default()
+            };
+            held_color(drawn, &h, &p).unwrap()
+        };
+        let near = |r: Rgba, film: [f64; 3], tol: f64| {
+            [r.r, r.g, r.b]
+                .iter()
+                .zip(film)
+                .all(|(a, f)| (a - f).abs() <= tol)
+        };
+        let white = Some(Rgba {
+            r: 255.0,
+            g: 255.0,
+            b: 255.0,
+            a: 1.0,
+        });
+        for m in [
+            &[("tint", "40000")][..],
+            &[("shade", "50000")],
+            &[("lumMod", "60000"), ("lumOff", "40000")],
+            &[("lumMod", "75000")],
+        ] {
+            let r = held(c("schemeClr", "accent2", m), white);
+            assert_eq!(hex(r), "C0504D", "{m:?}");
+            assert!(
+                near(r, [189.0 + 3.0, 77.0 + 3.0, 74.0 + 3.0], 3.0),
+                "{m:?}: {r:?}"
+            );
+            // Resolved on its own (not held), the transforms still apply.
+            assert_ne!(
+                hex(resolve(&c("schemeClr", "accent2", m), &p).unwrap()),
+                "C0504D"
+            );
+        }
+        let r = held(c("srgbClr", "00A000", &[("shade", "50000")]), white);
+        assert!(near(r, [0.0, 116.35, 0.0], 0.01), "{r:?}");
+        assert!(near(r, [0.0, 113.0, 0.0], 4.0), "{r:?}");
+        assert!(matches!(
+            held_to(&c("srgbClr", "00A000", &[("shade", "50000")])),
+            Cow::Borrowed(_)
+        ));
     }
 }

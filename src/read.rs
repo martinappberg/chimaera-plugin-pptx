@@ -359,12 +359,21 @@ fn held_color_words(
         return format!("{part} off");
     }
     let mut s = String::from(part);
-    if let Some(to) = &h.to {
-        s.push_str(&format!(" → {}", clr_name(to)));
+    if let Some(written) = &h.to {
+        // R33: a held scheme colour is the plain scheme colour; say so when
+        // the file asks for more, since PowerPoint shows it without.
+        let to = color::held_to(written);
+        s.push_str(&format!(" → {}", clr_name(&to)));
         if let Some(c) =
-            color::resolve(to, pal).filter(|_| to.ty != "srgbClr" || !to.mods.is_empty())
+            color::resolve(&to, pal).filter(|_| to.ty != "srgbClr" || !to.mods.is_empty())
         {
             s.push_str(&format!(" ({})", hex(c)));
+        }
+        if to.mods.len() != written.mods.len() {
+            s.push_str(&format!(
+                ", not {}: PowerPoint holds a theme colour without its changes",
+                clr_name(written)
+            ));
         }
     }
     if !h.by.is_empty() {
@@ -1538,6 +1547,24 @@ mod tests {
                 plain
             );
         }
+    }
+
+    /// R33's exception in the derived lines: a held scheme colour with
+    /// modifiers is named as the plain scheme colour PowerPoint shows; an
+    /// sRGB colour's shade is taken.
+    #[test]
+    fn a_held_theme_colour_is_named_without_its_changes() {
+        let d = corpus("colours");
+        let t = answer("c.pptx", &d, None, None, ANSWER_MAX).unwrap();
+        if std::env::var("SHOW").is_ok() {
+            println!("{t}");
+        }
+        assert!(
+            t.contains("fill → accent2 (#C0504D), not accent2 tint 40%: PowerPoint holds a theme colour without its changes"),
+            "{t}"
+        );
+        assert!(t.contains("fill → #00A000 shade 50% (#007400)"), "{t}");
+        assert!(!t.contains("→ accent2 tint 40% ("), "{t}");
     }
 
     /// A colour value from the file can't break a derived line or pose as

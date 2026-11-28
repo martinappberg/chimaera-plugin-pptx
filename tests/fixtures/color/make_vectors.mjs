@@ -109,7 +109,9 @@ for (const g of [0, 0.5, 1, 127.5, 254.4, 254.5, 255]) {
 // held parts: to / by / both, over a drawn colour or none
 pals.forEach((p, pi) => {
   const drawn = [null, C.resolveColor(clr("schemeClr", { val: "accent1" }), p), C.resolveColor(clr("schemeClr", { val: "lt1" }), p)];
-  const tos = [undefined, clr("schemeClr", { val: "accent2" }), clr("srgbClr", { val: "00FF00" }, [["alpha", "40000"]]), clr("schemeClr", { val: "phClr" })];
+  const tos = [undefined, clr("schemeClr", { val: "accent2" }), clr("srgbClr", { val: "00FF00" }, [["alpha", "40000"]]), clr("schemeClr", { val: "phClr" }),
+    // R33's exception: a held scheme colour drops its transforms; an sRGB one keeps them.
+    clr("schemeClr", { val: "accent2" }, [["tint", "40000"]]), clr("schemeClr", { val: "accent2" }, [["lumMod", "60000"], ["lumOff", "40000"]]), clr("srgbClr", { val: "00A000" }, [["shade", "50000"]])];
   const byLists = [undefined, [], [BYS[0]], [BYS[0], BYS[1] ?? BYS[0]], [clr("srgbClr", { val: "000000" })]];
   for (const d of drawn) for (const to of tos) for (const by of byLists) {
     const held = {};
