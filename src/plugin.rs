@@ -711,11 +711,11 @@ fn check(cx: &Context, path: &str) -> Result<Option<Checked>, String> {
                 "severity": f.severity,
                 "line": f.slide.max(1),
                 "message": match &f.shape {
-                    Some(s) => format!("Slide {} · {s}: {}", f.slide, f.message),
-                    None if f.slide == 0 => format!("Deck: {}", f.message),
-                    None => format!("Slide {}: {}", f.slide, f.message),
+                    Some(s) => checks::one_line(&format!("Slide {} · {}: {}", f.slide, timing::label(s), f.text())),
+                    None if f.slide == 0 => format!("Deck: {}", f.text()),
+                    None => format!("Slide {}: {}", f.slide, f.text()),
                 },
-                "context": f.fix,
+                "context": f.fix_text(),
                 "source": "pptx",
             })
         })
@@ -1905,7 +1905,7 @@ fn builds_answer(cx: &Context, path: &str, pkg: &Pkg, chosen: &[Chosen], c: &Cac
             let who = if f.shape.is_empty() {
                 String::new()
             } else {
-                format!("{}: ", timing::label(&f.shape))
+                format!("{}: ", checks::one_line(&timing::label(&f.shape)))
             };
             if f.every {
                 t.push_str(&format!("  At every state drawn: {who}{}\n", f.message));

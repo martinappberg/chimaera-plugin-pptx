@@ -242,7 +242,7 @@ pub fn build_findings(
             let who = f.shape.clone().unwrap_or_default();
             let e = seen
                 .entry((f.id.unwrap_or(0), who, f.code))
-                .or_insert_with(|| (Vec::new(), f.message.clone()));
+                .or_insert_with(|| (Vec::new(), f.text()));
             if !e.0.contains(k) {
                 e.0.push(*k);
             }

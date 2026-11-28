@@ -219,7 +219,33 @@ pub struct Shape {
     pub insets: (i64, i64, i64, i64),
     /// Its fill comes from its style (`p:style/a:fillRef`): the index and
     /// colour, so shapes sharing a style can be named together.
-    pub style_fill: Option<String>,
+    pub style_fill: Option<StyleFill>,
+}
+
+/// A fill from a shape's style (`p:style/a:fillRef`): the theme's fill
+/// style by index, in the colour the reference names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleFill {
+    pub idx: u32,
+    pub clr: Option<Clr>,
+}
+
+impl StyleFill {
+    /// `fill style 3, accent1`: the colour as written, quoted unless it is a
+    /// plain word, so nothing the file says can break a line of an answer.
+    pub fn name(&self) -> String {
+        let what = self.clr.as_ref().map_or_else(
+            || "?".to_string(),
+            |c| crate::read::plain_or_quoted(c.attr("val").unwrap_or(&c.ty)),
+        );
+        format!("fill style {}, {what}", self.idx)
+    }
+
+    /// Its colour is one of the theme's (a scheme colour), not one the
+    /// author wrote on the reference (`srgbClr`, `sysClr`, …).
+    pub fn themed(&self) -> bool {
+        self.clr.as_ref().is_some_and(|c| c.ty == "schemeClr")
+    }
 }
 
 impl Shape {
@@ -971,7 +997,7 @@ struct RawShape {
     has_body: bool,
     anchor: Option<String>,
     insets: [Option<i64>; 4],
-    style_fill: Option<String>,
+    style_fill: Option<StyleFill>,
 }
 
 /// A group's child space mapped into its parent's.
@@ -1277,10 +1303,7 @@ fn raw_shapes_in(
             style_fill: if sp_pr.and_then(own_fill).is_none() {
                 style_ref(n, "fillRef")
                     .filter(|(idx, _)| *idx > 0)
-                    .map(|(idx, c)| {
-                        let what = c.as_ref().and_then(|c| c.attr("val")).unwrap_or("?");
-                        format!("fill style {idx}, {what}")
-                    })
+                    .map(|(idx, clr)| StyleFill { idx, clr })
             } else {
                 None
             },
