@@ -807,31 +807,50 @@ fn degrees(rot: i64) -> String {
 /// Where a shape's paths leave it once the slide's builds have played: an
 /// offset from where it is laid out, as the path that ends last says (R18:
 /// each path starts from the layout place, so a second one replaces the
-/// first rather than adding to it).
+/// first rather than adding to it). An offset that isn't a number, or is
+/// more than ten slide sizes, is said in fixed words.
 fn path_note(slide: &Slide, id: u32) -> Option<String> {
     let states = slide.states();
     let (x, y) = *states.last()?.moved.get(&id.to_string())?;
+    Some(path_words(x, y))
+}
+
+/// Ten slide sizes: past this a picture draws the shape no further.
+const PATH_FAR: f64 = 10.0;
+
+fn path_words(x: f64, y: f64) -> String {
+    if !(x.is_finite() && y.is_finite()) {
+        return "ends at a place that isn't a number (not drawn)".into();
+    }
+    if x.abs() > PATH_FAR || y.abs() > PATH_FAR {
+        return "ends more than ten slide sizes from where it is laid out".into();
+    }
     let pct = |v: f64| trim_num((v.abs() * 100.0 * 10.0).round() / 10.0, 1);
-    let mut w = Vec::new();
-    if x != 0.0 {
-        w.push(format!(
-            "{}% of the slide's width {}",
+    let across = (pct(x) != "0").then(|| {
+        format!(
+            "{}% of the slide's width to the {} of",
             pct(x),
             if x > 0.0 { "right" } else { "left" }
-        ));
+        )
+    });
+    let down = |whose: &str| {
+        (pct(y) != "0").then(|| {
+            format!(
+                "{}% of {whose} height {}",
+                pct(y),
+                if y > 0.0 { "below" } else { "above" }
+            )
+        })
+    };
+    match (across, down("its")) {
+        (Some(a), Some(d)) => format!("ends {a}, and {d}, where it is laid out"),
+        (Some(a), None) => format!("ends {a} where it is laid out"),
+        (None, Some(_)) => format!(
+            "ends {} where it is laid out",
+            down("the slide's").unwrap_or_default()
+        ),
+        (None, None) => "ends where it is laid out".into(),
     }
-    if y != 0.0 {
-        w.push(format!(
-            "{}% of its height {}",
-            pct(y),
-            if y > 0.0 { "down" } else { "up" }
-        ));
-    }
-    Some(if w.is_empty() {
-        "ends where it is laid out".to_string()
-    } else {
-        format!("ends {} of where it is laid out", w.join(" and "))
-    })
 }
 
 /// Shape lines listed per slide.
@@ -1593,19 +1612,41 @@ mod tests {
         let d = corpus("order");
         let inv = inventory(&d.slides[2]).join("\n");
         assert!(
-            inv.contains(r#"#2 "Chained" text 0.5,1.2 5.75×2.2in "Chained" — moves click 1, click 2; ends 25% of the slide's width right and 25% of its height down of where it is laid out"#),
+            inv.contains(r#"#2 "Chained" text 0.5,1.2 5.75×2.2in "Chained" — moves click 1, click 2; ends 25% of the slide's width to the right of, and 25% of its height below, where it is laid out"#),
             "{inv}"
         );
         assert!(
             inv.contains(
-                "moves click 3, click 4; ends 25% of its height down of where it is laid out"
+                "moves click 3, click 4; ends 25% of the slide's height below where it is laid out"
             ),
             "{inv}"
         );
         let inv = inventory(&corpus("paths").slides[1]).join("\n");
         assert!(
-            inv.contains("ends 25% of its height down of where it is laid out"),
+            inv.contains("ends 25% of the slide's height below where it is laid out"),
             "{inv}"
         );
+        // Nothing a path says prints as a number it isn't.
+        assert_eq!(
+            path_words(f64::INFINITY, 0.0),
+            "ends at a place that isn't a number (not drawn)"
+        );
+        assert_eq!(
+            path_words(f64::NAN, 0.25),
+            "ends at a place that isn't a number (not drawn)"
+        );
+        assert_eq!(
+            path_words(1e298, 0.0),
+            "ends more than ten slide sizes from where it is laid out"
+        );
+        assert_eq!(
+            path_words(-0.5, 0.0),
+            "ends 50% of the slide's width to the left of where it is laid out"
+        );
+        assert_eq!(
+            path_words(0.0, -0.1),
+            "ends 10% of the slide's height above where it is laid out"
+        );
+        assert_eq!(path_words(0.0001, 0.0), "ends where it is laid out");
     }
 }
