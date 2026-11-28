@@ -596,10 +596,14 @@ def add_chart(slide, idx, chart_type, categories, series, number_format=None, le
             # decade under the smallest value.
             ys = [v[1] if scatter else v for _, vals in (series.items() if isinstance(series, dict) else series)
                   for v in vals]
-            ys = [float(y) for y in ys if y is not None and float(y) > 0]
+            ys = [float(y) for y in ys if y is not None]
+            if any(y <= 0 for y in ys):
+                _warn(f"add_chart: log_y cannot draw {sum(y <= 0 for y in ys)} value(s) at or under zero")
+            ys = [y for y in ys if y > 0]
             if ys:
-                va.minimum_scale = 10.0 ** math.floor(math.log10(min(ys)))
-                va.maximum_scale = 10.0 ** math.ceil(math.log10(max(ys)) + 1e-9)
+                low = math.floor(math.log10(min(ys)) + 1e-9)
+                va.minimum_scale = 10.0 ** low
+                va.maximum_scale = 10.0 ** max(low + 1, math.ceil(math.log10(max(ys)) - 1e-9))
             # python-pptx has no call for a log axis; logBase is the first child of c:scaling
             va._element.find(f"{C}scaling").insert(0, etree.Element(f"{C}logBase", val="10"))
         for axis, text in ((chart.category_axis, x_title), (va, y_title)):
@@ -634,6 +638,8 @@ def add_picture(slide, idx, path, fit="contain"):
         left, top, width, height = _take(slide, idx)
     pic = slide.shapes.add_picture(str(path), left, top)
     w, h = pic.width, pic.height
+    if fit not in ("contain", "cover"):
+        raise ValueError(f"fit is 'contain' or 'cover', not {fit!r}")
     if fit == "cover":
         scale = max(width / w, height / h)
         cut_w, cut_h = 1 - width / (w * scale), 1 - height / (h * scale)

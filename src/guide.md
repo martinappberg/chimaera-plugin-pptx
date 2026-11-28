@@ -95,7 +95,9 @@ FIGURES: A PLOT, AN SVG, A SCHEMATIC
 - Numbers you have (a table, a CSV): a native chart, add_chart. It stays editable
   and takes the theme's colours.
 - A figure that exists as PNG or JPG: add_picture(slide, idx, path) into a figure
-  placeholder (Figure, Figure and Text, Two Figures). On an existing slide with no
+  placeholder (Figure, Figure and Text, Two Figures, Figure and Takeaways; a
+  photograph edge to edge: the Picture layout with fit="cover", which crops its
+  edges). On an existing slide with no
   free figure box, add_picture(slide, (left, top, width, height), path) with a box
   in inches: take the free area from deck_read's boxes, make room by narrowing the
   text box if you must (text left, figure right), never over the text. The

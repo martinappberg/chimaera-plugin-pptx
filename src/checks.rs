@@ -241,6 +241,28 @@ fn shares_a_run(line: &str, own: &str) -> bool {
     false
 }
 
+/// Where a shape's longest run of text ends in a rendered line that holds
+/// more than that shape's text: the count of the line's letters up to the
+/// run's end. None when they share no run of four letters or more.
+fn own_run_end(line: &str, own: &str) -> Option<usize> {
+    let line: Vec<char> = line.chars().take(400).collect();
+    let own: Vec<char> = own.chars().take(6_000).collect();
+    let (mut best, mut end) = (0usize, 0usize);
+    let mut row = vec![0usize; line.len() + 1];
+    for o in &own {
+        let mut diagonal = 0;
+        for (j, l) in line.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = if o == l { diagonal + 1 } else { 0 };
+            if row[j + 1] > best {
+                (best, end) = (row[j + 1], j + 1);
+            }
+            diagonal = above;
+        }
+    }
+    (best >= 4).then_some(end)
+}
+
 fn is_mono(font: &str) -> bool {
     let f = font.to_ascii_lowercase();
     ["mono", "courier", "consolas", "code", "menlo"]
@@ -1680,13 +1702,42 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
                 }
             }
             let bottom = mine.iter().map(|l| l.y1).fold(f64::MIN, f64::max);
-            // How far right its text reaches is read from lines that are its
-            // alone: a line that holds another shape's text beside it (two
-            // columns drawn on one row come back as one line) ends where the
-            // other shape's text ends, not where this one's does.
+            // How far right its text reaches. Two columns drawn on one row
+            // come back as one line: when such a line goes on after this
+            // shape's text and ends inside another text box, with that box's
+            // words, its end is the other shape's, not this one's running on.
+            let ends_as_anothers = |l: &TextLine| {
+                let t = letters(&l.text);
+                if own.contains(&t) {
+                    return false;
+                }
+                let n = t.chars().count();
+                let Some(end) = own_run_end(&t, &own) else {
+                    return false;
+                };
+                if n - end < 3 {
+                    return false;
+                }
+                // The line's last letters, as many as follow this shape's run
+                // (twelve at most): whose are they?
+                let tail: String = t.chars().skip(n - (n - end).min(12)).collect();
+                let (ex, cy) = (l.x1 - 1.0, (l.y0 + l.y1) / 2.0);
+                slide.shapes.iter().any(|o| {
+                    if std::ptr::eq(o, s) || o.kind != Kind::Text {
+                        return false;
+                    }
+                    let Some(r) = o.rect else { return false };
+                    let (ox0, oy0, ox1, oy1) = to_page(r);
+                    ex > ox0
+                        && ex < ox1 + 2.0
+                        && cy > oy0
+                        && cy < oy1
+                        && letters(&o.text()).contains(&tail)
+                })
+            };
             let right = mine
                 .iter()
-                .filter(|l| own.contains(&letters(&l.text)))
+                .filter(|l| !ends_as_anothers(l))
                 .map(|l| l.x1)
                 .fold(f64::MIN, f64::max);
             let size = size_pt / sy;
@@ -2106,6 +2157,35 @@ mod tests {
         };
         let f = measured_checks(&d, &measured);
         assert!(f.iter().all(|f| f.code != "overflow"), "{f:?}");
+
+        // The same two boxes, and the first one's text really does run on
+        // through its neighbour's (a label that does not wrap): the line ends
+        // with the first box's own words, so it is reported.
+        let d = deck(vec![
+            step(0, "Sign the contract and get sandbox access today"),
+            step(1, "Mirror 5% of traffic"),
+        ]);
+        let measured = Measured {
+            pages: vec![Page {
+                w: 960.0,
+                h: 540.0,
+                lines: vec![line(
+                    50.0,
+                    220.0,
+                    520.0,
+                    "Sign the contract and get sandboxMirror 5% of traffic access today",
+                )],
+            }],
+            fonts: vec![],
+        };
+        let f = measured_checks(&d, &measured);
+        let over: Vec<_> = f.iter().filter(|f| f.code == "overflow").collect();
+        assert_eq!(over.len(), 1, "{f:?}");
+        assert!(
+            over[0].message.contains("past the right"),
+            "{}",
+            over[0].message
+        );
     }
 
     #[test]
