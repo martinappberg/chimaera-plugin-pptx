@@ -1,7 +1,7 @@
 {
   "name": "Business",
-  "for": "Business updates, proposals, reviews",
-  "look": "White, blue title and section slides, plain content slides",
+  "for": "Business updates, proposals and reviews: numbers, options and a decision",
+  "look": "White slides with a blue tab beside bold dark titles, blue key numbers and table headers, light cards for options; two-tone blue title and closing slides, blue section slides",
   "layout": {
     "name": "LAYOUT_WIDE",
     "width": 13.333,
@@ -13,7 +13,7 @@
   },
   "colors": {
     "background": "FFFFFF",
-    "panel": "F3F4F6",
+    "panel": "F1F4F9",
     "title": "111827",
     "text": "374151",
     "accent": "1F4FD1",
@@ -28,6 +28,17 @@
     "rule": "D3D9E2",
     "hyperlink": "1F4FD1"
   },
+  "chart": {
+    "legend": 18,
+    "label": 18,
+    "line_pt": 3.5,
+    "grid_mix": 0.12,
+    "gap": 55
+  },
+  "table": {
+    "style": "fill",
+    "band": true
+  },
   "usage": "pptx.layout = 'LAYOUT_WIDE'; for (const m of theme.masters) pptx.defineSlideMaster(m); then pptx.addSlide({ masterName: 'Title and Content' }).addText(text, { placeholder: 'body' }).",
   "masters": [
     {
@@ -38,10 +49,21 @@
       "objects": [
         {
           "rect": {
+            "x": 10.9,
+            "y": 0,
+            "w": 2.433,
+            "h": 7.5,
+            "fill": {
+              "color": "1941B0"
+            }
+          }
+        },
+        {
+          "rect": {
             "x": 0.7,
-            "y": 4.08,
+            "y": 5.0,
             "w": 1.2,
-            "h": 0.0417,
+            "h": 0.08,
             "fill": {
               "color": "FFFFFF"
             }
@@ -53,16 +75,16 @@
               "name": "title",
               "type": "title",
               "x": 0.7,
-              "y": 1.7,
-              "w": 11.933,
-              "h": 2.25,
+              "y": 1.3,
+              "w": 9.6,
+              "h": 3.4,
               "fontFace": "Arial",
-              "fontSize": 44,
+              "fontSize": 56,
               "color": "FFFFFF",
               "align": "left",
               "valign": "bottom",
               "margin": 0,
-              "lineSpacingMultiple": 0.95,
+              "lineSpacingMultiple": 0.92,
               "bold": true
             },
             "text": "Presentation title"
@@ -74,11 +96,11 @@
               "name": "subtitle",
               "type": "body",
               "x": 0.7,
-              "y": 4.38,
-              "w": 11.933,
-              "h": 1.9,
+              "y": 5.35,
+              "w": 9.6,
+              "h": 1.6,
               "fontFace": "Arial",
-              "fontSize": 22,
+              "fontSize": 24,
               "color": "FFFFFF",
               "align": "left",
               "valign": "top",
@@ -99,9 +121,9 @@
         {
           "rect": {
             "x": 0.7,
-            "y": 3.08,
+            "y": 3.3,
             "w": 1.2,
-            "h": 0.0417,
+            "h": 0.08,
             "fill": {
               "color": "FFFFFF"
             }
@@ -113,11 +135,11 @@
               "name": "title",
               "type": "title",
               "x": 0.7,
-              "y": 3.2,
-              "w": 11.933,
-              "h": 1.7,
+              "y": 3.65,
+              "w": 11.9,
+              "h": 2.6,
               "fontFace": "Arial",
-              "fontSize": 40,
+              "fontSize": 48,
               "color": "FFFFFF",
               "align": "left",
               "valign": "top",
@@ -134,9 +156,9 @@
               "name": "label",
               "type": "body",
               "x": 0.7,
-              "y": 2.45,
-              "w": 11.933,
-              "h": 0.55,
+              "y": 2.3,
+              "w": 11.9,
+              "h": 0.85,
               "fontFace": "Arial",
               "fontSize": 20,
               "color": "FFFFFF",
@@ -159,12 +181,12 @@
       "objects": [
         {
           "rect": {
-            "x": 0.7,
-            "y": 6.86,
-            "w": 11.933,
-            "h": 0.0104,
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
             "fill": {
-              "color": "D3D9E2"
+              "color": "1F4FD1"
             }
           }
         },
@@ -174,14 +196,14 @@
               "name": "title",
               "type": "title",
               "x": 0.7,
-              "y": 0.38,
+              "y": 0.5,
               "w": 11.933,
-              "h": 0.95,
+              "h": 1.1,
               "fontFace": "Arial",
-              "fontSize": 30,
+              "fontSize": 32,
               "color": "111827",
               "align": "left",
-              "valign": "bottom",
+              "valign": "top",
               "margin": 0,
               "lineSpacingMultiple": 0.95,
               "bold": true
@@ -195,11 +217,11 @@
               "name": "body",
               "type": "body",
               "x": 0.7,
-              "y": 1.72,
+              "y": 1.95,
               "w": 11.933,
-              "h": 4.88,
+              "h": 4.6,
               "fontFace": "Arial",
-              "fontSize": 22,
+              "fontSize": 24,
               "color": "374151",
               "align": "left",
               "valign": "top",
@@ -207,7 +229,7 @@
               "lineSpacingMultiple": 1.1,
               "bullet": {
                 "characterCode": "2022",
-                "indent": 22
+                "indent": 24
               }
             },
             "text": "Main point"
@@ -216,9 +238,9 @@
       ],
       "slideNumber": {
         "x": 11.633,
-        "y": 6.98,
+        "y": 6.93,
         "w": 1.0,
-        "h": 0.28,
+        "h": 0.3,
         "fontFace": "Arial",
         "fontSize": 12,
         "color": "374151",
@@ -233,12 +255,12 @@
       "objects": [
         {
           "rect": {
-            "x": 0.7,
-            "y": 6.86,
-            "w": 11.933,
-            "h": 0.0104,
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
             "fill": {
-              "color": "D3D9E2"
+              "color": "1F4FD1"
             }
           }
         },
@@ -248,14 +270,14 @@
               "name": "title",
               "type": "title",
               "x": 0.7,
-              "y": 0.38,
+              "y": 0.5,
               "w": 11.933,
-              "h": 0.95,
+              "h": 1.1,
               "fontFace": "Arial",
-              "fontSize": 30,
+              "fontSize": 32,
               "color": "111827",
               "align": "left",
-              "valign": "bottom",
+              "valign": "top",
               "margin": 0,
               "lineSpacingMultiple": 0.95,
               "bold": true
@@ -269,11 +291,11 @@
               "name": "left-body",
               "type": "body",
               "x": 0.7,
-              "y": 1.72,
+              "y": 1.95,
               "w": 5.716,
-              "h": 4.88,
+              "h": 4.6,
               "fontFace": "Arial",
-              "fontSize": 22,
+              "fontSize": 24,
               "color": "374151",
               "align": "left",
               "valign": "top",
@@ -281,7 +303,7 @@
               "lineSpacingMultiple": 1.1,
               "bullet": {
                 "characterCode": "2022",
-                "indent": 22
+                "indent": 24
               }
             },
             "text": "Main point"
@@ -293,11 +315,11 @@
               "name": "right-body",
               "type": "body",
               "x": 6.917,
-              "y": 1.72,
+              "y": 1.95,
               "w": 5.716,
-              "h": 4.88,
+              "h": 4.6,
               "fontFace": "Arial",
-              "fontSize": 22,
+              "fontSize": 24,
               "color": "374151",
               "align": "left",
               "valign": "top",
@@ -305,7 +327,7 @@
               "lineSpacingMultiple": 1.1,
               "bullet": {
                 "characterCode": "2022",
-                "indent": 22
+                "indent": 24
               }
             },
             "text": "Main point"
@@ -314,9 +336,9 @@
       ],
       "slideNumber": {
         "x": 11.633,
-        "y": 6.98,
+        "y": 6.93,
         "w": 1.0,
-        "h": 0.28,
+        "h": 0.3,
         "fontFace": "Arial",
         "fontSize": 12,
         "color": "374151",
@@ -331,12 +353,56 @@
       "objects": [
         {
           "rect": {
-            "x": 0.7,
-            "y": 6.86,
-            "w": 11.933,
-            "h": 0.0104,
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
             "fill": {
-              "color": "D3D9E2"
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 0.7,
+            "y": 2.1,
+            "w": 5.716,
+            "h": 4.0,
+            "fill": {
+              "color": "F1F4F9"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 0.7,
+            "y": 2.1,
+            "w": 5.716,
+            "h": 0.07,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 6.917,
+            "y": 2.1,
+            "w": 5.716,
+            "h": 4.0,
+            "fill": {
+              "color": "F1F4F9"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 6.917,
+            "y": 2.1,
+            "w": 5.716,
+            "h": 0.07,
+            "fill": {
+              "color": "1F4FD1"
             }
           }
         },
@@ -346,14 +412,14 @@
               "name": "title",
               "type": "title",
               "x": 0.7,
-              "y": 0.38,
+              "y": 0.5,
               "w": 11.933,
-              "h": 0.95,
+              "h": 1.1,
               "fontFace": "Arial",
-              "fontSize": 30,
+              "fontSize": 32,
               "color": "111827",
               "align": "left",
-              "valign": "bottom",
+              "valign": "top",
               "margin": 0,
               "lineSpacingMultiple": 0.95,
               "bold": true
@@ -366,17 +432,17 @@
             "options": {
               "name": "left-heading",
               "type": "body",
-              "x": 0.7,
-              "y": 1.72,
-              "w": 5.716,
-              "h": 0.55,
+              "x": 1.0,
+              "y": 2.22,
+              "w": 5.117,
+              "h": 0.9,
               "fontFace": "Arial",
-              "fontSize": 20,
+              "fontSize": 22,
               "color": "111827",
               "align": "left",
               "valign": "bottom",
               "margin": 0,
-              "lineSpacingMultiple": 1.1,
+              "lineSpacingMultiple": 1.0,
               "bold": true
             },
             "text": "Column heading"
@@ -387,12 +453,12 @@
             "options": {
               "name": "left-body",
               "type": "body",
-              "x": 0.7,
-              "y": 2.47,
-              "w": 5.716,
-              "h": 4.13,
+              "x": 1.0,
+              "y": 3.25,
+              "w": 5.117,
+              "h": 2.9,
               "fontFace": "Arial",
-              "fontSize": 22,
+              "fontSize": 24,
               "color": "374151",
               "align": "left",
               "valign": "top",
@@ -400,7 +466,7 @@
               "lineSpacingMultiple": 1.1,
               "bullet": {
                 "characterCode": "2022",
-                "indent": 22
+                "indent": 24
               }
             },
             "text": "Main point"
@@ -411,17 +477,17 @@
             "options": {
               "name": "right-heading",
               "type": "body",
-              "x": 6.917,
-              "y": 1.72,
-              "w": 5.716,
-              "h": 0.55,
+              "x": 7.216,
+              "y": 2.22,
+              "w": 5.117,
+              "h": 0.9,
               "fontFace": "Arial",
-              "fontSize": 20,
+              "fontSize": 22,
               "color": "111827",
               "align": "left",
               "valign": "bottom",
               "margin": 0,
-              "lineSpacingMultiple": 1.1,
+              "lineSpacingMultiple": 1.0,
               "bold": true
             },
             "text": "Column heading"
@@ -432,12 +498,12 @@
             "options": {
               "name": "right-body",
               "type": "body",
-              "x": 6.917,
-              "y": 2.47,
-              "w": 5.716,
-              "h": 4.13,
+              "x": 7.216,
+              "y": 3.25,
+              "w": 5.117,
+              "h": 2.9,
               "fontFace": "Arial",
-              "fontSize": 22,
+              "fontSize": 24,
               "color": "374151",
               "align": "left",
               "valign": "top",
@@ -445,7 +511,7 @@
               "lineSpacingMultiple": 1.1,
               "bullet": {
                 "characterCode": "2022",
-                "indent": 22
+                "indent": 24
               }
             },
             "text": "Main point"
@@ -454,9 +520,9 @@
       ],
       "slideNumber": {
         "x": 11.633,
-        "y": 6.98,
+        "y": 6.93,
         "w": 1.0,
-        "h": 0.28,
+        "h": 0.3,
         "fontFace": "Arial",
         "fontSize": 12,
         "color": "374151",
@@ -471,12 +537,12 @@
       "objects": [
         {
           "rect": {
-            "x": 0.7,
-            "y": 6.86,
-            "w": 11.933,
-            "h": 0.0104,
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
             "fill": {
-              "color": "D3D9E2"
+              "color": "1F4FD1"
             }
           }
         },
@@ -486,14 +552,14 @@
               "name": "title",
               "type": "title",
               "x": 0.7,
-              "y": 0.38,
+              "y": 0.5,
               "w": 11.933,
-              "h": 0.95,
+              "h": 1.1,
               "fontFace": "Arial",
-              "fontSize": 30,
+              "fontSize": 32,
               "color": "111827",
               "align": "left",
-              "valign": "bottom",
+              "valign": "top",
               "margin": 0,
               "lineSpacingMultiple": 0.95,
               "bold": true
@@ -504,9 +570,9 @@
       ],
       "slideNumber": {
         "x": 11.633,
-        "y": 6.98,
+        "y": 6.93,
         "w": 1.0,
-        "h": 0.28,
+        "h": 0.3,
         "fontFace": "Arial",
         "fontSize": 12,
         "color": "374151",
@@ -521,12 +587,12 @@
       "objects": [
         {
           "rect": {
-            "x": 0.7,
-            "y": 6.86,
-            "w": 11.933,
-            "h": 0.0104,
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
             "fill": {
-              "color": "D3D9E2"
+              "color": "1F4FD1"
             }
           }
         },
@@ -536,14 +602,14 @@
               "name": "title",
               "type": "title",
               "x": 0.7,
-              "y": 0.38,
+              "y": 0.5,
               "w": 11.933,
-              "h": 0.95,
+              "h": 1.1,
               "fontFace": "Arial",
-              "fontSize": 30,
+              "fontSize": 32,
               "color": "111827",
               "align": "left",
-              "valign": "bottom",
+              "valign": "top",
               "margin": 0,
               "lineSpacingMultiple": 0.95,
               "bold": true
@@ -557,11 +623,11 @@
               "name": "figure",
               "type": "pic",
               "x": 0.7,
-              "y": 1.72,
+              "y": 1.75,
               "w": 11.933,
-              "h": 4.3,
+              "h": 4.15,
               "fontFace": "Arial",
-              "fontSize": 22,
+              "fontSize": 24,
               "color": "374151",
               "align": "left",
               "valign": "top",
@@ -569,7 +635,7 @@
               "lineSpacingMultiple": 1.1,
               "bullet": {
                 "characterCode": "2022",
-                "indent": 22
+                "indent": 24
               }
             },
             "text": "Chart or picture"
@@ -581,11 +647,11 @@
               "name": "caption",
               "type": "body",
               "x": 0.7,
-              "y": 6.14,
+              "y": 6.0,
               "w": 11.933,
-              "h": 0.46,
+              "h": 0.72,
               "fontFace": "Arial",
-              "fontSize": 16,
+              "fontSize": 18,
               "color": "374151",
               "align": "left",
               "valign": "top",
@@ -598,9 +664,9 @@
       ],
       "slideNumber": {
         "x": 11.633,
-        "y": 6.98,
+        "y": 6.93,
         "w": 1.0,
-        "h": 0.28,
+        "h": 0.3,
         "fontFace": "Arial",
         "fontSize": 12,
         "color": "374151",
@@ -615,12 +681,12 @@
       "objects": [
         {
           "rect": {
-            "x": 0.7,
-            "y": 6.86,
-            "w": 11.933,
-            "h": 0.0104,
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
             "fill": {
-              "color": "D3D9E2"
+              "color": "1F4FD1"
             }
           }
         },
@@ -630,14 +696,14 @@
               "name": "title",
               "type": "title",
               "x": 0.7,
-              "y": 0.38,
+              "y": 0.5,
               "w": 11.933,
-              "h": 0.95,
+              "h": 1.1,
               "fontFace": "Arial",
-              "fontSize": 30,
+              "fontSize": 32,
               "color": "111827",
               "align": "left",
-              "valign": "bottom",
+              "valign": "top",
               "margin": 0,
               "lineSpacingMultiple": 0.95,
               "bold": true
@@ -651,11 +717,11 @@
               "name": "figure",
               "type": "pic",
               "x": 0.7,
-              "y": 1.72,
-              "w": 7.3,
-              "h": 4.88,
+              "y": 1.75,
+              "w": 7.28,
+              "h": 4.97,
               "fontFace": "Arial",
-              "fontSize": 22,
+              "fontSize": 24,
               "color": "374151",
               "align": "left",
               "valign": "top",
@@ -663,7 +729,7 @@
               "lineSpacingMultiple": 1.1,
               "bullet": {
                 "characterCode": "2022",
-                "indent": 22
+                "indent": 24
               }
             },
             "text": "Chart or picture"
@@ -674,12 +740,12 @@
             "options": {
               "name": "text",
               "type": "body",
-              "x": 8.5,
-              "y": 1.72,
-              "w": 4.133,
-              "h": 4.88,
+              "x": 8.48,
+              "y": 1.75,
+              "w": 4.153,
+              "h": 4.97,
               "fontFace": "Arial",
-              "fontSize": 18,
+              "fontSize": 20,
               "color": "374151",
               "align": "left",
               "valign": "top",
@@ -687,7 +753,7 @@
               "lineSpacingMultiple": 1.1,
               "bullet": {
                 "characterCode": "2022",
-                "indent": 22
+                "indent": 20
               }
             },
             "text": "What to notice"
@@ -696,9 +762,9 @@
       ],
       "slideNumber": {
         "x": 11.633,
-        "y": 6.98,
+        "y": 6.93,
         "w": 1.0,
-        "h": 0.28,
+        "h": 0.3,
         "fontFace": "Arial",
         "fontSize": 12,
         "color": "374151",
@@ -713,12 +779,12 @@
       "objects": [
         {
           "rect": {
-            "x": 0.7,
-            "y": 6.86,
-            "w": 11.933,
-            "h": 0.0104,
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
             "fill": {
-              "color": "D3D9E2"
+              "color": "1F4FD1"
             }
           }
         },
@@ -728,14 +794,14 @@
               "name": "title",
               "type": "title",
               "x": 0.7,
-              "y": 0.38,
+              "y": 0.5,
               "w": 11.933,
-              "h": 0.95,
+              "h": 1.1,
               "fontFace": "Arial",
-              "fontSize": 30,
+              "fontSize": 32,
               "color": "111827",
               "align": "left",
-              "valign": "bottom",
+              "valign": "top",
               "margin": 0,
               "lineSpacingMultiple": 0.95,
               "bold": true
@@ -749,11 +815,11 @@
               "name": "left-figure",
               "type": "pic",
               "x": 0.7,
-              "y": 1.72,
+              "y": 1.75,
               "w": 5.716,
-              "h": 4.05,
+              "h": 4.15,
               "fontFace": "Arial",
-              "fontSize": 22,
+              "fontSize": 24,
               "color": "374151",
               "align": "left",
               "valign": "top",
@@ -761,7 +827,7 @@
               "lineSpacingMultiple": 1.1,
               "bullet": {
                 "characterCode": "2022",
-                "indent": 22
+                "indent": 24
               }
             },
             "text": "Chart or picture"
@@ -773,11 +839,11 @@
               "name": "left-caption",
               "type": "body",
               "x": 0.7,
-              "y": 5.89,
+              "y": 6.0,
               "w": 5.716,
-              "h": 0.71,
+              "h": 0.72,
               "fontFace": "Arial",
-              "fontSize": 16,
+              "fontSize": 18,
               "color": "374151",
               "align": "left",
               "valign": "top",
@@ -793,11 +859,11 @@
               "name": "right-figure",
               "type": "pic",
               "x": 6.917,
-              "y": 1.72,
+              "y": 1.75,
               "w": 5.716,
-              "h": 4.05,
+              "h": 4.15,
               "fontFace": "Arial",
-              "fontSize": 22,
+              "fontSize": 24,
               "color": "374151",
               "align": "left",
               "valign": "top",
@@ -805,7 +871,7 @@
               "lineSpacingMultiple": 1.1,
               "bullet": {
                 "characterCode": "2022",
-                "indent": 22
+                "indent": 24
               }
             },
             "text": "Chart or picture"
@@ -817,11 +883,11 @@
               "name": "right-caption",
               "type": "body",
               "x": 6.917,
-              "y": 5.89,
+              "y": 6.0,
               "w": 5.716,
-              "h": 0.71,
+              "h": 0.72,
               "fontFace": "Arial",
-              "fontSize": 16,
+              "fontSize": 18,
               "color": "374151",
               "align": "left",
               "valign": "top",
@@ -834,9 +900,9 @@
       ],
       "slideNumber": {
         "x": 11.633,
-        "y": 6.98,
+        "y": 6.93,
         "w": 1.0,
-        "h": 0.28,
+        "h": 0.3,
         "fontFace": "Arial",
         "fontSize": 12,
         "color": "374151",
@@ -851,12 +917,12 @@
       "objects": [
         {
           "rect": {
-            "x": 0.7,
-            "y": 6.86,
-            "w": 11.933,
-            "h": 0.0104,
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
             "fill": {
-              "color": "D3D9E2"
+              "color": "1F4FD1"
             }
           }
         },
@@ -866,14 +932,14 @@
               "name": "title",
               "type": "title",
               "x": 0.7,
-              "y": 0.38,
+              "y": 0.5,
               "w": 11.933,
-              "h": 0.95,
+              "h": 1.1,
               "fontFace": "Arial",
-              "fontSize": 30,
+              "fontSize": 32,
               "color": "111827",
               "align": "left",
-              "valign": "bottom",
+              "valign": "top",
               "margin": 0,
               "lineSpacingMultiple": 0.95,
               "bold": true
@@ -887,11 +953,11 @@
               "name": "references",
               "type": "body",
               "x": 0.7,
-              "y": 1.72,
+              "y": 1.95,
               "w": 11.933,
-              "h": 4.88,
+              "h": 4.6,
               "fontFace": "Arial",
-              "fontSize": 14,
+              "fontSize": 18,
               "color": "374151",
               "align": "left",
               "valign": "top",
@@ -904,9 +970,9 @@
       ],
       "slideNumber": {
         "x": 11.633,
-        "y": 6.98,
+        "y": 6.93,
         "w": 1.0,
-        "h": 0.28,
+        "h": 0.3,
         "fontFace": "Arial",
         "fontSize": 12,
         "color": "374151",
@@ -921,10 +987,21 @@
       "objects": [
         {
           "rect": {
+            "x": 10.9,
+            "y": 0,
+            "w": 2.433,
+            "h": 7.5,
+            "fill": {
+              "color": "1941B0"
+            }
+          }
+        },
+        {
+          "rect": {
             "x": 0.7,
-            "y": 4.08,
+            "y": 5.0,
             "w": 1.2,
-            "h": 0.0417,
+            "h": 0.08,
             "fill": {
               "color": "FFFFFF"
             }
@@ -936,9 +1013,9 @@
               "name": "title",
               "type": "title",
               "x": 0.7,
-              "y": 1.7,
-              "w": 11.933,
-              "h": 2.25,
+              "y": 1.3,
+              "w": 9.6,
+              "h": 3.4,
               "fontFace": "Arial",
               "fontSize": 40,
               "color": "FFFFFF",
@@ -957,11 +1034,11 @@
               "name": "body",
               "type": "body",
               "x": 0.7,
-              "y": 4.38,
-              "w": 11.933,
-              "h": 2.2,
+              "y": 5.35,
+              "w": 9.6,
+              "h": 1.7,
               "fontFace": "Arial",
-              "fontSize": 20,
+              "fontSize": 22,
               "color": "FFFFFF",
               "align": "left",
               "valign": "top",
@@ -969,6 +1046,1115 @@
               "lineSpacingMultiple": 1.25
             },
             "text": "Acknowledgements"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Statement",
+      "background": {
+        "color": "1F4FD1"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0.7,
+            "y": 4.63,
+            "w": 1.2,
+            "h": 0.08,
+            "fill": {
+              "color": "FFFFFF"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "statement",
+              "type": "title",
+              "x": 0.7,
+              "y": 1.1,
+              "w": 10.6,
+              "h": 3.3,
+              "fontFace": "Arial",
+              "fontSize": 44,
+              "color": "FFFFFF",
+              "align": "left",
+              "valign": "bottom",
+              "margin": 0,
+              "lineSpacingMultiple": 1.05,
+              "bold": true
+            },
+            "text": "One sentence that carries the slide"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "source",
+              "type": "body",
+              "x": 0.7,
+              "y": 4.95,
+              "w": 10.6,
+              "h": 0.9,
+              "fontFace": "Arial",
+              "fontSize": 20,
+              "color": "FFFFFF",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1
+            },
+            "text": "Source or context"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Big Number",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.7,
+              "y": 0.5,
+              "w": 11.933,
+              "h": 1.1,
+              "fontFace": "Arial",
+              "fontSize": 32,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.95,
+              "bold": true
+            },
+            "text": "Slide title"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "number",
+              "type": "body",
+              "x": 0.7,
+              "y": 2.1,
+              "w": 11.933,
+              "h": 2.5,
+              "fontFace": "Arial",
+              "fontSize": 115,
+              "color": "1F4FD1",
+              "align": "left",
+              "valign": "bottom",
+              "margin": 0,
+              "lineSpacingMultiple": 0.85,
+              "bold": true
+            },
+            "text": "42%"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "label",
+              "type": "body",
+              "x": 0.7,
+              "y": 4.85,
+              "w": 8.353,
+              "h": 1.65,
+              "fontFace": "Arial",
+              "fontSize": 26,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.15
+            },
+            "text": "What the number measures"
+          }
+        }
+      ],
+      "slideNumber": {
+        "x": 11.633,
+        "y": 6.93,
+        "w": 1.0,
+        "h": 0.3,
+        "fontFace": "Arial",
+        "fontSize": 12,
+        "color": "374151",
+        "align": "right"
+      }
+    },
+    {
+      "title": "Key Numbers",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 0.7,
+            "y": 2.75,
+            "w": 3.644,
+            "h": 0.0347,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 4.844,
+            "y": 2.75,
+            "w": 3.644,
+            "h": 0.0347,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 8.989,
+            "y": 2.75,
+            "w": 3.644,
+            "h": 0.0347,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.7,
+              "y": 0.5,
+              "w": 11.933,
+              "h": 1.1,
+              "fontFace": "Arial",
+              "fontSize": 32,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.95,
+              "bold": true
+            },
+            "text": "Slide title"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "number-1",
+              "type": "body",
+              "x": 0.7,
+              "y": 2.9,
+              "w": 3.644,
+              "h": 1.3,
+              "fontFace": "Arial",
+              "fontSize": 64,
+              "color": "1F4FD1",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.9,
+              "bold": true
+            },
+            "text": "42%"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "label-1",
+              "type": "body",
+              "x": 0.7,
+              "y": 4.25,
+              "w": 3.644,
+              "h": 2.2,
+              "fontFace": "Arial",
+              "fontSize": 22,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.15
+            },
+            "text": "What it measures"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "number-2",
+              "type": "body",
+              "x": 4.844,
+              "y": 2.9,
+              "w": 3.644,
+              "h": 1.3,
+              "fontFace": "Arial",
+              "fontSize": 64,
+              "color": "1F4FD1",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.9,
+              "bold": true
+            },
+            "text": "42%"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "label-2",
+              "type": "body",
+              "x": 4.844,
+              "y": 4.25,
+              "w": 3.644,
+              "h": 2.2,
+              "fontFace": "Arial",
+              "fontSize": 22,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.15
+            },
+            "text": "What it measures"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "number-3",
+              "type": "body",
+              "x": 8.989,
+              "y": 2.9,
+              "w": 3.644,
+              "h": 1.3,
+              "fontFace": "Arial",
+              "fontSize": 64,
+              "color": "1F4FD1",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.9,
+              "bold": true
+            },
+            "text": "42%"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "label-3",
+              "type": "body",
+              "x": 8.989,
+              "y": 4.25,
+              "w": 3.644,
+              "h": 2.2,
+              "fontFace": "Arial",
+              "fontSize": 22,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.15
+            },
+            "text": "What it measures"
+          }
+        }
+      ],
+      "slideNumber": {
+        "x": 11.633,
+        "y": 6.93,
+        "w": 1.0,
+        "h": 0.3,
+        "fontFace": "Arial",
+        "fontSize": 12,
+        "color": "374151",
+        "align": "right"
+      }
+    },
+    {
+      "title": "Picture",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.7,
+              "y": 5.95,
+              "w": 11.933,
+              "h": 0.8,
+              "fontFace": "Arial",
+              "fontSize": 26,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.95,
+              "bold": true
+            },
+            "text": "What the picture shows"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "picture",
+              "type": "pic",
+              "x": 0,
+              "y": 0,
+              "w": 13.333,
+              "h": 5.75,
+              "fontFace": "Arial",
+              "fontSize": 20,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1
+            },
+            "text": "Picture"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "caption",
+              "type": "body",
+              "x": 0.7,
+              "y": 6.8,
+              "w": 11.933,
+              "h": 0.5,
+              "fontFace": "Arial",
+              "fontSize": 18,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1
+            },
+            "text": "Source, scale, how it was taken"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Three Columns",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 0.7,
+            "y": 2.1,
+            "w": 3.644,
+            "h": 4.0,
+            "fill": {
+              "color": "F1F4F9"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 0.7,
+            "y": 2.1,
+            "w": 3.644,
+            "h": 0.07,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 4.844,
+            "y": 2.1,
+            "w": 3.644,
+            "h": 4.0,
+            "fill": {
+              "color": "F1F4F9"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 4.844,
+            "y": 2.1,
+            "w": 3.644,
+            "h": 0.07,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 8.989,
+            "y": 2.1,
+            "w": 3.644,
+            "h": 4.0,
+            "fill": {
+              "color": "F1F4F9"
+            }
+          }
+        },
+        {
+          "rect": {
+            "x": 8.989,
+            "y": 2.1,
+            "w": 3.644,
+            "h": 0.07,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.7,
+              "y": 0.5,
+              "w": 11.933,
+              "h": 1.1,
+              "fontFace": "Arial",
+              "fontSize": 32,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.95,
+              "bold": true
+            },
+            "text": "Slide title"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "heading-1",
+              "type": "body",
+              "x": 1.0,
+              "y": 2.22,
+              "w": 3.044,
+              "h": 0.9,
+              "fontFace": "Arial",
+              "fontSize": 22,
+              "color": "111827",
+              "align": "left",
+              "valign": "bottom",
+              "margin": 0,
+              "lineSpacingMultiple": 1.0,
+              "bold": true
+            },
+            "text": "Column heading"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "body-1",
+              "type": "body",
+              "x": 1.0,
+              "y": 3.25,
+              "w": 3.044,
+              "h": 2.9,
+              "fontFace": "Arial",
+              "fontSize": 24,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.18
+            },
+            "text": "A short paragraph"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "heading-2",
+              "type": "body",
+              "x": 5.144,
+              "y": 2.22,
+              "w": 3.044,
+              "h": 0.9,
+              "fontFace": "Arial",
+              "fontSize": 22,
+              "color": "111827",
+              "align": "left",
+              "valign": "bottom",
+              "margin": 0,
+              "lineSpacingMultiple": 1.0,
+              "bold": true
+            },
+            "text": "Column heading"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "body-2",
+              "type": "body",
+              "x": 5.144,
+              "y": 3.25,
+              "w": 3.044,
+              "h": 2.9,
+              "fontFace": "Arial",
+              "fontSize": 24,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.18
+            },
+            "text": "A short paragraph"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "heading-3",
+              "type": "body",
+              "x": 9.289,
+              "y": 2.22,
+              "w": 3.044,
+              "h": 0.9,
+              "fontFace": "Arial",
+              "fontSize": 22,
+              "color": "111827",
+              "align": "left",
+              "valign": "bottom",
+              "margin": 0,
+              "lineSpacingMultiple": 1.0,
+              "bold": true
+            },
+            "text": "Column heading"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "body-3",
+              "type": "body",
+              "x": 9.289,
+              "y": 3.25,
+              "w": 3.044,
+              "h": 2.9,
+              "fontFace": "Arial",
+              "fontSize": 24,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.18
+            },
+            "text": "A short paragraph"
+          }
+        }
+      ],
+      "slideNumber": {
+        "x": 11.633,
+        "y": 6.93,
+        "w": 1.0,
+        "h": 0.3,
+        "fontFace": "Arial",
+        "fontSize": 12,
+        "color": "374151",
+        "align": "right"
+      }
+    },
+    {
+      "title": "Agenda",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.7,
+              "y": 0.5,
+              "w": 11.933,
+              "h": 1.1,
+              "fontFace": "Arial",
+              "fontSize": 32,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.95,
+              "bold": true
+            },
+            "text": "Slide title"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "items",
+              "type": "body",
+              "x": 0.7,
+              "y": 1.95,
+              "w": 9.546,
+              "h": 4.6,
+              "fontFace": "Arial",
+              "fontSize": 30,
+              "color": "111827",
+              "align": "left",
+              "valign": "middle",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bullet": {
+                "type": "number"
+              }
+            },
+            "text": "First item"
+          }
+        }
+      ],
+      "slideNumber": {
+        "x": 11.633,
+        "y": 6.93,
+        "w": 1.0,
+        "h": 0.3,
+        "fontFace": "Arial",
+        "fontSize": 12,
+        "color": "374151",
+        "align": "right"
+      }
+    },
+    {
+      "title": "Timeline",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.7,
+              "y": 0.5,
+              "w": 11.933,
+              "h": 1.1,
+              "fontFace": "Arial",
+              "fontSize": 32,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.95,
+              "bold": true
+            },
+            "text": "Slide title"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "steps",
+              "type": "pic",
+              "x": 0.7,
+              "y": 2.2,
+              "w": 11.933,
+              "h": 3.38,
+              "fontFace": "Arial",
+              "fontSize": 24,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bullet": {
+                "characterCode": "2022",
+                "indent": 24
+              }
+            },
+            "text": "Steps (add_steps)"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "note",
+              "type": "body",
+              "x": 0.7,
+              "y": 5.83,
+              "w": 11.933,
+              "h": 0.72,
+              "fontFace": "Arial",
+              "fontSize": 18,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1
+            },
+            "text": "The takeaway, a source or an assumption"
+          }
+        }
+      ],
+      "slideNumber": {
+        "x": 11.633,
+        "y": 6.93,
+        "w": 1.0,
+        "h": 0.3,
+        "fontFace": "Arial",
+        "fontSize": 12,
+        "color": "374151",
+        "align": "right"
+      }
+    },
+    {
+      "title": "Table",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.7,
+              "y": 0.5,
+              "w": 11.933,
+              "h": 1.1,
+              "fontFace": "Arial",
+              "fontSize": 32,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.95,
+              "bold": true
+            },
+            "text": "Slide title"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "table",
+              "type": "pic",
+              "x": 0.7,
+              "y": 1.95,
+              "w": 11.933,
+              "h": 3.73,
+              "fontFace": "Arial",
+              "fontSize": 24,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bullet": {
+                "characterCode": "2022",
+                "indent": 24
+              }
+            },
+            "text": "Table (add_table)"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "note",
+              "type": "body",
+              "x": 0.7,
+              "y": 5.83,
+              "w": 11.933,
+              "h": 0.72,
+              "fontFace": "Arial",
+              "fontSize": 18,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1
+            },
+            "text": "The takeaway, a source or an assumption"
+          }
+        }
+      ],
+      "slideNumber": {
+        "x": 11.633,
+        "y": 6.93,
+        "w": 1.0,
+        "h": 0.3,
+        "fontFace": "Arial",
+        "fontSize": 12,
+        "color": "374151",
+        "align": "right"
+      }
+    },
+    {
+      "title": "Figure and Takeaways",
+      "background": {
+        "color": "FFFFFF"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0,
+            "y": 0.56,
+            "w": 0.2,
+            "h": 0.46,
+            "fill": {
+              "color": "1F4FD1"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.7,
+              "y": 0.5,
+              "w": 11.933,
+              "h": 1.1,
+              "fontFace": "Arial",
+              "fontSize": 32,
+              "color": "111827",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.95,
+              "bold": true
+            },
+            "text": "Slide title"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "figure",
+              "type": "pic",
+              "x": 0.7,
+              "y": 1.75,
+              "w": 7.28,
+              "h": 4.15,
+              "fontFace": "Arial",
+              "fontSize": 24,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bullet": {
+                "characterCode": "2022",
+                "indent": 24
+              }
+            },
+            "text": "Chart or picture"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "caption",
+              "type": "body",
+              "x": 0.7,
+              "y": 6.0,
+              "w": 7.28,
+              "h": 0.72,
+              "fontFace": "Arial",
+              "fontSize": 18,
+              "color": "374151",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1
+            },
+            "text": "Figure 1. What the figure shows; how it was measured."
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "takeaways",
+              "type": "body",
+              "x": 8.48,
+              "y": 1.75,
+              "w": 4.153,
+              "h": 4.97,
+              "fontFace": "Arial",
+              "fontSize": 24,
+              "color": "111827",
+              "align": "left",
+              "valign": "middle",
+              "margin": [
+                25,
+                22,
+                22,
+                22
+              ],
+              "lineSpacingMultiple": 1.12,
+              "fill": {
+                "color": "F1F4F9"
+              }
+            },
+            "text": "First takeaway"
+          }
+        }
+      ],
+      "slideNumber": {
+        "x": 11.633,
+        "y": 6.93,
+        "w": 1.0,
+        "h": 0.3,
+        "fontFace": "Arial",
+        "fontSize": 12,
+        "color": "374151",
+        "align": "right"
+      }
+    },
+    {
+      "title": "Appendix",
+      "background": {
+        "color": "111827"
+      },
+      "objects": [
+        {
+          "rect": {
+            "x": 0.7,
+            "y": 3.3,
+            "w": 1.2,
+            "h": 0.08,
+            "fill": {
+              "color": "FFFFFF"
+            }
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "title",
+              "type": "title",
+              "x": 0.7,
+              "y": 3.65,
+              "w": 11.9,
+              "h": 2.6,
+              "fontFace": "Arial",
+              "fontSize": 40,
+              "color": "FFFFFF",
+              "align": "left",
+              "valign": "top",
+              "margin": 0,
+              "lineSpacingMultiple": 0.95,
+              "bold": true
+            },
+            "text": "Appendix"
+          }
+        },
+        {
+          "placeholder": {
+            "options": {
+              "name": "label",
+              "type": "body",
+              "x": 0.7,
+              "y": 2.3,
+              "w": 11.9,
+              "h": 0.85,
+              "fontFace": "Arial",
+              "fontSize": 20,
+              "color": "FFFFFF",
+              "align": "left",
+              "valign": "bottom",
+              "margin": 0,
+              "lineSpacingMultiple": 1.1,
+              "bold": true
+            },
+            "text": "Backup"
           }
         }
       ]

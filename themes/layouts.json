@@ -3,8 +3,7 @@
     "width": 12192000,
     "height": 6858000
   },
-  "units": "EMU (914400 per inch)",
-  "note": "Identical in every theme. Fill placeholders by idx; the footer (idx 11) and slide number (idx 12) are set by deck.py, not listed.",
+  "note": "Layout names, placeholder idx and purposes are the same in every theme; where each placeholder sits is the theme's own (see <theme>.json). Fill placeholders by idx; the footer (idx 11) and slide number (idx 12) are set by deck.py, not listed.",
   "layouts": [
     {
       "name": "Title",
@@ -14,25 +13,13 @@
           "idx": 0,
           "type": "ctrTitle",
           "name": "Title",
-          "purpose": "Talk or deck title",
-          "box": {
-            "x": 640080,
-            "y": 1554480,
-            "w": 10911535,
-            "h": 2057400
-          }
+          "purpose": "Talk or deck title"
         },
         {
           "idx": 1,
           "type": "subTitle",
           "name": "Subtitle",
-          "purpose": "Presenter(s), affiliation, venue and date, one per line",
-          "box": {
-            "x": 640080,
-            "y": 4005072,
-            "w": 10911535,
-            "h": 1737360
-          }
+          "purpose": "Presenter(s), affiliation, venue and date, one per line"
         }
       ]
     },
@@ -44,25 +31,13 @@
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Section title",
-          "box": {
-            "x": 640080,
-            "y": 2926080,
-            "w": 10911535,
-            "h": 1554480
-          }
+          "purpose": "Section title"
         },
         {
           "idx": 1,
           "type": "body",
           "name": "Label",
-          "purpose": "Optional short label above the section title, e.g. 'Part 2'",
-          "box": {
-            "x": 640080,
-            "y": 2240280,
-            "w": 10911535,
-            "h": 502920
-          }
+          "purpose": "Optional short label above the section title, e.g. 'Part 2': a few words"
         }
       ]
     },
@@ -74,25 +49,13 @@
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Slide title: what this slide shows, one or two lines",
-          "box": {
-            "x": 640080,
-            "y": 347472,
-            "w": 10911535,
-            "h": 868680
-          }
+          "purpose": "Slide title: what this slide shows, one or two lines"
         },
         {
           "idx": 1,
           "type": "body",
           "name": "Body",
-          "purpose": "Bullets: the main point first, at most one level of sub-bullets",
-          "box": {
-            "x": 640080,
-            "y": 1572768,
-            "w": 10911535,
-            "h": 4462272
-          }
+          "purpose": "Bullets: the main point first, at most one level of sub-bullets"
         }
       ]
     },
@@ -104,37 +67,19 @@
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Slide title: what this slide shows, one or two lines",
-          "box": {
-            "x": 640080,
-            "y": 347472,
-            "w": 10911535,
-            "h": 868680
-          }
+          "purpose": "Slide title: what this slide shows, one or two lines"
         },
         {
           "idx": 1,
           "type": "body",
           "name": "Left Body",
-          "purpose": "Bullets: the main point first, at most one level of sub-bullets",
-          "box": {
-            "x": 640080,
-            "y": 1572768,
-            "w": 5227168,
-            "h": 4462272
-          }
+          "purpose": "Bullets: the main point first, at most one level of sub-bullets"
         },
         {
           "idx": 2,
           "type": "body",
           "name": "Right Body",
-          "purpose": "Bullets: the main point first, at most one level of sub-bullets",
-          "box": {
-            "x": 6324448,
-            "y": 1572768,
-            "w": 5227168,
-            "h": 4462272
-          }
+          "purpose": "Bullets: the main point first, at most one level of sub-bullets"
         }
       ]
     },
@@ -146,61 +91,31 @@
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Slide title: what this slide shows, one or two lines",
-          "box": {
-            "x": 640080,
-            "y": 347472,
-            "w": 10911535,
-            "h": 868680
-          }
+          "purpose": "Slide title: what this slide shows, one or two lines"
         },
         {
           "idx": 1,
           "type": "body",
           "name": "Left Heading",
-          "purpose": "Column heading, a few words",
-          "box": {
-            "x": 640080,
-            "y": 1572768,
-            "w": 5227168,
-            "h": 502920
-          }
+          "purpose": "Column heading: a few words, two lines at most"
         },
         {
           "idx": 2,
           "type": "body",
           "name": "Left Body",
-          "purpose": "Bullets: the main point first, at most one level of sub-bullets",
-          "box": {
-            "x": 640080,
-            "y": 2258568,
-            "w": 5227168,
-            "h": 3776472
-          }
+          "purpose": "Bullets: the main point first, at most one level of sub-bullets"
         },
         {
           "idx": 3,
           "type": "body",
           "name": "Right Heading",
-          "purpose": "Column heading, a few words",
-          "box": {
-            "x": 6324448,
-            "y": 1572768,
-            "w": 5227168,
-            "h": 502920
-          }
+          "purpose": "Column heading: a few words, two lines at most"
         },
         {
           "idx": 4,
           "type": "body",
           "name": "Right Body",
-          "purpose": "Bullets: the main point first, at most one level of sub-bullets",
-          "box": {
-            "x": 6324448,
-            "y": 2258568,
-            "w": 5227168,
-            "h": 3776472
-          }
+          "purpose": "Bullets: the main point first, at most one level of sub-bullets"
         }
       ]
     },
@@ -212,13 +127,7 @@
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Slide title: what this slide shows, one or two lines",
-          "box": {
-            "x": 640080,
-            "y": 347472,
-            "w": 10911535,
-            "h": 868680
-          }
+          "purpose": "Slide title: what this slide shows, one or two lines"
         }
       ]
     },
@@ -230,37 +139,19 @@
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Slide title: what this slide shows, one or two lines",
-          "box": {
-            "x": 640080,
-            "y": 347472,
-            "w": 10911535,
-            "h": 868680
-          }
+          "purpose": "Slide title: what this slide shows, one or two lines"
         },
         {
           "idx": 1,
           "type": "obj",
           "name": "Figure",
-          "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box",
-          "box": {
-            "x": 640080,
-            "y": 1572768,
-            "w": 10911535,
-            "h": 3931920
-          }
+          "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box"
         },
         {
           "idx": 2,
           "type": "body",
           "name": "Caption",
-          "purpose": "Caption: what is shown and how it was measured ('Figure 1. ...')",
-          "box": {
-            "x": 640080,
-            "y": 5614416,
-            "w": 10911535,
-            "h": 420624
-          }
+          "purpose": "Caption: what is shown and how it was measured ('Figure 1. ...'), two lines at most"
         }
       ]
     },
@@ -272,37 +163,19 @@
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Slide title: what this slide shows, one or two lines",
-          "box": {
-            "x": 640080,
-            "y": 347472,
-            "w": 10911535,
-            "h": 868680
-          }
+          "purpose": "Slide title: what this slide shows, one or two lines"
         },
         {
           "idx": 1,
           "type": "obj",
           "name": "Figure",
-          "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box",
-          "box": {
-            "x": 640080,
-            "y": 1572768,
-            "w": 6675120,
-            "h": 4462272
-          }
+          "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box"
         },
         {
           "idx": 2,
           "type": "body",
           "name": "Text",
-          "purpose": "Text that goes with the figure: a few short bullets",
-          "box": {
-            "x": 7772400,
-            "y": 1572768,
-            "w": 3779215,
-            "h": 4462272
-          }
+          "purpose": "Text that goes with the figure: a few short bullets"
         }
       ]
     },
@@ -314,61 +187,31 @@
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Slide title: what this slide shows, one or two lines",
-          "box": {
-            "x": 640080,
-            "y": 347472,
-            "w": 10911535,
-            "h": 868680
-          }
+          "purpose": "Slide title: what this slide shows, one or two lines"
         },
         {
           "idx": 1,
           "type": "obj",
           "name": "Left Figure",
-          "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box",
-          "box": {
-            "x": 640080,
-            "y": 1572768,
-            "w": 5227168,
-            "h": 3703320
-          }
+          "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box"
         },
         {
           "idx": 2,
           "type": "body",
           "name": "Left Caption",
-          "purpose": "Caption: what is shown and how it was measured ('Figure 1. ...')",
-          "box": {
-            "x": 640080,
-            "y": 5385816,
-            "w": 5227168,
-            "h": 649224
-          }
+          "purpose": "Caption: what is shown and how it was measured ('Figure 1. ...'), two lines at most"
         },
         {
           "idx": 3,
           "type": "obj",
           "name": "Right Figure",
-          "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box",
-          "box": {
-            "x": 6324448,
-            "y": 1572768,
-            "w": 5227168,
-            "h": 3703320
-          }
+          "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box"
         },
         {
           "idx": 4,
           "type": "body",
           "name": "Right Caption",
-          "purpose": "Caption: what is shown and how it was measured ('Figure 1. ...')",
-          "box": {
-            "x": 6324448,
-            "y": 5385816,
-            "w": 5227168,
-            "h": 649224
-          }
+          "purpose": "Caption: what is shown and how it was measured ('Figure 1. ...'), two lines at most"
         }
       ]
     },
@@ -380,25 +223,13 @@
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Slide title: what this slide shows, one or two lines",
-          "box": {
-            "x": 640080,
-            "y": 347472,
-            "w": 10911535,
-            "h": 868680
-          }
+          "purpose": "Slide title: what this slide shows, one or two lines"
         },
         {
           "idx": 1,
           "type": "body",
           "name": "References",
-          "purpose": "References, one per paragraph (Author et al., Journal, Year)",
-          "box": {
-            "x": 640080,
-            "y": 1572768,
-            "w": 10911535,
-            "h": 4462272
-          }
+          "purpose": "References, one per paragraph (Author et al., Journal, Year)"
         }
       ]
     },
@@ -410,25 +241,289 @@
           "idx": 0,
           "type": "title",
           "name": "Title",
-          "purpose": "Closing line: thanks, questions, or the decision needed",
-          "box": {
-            "x": 640080,
-            "y": 1554480,
-            "w": 10911535,
-            "h": 2057400
-          }
+          "purpose": "Closing line: thanks, questions, or the decision needed"
         },
         {
           "idx": 1,
           "type": "body",
           "name": "Body",
-          "purpose": "Acknowledgements, contact, next steps",
-          "box": {
-            "x": 640080,
-            "y": 4005072,
-            "w": 10911535,
-            "h": 2011680
-          }
+          "purpose": "Acknowledgements, contact, next steps, one per line"
+        }
+      ]
+    },
+    {
+      "name": "Statement",
+      "footer": false,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Statement",
+          "purpose": "One sentence that carries the slide: a question, a claim or a quotation, four lines at most"
+        },
+        {
+          "idx": 1,
+          "type": "body",
+          "name": "Source",
+          "purpose": "Optional: who said it, or one line of context"
+        }
+      ]
+    },
+    {
+      "name": "Big Number",
+      "footer": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Slide title: what this slide shows, one or two lines"
+        },
+        {
+          "idx": 1,
+          "type": "body",
+          "name": "Number",
+          "purpose": "The number itself with its unit, a few characters ('11 days', '38%')"
+        },
+        {
+          "idx": 2,
+          "type": "body",
+          "name": "Label",
+          "purpose": "What the number measures, one or two lines"
+        }
+      ]
+    },
+    {
+      "name": "Key Numbers",
+      "footer": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Slide title: what this slide shows, one or two lines"
+        },
+        {
+          "idx": 1,
+          "type": "body",
+          "name": "Number 1",
+          "purpose": "A number with its unit, a few characters ('+4.1 pts')"
+        },
+        {
+          "idx": 2,
+          "type": "body",
+          "name": "Label 1",
+          "purpose": "What that number measures, one or two lines"
+        },
+        {
+          "idx": 3,
+          "type": "body",
+          "name": "Number 2",
+          "purpose": "A number with its unit, a few characters ('+4.1 pts')"
+        },
+        {
+          "idx": 4,
+          "type": "body",
+          "name": "Label 2",
+          "purpose": "What that number measures, one or two lines"
+        },
+        {
+          "idx": 5,
+          "type": "body",
+          "name": "Number 3",
+          "purpose": "A number with its unit, a few characters ('+4.1 pts')"
+        },
+        {
+          "idx": 6,
+          "type": "body",
+          "name": "Label 3",
+          "purpose": "What that number measures, one or two lines"
+        }
+      ]
+    },
+    {
+      "name": "Picture",
+      "footer": false,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Slide title: what the picture shows, one or two lines"
+        },
+        {
+          "idx": 1,
+          "type": "pic",
+          "name": "Picture",
+          "purpose": "A picture that fills the top of the slide edge to edge: add_picture(slide, 1, path, fit='cover')"
+        },
+        {
+          "idx": 2,
+          "type": "body",
+          "name": "Caption",
+          "purpose": "Optional caption: source, scale, how it was taken"
+        }
+      ]
+    },
+    {
+      "name": "Three Columns",
+      "footer": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Slide title: what this slide shows, one or two lines"
+        },
+        {
+          "idx": 1,
+          "type": "body",
+          "name": "Heading 1",
+          "purpose": "Column heading: a few words, two lines at most"
+        },
+        {
+          "idx": 2,
+          "type": "body",
+          "name": "Body 1",
+          "purpose": "A short paragraph, two or three lines"
+        },
+        {
+          "idx": 3,
+          "type": "body",
+          "name": "Heading 2",
+          "purpose": "Column heading: a few words, two lines at most"
+        },
+        {
+          "idx": 4,
+          "type": "body",
+          "name": "Body 2",
+          "purpose": "A short paragraph, two or three lines"
+        },
+        {
+          "idx": 5,
+          "type": "body",
+          "name": "Heading 3",
+          "purpose": "Column heading: a few words, two lines at most"
+        },
+        {
+          "idx": 6,
+          "type": "body",
+          "name": "Body 3",
+          "purpose": "A short paragraph, two or three lines"
+        }
+      ]
+    },
+    {
+      "name": "Agenda",
+      "footer": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Slide title: what this slide shows, one or two lines"
+        },
+        {
+          "idx": 1,
+          "type": "body",
+          "name": "Items",
+          "purpose": "Agenda items, one per paragraph (numbered by the layout), six at most"
+        }
+      ]
+    },
+    {
+      "name": "Timeline",
+      "footer": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Slide title: what this slide shows, one or two lines"
+        },
+        {
+          "idx": 1,
+          "type": "obj",
+          "name": "Steps",
+          "purpose": "Steps in order: add_steps(slide, 1, [(label, text), ...]), three to five"
+        },
+        {
+          "idx": 2,
+          "type": "body",
+          "name": "Note",
+          "purpose": "Optional line under the steps or table: the takeaway, a source, an assumption"
+        }
+      ]
+    },
+    {
+      "name": "Table",
+      "footer": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Slide title: what this slide shows, one or two lines"
+        },
+        {
+          "idx": 1,
+          "type": "tbl",
+          "name": "Table",
+          "purpose": "A table: add_table(slide, rows, idx=1), a few rows and columns"
+        },
+        {
+          "idx": 2,
+          "type": "body",
+          "name": "Note",
+          "purpose": "Optional line under the steps or table: the takeaway, a source, an assumption"
+        }
+      ]
+    },
+    {
+      "name": "Figure and Takeaways",
+      "footer": true,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Slide title: what this slide shows, one or two lines"
+        },
+        {
+          "idx": 1,
+          "type": "obj",
+          "name": "Figure",
+          "purpose": "Native chart (add_chart) or a picture (add_picture); fills this box"
+        },
+        {
+          "idx": 2,
+          "type": "body",
+          "name": "Caption",
+          "purpose": "Caption: what is shown and how it was measured ('Figure 1. ...'), two lines at most"
+        },
+        {
+          "idx": 3,
+          "type": "body",
+          "name": "Takeaways",
+          "purpose": "Two or three takeaways, one short line each, one per paragraph"
+        }
+      ]
+    },
+    {
+      "name": "Appendix",
+      "footer": false,
+      "placeholders": [
+        {
+          "idx": 0,
+          "type": "title",
+          "name": "Title",
+          "purpose": "Appendix or backup section title"
+        },
+        {
+          "idx": 1,
+          "type": "body",
+          "name": "Label",
+          "purpose": "Optional short label above it, e.g. 'Backup'"
         }
       ]
     }

@@ -1,14 +1,20 @@
-"""Build a six-slide deck on every theme with deck.py and check it.
+"""Check the themes the way an agent uses them.
 
     .venv/bin/python themes/test_deck.py [OUT_DIR]
 
-Starts from each theme's *sample* deck so open_theme's slide removal is exercised,
-then checks: six slides, no placeholder left empty, every shape on the slide, and
-(when LibreOffice is installed) that the deck renders to six pages.
+For every theme: the layout contract (the first eleven layouts by name and order,
+each with the placeholder idx it has always had), a six-slide deck built with
+deck.py on the theme's *sample* deck (so open_theme's slide removal is exercised)
+with no placeholder left empty and every shape on the slide, both decks of
+samples.py without one fit warning, and what a wrong fill does: a text far too
+long for a heading is reported, runs downward and moves its body, and never sits
+above its own box. Then a .potx template and themes made from a description.
+When LibreOffice is installed the six-slide decks are rendered too.
 """
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,12 +22,20 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 from pptx import Presentation
+from pptx.enum.text import MSO_ANCHOR
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "agent" / "skills" / "decks" / "scripts"))
+sys.path.insert(0, str(HERE))
+import deck  # noqa: E402
+import samples  # noqa: E402
+import themekit  # noqa: E402
 from deck import add, add_chart, add_picture, layouts, open_theme  # noqa: E402
 
-SOFFICE = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+SOFFICE = shutil.which("soffice") or "/Applications/LibreOffice.app/Contents/MacOS/soffice"
+PDFTOPPM = shutil.which("pdftoppm") or "/opt/homebrew/bin/pdftoppm"
+LONG = ("This text is far too long for a short label and was put into the wrong placeholder by mistake, "
+        "so it runs on for several lines where a few words were expected")
 
 
 def figure_png(path: Path):
@@ -34,11 +48,19 @@ def figure_png(path: Path):
     im.save(path)
 
 
+def contract(theme: str):
+    """The first eleven layouts, in order, each with the idx older decks fill."""
+    prs = Presentation(str(HERE / "out" / f"{theme}.pptx"))
+    found = layouts(prs)
+    assert [n for n, _ in found] == themekit.LAYOUT_NAMES, f"{theme}: {[n for n, _ in found]}"
+    for (name, phs), (want, idx) in zip(found, themekit.CONTRACT.items()):
+        assert name == want, f"{theme}: layout {name!r} where {want!r} has always been"
+        assert set(idx) <= {i for i, _, _ in phs}, f"{theme}: {name} lost a placeholder idx ({idx})"
+
+
 def build(theme: str, out: Path) -> Path:
     prs = open_theme(HERE / "out" / f"{theme}-sample.pptx", footer="Operations  ·  November 2026")
     assert len(prs.slides) == 0
-    names = [n for n, _ in layouts(prs)]
-    assert len(names) == 11 and names[0] == "Title" and names[-1] == "Closing", names
     add(prs, "Title", title="Quarterly review", p1=["Operations", "November 2026"])
     add(prs, "Title and Content", title="Shipping times fell by a third",
         p1=["Median delivery 2.1 days, down from 3.2", ("Largest gain in the north", 1),
@@ -74,20 +96,67 @@ def check(path: Path):
                     f"slide {n}: {sh.name} off the slide"
 
 
+def normal_content_fits(theme: str, out: Path):
+    """The two realistic decks give no fit warning on any theme."""
+    before = len(deck.WARNINGS)
+    tpl = HERE / "out" / f"{theme}.pptx"
+    picture = themekit.sample_picture(out / "micrograph.png")
+    samples.research_talk(deck, tpl, out, picture)
+    samples.project_update(deck, tpl, out)
+    assert deck.WARNINGS[before:] == [], f"{theme}: {deck.WARNINGS[before:]}"
+
+
+def wrong_fill_degrades(theme: str):
+    """Text far too long for a heading: reported, anchored at the top, its body moved below it."""
+    prs = open_theme(HERE / "out" / f"{theme}.pptx")
+    lay = {p.placeholder_format.idx: p for p in deck._layout(prs, "Comparison").placeholders}
+    before = len(deck.WARNINGS)
+    s = add(prs, "Comparison", title="Two options", p1=LONG, p2=["One", "Two"], p3="Short", p4=["One", "Two"])
+    told = deck.WARNINGS[before:]
+    assert len(told) == 1 and 'idx 1 "Left Heading"' in told[0], f"{theme}: {told}"
+    del deck.WARNINGS[before:]
+    ph = {p.placeholder_format.idx: p for p in s.placeholders}
+    anchor = ph[1].text_frame.vertical_anchor or lay[1].text_frame.vertical_anchor  # its own, else the layout's
+    assert anchor == MSO_ANCHOR.TOP, f"{theme}: the long heading still grows upward"
+    assert ph[2].top > lay[2].top, f"{theme}: the body under the long heading did not move"
+    assert ph[4].top == lay[4].top and ph[0].top == lay[0].top, f"{theme}: something else moved"
+    assert ph[2].top + ph[2].height <= prs.slide_height, f"{theme}: the body left the slide"
+    # A title far too long pushes the headings down, and a heading anchored at its bottom then starts at
+    # its new top: its text is under the title's, not where it was.
+    s = add(prs, "Comparison", title=LONG + " " + LONG, p1="Left", p2=["One"], p3="Right", p4=["Two"])
+    ph = {p.placeholder_format.idx: p for p in s.placeholders}
+    assert ph[1].top > lay[1].top and ph[3].top > lay[3].top, f"{theme}: headings under a long title did not move"
+    for idx in (1, 3):
+        assert (ph[idx].text_frame.vertical_anchor or lay[idx].text_frame.vertical_anchor) == MSO_ANCHOR.TOP, \
+            f"{theme}: a pushed heading kept its text at the bottom"
+    del deck.WARNINGS[before:]
+    # Text in a picture placeholder is said, and a step row with too much text too.
+    add(prs, "Picture", title="A picture", p1="text in the picture placeholder")
+    assert any("is for a picture" in w for w in deck.WARNINGS[before:]), f"{theme}: {deck.WARNINGS[before:]}"
+    del deck.WARNINGS[before:]
+    s = add(prs, "Timeline", title="Steps")
+    deck.add_steps(s, 1, [("Step", LONG + " " + LONG)] * 4)
+    assert any("add_steps" in w for w in deck.WARNINGS[before:]), f"{theme}: no warning for steps that do not fit"
+    del deck.WARNINGS[before:]
+    try:
+        deck.add_steps(add(prs, "Timeline", title="No steps"), 1, [])
+        raise AssertionError("add_steps took an empty list")
+    except ValueError:
+        pass
+
+
 def render(path: Path) -> int:
-    subprocess.run([str(SOFFICE), "--headless", "-env:UserInstallation=file:///tmp/lo-themes-profile",
+    subprocess.run([SOFFICE, "--headless", f"-env:UserInstallation=file://{path.parent.resolve()}/lo-profile",
                     "--convert-to", "pdf", "--outdir", str(path.parent), str(path)],
-                   check=True, capture_output=True, timeout=180)
+                   check=True, capture_output=True, timeout=300)
     pdf = path.with_suffix(".pdf")
-    subprocess.run(["/opt/homebrew/bin/pdftoppm", "-png", "-r", "60", str(pdf), str(path.with_suffix(""))],
-                   check=True)
+    subprocess.run([PDFTOPPM, "-png", "-r", "60", str(pdf), str(path.with_suffix(""))], check=True)
     return len(list(path.parent.glob(path.stem + "-*.png")))
 
 
 def template_and_made_theme(out: Path):
     """A .potx opens as a template; a theme made from a description keeps every layout."""
     import zipfile
-    import themekit
     potx = out / "lab-template.potx"
     with zipfile.ZipFile(HERE / "out" / "academic.pptx") as src, zipfile.ZipFile(potx, "w") as dst:
         for item in src.infolist():
@@ -103,27 +172,36 @@ def template_and_made_theme(out: Path):
                            cover="color", notes=notes)
     themekit.write_theme(spec, out / "forest.pptx", out / "forest-sample.pptx")
     check_sample = Presentation(str(out / "forest-sample.pptx"))
-    assert len(check_sample.slides) == 11
+    assert len(check_sample.slides) == len(themekit.LAYOUT_NAMES)
     dark = themekit.derive("academic", "Night", accent="#9B8CFF", background="#140F2D", notes=notes)
     assert dark["dark"]
     themekit.write_theme(dark, out / "night.pptx")
+    # Every curated theme takes every option of `make` and still builds and passes its colour checks.
+    for base in themekit.THEMES:
+        for cover in ("plain", "color"):
+            made = themekit.derive(base, "Made", accent="#0B6E4F", cover=cover, title_rule="yes", title_size=30,
+                                   body_size=22, bullets="■,–", notes=notes)
+            themekit.write_theme(made, out / f"made-{base}-{cover}.pptx")
     try:
         themekit.derive("academic", "Bad", body_size=10)
         raise AssertionError("a 10 pt body was accepted")
     except themekit.ThemeError:
         pass
-    print(f"template and made themes: ok  ({'; '.join(notes) or 'no notes'})")
+    print(f"template and made themes: ok  ({len(notes)} notes)")
 
 
 def main(argv):
     out = Path(argv[0]) if argv else Path(tempfile.mkdtemp(prefix="deck-test-"))
     out.mkdir(parents=True, exist_ok=True)
-    for theme in ("academic", "classic", "business", "dark"):
-        deck = build(theme, out)
-        check(deck)
-        pages = render(deck) if SOFFICE.exists() else None
+    for theme in themekit.THEMES:
+        contract(theme)
+        made = build(theme, out)
+        check(made)
+        normal_content_fits(theme, out)
+        wrong_fill_degrades(theme)
+        pages = render(made) if Path(SOFFICE).exists() else None
         assert pages in (None, 6), f"{theme}: rendered {pages} pages"
-        print(f"{theme}: ok  {deck}" + (f"  ({pages} pages rendered)" if pages else "  (LibreOffice not found)"))
+        print(f"{theme}: ok  {made}" + (f"  ({pages} pages rendered)" if pages else "  (LibreOffice not found)"))
     template_and_made_theme(out)
 
 
