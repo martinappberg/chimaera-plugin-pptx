@@ -1,4 +1,4 @@
-From 94f9823b01a7e25e02c7834f81202b804561a588 Mon Sep 17 00:00:00 2001
+From 560b2c74b8c07cbb5873e06dae4daacd78661f26 Mon Sep 17 00:00:00 2001
 From: martinappberg <mkjberg@gmail.com>
 Date: Sat, 28 Nov 2026 09:59:27 -0800
 Subject: [PATCH 05/11] svg2pptx_native: place text as SVG does (dx, mathtext,
@@ -66,6 +66,8 @@ now reads as one line in order with its scripts (75 tspans joined, no
 label left split), dx and dominant-baseline land where resvg puts them.
 LibreOffice does not draw text outlines, so halos and outlined text
 need a PowerPoint check.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  .../foundation/tools/svg2pptx_native.py       | 337 ++++++++++++++----
  1 file changed, 262 insertions(+), 75 deletions(-)

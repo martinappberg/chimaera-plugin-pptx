@@ -1,4 +1,4 @@
-From ef7a91980bbc3dce7bfd30a124e16e2dd513d33d Mon Sep 17 00:00:00 2001
+From 109dd689167dca6b513fca2c7450daf2427cd577 Mon Sep 17 00:00:00 2001
 From: martinappberg <mkjberg@gmail.com>
 Date: Sat, 28 Nov 2026 09:52:06 -0800
 Subject: [PATCH 04/11] svg2pptx_native: map gradient space, gradientTransform
@@ -43,6 +43,8 @@ userSpaceOnUse via href, skewX, repeat, reflect, centred and small
 radial, elliptical userSpaceOnUse radial, off-centre radial, gradient
 strokes) rendered with LibreOffice against resvg: mean pixel difference
 19.2 -> 2.6; every linear case matches visually.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  .../foundation/tools/svg2pptx_native.py       | 196 ++++++++++++------
  1 file changed, 133 insertions(+), 63 deletions(-)

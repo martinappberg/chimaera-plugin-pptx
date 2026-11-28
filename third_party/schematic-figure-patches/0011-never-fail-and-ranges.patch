@@ -1,4 +1,4 @@
-From 10c5eed8db4bdcc5bc9fade8334597dfa4072322 Mon Sep 17 00:00:00 2001
+From d42a0d1c62687bd0e5b022d19d6f3dffcb6ef31d Mon Sep 17 00:00:00 2001
 From: martinappberg <mkjberg@gmail.com>
 Date: Sat, 28 Nov 2026 10:32:59 -0800
 Subject: [PATCH 11/11] svg2pptx_native: never fail a conversion, and write no
@@ -34,6 +34,8 @@ Checked: 133 SVGs (the test set, probe files and edge cases: zero
 viewBox, a 1e30 scale, NaN/overflowing path numbers, control
 characters, CSS custom properties) convert without an exception, every
 deck saves and reopens with python-pptx, and the failures are counted.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  .../foundation/tools/svg2pptx_native.py       | 131 +++++++++++++++---
  1 file changed, 110 insertions(+), 21 deletions(-)

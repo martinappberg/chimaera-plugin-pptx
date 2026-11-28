@@ -5,10 +5,10 @@ Groundwork for stage A5 (icons and drawn figures as real PowerPoint shapes). Not
 ## In short
 
 - **Icons convert exactly, once the converter reads the root `<svg>`.** Upstream's converter ignores presentation attributes on the root element, where Lucide and most icon sets put `fill="none" stroke="currentColor"`: all 20 test icons came out as black blobs, and the converter counted nothing as dropped. With patch 0006 they match the original to within 0 to 0.9% of the drawn pixels.
-- **Plots convert well, with live text.** Four of the five test plots are native after the patches (a heatmap's image is kept, mathtext stays on one line). A plot that draws every point (1,500 points, 1,547 objects) is over the cap and stays a picture.
+- **Plots convert well, with live text.** Four of the five test plots are native after the patches (a heatmap's image is kept, math text stays on one line), and in real PowerPoint their labels sit where the original has them (median offset 0 px vertically at 1600 px slide width). A plot that draws every point (1,500 points, 1,547 objects) is over the cap and stays a picture.
 - **Flat schematics convert well; shaded art does not, and says so.** Arrowheads are drawn from the marker's own geometry, non-convex clips are baked into the shapes, gradient transforms are applied. What still has no PowerPoint form (glow, masks, text used as a clip, patterns) is counted, and the rule keeps those figures as pictures.
 - **An SVG kept as a picture works in PowerPoint.** No repair prompt; PowerPoint and LibreOffice both draw the SVG itself, not the PNG fallback. PowerPoint draws eleven SVG features wrongly (list below); matplotlib writes none of them.
-- **Decks holding the large converted figures failed in PowerPoint.** The deck of five converted plots (one slide is the 1,547-object scatter) opened, but its PDF export wrote nothing and the presentation closed; the deck of the two figures from upstream's engine (1,123 and 223 objects) never opened, and PowerPoint opened nothing afterwards. Decks whose largest slide has 208 objects were fine. Which slide, and whether it is the object count or something else in it, is not isolated: see "Not verified".
+- **A negative line spacing makes PowerPoint for Mac unable to open a deck, and upstream's converter writes one.** For matplotlib math text (a raised glyph placed by its own `y`) upstream writes `<a:lnSpc><a:spcPct val="-13780"/>`. A single-slide deck holding it never opens, and PowerPoint then opens nothing else until restarted; inside a larger deck the PDF export writes nothing and the presentation closes. Reproduced twice. The patched converter keeps such a label on one line and checks every value against its range: its decks open, including single slides of 1,123 and 1,547 objects and the whole 39-slide set. Size was not the cause.
 
 ## What was measured
 
@@ -19,7 +19,7 @@ The fixed test set is `svg/testset/` (39 SVGs, 0.6 MB with its generators): 2 co
 - **Dropped, counted**: the converter's own `warn` counter. **Visible approximations**: its `approx` entries that change the look. **Dropped, not counted**: what the harness finds in the SVG but not in the deck, independently of the converter.
 - **Rule**: what `svg/choose.py` decides from the converter's report alone.
 
-LibreOffice stands in for PowerPoint in this table. It cannot tell us where PowerPoint puts a label to the pixel, and it did not show the failures PowerPoint has with large figures.
+LibreOffice stands in for PowerPoint in this table: it cannot tell us where PowerPoint puts a label to the pixel, and it opened without complaint the deck that PowerPoint cannot open. The patched converter's decks were therefore scored in real PowerPoint too: see "In real PowerPoint" below.
 
 ## Before and after the patches
 
@@ -63,7 +63,7 @@ Every file's picture and the full reports are rebuilt by the commands in [svg/RE
 
 ## What the patches change
 
-Eleven patches against upstream, one topic each, in [third_party/schematic-figure-patches/](../third_party/schematic-figure-patches/README.md) with a description per patch ready for an upstream pull request. Upstream is a pinned submodule and is never edited; `apply.py` applies the patches to a copy. Whether any of them is sent upstream is the maintainer's decision: nothing was opened or sent.
+Eleven patches against upstream, one topic each, in [third_party/schematic-figure-patches/](../third_party/schematic-figure-patches/README.md) with a description per patch ready for an upstream pull request. Upstream is a pinned submodule and is never edited; `apply.py` applies the patches to a copy. The maintainer decided to send them: they are upstream as one pull request of eleven commits, [lgwrightlab/schematic-figure#1](https://github.com/lgwrightlab/schematic-figure/pull/1), opened 2026-11-28. Until it is merged the plugin must use a patched copy; when it is, the submodule moves to the merged commit and the patch files that landed are deleted.
 
 | Patch | What it fixes | Graphics differ, before → after |
 |---|---|---|
@@ -100,7 +100,7 @@ The list in (2) is an allowlist of two (`SMALL_APPROX`: a stroke kept past a cli
 
 **The rule is only as good as the converter's counting.** It reads the report and nothing else. On the unpatched upstream converter it says "shapes: nothing dropped" for all 20 Lucide icons, which are in fact drawn as black blobs, because upstream counts nothing there. The patches close every silent loss found so far: on this test set the harness's independent column is empty after them (apart from its two reading artefacts), and the review of this work found further ones (colour names drawn black, filter primitives beside a shadow, coordinates out of range, a crash on CSS custom properties) that patches 0009 to 0011 now count. That is evidence, not proof, that nothing else is dropped silently. So the rule ships with the patched converter or not at all, and a later insert tool should keep the harness's independent check as a test on the converter it bundles.
 
-**The cap: 400 objects** (shapes, text boxes and pictures; groups are not counted). On the test set, icons make 1 to 11 objects, flat schematics 37 to 82, plots 72 to 128, a shaded illustration 191 to 223, and the two files over 1,000 (a 1,500-point scatter, a dense figure from upstream's engine) sat in the two decks PowerPoint failed on, which is suggestive and no more: the failing slide was not isolated. Nothing in the set lies between 223 and 1,123, so 400 is a choice inside that gap, taken from the plan's figure: it has not been tuned by editing figures of 300 to 800 shapes in PowerPoint.
+**The cap: 400 objects** (shapes, text boxes and pictures; groups are not counted). On the test set, icons make 1 to 11 objects, flat schematics 37 to 82, plots 72 to 128, a shaded illustration 191 to 223, and two files are over 1,000 (a 1,500-point scatter, a dense figure from upstream's engine). PowerPoint opens and exports both, so the cap is about what stays pleasant to select, edit and animate, not about what PowerPoint can load. Nothing in the set lies between 223 and 1,123, so 400 is a choice inside that gap, taken from the plan's figure: it has not been tuned by editing figures of 300 to 800 shapes in PowerPoint.
 
 ## SVG as a picture
 
@@ -130,20 +130,35 @@ Drawn wrongly by PowerPoint (`svg/picture/features.py` reports each with what to
 
 A missing or web font falls back to a sans-serif, so label widths change. The earlier list of suspects (filters, masks, foreignObject, external fonts) was half right: masks and most filters are fine, `feDropShadow` and `textPath` are the ones that lose content.
 
-## Real PowerPoint: what ran and what did not
+## In real PowerPoint
 
-Ran (PowerPoint for Mac 16.115.2, AppleScript, decks opened in the background and closed by name without saving):
+PowerPoint for Mac 16.115.2 on macOS 27.2, scripted with AppleScript: each deck opened in the background, exported with `save as PDF` beside itself, and closed by name without saving. The PDF was scored by the same harness (`--rendered-pdf`) against the same resvg reference.
 
-- `svgpic-marked.pptx` and `svgpic-probes.pptx`: opened with no repair prompt; PDF export and movie export; compared with the reference renders by `svg/picture/compare.py`.
-- Converted decks from the unpatched converter, one per test group: controls, Lucide icons, filled icons and schematics opened with no repair prompt and exported to PDF. The plots deck opened, but `save as PDF` wrote no file and the presentation was gone seconds later. The upstream-engine deck never appeared after `open`, and after it PowerPoint opened nothing at all, not even a small deck that had exported minutes earlier (an untitled empty window was left behind). It was left in that state for the maintainer to restart.
+Every deck from the patched converter opened with no repair prompt and exported: the controls, the 20 icons, the filled icons, the schematics, each plot, the 223-object and 1,123-object figures from upstream's engine, the 1,547-object scatter, and all 39 files in one deck (39 pages).
 
-Not run, because PowerPoint was stuck from then on:
+| File (patched converter) | Graphics differ, LibreOffice (%) | Graphics differ, PowerPoint (%) | Median label offset in PowerPoint (px: x, y) |
+|---|---|---|---|
+| 20 Lucide icons | 0 to 0.89 | 0.00 | no text |
+| 5 filled icons | 0 to 0.01 | 0.00 | no text |
+| control/labels | 0.08 | 0.00 | 0, -2 |
+| plots/grouped-bars | 3.48 | 2.15 | 0, 0 |
+| plots/heatmap | 2.22 | 1.47 | 0, 0 |
+| plots/kaplan-meier | 3.28 | 2.73 | 0, 0 |
+| plots/two-panel | 18.64 | 16.19 | -1, 0 |
+| plots/volcano | 11.69 | 11.63 | 0, 0 |
+| schematics/markers | 0.36 | 0.03 | 0, 0 |
+| schematics/pathway | 0.25 | 0.02 | 0, -1 |
+| schematics/clips | 23.51 | 23.50 | 0, -1 |
+| schematics/gradients-effects | 19.62 | 16.06 | 0, 0 |
+| schematics/illustrated-cell | 17.48 | 9.35 | 0, -1 |
+| upstream-engine/demo | 9.08 | 10.01 | 1, 0 |
+| upstream-engine/bio-motors-trees | 0.96 | 1.23 | 0, 0 |
 
-- Scoring PowerPoint's render of the converted decks (label positions, superscripts, text halos, radial gradients, flipped pictures). The PDFs that were exported before the hang were not scored either.
-- Any deck made by the patched converter.
-- Which slide and what in it breaks PowerPoint.
+PowerPoint is the closer of the two renderers on almost every file. The superscript labels that LibreOffice lowers sit right in PowerPoint ([img/shapes-two-panel-powerpoint.jpg](img/shapes-two-panel-powerpoint.jpg): original, patched in LibreOffice, patched in PowerPoint), so `two-panel`'s remaining 16% is not label placement; what it is was not tracked down. The offsets are the harness's estimate at 1600 px slide width (1 px is 0.6 pt on a 13.33 inch slide).
 
-To run them (after a restart, small decks first, the two large files last and one slide at a time):
+**What made PowerPoint hang.** The unpatched converter's `plots/two-panel` slide, and only that one of the 39: 58 paragraphs with a negative line spacing (`a:spcPct` down to -13780), which upstream derives from the upward step between math-text glyphs. As a single-slide deck it never appeared after `open`, and PowerPoint opened no other file afterwards (an untitled window with no presentation is left behind) until it was quit and started again. Inside a 5-slide or 39-slide deck the deck opened, `save as PDF` returned at once and wrote nothing, and the presentation closed by itself. Seen twice, the second time on purpose with one slide at a time; the other four unpatched plots opened and exported. The schema's range for that value starts at 0, and patch 0011 now refuses to write anything outside its range.
+
+To repeat the scoring:
 
 ```sh
 python third_party/schematic-figure-patches/apply.py /tmp/svgm/patched
@@ -156,8 +171,8 @@ python svg/measure.py --out /tmp/svgm/after-ppt --converter /tmp/svgm/patched/to
 
 ## Not verified
 
-- Everything in the before and after table is LibreOffice's drawing. Label positions, superscript lines, text outlines (LibreOffice does not draw them), the radial gradient mapping and flipped pictures from the patched converter have not been seen in PowerPoint.
-- Why PowerPoint fails on those two decks, and on which slide. A scan of the slide XML found no value outside its schema type; whether it is the number of freeform shapes, the 2 MB slide, or one construct is open. It was not retried, to avoid hanging PowerPoint again. These decks came from the unpatched converter.
+- In PowerPoint the patched decks were checked through its PDF export and the harness's numbers, plus a look at the plots and the gradient sheet. Text outlines and halos, flipped pictures and the radial gradient mapping were not each inspected by eye, and nothing was edited by hand in PowerPoint (ungrouping, recolouring, animating a part).
+- Whether other out-of-range values also hang PowerPoint. One was found (negative line spacing); patch 0011 keeps every value it writes inside its DrawingML range, but only that one was tried in PowerPoint.
 - PowerPoint for Windows and PowerPoint on the web, for both the SVG picture and the converted shapes. PowerPoint's editing view as distinct from the slide show. "Convert to Shape" on an SVG picture.
 - Chimaera's own viewer on any of these decks.
 - The cap of 400 (see above).

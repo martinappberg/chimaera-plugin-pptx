@@ -1,4 +1,4 @@
-From ff99c112390d8c2d99597eac7d96123e82b2bd68 Mon Sep 17 00:00:00 2001
+From ea92ee61ea33d6f29766482ba92acf1432b1e9bf Mon Sep 17 00:00:00 2001
 From: martinappberg <mkjberg@gmail.com>
 Date: Sat, 28 Nov 2026 09:44:13 -0800
 Subject: [PATCH 01/11] svg2pptx_native: draw SVG markers (arrowheads) from
@@ -33,6 +33,8 @@ and dashed paths, both orient modes, both marker units, own paint,
 marker-mid on polyline and polygon, markers from style and from a
 group) converted, opened with python-pptx, rendered with LibreOffice
 and compared with resvg: heads at the same place, angle and size.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  .../foundation/tools/svg2pptx_native.py       | 259 ++++++++++++++++--
  1 file changed, 241 insertions(+), 18 deletions(-)

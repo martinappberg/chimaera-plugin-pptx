@@ -1,4 +1,4 @@
-From 61659830c40b086492a97a046aec598b00dee7bf Mon Sep 17 00:00:00 2001
+From 2d07922d68e84bbcec2c0660b27b601df35251b8 Mon Sep 17 00:00:00 2001
 From: martinappberg <mkjberg@gmail.com>
 Date: Sat, 28 Nov 2026 10:02:24 -0800
 Subject: [PATCH 08/11] svg2pptx_native: name shapes and groups from
@@ -20,6 +20,8 @@ Checked: a test file with an Inkscape-labelled group, a path with
 aria-label and a title, a group with only a title, an id'd rect and an
 id'd text: the slide XML holds "Nucleus", "Membrane", "Legend block",
 "r1" and "lbl".
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  .../foundation/tools/svg2pptx_native.py             | 13 +++++++++++--
  1 file changed, 11 insertions(+), 2 deletions(-)

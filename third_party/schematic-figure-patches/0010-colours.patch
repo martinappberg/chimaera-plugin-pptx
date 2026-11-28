@@ -1,4 +1,4 @@
-From 1cbc4601d4475938c9b4b9e30c3c3ce222f7b38a Mon Sep 17 00:00:00 2001
+From 7ae1c405a40ddd3b01a544b064a622188469be71 Mon Sep 17 00:00:00 2001
 From: martinappberg <mkjberg@gmail.com>
 Date: Sat, 28 Nov 2026 10:31:42 -0800
 Subject: [PATCH 10/11] svg2pptx_native: read every CSS colour; count a paint
@@ -25,6 +25,8 @@ Checked: crimson, rebeccapurple, darkslategray, hsl(0,100%,50%),
 hsl(120deg 100% 25% / 50%), rgb(100% 0% 0% / 0.5), #f008 and
 #11223344 parse to the values browsers use; "foo" and "#ggg" are
 counted and not drawn. Unit tests in the caller's test suite.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  .../foundation/tools/svg2pptx_native.py       | 109 +++++++++++++-----
  1 file changed, 81 insertions(+), 28 deletions(-)

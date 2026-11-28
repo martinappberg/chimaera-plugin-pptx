@@ -1,4 +1,4 @@
-From 220e9cefa3badd7552d19010e5306c499996dab0 Mon Sep 17 00:00:00 2001
+From 21d630236992ac69eae258b786db2c13be7c63de Mon Sep 17 00:00:00 2001
 From: martinappberg <mkjberg@gmail.com>
 Date: Sat, 28 Nov 2026 09:48:54 -0800
 Subject: [PATCH 02/11] svg2pptx_native: apply any clip path by cutting the
@@ -47,6 +47,8 @@ two circles, objectBoundingBox triangle, rotated clipPath, evenodd
 ring, nested group and leaf clips, clip on a clipPath, a picture in a
 circle, kidney and compound clips) rendered with LibreOffice match the
 resvg rendering; mean pixel difference on the clip sheet 29.4 -> 0.6.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  .../foundation/tools/svg2pptx_native.py       | 655 +++++++++++++-----
  1 file changed, 475 insertions(+), 180 deletions(-)

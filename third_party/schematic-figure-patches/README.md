@@ -15,7 +15,7 @@ python third_party/schematic-figure-patches/apply.py /tmp/patched --upto 4   # o
 python svg/measure.py --converter /tmp/patched/tools --out /tmp/after --compare /tmp/before
 ```
 
-To send a patch upstream: clone upstream, check out the base commit, `git am 0001-markers.patch` (and the ones before the one you want), push a branch and open the pull request yourself; the commit message is the description. The tests are `svg/tests/test_converter_patches.py` (run `python -m unittest discover -s svg/tests -t .` from the repository root): they apply the patches to a temporary copy and read the slide XML that tiny SVGs produce; they skip when the submodule or python-pptx/lxml is missing.
+The series was sent upstream on 2026-11-28 as one pull request of eleven commits, [lgwrightlab/schematic-figure#1](https://github.com/lgwrightlab/schematic-figure/pull/1), from the branch `svg2pptx-native-fixes` of the fork `martinappberg/schematic-figure`; the patch files here are `git format-patch` of that branch. When upstream merges, move the submodule to the merged commit and delete the patches that landed. To send a patch on its own: clone upstream, check out the base commit, `git am 0001-markers.patch` (and the ones before the one you want), push a branch and open the pull request yourself; the commit message is the description. The tests are `svg/tests/test_converter_patches.py` (run `python -m unittest discover -s svg/tests -t .` from the repository root): they apply the patches to a temporary copy and read the slide XML that tiny SVGs produce; they skip when the submodule or python-pptx/lxml is missing.
 
 ## The patches
 
@@ -144,16 +144,13 @@ New `approx`, each marked small (at most about a pixel, or a dash phase) or look
 
 Of upstream's own approx keys, `pattern fill: solid fallback`, `textPath -> straight text along the chord`, `sheared or mirrored text drawn unsheared`, `group opacity pushed down to children`, `blur filter -> soft edge`, `rounded rect with elliptic corners: circular corners used` and `fill-rule evenodd: PowerPoint decides holes` all change the look. Only the first two keys of the table are small.
 
-## What needs a real PowerPoint check
+## What was checked in real PowerPoint, and what still needs it
 
-LibreOffice cannot confirm these; each was written from the DrawingML spec and SVG maths.
+PowerPoint for Mac 16.115.2, 2026-11-28 (details and the table: [docs/svg-to-shapes.md](../../docs/svg-to-shapes.md), "In real PowerPoint"). Every deck from the patched converter opened with no repair prompt and exported to PDF, including all 39 test files in one deck and single slides of 1,123 and 1,547 objects; that covers the pictures with `flipV`, `a:srcRect` and a clip outline, gradient strokes and repeated stops as far as opening goes. Scored against resvg, PowerPoint is closer than LibreOffice on almost every file (icons 0.00%, markers 0.03%), and labels sit within 1 px at 1600 px slide width, including labels with a raised run: LibreOffice lowers such a line, PowerPoint does not.
 
-- Text outlines: halos (outline copy behind) and stroked text use `a:ln` in `a:rPr`, which LibreOffice does not draw.
-- Labels with a raised run (superscripts, mathtext such as 10^-2): LibreOffice lowers the whole line by the raise; whether PowerPoint does is upstream's open `SCRIPT_AUTO` calibration.
-- `dominant-baseline` and the `spc` used for dx and joined glyph runs: positions depend on PowerPoint's advance widths matching Arial's metrics.
-- Radial gradients: the model that PowerPoint's circle path reaches the farthest box corner from an off-centre `fillToRect` and stretches with the box; LibreOffice draws radial fills as circles of its own size.
-- Gradient strokes (LibreOffice draws them in one colour) and repeated stops with equal positions (hard stops) in `reflect`/`repeat`.
-- Pictures with `flipV`, with `a:srcRect`, and with a `custGeom` outline (clip): their look and that the file opens without a repair prompt.
+The unpatched converter writes a negative line spacing for matplotlib math text, and PowerPoint for Mac cannot open a deck that holds one (it then opens no other file until restarted). Patches 0005 and 0011 remove it.
+
+Still not inspected one by one in PowerPoint: text outlines and halos (`a:ln` in `a:rPr`), `dominant-baseline` offsets and the `spc` used for `dx`, the radial gradient model (off-centre `fillToRect`), and hard stops in `reflect`/`repeat`. PowerPoint for Windows and the web are unchecked.
 
 ## What the patches still do not handle
 

@@ -1,4 +1,4 @@
-From ce59e903f1f48340c10fbe3f4e35409884741a55 Mon Sep 17 00:00:00 2001
+From e00f5e7492929f2101471a3682f59eb90145e406 Mon Sep 17 00:00:00 2001
 From: martinappberg <mkjberg@gmail.com>
 Date: Sat, 28 Nov 2026 10:03:56 -0800
 Subject: [PATCH 09/11] svg2pptx_native: read <style> sheets and style
@@ -53,6 +53,8 @@ unsupported child combinator, an @media block, inline style beating a
 class, style opacity and display:none, a non-scaling stroke and a
 draw.io-style switch: rendered with LibreOffice it matches resvg, and
 the two dropped CSS rules are counted.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  .../foundation/tools/svg2pptx_native.py       | 207 +++++++++++++++++-
  1 file changed, 198 insertions(+), 9 deletions(-)

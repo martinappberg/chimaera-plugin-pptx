@@ -23,8 +23,9 @@ from dataclasses import dataclass, field
 from typing import Mapping
 
 # Objects on one slide past which native shapes are refused. On the test set (docs/svg-to-shapes.md) icons make
-# 1 to 11 objects, flat schematics 37 to 82, plots 72 to 128, a shaded illustration about 200, and the two files
-# over 1,000 sat in the decks PowerPoint failed to export or open. Nothing lies between 223 and 1,123, so 400 is
+# 1 to 11 objects, flat schematics 37 to 82, plots 72 to 128, a shaded illustration about 200, and two files are
+# over 1,000. PowerPoint opens and exports those too, so the cap is about what stays pleasant to select, edit
+# and animate, and about an agent's shape list staying readable. Nothing lies between 223 and 1,123, so 400 is
 # a choice inside that gap, not a measured limit.
 SHAPE_CAP = 400
 

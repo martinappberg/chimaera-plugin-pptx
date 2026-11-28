@@ -1,4 +1,4 @@
-From bc73821cf52c90e7a981ffbd1c08b314e5bb9864 Mon Sep 17 00:00:00 2001
+From 65d098bebb71cfa00f803577544bbd7d45c3a50f Mon Sep 17 00:00:00 2001
 From: martinappberg <mkjberg@gmail.com>
 Date: Sat, 28 Nov 2026 10:00:43 -0800
 Subject: [PATCH 06/11] svg2pptx_native: read paint on the root <svg>, resolve
@@ -32,6 +32,8 @@ they were solid black shapes); a test icon with color on the root and
 on a group gives blue and red strokes; with --theme-color
 currentColor=accent1 --theme-color '#2ca02c=tx1' the deck holds accent1
 for both strokes and tx1 for the green fill.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  .../foundation/tools/svg2pptx_native.py       | 82 ++++++++++++++++---
  1 file changed, 70 insertions(+), 12 deletions(-)

@@ -1,4 +1,4 @@
-From 59487f7b014486b8667c30c29da3f3cfcaa57daf Mon Sep 17 00:00:00 2001
+From 1ff17744a3043e4f50945c33cb0d44c901133394 Mon Sep 17 00:00:00 2001
 From: martinappberg <mkjberg@gmail.com>
 Date: Sat, 28 Nov 2026 09:49:55 -0800
 Subject: [PATCH 03/11] svg2pptx_native: fill overlapping and self-crossing
@@ -26,6 +26,8 @@ Checked: two overlapping circles in one path, a pentagram under both
 rules and an evenodd ring drawn with two clockwise subpaths: rendered
 with LibreOffice they now match resvg (mean pixel difference 5.9 ->
 0.4); ordinary icon paths with counter-wound holes are left untouched.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  .../foundation/tools/svg2pptx_native.py       | 76 ++++++++++++++++++-
  1 file changed, 72 insertions(+), 4 deletions(-)
