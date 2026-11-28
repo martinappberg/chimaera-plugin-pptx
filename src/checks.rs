@@ -288,14 +288,28 @@ pub fn off_slide(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
     }
 }
 
+/// Text read against the paint drawn behind it: its shape's fill (each
+/// colour of a gradient), else the slide's background. Large text (18 pt,
+/// or 14 pt bold) needs 3:1, other text 4.5:1 (WCAG). A warning when the
+/// text is under 3:1 against every colour behind it; a note when it falls
+/// short only somewhere (part of a gradient) or only of the stricter mark.
 fn contrast(slide: &Slide, out: &mut Vec<Finding>) {
     for s in &slide.shapes {
         if quiet_ph(s) || !s.has_text() {
             continue;
         }
-        let Some(bg) = s.fill.or(slide.bg) else {
+        let behind: Vec<crate::pptx::Rgb> = if !s.fill_rgbs.is_empty() {
+            s.fill_rgbs.clone()
+        } else if s.paint.as_ref().is_some_and(|p| p.name != "noFill") {
+            // A picture or an unknown paint: no colour to read against.
             continue;
+        } else {
+            slide.bg.into_iter().collect()
         };
+        if behind.is_empty() {
+            continue;
+        }
+        // Per run: (best ratio over the paint, worst ratio and its colour).
         let worst = s
             .paras
             .iter()
@@ -303,20 +317,29 @@ fn contrast(slide: &Slide, out: &mut Vec<Finding>) {
             .filter(|r| !r.text.trim().is_empty())
             .filter_map(|r| {
                 let c = r.color?;
-                let large = r.size >= 24.0 || (r.bold && r.size >= 18.66);
+                let large = r.size >= 18.0 || (r.bold && r.size >= 14.0);
                 let need = if large { 3.0 } else { 4.5 };
-                let ratio = c.contrast(bg);
-                (ratio < need).then_some((ratio, need, c))
+                let ratios: Vec<(f64, crate::pptx::Rgb)> =
+                    behind.iter().map(|b| (c.contrast(*b), *b)).collect();
+                let best = ratios.iter().map(|x| x.0).fold(0.0, f64::max);
+                let (low, bg) = ratios.into_iter().min_by(|x, y| x.0.total_cmp(&y.0))?;
+                (low < need).then_some((best, low, need, c, bg))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((ratio, need, c)) = worst {
+        if let Some((best, low, need, c, bg)) = worst {
+            let severity = if best < 3.0 { "warning" } else { "info" };
+            let part = if behind.len() > 1 {
+                "part of its fill, "
+            } else {
+                ""
+            };
             out.push(Finding::new(
                 slide.n,
                 Some(s),
-                "warning",
+                severity,
                 "contrast",
                 format!(
-                    "Text {} on {} has a contrast of {ratio:.1}:1 (it needs {need}:1 to read from the back of a room).",
+                    "Text {} on {part}{} has a contrast of {low:.1}:1 (it needs {need}:1 to read from the back of a room).",
                     c.css(),
                     bg.css()
                 ),
@@ -1632,6 +1655,53 @@ mod tests {
             }
             let name = p.rsplit('/').next().unwrap().to_string();
             println!("COUNT {name} {counts:?}");
+            if std::env::var("SHOW").is_ok() {
+                for f in static_checks(&d).iter().filter(|f| f.code == "contrast") {
+                    println!("   {}", f.line());
+                }
+            }
         }
+    }
+
+    /// Contrast is read against the paint drawn: white on solid Office
+    /// accent1 (4.0:1, large) is fine; white on ED7D31 (2.8:1) warns; white
+    /// on PowerPoint's default style gradient falls short only on its light
+    /// end: a note, not a warning.
+    #[test]
+    fn contrast_reads_the_paint_drawn() {
+        let solid = |hex: &str| {
+            let mut s = shape(
+                "S",
+                None,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 100,
+                    h: 100,
+                },
+                "Text",
+                18.0,
+            );
+            for r in s.paras.iter_mut().flat_map(|p| p.runs.iter_mut()) {
+                r.color = Some(crate::pptx::Rgb(255, 255, 255));
+            }
+            let v = u32::from_str_radix(hex, 16).unwrap();
+            let c = crate::pptx::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+            s.fill = Some(c);
+            s.fill_rgbs = vec![c];
+            let d = deck(vec![s]);
+            let mut out = Vec::new();
+            contrast(&d.slides[0], &mut out);
+            out.first().map(|f| f.severity)
+        };
+        assert_eq!(solid("4F81BD"), None);
+        assert_eq!(solid("ED7D31"), Some("warning"));
+        let d = corpus("triggers");
+        let mut out = Vec::new();
+        contrast(&d.slides[0], &mut out);
+        assert!(
+            !out.is_empty() && out.iter().all(|f| f.severity == "info"),
+            "{out:#?}"
+        );
     }
 }

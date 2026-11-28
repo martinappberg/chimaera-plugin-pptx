@@ -627,14 +627,7 @@ fn pr_edits(text: &str, n: Node, pe: PrEdit, edits: &mut Vec<Edit>) {
 
 // ---- what emphasis holds: colours and opacity ----
 
-const COLOR_ELS: &[&str] = &[
-    "srgbClr",
-    "schemeClr",
-    "sysClr",
-    "prstClr",
-    "hslClr",
-    "scrgbClr",
-];
+use crate::pptx::{clr_xel as clr_el, COLOR_ELS};
 
 /// Folds a colour's alpha transforms into one `alpha`, times `op`.
 fn faded(c: &Clr, op: f64) -> Clr {
@@ -681,24 +674,6 @@ fn srgb(c: Rgba, op: f64) -> Clr {
     }
 }
 
-fn clr_el(c: &Clr) -> XEl {
-    XEl {
-        name: c.ty.clone(),
-        drawing: true,
-        attrs: c.attrs.clone(),
-        kids: c
-            .mods
-            .iter()
-            .map(|(n, v)| XEl {
-                name: n.clone(),
-                drawing: true,
-                attrs: v.iter().map(|v| ("val".to_string(), v.clone())).collect(),
-                kids: Vec::new(),
-            })
-            .collect(),
-    }
-}
-
 /// Every colour element in a paint replaced by `f`'s (None: unresolvable).
 fn map_colors(x: &XEl, f: &dyn Fn(&Clr) -> Option<Clr>, ok: &mut bool) -> XEl {
     let mut out = x.clone();
@@ -722,18 +697,12 @@ fn map_colors(x: &XEl, f: &dyn Fn(&Clr) -> Option<Clr>, ok: &mut bool) -> XEl {
     out
 }
 
-/// A style's paint with its placeholder colour (`phClr`) filled in.
-fn with_ph(x: &XEl, ph: &Clr) -> XEl {
-    let mut ok = true;
-    map_colors(x, &|c| Some(pptx::subst_ph(c, ph)), &mut ok)
-}
+use crate::pptx::subst_paint as with_ph;
 
 /// `p:style`'s reference (`fillRef`, `lnRef`): its index and colour.
 fn style_ref(n: Node, name: &str) -> Option<(u32, Clr)> {
-    let r = kid(n, NS_P, "style").and_then(|s| kid(s, NS_A, name))?;
-    let idx = r.attribute("idx")?.parse().ok()?;
-    let c = elems(r).next().map(timing::clr_el)?;
-    Some((idx, c))
+    let (idx, c) = pptx::style_ref(n, name)?;
+    Some((idx, c?))
 }
 
 /// What fills a shape as drawn: its own fill, else its style's.
@@ -1144,15 +1113,28 @@ fn held_edits(
             ));
         }
     } else if elem != "grpSp" {
-        // Fill.
-        let drawn = drawn_fill(n, &slide.styles);
+        // Fill: as drawn (its own, its style's, its layout's or master's
+        // placeholder's, its group's).
+        let drawn = slide
+            .shape(id)
+            .and_then(|s| s.paint.clone())
+            .or_else(|| drawn_fill(n, &slide.styles));
         let real = drawn
             .as_ref()
             .is_some_and(|d| d.name != "noFill" && d.name != "grpFill");
+        // A colour from the file is written only as a colour element.
+        let writable = |c: &Clr| COLOR_ELS.contains(&c.ty.as_str());
         match look.fill.as_ref() {
+            Some(h) if h.to.as_deref().is_some_and(|c| !writable(c)) => ok = false,
             Some(h) if h.to.is_some() => {
                 if real || h.solid || h.on == Some(true) || elem == "pic" {
                     pe.fill = Some(solid(&faded(h.to.as_ref().unwrap(), fill_op), &a));
+                }
+            }
+            // Switched off (`fill.on` false): no fill.
+            Some(h) if h.on == Some(false) && h.by.is_empty() => {
+                if real {
+                    pe.fill = Some(format!("<{a}noFill/>"));
                 }
             }
             held => {
@@ -1207,6 +1189,16 @@ fn held_edits(
         let mut new_paint: Option<XEl> = None;
         let mut new_w: Option<i64> = None;
         match look.line.as_ref() {
+            Some(h) if h.to.as_deref().is_some_and(|c| !writable(c)) => ok = false,
+            Some(h) if h.on == Some(false) && h.to.is_none() && h.by.is_empty() => {
+                if drawn_line {
+                    new_paint = Some(XEl {
+                        name: "noFill".into(),
+                        drawing: true,
+                        ..XEl::default()
+                    });
+                }
+            }
             Some(h) if h.to.is_some() => {
                 if drawn_line || h.on == Some(true) {
                     new_paint = Some(solid_el(&faded(h.to.as_ref().unwrap(), fill_op)));
@@ -1333,6 +1325,10 @@ fn held_edits(
                     // white), so the text is mixed with the slide behind
                     // and drawn opaque; with nothing under it, its alpha.
                     let shown: Option<Clr> = match held.as_ref() {
+                        Some(h) if h.to.as_deref().is_some_and(|c| !writable(c)) => {
+                            ok = false;
+                            None
+                        }
                         Some(h) if h.to.is_some() => h.to.as_deref().cloned(),
                         Some(h) if !h.by.is_empty() => {
                             let c = drawn.as_ref().and_then(|d| {
@@ -1842,13 +1838,20 @@ fn hold_on_model(orig: &Slide, out: &mut Slide, state: &State, span: i64) {
             )
         };
         if let Some(f) = held.and_then(|c| c.fill.as_ref()) {
+            if f.on == Some(false) && f.to.is_none() && f.by.is_empty() {
+                s.fill = None;
+                s.fill_rgbs.clear();
+            }
             let drawn = s
                 .fill_clr
                 .as_ref()
                 .and_then(|d| color::resolve(d, &palette));
             if f.to.is_some() || drawn.is_some() {
+                // A held colour fills it with one colour (a gradient turns
+                // solid, as in PowerPoint).
                 if let Some(c) = color::held_color(drawn, f, &palette) {
                     s.fill = Some(rgb(c));
+                    s.fill_rgbs = vec![rgb(c)];
                 }
             }
         }

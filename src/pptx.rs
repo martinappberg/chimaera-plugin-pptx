@@ -29,13 +29,10 @@ pub const NOTES_MAX: usize = 4_000;
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 impl Rgb {
-    fn hex(s: &str) -> Option<Rgb> {
-        let s = s.trim_start_matches('#');
-        if s.len() != 6 {
-            return None;
-        }
-        let v = u32::from_str_radix(s, 16).ok()?;
-        Some(Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+    /// A colour from the colour model, its channels rounded.
+    pub fn of(c: crate::color::Rgba) -> Rgb {
+        let b = crate::color::byte;
+        Rgb(b(c.r) as u8, b(c.g) as u8, b(c.b) as u8)
     }
 
     pub fn css(self) -> String {
@@ -143,8 +140,15 @@ pub struct Shape {
     pub rect: Option<Rect>,
     pub paras: Vec<Para>,
     pub fill: Option<Rgb>,
-    /// The colour of its fill as written (a solid fill, or its style's
-    /// `fillRef` colour), for colour arithmetic.
+    /// Every colour its fill paints (a gradient's stops), resolved: what
+    /// its text is read against.
+    pub fill_rgbs: Vec<Rgb>,
+    /// The paint that fills it as drawn: its own fill element, else its
+    /// style's (`phClr` filled in), else its layout's or master's
+    /// placeholder's; a group fill is its group's paint.
+    pub paint: Option<XEl>,
+    /// The colour of its fill as written (a solid fill, a gradient's first
+    /// stop), for colour arithmetic.
     pub fill_clr: Option<Clr>,
     /// Its outline's colour as written (`a:ln` solid fill, or `lnRef`).
     pub line_clr: Option<Clr>,
@@ -329,27 +333,6 @@ pub fn escape_attr(v: &str) -> String {
             c => s.push(c),
         }
     }
-    s
-}
-
-/// A colour as XML, DrawingML prefix `a`: `<a:schemeClr val="accent2"/>`.
-pub fn clr_xml(c: &Clr, a: &str) -> String {
-    let mut s = format!("<{a}{}", c.ty);
-    for (k, v) in &c.attrs {
-        s.push_str(&format!(" {k}=\"{}\"", escape_attr(v)));
-    }
-    if c.mods.is_empty() {
-        s.push_str("/>");
-        return s;
-    }
-    s.push('>');
-    for (n, v) in &c.mods {
-        match v {
-            Some(v) => s.push_str(&format!("<{a}{n} val=\"{}\"/>", escape_attr(v))),
-            None => s.push_str(&format!("<{a}{n}/>")),
-        }
-    }
-    s.push_str(&format!("</{a}{}>", c.ty));
     s
 }
 
@@ -545,7 +528,6 @@ fn int(n: Node, attr: &str) -> Option<i64> {
 
 #[derive(Debug, Clone, Default)]
 struct Theme {
-    colors: HashMap<String, Rgb>,
     /// Scheme name → hex as written (`srgbClr val`, `sysClr lastClr`).
     hex: HashMap<String, String>,
     styles: Arc<Styles>,
@@ -576,9 +558,6 @@ fn parse_theme(text: &str) -> Theme {
             if let Some(hex) = hex {
                 t.hex
                     .insert(c.tag_name().name().to_string(), hex.to_string());
-            }
-            if let Some(rgb) = hex.and_then(Rgb::hex) {
-                t.colors.insert(c.tag_name().name().to_string(), rgb);
             }
         }
     }
@@ -627,66 +606,6 @@ fn clr_map(n: Node) -> ClrMap {
         .collect()
 }
 
-fn hsl(c: Rgb) -> (f64, f64, f64) {
-    let (r, g, b) = (
-        f64::from(c.0) / 255.0,
-        f64::from(c.1) / 255.0,
-        f64::from(c.2) / 255.0,
-    );
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let l = (max + min) / 2.0;
-    if (max - min).abs() < 1e-9 {
-        return (0.0, 0.0, l);
-    }
-    let d = max - min;
-    let s = if l > 0.5 {
-        d / (2.0 - max - min)
-    } else {
-        d / (max + min)
-    };
-    let h = if max == r {
-        (g - b) / d + if g < b { 6.0 } else { 0.0 }
-    } else if max == g {
-        (b - r) / d + 2.0
-    } else {
-        (r - g) / d + 4.0
-    };
-    (h / 6.0, s, l)
-}
-
-fn from_hsl(h: f64, s: f64, l: f64) -> Rgb {
-    if s <= 0.0 {
-        let v = (l * 255.0).round() as u8;
-        return Rgb(v, v, v);
-    }
-    let q = if l < 0.5 {
-        l * (1.0 + s)
-    } else {
-        l + s - l * s
-    };
-    let p = 2.0 * l - q;
-    let f = |mut t: f64| {
-        if t < 0.0 {
-            t += 1.0;
-        }
-        if t > 1.0 {
-            t -= 1.0;
-        }
-        let v = if t < 1.0 / 6.0 {
-            p + (q - p) * 6.0 * t
-        } else if t < 0.5 {
-            q
-        } else if t < 2.0 / 3.0 {
-            p + (q - p) * (2.0 / 3.0 - t) * 6.0
-        } else {
-            p
-        };
-        (v.clamp(0.0, 1.0) * 255.0).round() as u8
-    };
-    Rgb(f(h + 1.0 / 3.0), f(h), f(h - 1.0 / 3.0))
-}
-
 #[derive(Clone)]
 struct Colors<'t> {
     theme: &'t Theme,
@@ -694,87 +613,24 @@ struct Colors<'t> {
 }
 
 impl Colors<'_> {
+    /// A theme colour by its scheme name (`tx1` through the colour map).
     fn scheme(&self, name: &str) -> Option<Rgb> {
-        let name = match name {
-            "phClr" => "tx1",
-            n => n,
-        };
-        let mapped = self.map.get(name).map(String::as_str).unwrap_or(name);
-        self.theme.colors.get(mapped).copied()
+        self.color_of(&Clr {
+            ty: "schemeClr".into(),
+            attrs: vec![("val".into(), name.into())],
+            mods: Vec::new(),
+        })
     }
 
-    /// A colour element (`srgbClr`, `schemeClr`, …) with its modifiers.
+    /// A colour element (`srgbClr`, `schemeClr`, …) with its modifiers,
+    /// through the colour model.
     fn color(&self, n: Node) -> Option<Rgb> {
-        let base = match n.tag_name().name() {
-            "srgbClr" => n.attribute("val").and_then(Rgb::hex),
-            "schemeClr" => self.scheme(n.attribute("val")?),
-            "sysClr" => n.attribute("lastClr").and_then(Rgb::hex),
-            "prstClr" => match n.attribute("val")? {
-                "black" => Some(Rgb(0, 0, 0)),
-                "white" => Some(Rgb(255, 255, 255)),
-                _ => None,
-            },
-            _ => None,
-        }?;
-        let (mut h, s, mut l) = hsl(base);
-        let mut s = s;
-        let mut rgb = base;
-        let mut touched = false;
-        for m in n.children().filter(|c| c.is_element()) {
-            let v = m
-                .attribute("val")
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(100_000.0)
-                / 100_000.0;
-            match m.tag_name().name() {
-                "lumMod" => {
-                    l *= v;
-                    touched = true;
-                }
-                "lumOff" => {
-                    l += v;
-                    touched = true;
-                }
-                "satMod" => {
-                    s *= v;
-                    touched = true;
-                }
-                "hueOff" => {
-                    h += v * 100_000.0 / 21_600_000.0;
-                    touched = true;
-                }
-                "tint" => {
-                    let c = from_hsl(h, s, l);
-                    let t =
-                        |x: u8| (f64::from(x) + (255.0 - f64::from(x)) * (1.0 - v)).round() as u8;
-                    rgb = Rgb(t(c.0), t(c.1), t(c.2));
-                    (h, s, l) = hsl(rgb);
-                }
-                "shade" => {
-                    let c = from_hsl(h, s, l);
-                    let t = |x: u8| (f64::from(x) * v).round() as u8;
-                    rgb = Rgb(t(c.0), t(c.1), t(c.2));
-                    (h, s, l) = hsl(rgb);
-                }
-                _ => {}
-            }
-        }
-        if touched {
-            rgb = from_hsl(h.rem_euclid(1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
-        }
-        Some(rgb)
+        self.color_of(&timing::clr_el(n))
     }
 
     /// A colour element read through the colour model (as the viewer does).
     fn color_of(&self, c: &Clr) -> Option<Rgb> {
-        let p = Palette {
-            scheme: self.theme.hex.clone(),
-            map: self.map.clone(),
-        };
-        crate::color::resolve(c, &p).map(|c| {
-            let b = crate::color::byte;
-            Rgb(b(c.r) as u8, b(c.g) as u8, b(c.b) as u8)
-        })
+        crate::color::resolve_in(c, &self.theme.hex, &self.map).map(Rgb::of)
     }
 
     /// The colour of a fill-carrying element (`solidFill` inside it).
@@ -831,6 +687,106 @@ fn solid_clr(holder: Node) -> Option<Clr> {
     fill.children().find(|c| c.is_element()).map(timing::clr_el)
 }
 
+/// A shape's own fill element in its properties (`spPr`, `grpSpPr`).
+fn own_fill<'a, 'i>(pr: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    pr.children().filter(|c| c.is_element()).find(|c| {
+        matches!(
+            c.tag_name().name(),
+            "noFill" | "solidFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill"
+        )
+    })
+}
+
+/// A style's paint with its placeholder colour (`phClr`) filled in.
+pub fn subst_paint(x: &XEl, ph: &Clr) -> XEl {
+    let mut out = x.clone();
+    out.kids = x
+        .kids
+        .iter()
+        .map(|k| {
+            if COLOR_ELS.contains(&k.name.as_str()) {
+                clr_xel(&subst_ph(&k.clr(), ph))
+            } else {
+                subst_paint(k, ph)
+            }
+        })
+        .collect();
+    out
+}
+
+/// The colour elements DrawingML has.
+pub const COLOR_ELS: &[&str] = &[
+    "srgbClr",
+    "schemeClr",
+    "sysClr",
+    "prstClr",
+    "hslClr",
+    "scrgbClr",
+];
+
+/// DrawingML's colour transforms: the only children a colour is written with.
+pub const COLOR_MODS: &[&str] = &[
+    "tint", "shade", "comp", "inv", "gray", "alpha", "alphaOff", "alphaMod", "hue", "hueOff",
+    "hueMod", "sat", "satOff", "satMod", "lum", "lumOff", "lumMod", "red", "redOff", "redMod",
+    "green", "greenOff", "greenMod", "blue", "blueOff", "blueMod", "gamma", "invGamma",
+];
+
+/// A colour as an element, as it may be written into a slide: a prefixed
+/// attribute (another namespace) or an unknown transform from the file is
+/// left out. Its type is the caller's to check (`COLOR_ELS`).
+pub fn clr_xel(c: &Clr) -> XEl {
+    XEl {
+        name: c.ty.clone(),
+        drawing: true,
+        attrs: c
+            .attrs
+            .iter()
+            .filter(|(k, _)| !k.contains(':'))
+            .cloned()
+            .collect(),
+        kids: c
+            .mods
+            .iter()
+            .filter(|(n, _)| COLOR_MODS.contains(&n.as_str()))
+            .map(|(n, v)| XEl {
+                name: n.clone(),
+                drawing: true,
+                attrs: v.iter().map(|v| ("val".to_string(), v.clone())).collect(),
+                kids: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
+/// Every colour a paint paints: a solid fill's, a gradient's stops, a
+/// pattern's two.
+pub fn paint_clrs(x: &XEl) -> Vec<Clr> {
+    let colour = |e: &XEl| {
+        e.kids
+            .iter()
+            .find(|k| COLOR_ELS.contains(&k.name.as_str()))
+            .map(XEl::clr)
+    };
+    match x.name.as_str() {
+        "solidFill" => colour(x).into_iter().collect(),
+        "gradFill" => x
+            .kid("gsLst")
+            .map(|l| {
+                l.kids
+                    .iter()
+                    .filter(|g| g.name == "gs")
+                    .filter_map(colour)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        "pattFill" => ["fgClr", "bgClr"]
+            .iter()
+            .filter_map(|k| x.kid(k).and_then(colour))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The one colour a fill stands for: a solid fill's, a gradient's first
 /// stop (what PowerPoint shifts a colour change from), a pattern's
 /// foreground; None for no fill or a picture.
@@ -866,10 +822,10 @@ pub fn paint_clr(x: &XEl) -> Option<Clr> {
 
 /// A `p:style` reference's colour element (`fillRef`, `lnRef`, `fontRef`)
 /// and its index.
-fn style_ref(n: Node, name: &str) -> Option<(String, Option<Clr>)> {
+pub(crate) fn style_ref(n: Node, name: &str) -> Option<(u32, Option<Clr>)> {
     let r = path(n, &["style", name])?;
     Some((
-        r.attribute("idx").unwrap_or("").to_string(),
+        r.attribute("idx")?.parse().ok()?,
         r.children().find(|c| c.is_element()).map(timing::clr_el),
     ))
 }
@@ -918,8 +874,8 @@ struct RawShape {
     lst: ListStyle,
     /// Paragraphs: level and runs' own properties.
     paras: Vec<(u32, Vec<(String, RunStyle)>)>,
-    fill: Option<Rgb>,
-    fill_clr: Option<Clr>,
+    /// Its fill as drawn from its own part (own fill element, else style).
+    paint: Option<XEl>,
     line_clr: Option<Clr>,
     /// `p:style/a:fontRef`'s colour: the text's colour unless the run or
     /// the shape's list style says one.
@@ -1051,8 +1007,7 @@ fn raw_shapes_in(
                 rect: xfrm.and_then(xfrm_rect).map(|r| map.rect(r)),
                 lst: ListStyle::new(),
                 paras: Vec::new(),
-                fill: None,
-                fill_clr: None,
+                paint: path(n, &["grpSpPr"]).and_then(own_fill).map(|f| XEl::of(f)),
                 line_clr: None,
                 font_ref: None,
                 autofit: false,
@@ -1158,38 +1113,23 @@ fn raw_shapes_in(
                 paras.push((level, runs));
             }
         }
-        let fill = child(n, "spPr")
-            .and_then(|sp| colors.solid(sp))
-            .or_else(|| {
-                // A styled shape's fill comes from its style unless it says none.
-                let no_fill = path(n, &["spPr", "noFill"]).is_some();
-                let r = path(n, &["style", "fillRef"])?;
-                if no_fill || r.attribute("idx") == Some("0") {
-                    return None;
-                }
-                r.children()
-                    .filter(|c| c.is_element())
-                    .find_map(|c| colors.color(c))
-            });
         let sp_pr = child(n, "spPr");
-        let fill_clr = match sp_pr.and_then(|sp| {
-            sp.children().filter(|c| c.is_element()).find(|c| {
-                matches!(
-                    c.tag_name().name(),
-                    "noFill" | "solidFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill"
-                )
-            })
-        }) {
-            Some(f) => paint_clr(&XEl::of(f)),
+        let paint = match sp_pr.and_then(own_fill) {
+            Some(f) => Some(XEl::of(f)),
             // The style's fill, its placeholder colour the reference's.
             None => style_ref(n, "fillRef").and_then(|(idx, c)| {
-                let c = c?;
-                let idx: u32 = idx.parse().ok()?;
-                match colors.theme.styles.fill(idx) {
-                    Some(x) => paint_clr(x).map(|p| subst_ph(&p, &c)),
-                    None if idx > 0 => Some(c),
-                    None => None,
+                if idx == 0 {
+                    return Some(XEl {
+                        name: "noFill".into(),
+                        drawing: true,
+                        ..XEl::default()
+                    });
                 }
+                let x = colors.theme.styles.fill(idx)?;
+                Some(match c {
+                    Some(c) => subst_paint(x, &c),
+                    None => x.clone(),
+                })
             }),
         };
         let line_clr = match sp_pr.and_then(|sp| child(sp, "ln")) {
@@ -1197,7 +1137,6 @@ fn raw_shapes_in(
             Some(ln) if child(ln, "solidFill").is_some() => solid_clr(ln),
             _ => style_ref(n, "lnRef").and_then(|(idx, c)| {
                 let c = c?;
-                let idx: u32 = idx.parse().ok()?;
                 match colors.theme.styles.line(idx) {
                     Some(x) => x
                         .kids
@@ -1225,10 +1164,12 @@ fn raw_shapes_in(
             rect: xfrm.and_then(xfrm_rect).map(|r| map.rect(r)),
             lst,
             paras,
-            fill,
-            fill_clr,
+            paint,
             line_clr,
-            font_ref: style_ref(n, "fontRef").and_then(|(_, c)| c),
+            // `fontRef@idx` names a font (`minor`), not a number.
+            font_ref: path(n, &["style", "fontRef"])
+                .and_then(|r| r.children().find(|c| c.is_element()))
+                .map(timing::clr_el),
             autofit,
             has_body: body.is_some(),
         });
@@ -1604,6 +1545,20 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                     runs,
                 });
             }
+            // The paint: its own, else its layout's or master's placeholder's;
+            // a group fill takes its group's.
+            let mut paint = s
+                .paint
+                .clone()
+                .or_else(|| lay.and_then(|l| l.paint.clone()))
+                .or_else(|| mas.and_then(|m| m.paint.clone()));
+            if paint.as_ref().is_some_and(|p| p.name == "grpFill") {
+                paint = s
+                    .group
+                    .and_then(|g| shapes.iter().rev().find(|x: &&Shape| x.id == g))
+                    .and_then(|g| g.paint.clone());
+            }
+            let fill_clr = paint.as_ref().and_then(paint_clr);
             let kind = if s.kind == Kind::Text && !s.has_body && s.ph.is_none() {
                 Kind::Line
             } else {
@@ -1623,8 +1578,18 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 ph: s.ph.as_ref().map(|(t, _)| t.clone()),
                 rect,
                 paras,
-                fill: s.fill,
-                fill_clr: s.fill_clr.clone(),
+                fill: fill_clr.as_ref().and_then(|c| colors.color_of(c)),
+                fill_rgbs: paint
+                    .as_ref()
+                    .map(|p| {
+                        paint_clrs(p)
+                            .iter()
+                            .filter_map(|c| colors.color_of(c))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                fill_clr,
+                paint,
                 line_clr: s.line_clr.clone(),
                 autofit: s.autofit || lay.is_some_and(|l| l.autofit),
             });
@@ -1721,7 +1686,7 @@ mod tests {
     #[test]
     fn luminance_modifiers_darken_and_lighten() {
         let theme = Theme {
-            colors: HashMap::from([("accent1".to_string(), Rgb(0x44, 0x72, 0xC4))]),
+            hex: HashMap::from([("accent1".to_string(), "4472C4".to_string())]),
             ..Theme::default()
         };
         let colors = Colors {

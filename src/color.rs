@@ -201,17 +201,26 @@ const MAPPED: &[&str] = &["bg1", "bg2", "tx1", "tx2"];
 /// and black, alpha), or None when it names something this can't resolve
 /// (`phClr`, an unknown preset or system colour).
 pub fn resolve(c: &Clr, palette: &Palette) -> Option<Rgba> {
+    resolve_in(c, &palette.scheme, &palette.map)
+}
+
+/// `resolve` with the palette's two maps apart (no palette to build).
+pub fn resolve_in(
+    c: &Clr,
+    scheme: &HashMap<String, String>,
+    map: &HashMap<String, String>,
+) -> Option<Rgba> {
     let at = |k: &str| c.attr(k);
     let base = match c.ty.as_str() {
         "srgbClr" => parse_hex(&format!("#{}", at("val").unwrap_or(""))),
         "schemeClr" => {
             let name = at("val").unwrap_or("");
             let mapped = if MAPPED.contains(&name) {
-                palette.map.get(name).map(String::as_str)
+                map.get(name).map(String::as_str)
             } else {
                 Some(name)
             };
-            mapped.and_then(|m| palette.scheme.get(m)).and_then(|hex| {
+            mapped.and_then(|m| scheme.get(m)).and_then(|hex| {
                 parse_hex(&if hex.starts_with('#') {
                     hex.clone()
                 } else {
