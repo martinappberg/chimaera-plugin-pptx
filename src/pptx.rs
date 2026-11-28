@@ -209,6 +209,14 @@ pub struct Shape {
     pub line_clr: Option<Clr>,
     /// It shrinks its text to fit (`normAutofit`).
     pub autofit: bool,
+    /// Its text body's anchoring (`t`, `ctr`, `b`) and insets (left, top,
+    /// right, bottom, EMU), its own else its placeholder's, else the
+    /// defaults: where its text sits in its box.
+    pub anchor: String,
+    pub insets: (i64, i64, i64, i64),
+    /// Its fill comes from its style (`p:style/a:fillRef`): the index and
+    /// colour, so shapes sharing a style can be named together.
+    pub style_fill: Option<String>,
 }
 
 impl Shape {
@@ -958,6 +966,9 @@ struct RawShape {
     font_ref: Option<Clr>,
     autofit: bool,
     has_body: bool,
+    anchor: Option<String>,
+    insets: [Option<i64>; 4],
+    style_fill: Option<String>,
 }
 
 /// A group's child space mapped into its parent's.
@@ -1088,6 +1099,9 @@ fn raw_shapes_in(
                 font_ref: None,
                 autofit: false,
                 has_body: false,
+                anchor: None,
+                insets: [None; 4],
+                style_fill: None,
             });
             let inner = xfrm
                 .and_then(|x| {
@@ -1159,11 +1173,17 @@ fn raw_shapes_in(
         let mut paras = Vec::new();
         let mut lst = ListStyle::new();
         let mut autofit = false;
+        let mut anchor: Option<String> = None;
+        let mut insets: [Option<i64>; 4] = [None; 4];
         if let Some(body) = body {
             lst = list_style(child(body, "lstStyle"), colors);
             autofit = child(body, "bodyPr")
                 .and_then(|b| child(b, "normAutofit"))
                 .is_some();
+            if let Some(bp) = child(body, "bodyPr") {
+                anchor = bp.attribute("anchor").map(str::to_string);
+                insets = ["lIns", "tIns", "rIns", "bIns"].map(|a| int(bp, a));
+            }
             for p in children(body, "p") {
                 let level = child(p, "pPr")
                     .and_then(|pp| pp.attribute("lvl"))
@@ -1249,6 +1269,18 @@ fn raw_shapes_in(
                 .map(timing::clr_el),
             autofit,
             has_body: body.is_some(),
+            anchor,
+            insets,
+            style_fill: if sp_pr.and_then(own_fill).is_none() {
+                style_ref(n, "fillRef")
+                    .filter(|(idx, _)| *idx > 0)
+                    .map(|(idx, c)| {
+                        let what = c.as_ref().and_then(|c| c.attr("val")).unwrap_or("?");
+                        format!("fill style {idx}, {what}")
+                    })
+            } else {
+                None
+            },
         });
     }
 }
@@ -1670,6 +1702,27 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 paint,
                 line_clr: s.line_clr.clone(),
                 autofit: s.autofit || lay.is_some_and(|l| l.autofit),
+                anchor: s
+                    .anchor
+                    .clone()
+                    .or_else(|| lay.and_then(|l| l.anchor.clone()))
+                    .or_else(|| mas.and_then(|m| m.anchor.clone()))
+                    .unwrap_or_else(|| "t".into()),
+                insets: {
+                    let pick = |i: usize, d: i64| {
+                        s.insets[i]
+                            .or(lay.and_then(|l| l.insets[i]))
+                            .or(mas.and_then(|m| m.insets[i]))
+                            .unwrap_or(d)
+                    };
+                    (
+                        pick(0, 91440),
+                        pick(1, 45720),
+                        pick(2, 91440),
+                        pick(3, 45720),
+                    )
+                },
+                style_fill: s.style_fill.clone(),
             });
         }
         deck.slides.push(Slide {
