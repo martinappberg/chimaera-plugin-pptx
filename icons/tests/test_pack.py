@@ -112,12 +112,73 @@ class Fixture(Temp):
         self.assertNotIn("eval", script)
         for net in ("curl", "wget", "http"):
             self.assertNotIn(net, script)
-        self.assertIn("*[!a-z0-9-]*", script)
+        self.assertIn("*[!abcdefghijklmnopqrstuvwxyz0123456789-]*", script)
+        self.assertIn("LC_ALL=C", script)
         self.assertEqual(P.load_pack(rep["path"]).meta["reader"], "bin/deck-icons-fixture")
         block = B.toml_block(rep)
         self.assertEqual(block.count("[[tools.artifacts]]"), 4)
         self.assertIn('programs = ["deck-icons-fixture"]', block)
         self.assertIn("icons-fixture-1.0.0/pptx-icons-fixture-1.0.0.zip", block)
+
+
+    @unittest.skipUnless(shutil.which("sh"), "needs a POSIX sh")
+    def test_reader_runs_and_refuses_links(self):
+        import subprocess
+
+        src = H.make_fixture_source(self.tmp)
+        rep = B.build(H.fixture_recipe(), src, self.tmp / "out", reader=True)
+        tree = self.tmp / "tree"
+        with zipfile.ZipFile(rep["path"]) as zf:
+            zf.extractall(tree)  # our own pack, just validated
+        reader = tree / "bin" / "deck-icons-fixture"
+        reader.chmod(0o755)
+        job = self.tmp / "job"
+        job.mkdir()
+
+        def run(*args):
+            return subprocess.run(["sh", str(reader), *args], cwd=job, capture_output=True, text=True)
+
+        self.assertEqual(run("index").returncode, 0)
+        self.assertEqual((job / "index.json").read_bytes(), (tree / "index.json").read_bytes())
+        self.assertEqual(run("svg", "dna", "pill").returncode, 0)
+        self.assertTrue((job / "pill.svg").is_file())
+        self.assertEqual(run("svg", "../x").returncode, 2)
+        self.assertEqual(run("svg", "DNA").returncode, 2)
+        self.assertEqual(run("svg", "nope").returncode, 1)
+        target = self.tmp / "outside.txt"
+        target.write_text("keep")
+        (job / "heart.svg").symlink_to(target)
+        r = run("svg", "heart")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(target.read_text(), "keep")
+        (job / "index.json").unlink()
+        (job / "index.json").symlink_to(target)
+        self.assertEqual(run("index").returncode, 1)
+        self.assertEqual(target.read_text(), "keep")
+
+    def test_shared_alias_override_reaches_every_icon(self):
+        files = H.fixture_files()
+        files["icons/warning-sign.svg"] = SVG
+        files["icons/warning-sign.json"] = b'{"tags": ["caution"], "aliases": ["alert-triangle"]}'
+        rep = self.build(files)
+        index = json.loads(zipfile.ZipFile(rep["path"]).read("index.json"))
+        lic = {e["i"]: e.get("l", index["l"]) for e in index["icons"]}
+        self.assertEqual(lic["triangle-alert"], "cc0-credit")
+        self.assertEqual(lic["warning-sign"], "cc0-credit")
+        o = rep["overrides"][0]
+        self.assertEqual(o["shared_aliases"], {"alert-triangle": ["triangle-alert", "warning-sign"]})
+        self.assertEqual(o["icons"], 4)
+
+    def test_lucide_credit_carries_the_exact_notices(self):
+        r = B.load_recipe(Path(__file__).resolve().parents[1] / "sets" / "lucide.json")
+        text = (r["_dir"] / r["licence_files"]["LICENSES/lucide-LICENSE.txt"]["file"]).read_text()
+        notices = [line.strip() for line in text.splitlines() if line.startswith("Copyright (c)")]
+        self.assertEqual(len(notices), 2)
+        credit = {lic["key"]: lic["credit"] for lic in r["licences"]}
+        self.assertIn(notices[0], credit["isc"])
+        self.assertIn(notices[1], credit["mit-feather"])
+        for c in credit.values():
+            self.assertIn("https://lucide.dev", c)
 
 
 class Refusals(Temp):
@@ -252,6 +313,46 @@ class SvgCheck(unittest.TestCase):
         self.bad(SVG.replace(b'viewBox="0 0 24 24"', b'viewBox="0 0 0 24"'), "viewBox")
         with self.assertRaisesRegex(P.SvgRejected, "larger"):
             P.check_svg(SVG, cap=10)
+
+    def test_rejects_animation(self):
+        x = b' xmlns:xlink="http://www.w3.org/1999/xlink"'
+        base = SVG.replace(b"<svg ", b"<svg" + x + b" ")
+        self.bad(base.replace(b"<path", b'<image xlink:href="#a"><set attributeName="xlink:href" to="https://e.example/x.png"/></image><path'), "<set>")
+        self.bad(base.replace(b"<path", b'<use href="#a"><animate attributeName="xlink:href" values="https://e.example/x.svg#a"/></use><path'), "<animate>")
+        for el in (b"animateTransform", b"animateMotion", b"discard"):
+            self.bad(SVG.replace(b"<path", b"<" + el + b"/><path"), "element")
+
+    def test_rejects_css_tricks(self):
+        self.bad(SVG.replace(b"<path", b"<style>rect{fill:u\\72l(https://e.example/x.svg#p)}</style><path"), "backslash")
+        self.bad(SVG.replace(b"<path", b'<style>@\\69mport "https://e.example/x.css";</style><path'), "backslash")
+        self.bad(SVG.replace(b"<path", b'<path style="fill:u\\rl(https://e.example/p)"'), "backslash")
+        self.bad(SVG.replace(b"<path", b"<path fill=\"u/**/rl(https://e.example/p)\""), "comment")
+        self.bad(SVG.replace(b"<path", b"<path style=\"fill:image-set('https://e.example/x.png' 1x)\""), "image-set")
+        self.bad(SVG.replace(b"<path", b"<style>@font-face{src(https://e.example/f)}</style><path"), "src")
+
+    def test_rejects_other_encodings(self):
+        doc = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE svg [<!ENTITY e "x">]>' + SVG.decode()
+        self.bad(doc.encode("utf-16"), "NUL")
+        self.bad(doc.encode("utf-32"), "NUL")
+        self.bad(b'<?xml version="1.0" encoding="ISO-8859-1"?>' + SVG, "encoding other than UTF-8")
+        self.bad(b"\xff\xfe" + SVG, "not UTF-8")
+        self.bad(SVG.replace(b"M2", b"M\xe92"), "not UTF-8")
+        body, _ = self.ok(b'\xef\xbb\xbf<?xml version="1.0" encoding="utf-8"?>' + SVG)
+        self.assertTrue(body.startswith(b"<?xml"))  # the UTF-8 byte order mark is dropped
+        doctype = b'<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x.dtd">'
+        body, _ = self.ok(doctype + SVG)
+        self.assertNotIn(b"DOCTYPE", body.upper())
+
+    def test_rejects_xml_base_and_foreign_namespaces(self):
+        self.bad(SVG.replace(b"<path", b'<g xml:base="https://e.example/"><use href="#a"/></g><path'), "xml:base")
+        self.bad(SVG.replace(b"<path", b'<div xmlns="http://www.w3.org/1999/xhtml"><img src="https://e.example/x.png"/></div><path'), "namespace")
+        self.bad(SVG.replace(b"<path", b'<link xmlns="http://www.w3.org/1999/xhtml" rel="stylesheet" href="#x"/><path'), "namespace")
+        self.bad(SVG.replace(b"<path", b'<x src="https://e.example/x"/><path'), "<x>")
+        self.bad(SVG.replace(b"<path", b'<path xmlns:f="urn:f" f:href="x"'), "namespace urn:f")
+        self.bad(SVG.replace(b"<path", b'<cursor href="#c"/><path'), "<cursor>")
+        ok = SVG.replace(b"<svg ", b'<svg xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xml:space="preserve" ')
+        self.ok(ok.replace(b"<path", b'<path inkscape:label="line"'))
+        self.ok(SVG.replace(b"<path", b'<metadata><title>t</title></metadata><path'))
 
     def test_member_names(self):
         for bad in ("/etc/passwd", "a/../b", "..", "a//b", "C:/x", "a\\b", "./a"):

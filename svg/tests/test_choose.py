@@ -2,7 +2,7 @@
 import unittest
 from collections import Counter
 
-from svg.choose import SHAPE_CAP, VISIBLE_APPROX, Choice, choose, is_visible
+from svg.choose import SHAPE_CAP, SMALL_APPROX, Choice, choose, is_visible
 
 
 def report(stats=None, warn=None, approx=None):
@@ -41,24 +41,35 @@ class Chooses(unittest.TestCase):
         self.assertEqual(len(c.lost), 5)
 
     def test_a_visible_approximation_is_a_picture(self):
-        for key in VISIBLE_APPROX:
+        for key in ("gradientTransform ignored", "pattern fill: solid fallback", "marker -> triangle line end",
+                    "blur filter -> soft edge", "group opacity pushed down to children",
+                    "group filter applied to each child", "fill-rule evenodd: PowerPoint decides holes",
+                    "rounded rect with elliptic corners: circular corners used",
+                    "radial gradient: elliptical, drawn as a circle of the same area",
+                    "text: dominant-baseline hanging ignored", "text: per-glyph x list, first value used"):
             with self.subTest(key=key):
+                self.assertTrue(is_visible(key))
                 c = choose(report({"shapes": 5}, approx={key: 2}))
                 self.assertEqual(c.mode, "picture")
                 self.assertIn(key + " x2", c.reason)
 
-    def test_an_approximation_named_with_a_value_is_visible_too(self):
-        for key in ("text: dominant-baseline hanging ignored", "text: per-glyph x list, first value used"):
-            with self.subTest(key=key):
-                self.assertTrue(is_visible(key))
-                self.assertEqual(choose(report({"shapes": 5}, approx={key: 1})).mode, "picture")
-        self.assertFalse(is_visible("clip: stroke reaching past the clip edge kept"))
+    def test_an_approximation_the_rule_has_never_heard_of_is_a_picture(self):
+        c = choose(report({"shapes": 5}, approx={"some future shortcut": 1}))
+        self.assertEqual(c.mode, "picture")
+        self.assertEqual(c.reason, "picture: native shapes would draw it differently (some future shortcut)")
 
     def test_a_small_approximation_keeps_shapes_and_is_counted(self):
-        c = choose(report({"shapes": 5}, approx={"group opacity pushed down to children": 2,
-                                                 "rounded rect with elliptic corners: circular corners used": 1}))
+        self.assertEqual(len(SMALL_APPROX), 2)
+        c = choose(report({"shapes": 5}, approx=dict.fromkeys(SMALL_APPROX, 2)))
         self.assertEqual(c.mode, "shapes")
-        self.assertEqual(c.reason, "shapes: 5 shapes, nothing dropped, 3 small approximations")
+        self.assertEqual(c.reason, "shapes: 5 shapes, nothing dropped, 4 small approximations")
+        one = choose(report({"shapes": 5}, approx={"clip: stroke reaching past the clip edge kept": 1}))
+        self.assertEqual(one.reason, "shapes: 5 shapes, nothing dropped, 1 small approximation")
+
+    def test_a_visible_approximation_beside_a_small_one_names_only_the_visible(self):
+        c = choose(report({"shapes": 5}, approx={"clip: stroke reaching past the clip edge kept": 9,
+                                                 "pattern fill: solid fallback": 1}))
+        self.assertEqual(c.reason, "picture: native shapes would draw it differently (pattern fill: solid fallback)")
 
     def test_the_cap_counts_every_selectable_object(self):
         at = choose(report({"shapes": SHAPE_CAP - 10, "text boxes": 10, "groups": 900}))
@@ -80,6 +91,12 @@ class Chooses(unittest.TestCase):
     def test_dropping_wins_over_the_cap(self):
         c = choose(report({"shapes": 5000}, warn={"mask dropped": 1}))
         self.assertTrue(c.reason.startswith("picture: native shapes would drop"))
+
+    def test_a_failed_conversion_is_a_picture(self):
+        c = choose({"stats": {"shapes": 9}, "warn": {}, "approx": {}, "error": "ValueError: Invalid attribute\n  at x"})
+        self.assertEqual(c.mode, "picture")
+        self.assertEqual(c.reason, "picture: the converter failed on this SVG (ValueError: Invalid attribute)")
+        self.assertEqual(choose({"stats": {"shapes": 9}, "error": None}).mode, "shapes")
 
     def test_nothing_drawn_is_a_picture(self):
         c = choose(report({"groups": 3}))

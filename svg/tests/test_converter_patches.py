@@ -40,7 +40,11 @@ def setUpModule():
         raise unittest.SkipTest('the schematic-figure submodule is not checked out')
     spec = importlib.util.spec_from_file_location('patches_apply', PATCHES / 'apply.py')
     applier = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(applier)
+    sys.dont_write_bytecode, keep = True, sys.dont_write_bytecode     # no __pycache__ beside the patches
+    try:
+        spec.loader.exec_module(applier)
+    finally:
+        sys.dont_write_bytecode = keep
     _tmp = tempfile.mkdtemp(prefix='svg2pptx-patched-')
     tools = applier.apply(Path(_tmp) / 'patched')
     spec = importlib.util.spec_from_file_location('svg2pptx_native_patched', tools / 'svg2pptx_native.py')
@@ -421,6 +425,103 @@ class NamesPaintAndCounts(unittest.TestCase):
         self.assertEqual(res.warn['mask dropped'], 1)
         self.assertEqual(res.warn['filter dropped (feTurbulence)'], 1)
         self.assertEqual(res.warn['mix-blend-mode multiply dropped'], 1)
+
+
+
+class NeverFails(unittest.TestCase):
+    """The conversion never raises: what goes wrong is counted in warn."""
+
+    def test_css_custom_and_vendor_properties(self):
+        res = convert(svg('<style>.v{--c:#ff7f0e;-webkit-font-smoothing:antialiased} .u{fill:var(--c)}'
+                          ' .n{fill:var(--missing)}</style><g class="v"><rect class="u" width="10" height="10"/>'
+                          '<rect class="n" x="20" width="10" height="10"/></g>'))
+        self.assertIn('FF7F0E', [c.get('val') for c in res.all(A + 'srgbClr')])
+        self.assertEqual(res.warn['CSS var() with no value dropped (fill)'], 1)
+
+    def test_root_variable_and_fallback(self):
+        res = convert(svg('<style>:root{--a:#123456}</style><rect width="10" height="10" style="fill:var(--a)"/>'
+                          '<rect x="20" width="10" height="10" fill="var(--b, #654321)"/>'))
+        vals = [c.get('val') for c in res.all(A + 'srgbClr')]
+        self.assertIn('123456', vals)
+        self.assertIn('654321', vals)
+
+    def test_zero_viewbox_draws_nothing(self):
+        res = convert(svg('<rect width="10" height="10"/>', view='0 0 0 0'))
+        self.assertEqual(res.all(P + 'sp'), [])
+        self.assertEqual(sum(res.warn.values()), 0)
+
+    def test_an_error_anywhere_is_counted(self):
+        keep = conv.Converter.convert
+        conv.Converter.convert = lambda self: 1 / 0
+        try:
+            res = convert(svg('<rect width="10" height="10"/>'))
+        finally:
+            conv.Converter.convert = keep
+        self.assertEqual(res.warn['conversion failed (ZeroDivisionError): figure not drawn'], 1)
+
+    def test_out_of_range_shapes_are_dropped_and_counted(self):
+        res = convert(svg('<g transform="scale(1e30)"><rect width="1" height="1"/></g><rect width="5" height="5"/>'))
+        self.assertEqual(res.warn['shape outside the drawable range dropped'], 1)
+        self.assertEqual(len(res.all(P + 'sp')), 1)
+        for e in res.xml.iter(A + 'ext'):
+            self.assertLessEqual(int(e.get('cx')), 2147483647)
+
+    def test_every_probe_and_test_file_converts(self):
+        files = sorted((ROOT / 'svg' / 'picture' / 'probes').glob('*.svg')) + sorted(
+            (ROOT / 'svg' / 'testset').glob('**/*.svg'))
+        if not files:
+            self.skipTest('no probe or test-set files')
+        for f in files:
+            with self.subTest(f.name):
+                res = convert(f.read_text(encoding='utf-8'))
+                self.assertFalse([k for k in res.warn if k.startswith('conversion failed')])
+
+
+class ColoursAndCounts(unittest.TestCase):
+    def test_css_colours(self):
+        for v, want in (('crimson', ('DC143C', 1.0)), ('rebeccapurple', ('663399', 1.0)),
+                        ('darkslategray', ('2F4F4F', 1.0)), ('hsl(0,100%,50%)', ('FF0000', 1.0)),
+                        ('hsl(120deg 100% 25% / 50%)', ('008000', 0.5)), ('rgb(100% 0% 0% / 0.5)', ('FF0000', 0.5)),
+                        ('rgb(0 0 255)', ('0000FF', 1.0)), ('#f008', ('FF0000', 0x88 / 255.0)),
+                        ('#11223344', ('112233', 0x44 / 255.0)), ('Canvas', ('FFFFFF', 1.0))):
+            with self.subTest(v):
+                c = conv.parse_color(v)
+                self.assertEqual(c[0], want[0])
+                self.assertAlmostEqual(c[1], want[1], places=3)
+        self.assertEqual(len(conv.NAMED), 148)
+
+    def test_unknown_paint_is_counted_not_black(self):
+        res = convert(svg('<rect width="10" height="10" fill="notacolour"/>'))
+        self.assertEqual(res.warn['paint: unknown colour notacolour'] > 0, True)
+        sppr = res.all(P + 'sp')[0].find(P + 'spPr')
+        self.assertIsNotNone(sppr.find(A + 'noFill'))
+        self.assertEqual(list(sppr.iter(A + 'srgbClr')), [])
+
+    def test_filter_primitives_beside_a_shadow_are_counted(self):
+        res = convert(svg('<defs><filter id="f"><feColorMatrix type="saturate" values="0"/><feDropShadow dx="1" '
+                          'dy="1"/></filter></defs><rect width="10" height="10" filter="url(#f)"/>'))
+        self.assertEqual(res.warn['filter primitive dropped (feColorMatrix)'], 1)
+
+    def test_stroke_under_a_non_uniform_scale(self):
+        res = convert(svg('<rect width="10" height="10" fill="none" stroke="#000" transform="scale(4,1)"/>'))
+        self.assertEqual(res.approx['stroke under a non-uniform scale: one width used'], 1)
+
+    def test_font_shorthand(self):
+        res = convert(svg('<style>.t{font:italic bold 20px Arial, sans-serif}</style>'
+                          '<text class="t" x="10" y="50">Hi</text>'))
+        rpr = res.all(A + 'rPr')[0]
+        self.assertEqual((rpr.get('b'), rpr.get('i')), ('1', '1'))
+        self.assertEqual(rpr.find(A + 'latin').get('typeface'), 'Arial')
+
+    def test_dashoffset_is_inherited_and_counted(self):
+        res = convert(svg('<g stroke-dashoffset="3"><line x1="0" y1="5" x2="90" y2="5" stroke="#000" '
+                          'stroke-dasharray="4 2"/></g>'))
+        self.assertEqual(res.approx['stroke-dashoffset ignored (dashes start at the line start)'], 1)
+
+    def test_dash_shorter_than_the_width_is_counted(self):
+        res = convert(svg('<line x1="0" y1="5" x2="90" y2="5" stroke="#000" stroke-width="4" '
+                          'stroke-dasharray="1 6"/>'))
+        self.assertEqual(res.approx['dash shorter than the line width: one width long, flat ends'], 1)
 
 
 if __name__ == '__main__':

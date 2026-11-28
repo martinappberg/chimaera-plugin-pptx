@@ -1,7 +1,7 @@
 From 3f381346959f6592bbce34a243c9f3dcf652a7eb Mon Sep 17 00:00:00 2001
 From: martinappberg <mkjberg@gmail.com>
 Date: Sat, 28 Nov 2026 10:02:06 -0800
-Subject: [PATCH 7/9] svg2pptx_native: draw <use> of a symbol, nested <svg>,
+Subject: [PATCH 07/11] svg2pptx_native: draw <use> of a symbol, nested <svg>,
  mirrored and letterboxed pictures
 
 Problem:

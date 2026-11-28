@@ -63,6 +63,8 @@ def main(argv):
     upto = None
     if '--upto' in args:
         i = args.index('--upto')
+        if i + 1 >= len(args) or not args[i + 1].isdigit():
+            sys.exit(__doc__)
         upto = int(args[i + 1])
         del args[i:i + 2]
     if len(args) != 1 or args[0].startswith('-'):

@@ -53,32 +53,41 @@ READER = """#!/bin/sh
 # deck-icons-{set}: copy files from this icon pack into the current directory.
 #   deck-icons-{set} index           -> ./pack.json ./index.json
 #   deck-icons-{set} svg ID [ID ...] -> ./ID.svg for each ID
+# Never writes through a link: an existing destination must be a plain file.
 set -eu
+LC_ALL=C
+export LC_ALL
+me=deck-icons-{set}
 pack=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 for a in "$@"; do
   case $a in
-    '' | *[!a-z0-9-]*) echo "deck-icons-{set}: bad argument: $a" >&2; exit 2 ;;
+    '' | *[!abcdefghijklmnopqrstuvwxyz0123456789-]*) echo "$me: bad argument: $a" >&2; exit 2 ;;
   esac
 done
-cmd=${{1:-}}
-case $cmd in
+put() {{
+  if [ -L "./$2" ] || {{ [ -e "./$2" ] && [ ! -f "./$2" ]; }}; then
+    echo "$me: ./$2 exists and is not a plain file" >&2; exit 1
+  fi
+  cp -- "$1" "./$2"
+}}
+case ${{1:-}} in
   index)
-    [ $# -eq 1 ] || {{ echo "deck-icons-{set}: index takes no arguments" >&2; exit 2; }}
-    cp -- "$pack/pack.json" ./pack.json
-    cp -- "$pack/index.json" ./index.json
+    [ $# -eq 1 ] || {{ echo "$me: index takes no arguments" >&2; exit 2; }}
+    put "$pack/pack.json" pack.json
+    put "$pack/index.json" index.json
     ;;
   svg)
     shift
-    [ $# -ge 1 ] || {{ echo "deck-icons-{set}: svg needs at least one icon id" >&2; exit 2; }}
+    [ $# -ge 1 ] || {{ echo "$me: svg needs at least one icon id" >&2; exit 2; }}
     for id in "$@"; do
-      [ -f "$pack/svg/$id.svg" ] || {{ echo "deck-icons-{set}: no icon $id" >&2; exit 1; }}
+      [ -f "$pack/svg/$id.svg" ] || {{ echo "$me: no icon $id" >&2; exit 1; }}
     done
     for id in "$@"; do
-      cp -- "$pack/svg/$id.svg" "./$id.svg"
+      put "$pack/svg/$id.svg" "$id.svg"
     done
     ;;
   *)
-    echo "usage: deck-icons-{set} index | svg ID [ID ...]" >&2
+    echo "usage: $me index | svg ID [ID ...]" >&2
     exit 2
     ;;
 esac
@@ -334,7 +343,7 @@ def build(r: dict, source: Path, out_dir: Path, reader: bool = False) -> dict:
     skipped: list[str] = []
     icons: dict[str, dict] = {}
     bodies: dict[str, bytes] = {}
-    alias_of: dict[str, str] = {}
+    alias_of: dict[str, list[str]] = {}
     upstream_names: dict[str, str] = {}
     stems = {}
     for name in sorted(members):
@@ -417,7 +426,8 @@ def build(r: dict, source: Path, out_dir: Path, reader: bool = False) -> dict:
         bodies[icon_id] = body
         upstream_names[icon_id] = stem
         for a in aliases:
-            alias_of.setdefault(slug(a), icon_id)
+            if icon_id not in alias_of.setdefault(slug(a), []):
+                alias_of[slug(a)].append(icon_id)
 
     n_rejected = sum(len(v) for v in rejected.values())
     if n_rejected > r.get("max_rejected", 0):
@@ -426,7 +436,8 @@ def build(r: dict, source: Path, out_dir: Path, reader: bool = False) -> dict:
 
     # Per-icon licence overrides: by id, or by an alias (Lucide's Feather list
     # uses the old names, which are aliases now). An unresolved name stops the
-    # build: a licence list that no longer matches the set is a recipe bug.
+    # build: a licence list that no longer matches the set is a recipe bug. An
+    # alias two icons share gives the licence to both, and the report says so.
     override_report = []
     for o in r.get("overrides", []):
         names = list(o.get("names", []))
@@ -436,13 +447,20 @@ def build(r: dict, source: Path, out_dir: Path, reader: bool = False) -> dict:
             names += names_in_text(text, spec["after"], spec["before"])
         direct = via_alias = 0
         unresolved = []
+        shared: dict[str, list[str]] = {}
+        hit: set[str] = set()
         for n in names:
             s = slug(n)
             if s in icons:
                 icons[s]["_lic"] = o["licence"]
+                hit.add(s)
                 direct += 1
             elif s in alias_of:
-                icons[alias_of[s]]["_lic"] = o["licence"]
+                for icon_id in alias_of[s]:
+                    icons[icon_id]["_lic"] = o["licence"]
+                    hit.add(icon_id)
+                if len(alias_of[s]) > 1:
+                    shared[n] = list(alias_of[s])
                 via_alias += 1
             elif s in skipped or any(s in v for v in rejected.values()):
                 unresolved.append(f"{n} (skipped or rejected)")
@@ -450,9 +468,15 @@ def build(r: dict, source: Path, out_dir: Path, reader: bool = False) -> dict:
                 unresolved.append(n)
         if unresolved:
             fail(f"override {o['licence']}: names not in the set: {unresolved}")
-        hit = {slug(n) if slug(n) in icons else alias_of.get(slug(n)) for n in names}
         override_report.append(
-            {"licence": o["licence"], "names": len(names), "by_id": direct, "by_alias": via_alias, "icons": len(hit)}
+            {
+                "licence": o["licence"],
+                "names": len(names),
+                "by_id": direct,
+                "by_alias": via_alias,
+                "shared_aliases": shared,
+                "icons": len(hit),
+            }
         )
 
     if not icons:
@@ -648,6 +672,8 @@ def print_report(rep: dict) -> None:
             f"override {o['licence']}: {o['names']} names ({o['by_id']} by id, {o['by_alias']} by alias)"
             f" -> {o['icons']} icons"
         )
+        for alias, ids in o["shared_aliases"].items():
+            print(f"  alias {alias} is shared by {len(ids)} icons, all take {o['licence']}: {', '.join(ids)}")
     d = rep["directives"]
     if d["extends"] or d["group"]:
         print(f"resolved {d['extends']} $extends and {d['group']} $group directives")

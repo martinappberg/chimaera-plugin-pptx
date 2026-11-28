@@ -10,8 +10,9 @@ export of the probe decks in svg/picture/probes, compared side by side with each
 "differs" (small, usually harmless), "ok" (drawn right), "unverified" (not probed). PowerPoint for Windows and
 PowerPoint on the web are unverified: they have their own renderers.
 
-The `fallback` column is what resvg 0.47 (which makes the PNG fallback) does with the feature, as checked on the
-probes: "ignored" means the PNG older apps show is wrong too.
+The `fallback` column is what the PNG fallback shows: resvg 0.47 as svg_picture.render_png runs it (every href
+that is not a #fragment or a raster data: URI removed, an empty resources dir), checked on the probes. "ignored"
+means the PNG older apps show is wrong too.
 '''
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ FEATURES: dict[str, tuple[str, str, str]] = {
     "embedded-font": ("unverified", "ignored", "@font-face with an embedded font: not probed; use a font PowerPoint has, or convert the text to paths."),
     "missing-font": ("differs", "ok", "Font PowerPoint may not have named first: it falls back to a sans-serif, so text widths change; put Arial or Helvetica first."),
     "generic-font": ("differs", "ok", "Generic family only: PowerPoint picks its own face (fantasy differs most); name a real font first, e.g. 'Times New Roman', serif."),
-    "external-image": ("wrong", "ignored", "<image> pointing outside the file is drawn by neither PowerPoint nor the fallback: embed it as a data: URI."),
+    "external-image": ("wrong", "ignored", "<image>/<feImage> pointing outside the file is not drawn by PowerPoint, and the fallback render is given no file access: embed it as a data: URI."),
     "embedded-image": ("ok", "ok", "Embedded raster images (href or xlink:href) are drawn by PowerPoint."),
     "href-without-xlink": ("ok", "ok", "SVG 2 href without xlink:href is read by PowerPoint for Mac; xlink:href is the safer spelling for older renderers."),
     "css-style-block": ("ok", "ok", "<style> class rules are applied by PowerPoint for Mac."),
@@ -69,6 +70,7 @@ FEATURES: dict[str, tuple[str, str, str]] = {
     "nested-svg": ("ok", "ok", "Nested <svg> viewports with preserveAspectRatio are drawn by PowerPoint for Mac."),
     "viewbox-offset": ("ok", "ok", "A viewBox with a non-zero origin is honoured by PowerPoint for Mac."),
     "no-intrinsic-size": ("ok", "ok", "A root <svg> without width/height is placed by its viewBox in PowerPoint for Mac."),
+    "bad-viewbox": ("unverified", "ignored", "The viewBox is not four numbers with a positive width and height: write viewBox=\"0 0 w h\"."),
     "unparsable": ("wrong", "ignored", "The SVG did not parse as XML (or is over the size cap): fix it before inserting."),
 }
 
@@ -115,6 +117,62 @@ def _font_codes(value: str) -> list[str]:
     return ["missing-font"]
 
 
+def _font_shorthand_family(value: str) -> str | None:
+    """The family list of a CSS `font:` shorthand: everything after the size (and optional /line-height)."""
+    m = re.search(r"(?:^|\s)[\d.]+(?:px|pt|em|rem|%|ex|ch|in|cm|mm|pc|q)?(?:\s*/\s*\S+)?\s+(.+)$", value.strip(), re.I)
+    return m.group(1) if m else None
+
+
+PAINT_DEFAULT = ["fill", "stroke", "markers"]
+
+
+def _paint_order_differs(value: str) -> bool:
+    """Only an order that differs from fill, stroke, markers changes the drawing ("normal" is that order)."""
+    toks = [t for t in value.lower().split() if t in PAINT_DEFAULT]
+    order = toks + [t for t in PAINT_DEFAULT if t not in toks]
+    return order != PAINT_DEFAULT
+
+
+def _decl_codes(d: dict[str, str], c: Counter, text: bool) -> None:
+    """Codes from property declarations, shared by attributes, style="" and <style> rules.
+
+    `text` says whether the declarations can reach text (a text element, or an ancestor of one, or a CSS rule),
+    because baseline and spacing properties are inherited down to the text that they move.
+    """
+    for prop, code in (("filter", "filter"), ("mask", "mask"), ("clip-path", "clip-path")):
+        if d.get(prop, "none").lower() != "none":
+            c[code] += 1
+    if any(d.get(m, "none").lower() != "none" for m in ("marker-start", "marker-mid", "marker-end", "marker")):
+        c["marker"] += 1
+    if d.get("mix-blend-mode", "normal").lower() != "normal":
+        c["blend-mode"] += 1
+    if _paint_order_differs(d.get("paint-order", "normal")):
+        c["paint-order"] += 1
+    if d.get("vector-effect", "none").lower() == "non-scaling-stroke":
+        c["non-scaling-stroke"] += 1
+    if text:
+        if any(d.get(p, "").lower() not in ("", "normal", "auto", "0", "baseline")
+               for p in ("letter-spacing", "word-spacing", "baseline-shift")):
+            c["text-layout"] += 1
+        if any(d.get(p, "").lower() not in ("", "auto", "alphabetic", "baseline", "inherit")
+               for p in ("dominant-baseline", "alignment-baseline")):
+            c["text-baseline"] += 1
+    vals = " ".join(d.values())
+    if "var(--" in vals.replace(" ", "") or any(k.startswith("--") for k in d):
+        c["css-variables"] += 1
+    if "currentcolor" in vals.lower():
+        c["current-color"] += 1
+    families = [d["font-family"]] if "font-family" in d else []
+    if "font" in d and (fam := _font_shorthand_family(d["font"])):
+        families.append(fam)
+    for fam in families:
+        for code in _font_codes(fam):
+            c[code] += 1
+
+
+TEXT_TAGS = ("text", "tspan", "textPath")
+
+
 def _detect(root) -> Counter:
     c: Counter = Counter()
     xlink = "{http://www.w3.org/1999/xlink}href"
@@ -147,6 +205,8 @@ def _detect(root) -> Counter:
             c["use-symbol"] += 1
         if tag == "svg" and el is not root:
             c["nested-svg"] += 1
+        if tag == "feDropShadow":
+            c["fe-drop-shadow"] += 1
         if tag in ("linearGradient", "radialGradient"):
             if "gradientTransform" in attrs:
                 c["gradient-transform"] += 1
@@ -154,48 +214,33 @@ def _detect(root) -> Counter:
                 c["gradient-spread"] += 1
             if tag == "radialGradient" and ("fx" in attrs or "fy" in attrs):
                 c["gradient-focus"] += 1
-        if tag == "image":
-            href = attrs.get("xlink:href") or attrs.get("href") or ""
-            c["embedded-image" if href.startswith("data:") else "external-image"] += 1
-        if "href" in attrs and "xlink:href" not in attrs and tag in ("use", "image", "textPath", "a", "pattern",
-                                                                       "linearGradient", "radialGradient", "filter"):
+        if tag in ("image", "feImage"):
+            href = (attrs.get("xlink:href") or attrs.get("href") or "").strip()
+            if href.startswith("data:"):
+                c["embedded-image"] += 1
+            elif href and not href.startswith("#"):
+                c["external-image"] += 1
+        if "href" in attrs and "xlink:href" not in attrs and tag in ("use", "image", "feImage", "textPath", "a",
+                                                                       "pattern", "linearGradient",
+                                                                       "radialGradient", "filter"):
             c["href-without-xlink"] += 1
-        for prop, code in (("filter", "filter"), ("mask", "mask"), ("clip-path", "clip-path")):
-            if props.get(prop, "none").lower() != "none":
-                c[code] += 1
-        if any(props.get(m, "none").lower() != "none" for m in ("marker-start", "marker-mid", "marker-end", "marker")):
-            c["marker"] += 1
-        if props.get("mix-blend-mode", "normal").lower() != "normal":
-            c["blend-mode"] += 1
-        if props.get("paint-order", "normal").lower() != "normal":
-            c["paint-order"] += 1
-        if props.get("vector-effect", "none").lower() == "non-scaling-stroke":
-            c["non-scaling-stroke"] += 1
         if tag in ("text", "tspan"):
-            if ("dx" in attrs or "dy" in attrs or "textLength" in attrs
-                    or any(props.get(p, "").lower() not in ("", "normal", "auto", "0", "baseline")
-                           for p in ("letter-spacing", "word-spacing", "baseline-shift"))):
+            if "dx" in attrs or "dy" in attrs or "textLength" in attrs:
                 c["text-layout"] += 1
-            if any(props.get(p, "").lower() not in ("", "auto", "alphabetic", "baseline")
-                   for p in ("dominant-baseline", "alignment-baseline")):
-                c["text-baseline"] += 1
             if "rotate" in attrs:
                 c["text-glyph-rotate"] += 1
-        if tag == "feDropShadow":
-            c["fe-drop-shadow"] += 1
-        values = " ".join(props.values())
-        if "var(--" in values.replace(" ", "") or any(k.startswith("--") for k in props):
-            c["css-variables"] += 1
-        if "currentcolor" in values.lower():
-            c["current-color"] += 1
-        if "font-family" in props:
-            for code in _font_codes(props["font-family"]):
-                c[code] += 1
+        reaches_text = tag in TEXT_TAGS or any(_local(d) in TEXT_TAGS for d in el.iterdescendants())
+        _decl_codes(props, c, reaches_text)
     _detect_css("\n".join(css_text), c)
     vb = root.get("viewBox")
-    if vb:
-        nums = re.split(r"[\s,]+", vb.strip())
-        if len(nums) == 4 and any(float(n) != 0 for n in nums[:2] if re.match(r"^-?[0-9.eE+-]+$", n)):
+    if vb is not None:
+        try:
+            nums = [float(n) for n in re.split(r"[\s,]+", vb.strip())]
+        except ValueError:
+            nums = []
+        if len(nums) != 4 or nums[2] <= 0 or nums[3] <= 0:
+            c["bad-viewbox"] += 1
+        elif nums[0] != 0 or nums[1] != 0:
             c["viewbox-offset"] += 1
     w, h = root.get("width"), root.get("height")
     if not w or not h or "%" in w or "%" in h:
@@ -210,24 +255,7 @@ def _detect_css(css: str, c: Counter) -> None:
             c["embedded-font" if url.strip().startswith("data:") else "external-font"] += 1
     rules = re.sub(r"@font-face\s*\{[^}]*\}", "", css, flags=re.I)
     for body in re.findall(r"\{([^}]*)\}", rules):
-        d = _style_decls(body)
-        if "font-family" in d:
-            for code in _font_codes(d["font-family"]):
-                c[code] += 1
-        for prop, code in (("filter", "filter"), ("mask", "mask"), ("clip-path", "clip-path")):
-            if d.get(prop, "none").lower() != "none":
-                c[code] += 1
-        if d.get("mix-blend-mode", "normal").lower() != "normal":
-            c["blend-mode"] += 1
-        if d.get("paint-order", "normal").lower() != "normal":
-            c["paint-order"] += 1
-        if d.get("vector-effect", "none").lower() == "non-scaling-stroke":
-            c["non-scaling-stroke"] += 1
-        vals = " ".join(d.values())
-        if "var(--" in vals.replace(" ", "") or any(k.startswith("--") for k in d):
-            c["css-variables"] += 1
-        if "currentcolor" in vals.lower():
-            c["current-color"] += 1
+        _decl_codes(_style_decls(body), c, True)
 
 
 def scan_svg(svg_bytes: bytes, severities: tuple[str, ...] | None = None) -> list[Finding]:

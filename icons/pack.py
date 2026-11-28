@@ -48,10 +48,28 @@ PACK_KEYS = {
 LICENCE_KEYS = {"key", "spdx", "name", "url", "text", "attribution", "credit", "share_alike", "state_changes"}
 SVG_PATH = "svg/{id}.svg"
 
-SVG_NS = "{http://www.w3.org/2000/svg}"
-# Elements that run code or pull in another document; an icon carrying one is
-# refused whole rather than repaired, so what ships is what upstream drew.
-BANNED_ELEMENTS = {"script", "foreignobject", "iframe", "embed", "object", "handler", "listener", "audio", "video"}
+SVG_NS = "http://www.w3.org/2000/svg"
+XLINK_NS = "http://www.w3.org/1999/xlink"
+XML_NS = "http://www.w3.org/XML/1998/namespace"
+# Inkscape's and Sodipodi's editor data (sodipodi:namedview, inkscape:label):
+# never drawn, and their attributes still go through every check below.
+EDITOR_NS = {"http://www.inkscape.org/namespaces/inkscape", "http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"}
+
+# The SVG elements a static icon may use. Everything else is refused, the icon
+# whole rather than repaired, so what ships is what upstream drew: script,
+# foreignObject, every animation element (set, animate, animateMotion,
+# animateTransform, discard: one can retarget an href), cursor, audio, video,
+# iframe, and any element outside the SVG namespace (XHTML <img>, <link>).
+SVG_ELEMENTS = {
+    "svg", "g", "defs", "symbol", "use", "switch", "a", "view", "title", "desc", "metadata", "style",
+    "path", "rect", "circle", "ellipse", "line", "polyline", "polygon",
+    "text", "tspan", "textpath",
+    "lineargradient", "radialgradient", "stop", "pattern", "clippath", "mask", "marker", "image",
+    "filter", "feblend", "fecolormatrix", "fecomponenttransfer", "fecomposite", "feconvolvematrix",
+    "fediffuselighting", "fedisplacementmap", "fedistantlight", "fedropshadow", "feflood", "fefunca",
+    "fefuncb", "fefuncg", "fefuncr", "fegaussianblur", "feimage", "femerge", "femergenode",
+    "femorphology", "feoffset", "fepointlight", "fespecularlighting", "fespotlight", "fetile", "feturbulence",
+}
 
 
 class PackError(Exception):
@@ -162,35 +180,70 @@ def sha256_file(path: Path) -> tuple[str, int]:
 # --- the SVG check -------------------------------------------------------------
 
 
-def _strip_doctype(data: bytes) -> bytes:
-    low = data.lower()
-    if b"<!entity" in low:
+def _utf8_text(data: bytes) -> str:
+    """The file as text, only if it is UTF-8: a byte search for DOCTYPE or ENTITY
+    sees nothing in UTF-16 or UTF-32, so those are refused, not decoded."""
+    if b"\x00" in data:
+        raise SvgRejected("NUL byte (UTF-16 or UTF-32, or binary)")
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]  # a UTF-8 byte order mark; dropped from what ships
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SvgRejected("not UTF-8") from None
+    if text.startswith("<?xml"):
+        end = text.find("?>")
+        decl = text[:end].lower() if end > 0 else ""
+        at = decl.find("encoding")
+        if at >= 0:
+            value = decl[at + 8 :].lstrip(" \t\r\n=").lstrip("'\"")
+            if not (value.startswith("utf-8") and value[5:6] in ("'", '"')):
+                raise SvgRejected("XML declaration names an encoding other than UTF-8")
+    return text
+
+
+def _strip_doctype(text: str) -> str:
+    low = text.lower()
+    if "<!entity" in low:
         raise SvgRejected("entity declaration")
-    at = low.find(b"<!doctype")
+    at = low.find("<!doctype")
     if at < 0:
-        return data
-    if low.find(b"<!doctype", at + 1) >= 0:
+        return text
+    if low.find("<!doctype", at + 1) >= 0:
         raise SvgRejected("two DOCTYPEs")
-    end = low.find(b">", at)
+    end = low.find(">", at)
     if end < 0:
         raise SvgRejected("unterminated DOCTYPE")
-    if b"[" in low[at:end]:
+    if "[" in low[at:end]:
         raise SvgRejected("DOCTYPE with an internal subset (entities)")
     # A plain DOCTYPE (an SVG 1.1 public id) only names a DTD; the parser never
     # fetches it, and dropping it means no entity can be declared at all.
-    return data[:at] + data[end + 1 :]
+    return text[:at] + text[end + 1 :]
 
 
-def _local(name: str) -> str:
-    return name.rsplit("}", 1)[-1].lower()
+def _split(name: str) -> tuple[str, str]:
+    """(namespace, lowercased local name) of an ElementTree tag or attribute key."""
+    if name.startswith("{"):
+        ns, local = name[1:].split("}", 1)
+        return ns, local.lower()
+    return "", name.lower()
 
 
 def _check_css(text: str, where: str) -> None:
     low = text.lower()
+    # CSS escapes (u\72l, @\69mport) and comments (u/**/rl) can spell any word
+    # past a plain search, and an icon needs neither.
+    if "\\" in low:
+        raise SvgRejected(f"backslash (CSS escape) in {where}")
+    if "/*" in low:
+        raise SvgRejected(f"CSS comment in {where}")
     if "@import" in low:
         raise SvgRejected(f"@import in {where}")
     if "javascript:" in low or "expression(" in low:
         raise SvgRejected(f"script in {where}")
+    for fn in ("image-set(", "src(", "image(", "element(", "cross-fade("):
+        if fn in low:
+            raise SvgRejected(f"{fn[:-1]}() in {where}")
     at = low.find("url(")
     while at >= 0:
         rest = low[at + 4 :].lstrip(" \t\r\n'\"")
@@ -232,10 +285,18 @@ class _Builder(ET.TreeBuilder):
 
 
 def check_svg(data: bytes, cap: int = SVG_CAP) -> tuple[bytes, tuple[float, float]]:
-    """The bytes to ship (upstream's, minus a plain DOCTYPE) and the viewBox size, or SvgRejected."""
+    """The bytes to ship and the viewBox size, or SvgRejected.
+
+    What ships is upstream's text as UTF-8 without a byte order mark or a plain
+    DOCTYPE; it is re-checked to hold no DOCTYPE or ENTITY, and it is what the
+    parser below reads.
+    """
     if len(data) > cap:
         raise SvgRejected(f"larger than {cap} bytes")
-    body = _strip_doctype(data)
+    body = _strip_doctype(_utf8_text(data)).encode("utf-8")
+    low = body.lower()
+    if b"<!doctype" in low or b"<!entity" in low:
+        raise SvgRejected("DOCTYPE or ENTITY left after stripping")
     builder = _Builder()
     parser = ET.XMLParser(target=builder)
     try:
@@ -246,7 +307,7 @@ def check_svg(data: bytes, cap: int = SVG_CAP) -> tuple[bytes, tuple[float, floa
     if builder.pis:
         # <?xml-stylesheet?> before the root pulls in another document
         raise SvgRejected("processing instruction")
-    if root.tag != SVG_NS + "svg":
+    if root.tag != "{" + SVG_NS + "}svg":
         raise SvgRejected(f"root element is {root.tag!r}, not an SVG <svg>")
     count = 0
     stack = [(root, 1)]
@@ -257,15 +318,20 @@ def check_svg(data: bytes, cap: int = SVG_CAP) -> tuple[bytes, tuple[float, floa
             raise SvgRejected(f"more than {SVG_ELEMENTS_CAP} elements")
         if depth > SVG_DEPTH_CAP:
             raise SvgRejected(f"nested deeper than {SVG_DEPTH_CAP}")
-        name = _local(el.tag)
-        if name in BANNED_ELEMENTS:
-            raise SvgRejected(f"<{name}> element")
+        ns, name = _split(el.tag)
+        if ns == SVG_NS:
+            if name not in SVG_ELEMENTS:
+                raise SvgRejected(f"<{name}> element")
+        elif ns not in EDITOR_NS:
+            raise SvgRejected(f"element <{name}> in namespace {ns or '(none)'}")
         if name == "style" and el.text:
             _check_css(el.text, "<style>")
-        if name in ("animate", "set") and _local(el.get("attributeName", "")) == "href":
-            raise SvgRejected("animation of href")
         for key, value in el.attrib.items():
-            k = _local(key)
+            ans, k = _split(key)
+            if ans == XML_NS and k not in ("space", "lang"):
+                raise SvgRejected(f"attribute xml:{k}")
+            if ans not in ("", XLINK_NS, XML_NS) and ans not in EDITOR_NS:
+                raise SvgRejected(f"attribute {k} in namespace {ans}")
             if k.startswith("on"):
                 raise SvgRejected(f"event handler attribute {k}")
             if k == "href" and not value.strip().startswith("#"):

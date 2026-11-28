@@ -9,7 +9,8 @@ Base commit: `09d8b6e98d04b91de6e8b6632b3356b9fc237417` ("Release the schematic-
 `apply.py` (standard library and the `git` program) copies the submodule's `foundation/tools` and `foundation/fonts` folders to a destination and applies every patch with `git apply`, stopping with exit status 1 at the first that does not apply. It prints the folder that holds the patched converter:
 
 ```sh
-python third_party/schematic-figure-patches/apply.py /tmp/patched            # -> /tmp/patched/tools
+python third_party/schematic-figure-patches/apply.py /tmp/patched            # -> /tmp/patched/tools (a new folder,
+                                                                              #    or one apply.py made before)
 python third_party/schematic-figure-patches/apply.py /tmp/patched --upto 4   # only 0001 to 0004
 python svg/measure.py --converter /tmp/patched/tools --out /tmp/after --compare /tmp/before
 ```
@@ -18,7 +19,7 @@ To send a patch upstream: clone upstream, check out the base commit, `git am 000
 
 ## The patches
 
-Numbers below are from `svg/measure.py` on the 39-file test set, LibreOffice 26.8 against resvg 0.47, `graphics_diff_pct` (ink pixels that differ, labels left out) before and after all nine patches. LibreOffice stands in for PowerPoint; see the last section for what only PowerPoint can confirm.
+Numbers below are from `svg/measure.py` on the 39-file test set, LibreOffice 26.8 against resvg 0.47, `graphics_diff_pct` (ink pixels that differ, labels left out) before and after the patches (0010 and 0011 leave the test-set slides byte-identical). LibreOffice stands in for PowerPoint; see the last section for what only PowerPoint can confirm.
 
 ### 0001 markers: draw SVG markers from their own geometry
 
@@ -94,9 +95,25 @@ Change: `data-name`, `inkscape:label`, `aria-label`, the first `<title>` child, 
 
 ### 0009 css-and-dropped-counts: `<style>` sheets, style properties, and counting what is still dropped
 
-Problem: `<style>` sheets were skipped (Illustrator paints through `.cls-1{fill:...}`); non-inherited properties in `style=""` were ignored (`display:none` elements drawn); `non-scaling-stroke` ignored; `<switch>` (every draw.io label) dropped; dash offset, blend modes, shape paint-order and vertical writing-mode changed the picture without a count; weight 600 drawn regular.
+Problem: `<style>` sheets were skipped (Illustrator paints through `.cls-1{fill:...}`); non-inherited properties in `style=""` were ignored (`display:none` elements drawn); `non-scaling-stroke` ignored; `<switch>` (every draw.io label) dropped; dash offset, blend modes, shape paint-order, vertical writing-mode, dashes shorter than the line width, a stroke under a non-uniform scale and filter primitives beside a drop shadow changed the picture without a count; weight 600 drawn regular.
 
-Change: rules with simple selectors (tag, `*`, `.class`, `#id`, compounds, comma lists) are applied by specificity as attributes (beating presentation attributes, losing to inline style); other rules and @-rules are counted in `warn`. Non-inherited style properties are copied onto attributes. `non-scaling-stroke` uses the figure's scale. `<switch>` draws its first unconditioned child. Counted: `stroke-dashoffset` and paint-order on filled shapes in `approx`; blend modes and vertical writing-mode in `warn`.
+Change: rules with simple selectors (tag, `*`, `:root`, `.class`, `#id`, compounds, comma lists) are applied by specificity as attributes (beating presentation attributes, losing to inline style); other rules and @-rules are counted in `warn`. The `font` shorthand is expanded (style, weight, small-caps, size, family; one it cannot read is counted). Custom properties (`--name`) inherit and `var(--name, fallback)` is replaced by their value; a `var()` with neither is counted and its property dropped. Vendor properties (`-webkit-...`) are ignored, and no property name that is not an XML name is written as an attribute. Non-inherited style properties are copied onto attributes. `non-scaling-stroke` uses the figure's scale. `<switch>` draws its first unconditioned child. Counted in `approx`: `stroke-dashoffset` (an inherited property), a dash shorter than the line width (drawn one width long with flat ends), a stroke under a non-uniform scale (one width), paint-order on filled shapes. Counted in `warn`: blend modes, vertical writing-mode, every filter primitive a drop shadow is drawn without (`feColorMatrix` beside `feDropShadow`).
+
+Evidence: the repository's probe `svg/picture/probes/18-css.svg` (classes, inline style, a custom property set by a class on a group, currentColor) converts with every rectangle in its colour (it raised `ValueError` before the custom-property handling).
+
+### 0010 colours: read every CSS colour; count a paint it cannot read
+
+Problem: `parse_color` knew 28 names and drew every other name (`crimson`, `rebeccapurple`, `darkslategray`), every `hsl()` colour and the space-separated `rgb()` form as black, with nothing counted; `fill="inherit"` replaced the parent's paint with black.
+
+Change: the full CSS keyword table (147 SVG/X11 names and `rebeccapurple`), CSS system colours, `hsl()`/`hsla()` with any angle unit, `rgb()`/`rgba()` with numbers or percentages in the comma form and the space form with `/ alpha`, `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`. A value it still cannot read is not drawn (no black fallback) and is counted in `warn` as `paint: unknown colour <value>`; a gradient stop or shadow flood with an unreadable colour uses black, as SVG does for an invalid `stop-color`, and is counted the same way. `inherit` keeps the parent's value.
+
+### 0011 never-fail-and-ranges: never fail a conversion; write no number PowerPoint cannot read
+
+Problem: an error outside the per-element guard (set-up, viewBox, a style sheet) raised out of `build_slide` with no report; `viewBox="0 0 0 0"` raised `ZeroDivisionError`; `scale(1e30)` wrote extents of 35 digits into `a:ext`, far outside DrawingML's ranges.
+
+Change: `build_slide` guards the whole figure and counts an exception in `warn` (`conversion failed (<type>): figure not drawn`); `SVG2PPTX_DEBUG=1` raises instead. An object whose XML cannot be read is dropped and counted. A malformed viewBox is ignored; a viewBox or size with no area draws nothing, as in SVG. Every object is checked against the DrawingML ranges, kept within 32-bit integers (positions, extents not negative, path sizes, line widths 0 to 20116800, font sizes 100 to 400000, spacing, margins, angles below 21600000, stop positions 0 to 100000, alpha, line spacing, dash and shadow lengths, crop and focus rectangles): an object with a value outside its range, or not an integer, is not written and is counted in `warn` (`shape outside the drawable range dropped`).
+
+Evidence: 133 SVGs (the test set, the probe files and edge cases: zero viewBox, a 1e30 scale, overflowing path numbers, control characters, custom properties) convert with no exception; every deck saves and reopens; the 39 test-set slides are byte-identical to those before 0009's amendment, 0010 and 0011.
 
 ## Counters after the patches
 
@@ -104,9 +121,28 @@ No existing key was renamed. Keys that can no longer occur: `marker -> triangle 
 
 New `stats`: `markers drawn`, `clips with no effect`, `objects hidden by their clip`, `pictures cut to their clip`, `fills rebuilt for their fill-rule`, `gradient transforms applied`, `text runs joined on one line`, `texts placed by dominant-baseline`, `text halos (outline copy behind)`, `paints written as theme colours`, `symbols and nested svg drawn`, `pictures mirrored (flipV)`. Baked clips keep the old key `shapes cut by a clip path`.
 
-New `warn`: `marker: unknown id`, `marker: drawn inside itself, skipped`, `clip-path dropped (unknown id)`, `clip-path dropped (text in a clip path)`, `clip-path dropped (objectBoundingBox of an element with no area)`, `clip-path dropped (geometry could not be cut)`, `clip-path dropped (text partly clipped, drawn whole)`, `gradient spreadMethod <m> with too many repeats: drawn as pad`, `filter on text dropped`, `text: per-glyph rotate dropped`, `CSS @-rule dropped (<rule>)`, `CSS rule with an unsupported selector dropped`, `mix-blend-mode <m> dropped`, `vertical writing-mode drawn horizontally`.
+New `warn`: `marker: unknown id`, `marker: drawn inside itself, skipped`, `clip-path dropped (unknown id)`, `clip-path dropped (text in a clip path)`, `clip-path dropped (objectBoundingBox of an element with no area)`, `clip-path dropped (geometry could not be cut)`, `clip-path dropped (text partly clipped, drawn whole)`, `gradient spreadMethod <m> with too many repeats: drawn as pad`, `filter on text dropped`, `filter primitive dropped (<primitives>)`, `text: per-glyph rotate dropped`, `CSS @-rule dropped (<rule>)`, `CSS rule with an unsupported selector dropped`, `CSS font shorthand not understood`, `CSS var() with no value dropped (<property>)`, `mix-blend-mode <m> dropped`, `vertical writing-mode drawn horizontally`, `paint: unknown colour <value>`, `conversion failed (<type>): figure not drawn`, `object with unreadable XML dropped`, `shape outside the drawable range dropped`.
 
-New `approx`. These can be visibly significant: `radial gradient: elliptical, drawn as a circle of the same area` (shaded art), `radial gradient: focal point away from the centre, drawn from the focus`, `radial gradient: centre outside the shape, moved to its edge`, `text: gradient fill drawn in its middle colour`, `text: per-glyph x list, first value used` (or y, dx, dy), `text: chunks on one baseline at different x drawn as lines`, `text: textLength ignored (natural width used)`, `paint-order stroke on a shape: stroke drawn over the fill`. Small ones: `clip: stroke reaching past the clip edge kept` (at most half a stroke width), `stroke-dashoffset ignored (dashes start at the line start)`, `radial gradient: focal radius ignored`, `text: overline dropped`, `text: dominant-baseline <v> ignored`, `text: gradient stroke drawn in solid colour`. Upstream's `pattern fill: solid fallback`, `textPath -> straight text along the chord` and `sheared or mirrored text drawn unsheared` remain visibly significant.
+New `approx`, each marked small (at most about a pixel, or a dash phase) or look (changes what a person sees):
+
+| key | effect |
+|---|---|
+| `clip: stroke reaching past the clip edge kept` | small: the shape is inside its clip and only the outer half of its stroke crosses the edge, so the excess is at most half the stroke width (under 1 px for strokes up to 1.5 pt on a full-slide figure; more for very thick strokes) |
+| `stroke-dashoffset ignored (dashes start at the line start)` | small: the dashes have the right lengths and gaps and only their phase along the line differs |
+| `dash shorter than the line width: one width long, flat ends` | look: round dots become squares, short dashes grow |
+| `stroke under a non-uniform scale: one width used` | look: SVG's stroke is wider in the stretched direction |
+| `radial gradient: elliptical, drawn as a circle of the same area` | look (shaded art) |
+| `radial gradient: focal point away from the centre, drawn from the focus` | look |
+| `radial gradient: centre outside the shape, moved to its edge` | look |
+| `radial gradient: focal radius ignored` | look |
+| `text: gradient fill drawn in its middle colour`, `text: gradient stroke drawn in solid colour` | look |
+| `text: per-glyph <x/y/dx/dy> list, first value used` | look |
+| `text: chunks on one baseline at different x drawn as lines` | look |
+| `text: textLength ignored (natural width used)` | look |
+| `text: overline dropped`, `text: dominant-baseline <v> ignored` | look |
+| `paint-order stroke on a shape: stroke drawn over the fill` | look |
+
+Of upstream's own approx keys, `pattern fill: solid fallback`, `textPath -> straight text along the chord`, `sheared or mirrored text drawn unsheared`, `group opacity pushed down to children`, `blur filter -> soft edge`, `rounded rect with elliptic corners: circular corners used` and `fill-rule evenodd: PowerPoint decides holes` all change the look. Only the first two keys of the table are small.
 
 ## What needs a real PowerPoint check
 

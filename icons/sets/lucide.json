@@ -35,7 +35,7 @@
       "url": "https://github.com/lucide-icons/lucide/blob/1.83.0/LICENSE",
       "text": "LICENSES/lucide-LICENSE.txt",
       "attribution": true,
-      "credit": "{name} icon: Lucide {version} (ISC), lucide.dev",
+      "credit": "{name} icon from Lucide {version}, https://lucide.dev, ISC License, Copyright (c) 2026 Lucide Icons and Contributors",
       "share_alike": false,
       "state_changes": false
     },
@@ -46,7 +46,7 @@
       "url": "https://github.com/lucide-icons/lucide/blob/1.83.0/LICENSE",
       "text": "LICENSES/lucide-LICENSE.txt",
       "attribution": true,
-      "credit": "{name} icon: Lucide {version}, from Feather (MIT, Copyright (c) 2013-present Cole Bemis)",
+      "credit": "{name} icon from Lucide {version}, https://lucide.dev, derived from Feather, MIT License, Copyright (c) 2013-present Cole Bemis; Lucide changes ISC License, Copyright (c) 2026 Lucide Icons and Contributors",
       "share_alike": false,
       "state_changes": false
     }

@@ -89,6 +89,37 @@ class Metrics(unittest.TestCase):
         self.assertGreater(m["ink_diff_pct"], 5.0)
         self.assertEqual(m["graphics_diff_pct"], 0.0)
 
+    def test_label_mask_is_the_text_grown_by_the_dilation(self):
+        with_text = page(rects=[((50, 50, 59, 59), "#000000"), ((120, 20, 160, 60), "#1F77B4")])
+        without = page(rects=[((120, 20, 160, 60), "#1F77B4")])
+        m = M.label_mask(with_text, without, 4)
+        self.assertEqual(int(m.sum()), (10 + 8) * (10 + 8))
+        self.assertTrue(m[46, 46] and m[63, 63] and not m[45, 50] and not m[40, 140])
+        self.assertFalse(M.label_mask(without, without.copy(), 4).any())
+
+    def test_strip_text_keeps_clip_and_mask_text(self):
+        p = svg_file('<defs><clipPath id="c"><text x="0" y="10">CLIP</text></clipPath>'
+                     '<mask id="m"><text x="0" y="10">MASK</text></mask>'
+                     '<symbol id="s"><text x="0" y="10">SYM</text></symbol></defs>'
+                     '<g clip-path="url(#c)"><rect width="10" height="10"/></g><text x="5" y="50">Label</text>tail')
+        out = M.strip_text(p, p.with_name("bare.svg"))
+        kept = [t.text for t in M.etree.parse(str(out)).getroot().iter("{%s}text" % M.SVGNS)]
+        self.assertEqual(kept, ["CLIP", "MASK"])
+
+    def test_ink_outside_the_box(self):
+        im = page(rects=[((20, 20, 80, 60), "#000000"), ((150, 10, 159, 19), "#000000")])
+        self.assertEqual(M.ink_outside(im, (10, 10, 100, 100)), 100)
+        self.assertEqual(M.ink_outside(page(rects=[((20, 20, 101, 60), "#000000")]), (10, 10, 100, 100)), 0)
+
+    def test_runs_measured_differently_are_not_compared(self):
+        def run(width, mask):
+            return {"render": {"width": width, "height": 900, "diff_level": 48, "blur_px": 1.0, "ink_level": 230,
+                               "reference": "resvg 0.47.0", "label_mask_dilate_px": 4, "label_mask_level": 8},
+                    "files": [{"id": "a/b.svg", "pixels": {"label_mask_sha256": mask}}]}
+        self.assertEqual(M.comparable(run(1600, "x"), run(1600, "x")), [])
+        self.assertEqual(M.comparable(run(1600, "x"), run(1200, "x")), ["width: 1600 vs 1200"])
+        self.assertEqual(M.comparable(run(1600, "x"), run(1600, "y")), ["label mask of a/b.svg"])
+
     def test_best_shift_finds_a_uniform_offset(self):
         a = page(rects=[((40, 40, 80, 70), "#000000")])
         b = page(rects=[((42, 39, 82, 69), "#000000")])

@@ -48,6 +48,11 @@ BLUR_RADIUS = 1.0        # Gaussian blur of both pictures before comparing, so a
 INK_LEVEL = 230          # a pixel is ink when its darkest channel is below this (in either picture)
 TEXT_SEARCH_PX = 8       # how far a label's converted text is searched for around its original place
 GLOBAL_SEARCH_PX = 3     # how far a uniform offset of the whole figure is searched for
+# The label mask is the original's own text, grown by this much: LibreOffice was measured to draw labels 1 to 3 px
+# from resvg (at 1600 px wide), and one more pixel covers the 1 px blur and the glyphs' anti-aliased edge.
+TEXT_MASK_DILATE_PX = 4
+TEXT_MASK_LEVEL = 8      # a pixel belongs to a label when removing the text changes it by more than this
+EDGE_MARGIN_PX = 2       # anti-aliasing of a shape on the fit box's edge is not "ink outside the box"
 SOFFICE_TIMEOUT = 900
 
 # Containers whose children are not drawn where they stand (only when referenced).
@@ -86,8 +91,9 @@ def diff_metrics(a, b, text_mask=None):
     """Compare two RGB pictures of the same size. Returns diff_pct (share of pixels whose largest channel difference
     exceeds DIFF_LEVEL after a blur of both), ink_diff_pct (the same share among pixels that are ink in either
     picture, so a sparse icon on a white page is not flattered by its background) and mean_abs (0 to 255, on the
-    blurred pictures). With text_mask (True where the deck has a label), also graphics_diff_pct: ink_diff_pct
-    outside the labels, so two text renderers drawing the same label a pixel apart do not hide a lost arrowhead."""
+    blurred pictures). With text_mask (True where the original's labels are, see label_mask), also
+    graphics_diff_pct: ink_diff_pct outside the labels, so two text renderers drawing the same label a pixel apart
+    do not hide a lost arrowhead."""
     fa, fb = blur(a), blur(b)
     d = np.abs(fa - fb)
     over = d.max(axis=2) > DIFF_LEVEL
@@ -105,8 +111,53 @@ def diff_metrics(a, b, text_mask=None):
     return out
 
 
+def dilate(mask, px):
+    """Grow a boolean mask by px pixels in every direction (a square neighbourhood)."""
+    if px <= 0 or not mask.any():
+        return mask.copy()
+    im = Image.fromarray(mask.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(2 * px + 1))
+    return np.asarray(im) > 0
+
+
+def label_mask(with_text, without_text, px=TEXT_MASK_DILATE_PX):
+    """True where the original's labels are: the pixels that change when the SVG's <text> is removed, grown by px.
+    Made from the original alone, so every converter and every run of a file is scored with the same mask."""
+    a = np.asarray(with_text.convert("RGB"), dtype=np.int16)
+    b = np.asarray(without_text.convert("RGB"), dtype=np.int16)
+    return dilate(np.abs(a - b).max(axis=2) > TEXT_MASK_LEVEL, px)
+
+
+def strip_text(svg_path, dest):
+    """A copy of the SVG without its labels: every <text> goes except those that shape a clip path or a mask
+    (removing those would change the clipped graphics, not a label)."""
+    tree = etree.parse(str(svg_path))
+    for t in list(tree.getroot().iter("{%s}text" % SVGNS)):
+        if any(local(a.tag) in ("clipPath", "mask") for a in t.iterancestors()):
+            continue
+        parent = t.getparent()
+        tail = t.tail
+        prev = t.getprevious()
+        parent.remove(t)
+        if tail:
+            if prev is not None:
+                prev.tail = (prev.tail or "") + tail
+            else:
+                parent.text = (parent.text or "") + tail
+    tree.write(str(dest), xml_declaration=True, encoding="utf-8")
+    return dest
+
+
+def ink_outside(page, box, margin=EDGE_MARGIN_PX):
+    """Pixels of ink on the page outside the fit box (grown by margin): what a converter drew where the figure is not."""
+    a = np.asarray(page.convert("RGB"))
+    ink = a.min(axis=2) < INK_LEVEL
+    x0, y0, x1, y1 = box
+    ink[max(0, y0 - margin):y1 + margin, max(0, x0 - margin):x1 + margin] = False
+    return int(ink.sum())
+
+
 def text_mask(boxes, crop_box, width, pad=4, slide_w=SLIDE_W_EMU):
-    """True over the deck's labels (their box, turned by their rotation, padded) inside crop_box (px)."""
+    """Diagnostics only (graphics_diff_pct_deckmask): True over the deck's labels (their box, turned by their rotation, padded) inside crop_box (px)."""
     x0, y0, x1, y1 = crop_box
     m = np.zeros((y1 - y0, x1 - x0), dtype=bool)
     s = width / slide_w
@@ -871,7 +922,7 @@ def labelled_row(panels, titles, box, margin=12):
 
 # ---- report ----------------------------------------------------------------------------------------------------
 def fmt_dropped(d):
-    return ", ".join("%s %d/%d" % (k, v[0], v[1]) for k, v in d.items()) or "-"
+    return ", ".join(("%s %d/%d" % (k, v[0], v[1])) if isinstance(v, list) else ("%s %d" % (k, v)) for k, v in d.items()) or "-"
 
 
 def md_table(report):
@@ -883,8 +934,9 @@ def md_table(report):
              "dropped (converter) is the converter's own warn total, with its approx total in brackets; dropped "
              "(independent) is what the SVG has and the deck's XML lacks, as missing/present. diff_pct and ink_diff_pct "
              "are percentages of pixels (all, and ink only) that differ by more than %d levels after a %g px blur; "
-             "graphics_diff_pct is ink_diff_pct outside the deck's labels; mean_abs is 0 to 255; text shift is the median offset of the labels in px (at %d px wide)." % (
-                 DIFF_LEVEL, BLUR_RADIUS, r["render"]["width"]), "",
+             "graphics_diff_pct is ink_diff_pct outside the original's labels (the SVG's text, grown %d px, the same mask for every run); mean_abs is 0 to 255; text shift is the median offset of the labels in px (at %d px wide). Only the fit box is scored: "
+             "ink a converter draws outside it shows as `ink outside the fit box (px)` under dropped (independent)." % (
+                 DIFF_LEVEL, BLUR_RADIUS, r["render"].get("label_mask_dilate_px", TEXT_MASK_DILATE_PX), r["render"]["width"]), "",
              "| group | file | shapes | text boxes | groups | dropped (converter) | dropped (independent) | diff_pct | ink_diff_pct | graphics_diff_pct | mean_abs | text shift | live text |",
              "|---|---|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---|"]
     for f in r["files"]:
@@ -935,8 +987,27 @@ def group_summary(files):
     return out
 
 
+COMPARABLE = ("width", "height", "diff_level", "blur_px", "ink_level", "reference", "label_mask_dilate_px",
+              "label_mask_level")
+
+
+def comparable(a, b):
+    """What differs between two runs' measurement settings (not the converter or renderer, which a comparison is for)."""
+    bad = ["%s: %s vs %s" % (k, a["render"].get(k), b["render"].get(k)) for k in COMPARABLE
+           if a["render"].get(k) != b["render"].get(k)]
+    ma = {f["id"]: (f.get("pixels") or {}).get("label_mask_sha256") for f in a["files"]}
+    for f in b["files"]:
+        if f["id"] in ma and ma[f["id"]] != (f.get("pixels") or {}).get("label_mask_sha256"):
+            bad.append("label mask of %s" % f["id"])
+    return bad
+
+
 def compare_runs(out, report, other_dir):
     other = json.loads((Path(other_dir) / "report.json").read_text())
+    bad = comparable(other, report)
+    if bad:
+        sys.exit("not comparing %s with %s: the runs were measured differently (%s); rerun one of them"
+                 % (other["run"], report["run"], "; ".join(bad)))
     by_id = {f["id"]: f for f in other["files"]}
     (out / "compare").mkdir(exist_ok=True)
     a, b = other["run"], report["run"]
@@ -1047,7 +1118,8 @@ def main(argv=None):
               "converter": {"path": str(conv_path), "sha256": conv_sha},
               "render": {"renderer": renderer, "pdf": str(pdf), "reference": "resvg " + tool_version([resvg, "--version"]),
                          "width": width, "height": height, "diff_level": DIFF_LEVEL, "blur_px": BLUR_RADIUS,
-                         "ink_level": INK_LEVEL},
+                         "ink_level": INK_LEVEL, "label_mask_dilate_px": TEXT_MASK_DILATE_PX,
+                         "label_mask_level": TEXT_MASK_LEVEL},
               "files": []}
     for k, (it, res, page) in enumerate(zip(files, conv_results, pages)):
         key = it["id"].replace("/", "__")[:-4]
@@ -1061,7 +1133,20 @@ def main(argv=None):
         conv = Image.open(page).convert("RGB")
         conv.save(out / "render" / (key + ".converted.png"))
         x0, y0, x1, y1 = bpx
-        px = diff_metrics(orig.crop(bpx), conv.crop(bpx), text_mask(facts["text_boxes"], bpx, width))
+        bare = render_original(resvg, strip_text(it["path"], out / "render" / (key + ".notext.svg")), box, width, height,
+                               out / "render" / (key + ".notext.png"))
+        lmask = label_mask(orig, bare)
+        Image.fromarray(lmask.astype(np.uint8) * 255).save(out / "render" / (key + ".labelmask.png"))
+        crop_mask = lmask[y0:y1, x0:x1]
+        px = diff_metrics(orig.crop(bpx), conv.crop(bpx), crop_mask)
+        px["graphics_diff_pct_deckmask"] = diff_metrics(orig.crop(bpx), conv.crop(bpx),
+                                                        text_mask(facts["text_boxes"], bpx, width))["graphics_diff_pct"]
+        px["label_mask_px"] = int(crop_mask.sum())
+        px["label_mask_sha256"] = hashlib.sha256(np.packbits(crop_mask).tobytes()).hexdigest()
+        outside = ink_outside(conv, bpx)
+        px["ink_outside_box_px"] = outside
+        if outside:
+            dropped["ink outside the fit box (px)"] = outside
         ga = np.asarray(orig.convert("L").filter(ImageFilter.GaussianBlur(BLUR_RADIUS)), dtype=np.float32)
         gb = np.asarray(conv.convert("L").filter(ImageFilter.GaussianBlur(BLUR_RADIUS)), dtype=np.float32)
         dx, dy, _, _ = best_shift(ga, gb, bpx, GLOBAL_SEARCH_PX)

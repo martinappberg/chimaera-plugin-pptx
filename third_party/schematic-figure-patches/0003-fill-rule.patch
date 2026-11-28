@@ -1,8 +1,8 @@
 From 59487f7b014486b8667c30c29da3f3cfcaa57daf Mon Sep 17 00:00:00 2001
 From: martinappberg <mkjberg@gmail.com>
 Date: Sat, 28 Nov 2026 09:49:55 -0800
-Subject: [PATCH 3/9] svg2pptx_native: fill overlapping and self-crossing paths
- as SVG does
+Subject: [PATCH 03/11] svg2pptx_native: fill overlapping and self-crossing
+ paths as SVG does
 
 Problem: PowerPoint has no fill-rule. A freeform with several subpaths
 is filled by alternation (LibreOffice does the same), so a nonzero path

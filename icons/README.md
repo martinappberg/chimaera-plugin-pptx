@@ -48,8 +48,8 @@ python -I icons/search.py ~/packs/out/pptx-icons-lucide-1.83.0.zip --bench
 `-I` keeps the current folder and user site-packages off the import path while the downloaded archive is read. Add `--reader` for a pack with the route A reader script (docs/icon-packs.md). Expected for Lucide 1.83.0 without `--reader`, on a Python whose zlib is 1.2.12:
 
 ```
-sha256   2ef716890c56f90f9e3db6fec1a1807705bd9f0af21e8fb5ff67792de4952332
-size     785992 bytes
+sha256   bd04d578fe25d62f1560e866bdf850424dbf1bc91f1b098a60ef15cf59347772
+size     786022 bytes
 icons    2121  (isc 2007, mit-feather 114)
 index    352198 bytes (166 per icon; cap 4194304)
 skipped  19 deprecated

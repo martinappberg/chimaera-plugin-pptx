@@ -83,7 +83,7 @@ class Ranking(unittest.TestCase):
         idx = s.Prepared(index(entry("heart"), entry("activity", t=["heart rate", "pulse"])), {})
         hits = s.search(idx, "heart pulse")
         self.assertEqual(ids(hits), ["activity", "heart"])
-        self.assertEqual([h["missed"] for h in hits], [0, 1])
+        self.assertEqual([h["missed"] for h in hits], [[], ["pulse"]])
 
     def test_licence_filter(self):
         idx = s.Prepared(index(entry("one"), entry("one-more", l="b")), {})
@@ -112,12 +112,22 @@ class Vectors(unittest.TestCase):
 
         doc = json.loads((HERE / "search_vectors.json").read_text())
         idx = s.Prepared(helpers.fixture_index())
-        self.assertGreaterEqual(len(doc["cases"]), 25)
+        self.assertGreaterEqual(len(doc["cases"]), 35)
         for case in doc["cases"]:
             hits = s.search(idx, case["query"], case.get("limit", 20), case.get("licences"))
+            got = [{"id": h["id"], "tier": h["tier"], "missed": h["missed"]} for h in hits]
             with self.subTest(query=case["query"], why=case["why"]):
-                self.assertEqual(ids(hits), case["expect"])
-                self.assertEqual([h["tier"] for h in hits], case["tiers"])
+                self.assertEqual(got, case["expect"])
+
+    def test_vectors_cover_the_edges(self):
+        doc = json.loads((HERE / "search_vectors.json").read_text())
+        by_query = {c["query"]: c["expect"] for c in doc["cases"]}
+        self.assertEqual(s.distance("muose", "mouse", 1), 1)  # only as a transposition
+        self.assertEqual(by_query["muose"][0], {"id": "mouse", "tier": 4, "missed": []})
+        self.assertEqual(by_query["mikroskope"][0]["tier"], 4)
+        self.assertEqual(s.distance("mikroskope", "microscope", 2), 2)
+        self.assertEqual(by_query["mikroskoppe"], [])
+        self.assertEqual(by_query["dna microscope"][0]["missed"], ["microscope"])
 
 
 if __name__ == "__main__":

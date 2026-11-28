@@ -1,7 +1,9 @@
 # Every push and pull request: format, lint, the crate's native unit tests
 # (the pure logic; host imports are stubs there), and the wasm build itself;
-# and the Python groundwork's tests (icon packs, SVG on slides), which also
-# prove the patches still apply to the pinned upstream submodule.
+# and the Python groundwork's tests (icon packs, SVG on slides), after
+# applying the patches to the pinned upstream submodule (a patch that no
+# longer applies fails the job). Tests that render with resvg or LibreOffice
+# skip here: those programs are not on the runner.
 name: ci
 on:
   push:
@@ -29,6 +31,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - run: pip install python-pptx==1.0.2 lxml==6.2.0 pillow==13.0.0 numpy==2.5.5 matplotlib==3.11.2
+      - run: pip install python-pptx==1.0.2 lxml==6.2.0 pillow==13.0.0 numpy==2.5.5
       - run: python -m unittest discover -s icons/tests -t .
+      # Without the submodule the converter tests would skip: here that is a failure, so a patch that no longer
+      # applies to the pinned upstream cannot pass unnoticed. Tests that need resvg or LibreOffice skip here.
+      - run: test -f third_party/schematic-figure/.claude/skills/schematic-figure/foundation/tools/svg2pptx_native.py
+      - run: python third_party/schematic-figure-patches/apply.py "$RUNNER_TEMP/patched"
       - run: python -m unittest discover -s svg/tests -t .

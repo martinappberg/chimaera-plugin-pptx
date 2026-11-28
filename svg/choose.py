@@ -11,51 +11,35 @@ A report is what the converter's `build_slide` returns for one SVG, as three map
 
 Native shapes are chosen only when nothing visible is lost and the figure stays editable:
   1. the converter dropped nothing (`warn` is empty),
-  2. none of its approximations is one that changes the look (`is_visible`),
+  2. every approximation it made is on the short list of ones nobody sees (`SMALL_APPROX`),
   3. it made something, and no more objects than `SHAPE_CAP`.
-Otherwise the SVG is kept as a picture (`asvg:svgBlip` beside a PNG fallback), which is exact.
+Otherwise the SVG is kept as a picture (`asvg:svgBlip` beside a PNG fallback): the SVG itself, drawn by
+PowerPoint's own SVG renderer (what that renderer gets wrong is `svg/picture/features.py`'s business).
+A report with an `error` (the converter failed) is a picture too.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Mapping
 
-# Objects on one slide past which PowerPoint is slow to select, move and animate, and an agent's shape list
-# stops being readable. Measured on the test set (docs/svg-to-shapes.md): icons make 2 to 40 objects, flat
-# schematics 60 to 300, plots 60 to 250 unless they draw every point (a 1,500 point scatter is 1,500 shapes).
+# Objects on one slide past which native shapes are refused. On the test set (docs/svg-to-shapes.md) icons make
+# 1 to 11 objects, flat schematics 37 to 82, plots 72 to 128, a shaded illustration about 200, and the two files
+# over 1,000 sat in the decks PowerPoint failed to export or open. Nothing lies between 223 and 1,123, so 400 is
+# a choice inside that gap, not a measured limit.
 SHAPE_CAP = 400
 
-# Approximations that change what a person sees. Every other `approx` key is a small one (a corner radius,
-# opacity pushed from a group to its children, a dash offset) and does not stop native shapes. The first group
-# is the pinned upstream converter's wording, the second what third_party/schematic-figure-patches adds.
-VISIBLE_APPROX = frozenset({
-    "gradientTransform ignored",
-    "pattern fill: solid fallback",
-    "tspan dx ignored",
-    "multi-line text with different x: first x used",
-    "sheared or mirrored text drawn unsheared",
-    "textPath -> straight text along the chord",
-    "text halo (paint-order stroke) dropped",
-    "marker -> triangle line end",      # every marker as one fixed arrowhead: a T-bar or a dot reads as an arrow
-
-    "radial gradient: elliptical, drawn as a circle of the same area",
-    "radial gradient: focal point away from the centre, drawn from the focus",
-    "radial gradient: centre outside the shape, moved to its edge",
-    "radial gradient: focal radius ignored",
-    "paint-order stroke on a shape: stroke drawn over the fill",
-    "text: gradient fill drawn in its middle colour",
-    "text: gradient stroke drawn in solid colour",
-    "text: chunks on one baseline at different x drawn as lines",
-    "text: textLength ignored (natural width used)",
-    "text: overline dropped",
+# Approximations that do NOT change what a person sees: at most a stroke's half width past a clip edge, or the
+# phase of a dash pattern. Every other `approx` key stops native shapes, including one this file has never
+# heard of: a converter that learns a new approximation must not get it past the rule by default.
+SMALL_APPROX = frozenset({
+    "clip: stroke reaching past the clip edge kept",
+    "stroke-dashoffset ignored (dashes start at the line start)",
 })
-# Keys that carry a value after a fixed start ("text: dominant-baseline hanging ignored").
-VISIBLE_APPROX_PREFIXES = ("text: dominant-baseline ", "text: per-glyph ")
 
 
 def is_visible(key: str) -> bool:
     """Whether one of the converter's approximations changes what a person sees."""
-    return key in VISIBLE_APPROX or key.startswith(VISIBLE_APPROX_PREFIXES)
+    return key not in SMALL_APPROX
 
 
 # Counted towards the cap: each is one object a person selects in PowerPoint.
@@ -116,6 +100,11 @@ def choose(report: Mapping, *, prefer: str = "shapes", cap: int = SHAPE_CAP) -> 
     if prefer == "picture":
         return Choice("picture", "picture: asked for (exact look, vector in PowerPoint, PNG fallback elsewhere)",
                       objects)
+    error = report.get("error") if isinstance(report, Mapping) else None
+    if error:
+        first = str(error).strip().splitlines()[0][:80] if str(error).strip() else "no message"
+        return Choice("picture", "picture: the converter failed on this SVG (%s)" % first, objects,
+                      ("converter failed",))
     if warn:
         shown, names = _listed(warn)
         return Choice("picture", "picture: native shapes would drop %s" % shown, objects, names)

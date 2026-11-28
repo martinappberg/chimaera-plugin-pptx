@@ -35,7 +35,9 @@ Three places must agree:
 
 python-pptx cannot insert an SVG itself (Pillow cannot identify it), so `add_svg_picture` adds the PNG with python-pptx, adds the SVG as a second image part related from the same slide, and writes the extension with lxml. Identical SVG bytes share one part across the deck. The fallback is rendered by resvg at 200 px per inch of the placed size, longest side capped at 4000 px; `fit_box` fits the SVG's aspect into a box without stretching.
 
-The fallback is only as right as resvg: resvg 0.47 ignores `var(--x)` (draws black), `foreignObject`, `@font-face` and `vector-effect="non-scaling-stroke"`, so for those the PNG fallback is wrong too. `FEATURES` records this in its `fallback` column.
+The fallback render never reads a file. resvg itself loads absolute and relative paths in `<image>`, `<feImage>` and `<use>`, so an SVG from the web could pull a local picture into the deck's PNG. `render_png` therefore renders a sanitised copy (`sanitize_for_render`): every href that is not a same-document `#fragment` or a raster `data:` URI (PNG, JPEG, GIF, WebP) is removed, including `data:image/svg+xml`, whose own hrefs would be resolved the same way. It also passes `--resources-dir` pointing at a fresh empty folder. The SVG embedded in the deck is left as given.
+
+The fallback is only as right as resvg: resvg 0.47 ignores `var(--x)` (draws black), `foreignObject`, `@font-face` and `vector-effect="non-scaling-stroke"`, and external images are never drawn because the render has no file or network access, so for those the PNG fallback is wrong too. `FEATURES` records this in its `fallback` column.
 
 ## The probe decks
 
@@ -49,11 +51,13 @@ Both decks have one probe per slide, each fitted into the same box: 8 x 6 in cen
 
 ## Running the checks
 
-Tests (no resvg or soffice needed; the deck tests skip without them):
+Tests:
 
 ```sh
 python -m unittest discover -s svg/tests -t .
 ```
+
+Most tests need neither program and always run, CI included: the package structure (blip extension, relationships, content type, python-pptx reopening, one part for the same SVG twice, built with a tiny Pillow PNG as the fallback), the slide timing and code shapes, the fallback marker, the sanitiser, `fit_box` and `svg_size`, and `scan_svg` and `warnings` on every probe and on edge cases. Tests that need resvg skip without it: the two probe decks (`Decks`) and the check that a render cannot read local files (`RenderNoLocalFiles`, with a control showing raw resvg does read them). The one test that needs soffice, a LibreOffice conversion of the probe deck, also needs resvg to build it.
 
 LibreOffice, with a profile of its own because other sessions run soffice at the same time:
 

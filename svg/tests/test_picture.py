@@ -12,6 +12,7 @@ import tempfile
 import unittest
 import zipfile
 
+import numpy as np
 from lxml import etree
 from PIL import Image
 from pptx import Presentation
@@ -136,6 +137,14 @@ class Fit(unittest.TestCase):
         self.assertEqual(sp.svg_size(b'<svg xmlns="http://www.w3.org/2000/svg" width="72pt" viewBox="0 0 2 1"/>'),
                          (96, 48))
 
+    def test_svg_size_unreadable_values(self):
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg" %s/>'
+        self.assertEqual(sp.svg_size(svg % b'width="80" height="40" viewBox="a b c d"'), (80, 40))
+        self.assertEqual(sp.svg_size(svg % b'viewBox="a b c d"'), (300, 150))
+        self.assertEqual(sp.svg_size(svg % b'width="." height="50" viewBox="0 0 2 1"'), (100, 50))
+        self.assertEqual(sp.svg_size(svg % b'width="." height="1e"'), (300, 150))
+        self.assertEqual(sp.svg_size(svg % b'viewBox="1e 0 1 1"'), (300, 150))
+
     def test_fallback_pixels(self):
         w, h = sp.fallback_pixels(8 * 914400, 6 * 914400)
         self.assertEqual((w, h), (1600, 1200))
@@ -201,6 +210,49 @@ class Scan(unittest.TestCase):
         self.assertEqual(features.scan_svg(tpl % b"auto"), [])
         self.assertEqual([x.code for x in features.scan_svg(tpl % b"central")], ["text-baseline"])
 
+    def codes(self, body: bytes, root: bytes = b'width="10" height="10"') -> set:
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" ' + root + b">" + body + b"</svg>"
+        return {x.code for x in features.scan_svg(svg)}
+
+    def test_inherited_text_properties(self):
+        self.assertIn("text-baseline", self.codes(b'<g dominant-baseline="middle"><text>a</text></g>'))
+        self.assertIn("text-baseline", self.codes(b'<g style="dominant-baseline: hanging"><g><text>a</text></g></g>'))
+        self.assertIn("text-layout", self.codes(b'<g letter-spacing="3"><text>a</text></g>'))
+        self.assertNotIn("text-baseline", self.codes(b'<g dominant-baseline="middle"><rect width="1" height="1"/></g>'))
+
+    def test_style_block_properties(self):
+        css = (b"<style>.a{dominant-baseline:central} .b{mix-blend-mode:multiply} .c{paint-order:stroke}"
+               b" .d{vector-effect:non-scaling-stroke} .e{filter:url(#f)} .f{font:bold 12px/1.2 'Comic Sans MS', serif}"
+               b" .g{fill:var(--x)}</style>")
+        found = self.codes(css)
+        for code in ("text-baseline", "blend-mode", "paint-order", "non-scaling-stroke", "filter", "missing-font",
+                     "css-variables", "css-style-block"):
+            self.assertIn(code, found)
+
+    def test_fe_image_external(self):
+        found = self.codes(b'<filter id="f"><feImage href="https://example.invalid/x.png"/></filter>')
+        self.assertIn("external-image", found)
+        self.assertNotIn("external-image", self.codes(b'<filter id="f"><feImage xlink:href="#r"/></filter>'))
+
+    def test_font_shorthand(self):
+        self.assertIn("missing-font", self.codes(b'<text style="font: 12px &quot;Comic Sans MS&quot;">a</text>'))
+        self.assertIn("generic-font", self.codes(b'<text style="font: italic 12px serif">a</text>'))
+        self.assertEqual(self.codes(b'<text style="font: 12px Arial, sans-serif">a</text>'), {"style-attribute"})
+
+    def test_paint_order_default_not_flagged(self):
+        for value in (b"normal", b"fill stroke markers", b"fill", b"fill stroke"):
+            with self.subTest(value):
+                self.assertNotIn("paint-order", self.codes(b'<rect width="1" height="1" paint-order="%s"/>' % value))
+        for value in (b"stroke", b"markers", b"fill markers stroke"):
+            with self.subTest(value):
+                self.assertIn("paint-order", self.codes(b'<rect width="1" height="1" paint-order="%s"/>' % value))
+
+    def test_bad_viewbox_is_its_own_finding(self):
+        for vb in (b"1e 0 1 1", b"0 0 10", b"0 0 -1 5", b"a b c d"):
+            with self.subTest(vb):
+                found = self.codes(b"", b'width="10" height="10" viewBox="%s"' % vb)
+                self.assertEqual(found, {"bad-viewbox"})
+
     def test_findings_are_table_rows(self):
         with open(os.path.join(PROBES, "18-css.svg"), "rb") as f:
             for x in features.scan_svg(f.read()):
@@ -223,6 +275,101 @@ class Scan(unittest.TestCase):
         svg = (b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><foreignObject>'
                b'<div xmlns="http://www.w3.org/1999/xhtml" style="font-family: Zorblax"/></foreignObject></svg>')
         self.assertEqual([x.code for x in features.scan_svg(svg)], ["foreign-object"])
+
+
+LIME = (0, 255, 0)
+
+
+def secret_svg(ref: str) -> bytes:
+    return (b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="40" height="40">'
+            b'<rect width="40" height="40" fill="#ffffff"/>'
+            b'<image xlink:href="%s" x="0" y="0" width="40" height="40"/>'
+            b'<image href="%s" x="0" y="0" width="40" height="40"/></svg>') % (ref.encode(), ref.encode())
+
+
+class Sanitize(unittest.TestCase):
+    """The fallback render never reads a file: needs no program, so it always runs."""
+
+    def hrefs(self, svg: bytes) -> list:
+        root = etree.fromstring(sp.sanitize_for_render(svg))
+        return [v for el in root.iter() for k, v in el.attrib.items() if k.endswith("href")]
+
+    def test_paths_and_urls_removed(self):
+        for ref in ("/etc/secret.png", "secret.png", "../x/secret.png", "file:///etc/secret.png",
+                    "https://example.invalid/x.png", "data:image/svg+xml;base64,PHN2Zy8+", "other.svg#frag"):
+            with self.subTest(ref):
+                self.assertEqual(self.hrefs(secret_svg(ref)), [])
+
+    def test_fragments_and_raster_data_kept(self):
+        self.assertEqual(len(self.hrefs(secret_svg("#r"))), 2)
+        self.assertEqual(len(self.hrefs(secret_svg("data:image/png;base64,iVBORw0KGgo="))), 2)
+
+    def test_fe_image_and_use(self):
+        svg = (b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
+               b'<filter id="f"><feImage href="/etc/a.png"/></filter><use xlink:href="/etc/b.svg#x"/></svg>')
+        self.assertEqual(self.hrefs(svg), [])
+
+
+@unittest.skipUnless(sp.resvg_path(), "resvg not installed")
+class RenderNoLocalFiles(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="svgpic-secret-")
+        self.png = os.path.join(self.dir, "secret.png")
+        Image.new("RGB", (8, 8), LIME).save(self.png)
+        self.cwd = os.getcwd()
+        os.chdir(self.dir)  # a relative href would resolve here if the render looked at the working directory
+
+    def tearDown(self):
+        os.chdir(self.cwd)
+        shutil.rmtree(self.dir)
+
+    def lime_share(self, png: bytes) -> float:
+        a = np.asarray(Image.open(io.BytesIO(png)).convert("RGB")).astype(int)
+        return float(((a[..., 1] > 200) & (a[..., 0] < 60) & (a[..., 2] < 60)).mean())
+
+    def test_control_raw_resvg_reads_absolute_path(self):
+        src = os.path.join(self.dir, "raw.svg")
+        with open(src, "wb") as f:
+            f.write(secret_svg(self.png))
+        out = os.path.join(self.dir, "raw.png")
+        subprocess.run([sp.resvg_path(), src, out], check=True, capture_output=True)
+        with open(out, "rb") as f:
+            self.assertGreater(self.lime_share(f.read()), 0.5, "control: unsanitised resvg should read the file")
+
+    def test_absolute_and_relative_paths_not_rendered(self):
+        for ref in (self.png, "secret.png", "./secret.png"):
+            with self.subTest(ref):
+                self.assertEqual(self.lime_share(sp.render_png(secret_svg(ref), 40)), 0.0)
+
+
+class SlideTiming(unittest.TestCase):
+    """The deck structure make_probe_decks writes, without rendering: always runs."""
+
+    def test_transition_after_clr_map_ovr(self):
+        prs = sp.new_16x9()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        sp.add_svg_picture(slide, SVG, tiny_png(), 0, 0, 100, 100)
+        make_probe_decks.add_label(slide, "01 test")
+        make_probe_decks.add_code(slide, 1)
+        make_probe_decks.set_auto_advance(slide, 1000)
+        make_probe_decks.set_auto_advance(slide, 1000)  # idempotent
+        self.assertEqual([etree.QName(c).localname for c in slide._element], ["cSld", "clrMapOvr", "transition"])
+        path = os.path.join(tempfile.mkdtemp(prefix="svgpic-test-"), "svgpic-t.pptx")
+        try:
+            prs.save(path)
+            self.assertEqual(len(Presentation(path).slides[0].shapes), 2 + 2 * (make_probe_decks.CODE_BITS + 2))
+        finally:
+            shutil.rmtree(os.path.dirname(path))
+
+    def test_mark_png(self):
+        im = Image.open(io.BytesIO(make_probe_decks.mark_png(_png(200, 150))))
+        self.assertEqual(im.convert("RGB").getpixel((1, 75)), make_probe_decks.MAGENTA)
+
+
+def _png(w, h) -> bytes:
+    out = io.BytesIO()
+    Image.new("RGBA", (w, h), (255, 255, 255, 0)).save(out, "PNG")
+    return out.getvalue()
 
 
 class SlideCode(unittest.TestCase):

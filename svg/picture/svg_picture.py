@@ -59,19 +59,35 @@ def _length(value: str | None) -> float | None:
     if not m:
         return None  # percentages and the like give no intrinsic size
     k = {"px": 1, None: 1, "pt": 96 / 72, "in": 96, "cm": 96 / 2.54, "mm": 96 / 25.4, "pc": 16}[m.group(2)]
-    return float(m.group(1)) * k
+    try:
+        v = float(m.group(1)) * k
+    except ValueError:
+        return None  # "." or "1e": unreadable, so the other source of size is used
+    return v if v > 0 else None
+
+
+def _viewbox_size(vb: str | None) -> tuple[float, float] | None:
+    if not vb:
+        return None
+    try:
+        parts = [float(p) for p in re.split(r"[\s,]+", vb.strip())]
+    except ValueError:
+        return None
+    if len(parts) == 4 and parts[2] > 0 and parts[3] > 0:
+        return parts[2], parts[3]
+    return None
 
 
 def svg_size(svg_bytes: bytes) -> tuple[float, float]:
-    """Width and height of the SVG in CSS px: the width/height attributes, else the viewBox."""
+    """Width and height of the SVG in CSS px: the width/height attributes, else the viewBox.
+
+    An unreadable width, height or viewBox is skipped and the other source used; with none readable the result is
+    the CSS default 300 x 150. Only XML that does not parse raises (lxml.etree.XMLSyntaxError), or a file over
+    MAX_SVG_BYTES (ValueError).
+    """
     root = _parse_svg_root(svg_bytes)
     w, h = _length(root.get("width")), _length(root.get("height"))
-    vb = root.get("viewBox")
-    vbw = vbh = None
-    if vb:
-        parts = [float(p) for p in re.split(r"[\s,]+", vb.strip())]
-        if len(parts) == 4 and parts[2] > 0 and parts[3] > 0:
-            vbw, vbh = parts[2], parts[3]
+    vbw, vbh = _viewbox_size(root.get("viewBox")) or (None, None)
     if w and h:
         return w, h
     if vbw:
@@ -104,16 +120,45 @@ def resvg_path() -> str | None:
     return shutil.which("resvg") or (p if os.path.exists(p := os.path.expanduser("~/.cargo/bin/resvg")) else None)
 
 
+RASTER_DATA = ("data:image/png", "data:image/jpeg", "data:image/jpg", "data:image/gif", "data:image/webp")
+XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
+
+
+def sanitize_for_render(svg_bytes: bytes) -> bytes:
+    """A copy of the SVG for resvg in which no reference can reach a file: only same-document #fragments and
+    raster data: URIs are kept.
+
+    resvg loads absolute and relative paths in <image>, <feImage> and <use>, so an SVG from the web could pull a
+    local picture into the fallback. A data: SVG image is dropped too, because its own hrefs would be resolved the
+    same way. The SVG embedded in the deck is left as it was; only the fallback render sees this copy.
+    """
+    root = _parse_svg_root(svg_bytes)
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        for attr in (XLINK_HREF, "href"):
+            v = el.get(attr)
+            if v is None:
+                continue
+            ref = v.strip()
+            if ref.startswith("#") or ref.lower().startswith(RASTER_DATA):
+                continue
+            del el.attrib[attr]
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8")
+
+
 def render_png(svg_bytes: bytes, width_px: int, resvg: str | None = None) -> bytes:
     """Render the SVG with resvg at width_px (height follows the SVG's own aspect). Transparent background."""
     exe = resvg or resvg_path()
     if not exe:
         raise FileNotFoundError("resvg not found on PATH or in ~/.cargo/bin")
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as empty:
         src, out = os.path.join(d, "in.svg"), os.path.join(d, "out.png")
         with open(src, "wb") as f:
-            f.write(svg_bytes)
-        subprocess.run([exe, "-w", str(width_px), src, out], check=True, capture_output=True, timeout=120)
+            f.write(sanitize_for_render(svg_bytes))
+        # An empty resources dir: a relative href that slipped through resolves to nothing, not to our files.
+        subprocess.run([exe, "--resources-dir", empty, "-w", str(width_px), src, out],
+                       check=True, capture_output=True, timeout=120)
         with open(out, "rb") as f:
             return f.read()
 

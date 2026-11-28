@@ -1,7 +1,7 @@
 From 61659830c40b086492a97a046aec598b00dee7bf Mon Sep 17 00:00:00 2001
 From: martinappberg <mkjberg@gmail.com>
 Date: Sat, 28 Nov 2026 10:02:24 -0800
-Subject: [PATCH 8/9] svg2pptx_native: name shapes and groups from
+Subject: [PATCH 08/11] svg2pptx_native: name shapes and groups from
  inkscape:label, aria-label and <title>
 
 Problem: objects were named only from data-name, id and the engine's

@@ -1,7 +1,7 @@
 From bc73821cf52c90e7a981ffbd1c08b314e5bb9864 Mon Sep 17 00:00:00 2001
 From: martinappberg <mkjberg@gmail.com>
 Date: Sat, 28 Nov 2026 10:00:43 -0800
-Subject: [PATCH 6/9] svg2pptx_native: read paint on the root <svg>, resolve
+Subject: [PATCH 06/11] svg2pptx_native: read paint on the root <svg>, resolve
  currentColor, map colours to theme colours
 
 Problem: the presentation attributes and style of the root <svg> were

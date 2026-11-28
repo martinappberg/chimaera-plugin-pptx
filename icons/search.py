@@ -11,7 +11,7 @@ icons/tests/search_vectors.json: ASCII tokenising by hand, integer ranking
 (coverage compared by cross-multiplication), one explicit comparator.
 
 Ranking, best first:
-  missed   query words this icon does not match (0 for a full match; partial
+  missed   how many query words this icon does not match (0 for a full match; partial
            matches only fill the list after every full match)
   tier     the worst tier among the icon's matched words:
            0 exact name, 1 name word or prefix, 2 tag, 3 synonym (the set's
@@ -225,16 +225,16 @@ def match_word(icon: Icon, q: str, alts: list[str], fuzzy: set[str] | None):
 
 def score(icon: Icon, query: list[str], alts: list[list[str]], fuzzy: list[set[str]] | None):
     if icon.name_words == query:
-        return {"missed": 0, "tier": EXACT, "partial": 0, "cover": icon.name_chars, "reasons": ["exact name"]}
+        return {"missed": [], "tier": EXACT, "partial": 0, "cover": icon.name_chars, "reasons": ["exact name"]}
     tier = EXACT
     partial = 0
     cover = 0
-    missed = 0
+    missed: list[str] = []
     reasons: list[str] = []
     for k, q in enumerate(query):
         m = match_word(icon, q, alts[k], fuzzy[k] if fuzzy else None)
         if m is None:
-            missed += 1
+            missed.append(q)
             reasons.append(f"no match for '{q}'")
             continue
         t, p, why, c = m
@@ -242,7 +242,7 @@ def score(icon: Icon, query: list[str], alts: list[list[str]], fuzzy: list[set[s
         partial += p
         cover += c
         reasons.append(why)
-    if missed == len(query):
+    if len(missed) == len(query):
         return None
     return {"missed": missed, "tier": tier, "partial": partial, "cover": min(cover, icon.name_chars), "reasons": reasons}
 
@@ -251,8 +251,8 @@ def compare(a: tuple, b: tuple) -> int:
     """Order two (icon, score) pairs; integer only, so the Rust port orders the same."""
     ia, sa = a
     ib, sb = b
-    if sa["missed"] != sb["missed"]:
-        return -1 if sa["missed"] < sb["missed"] else 1
+    if len(sa["missed"]) != len(sb["missed"]):
+        return -1 if len(sa["missed"]) < len(sb["missed"]) else 1
     if sa["tier"] != sb["tier"]:
         return -1 if sa["tier"] < sb["tier"] else 1
     if sa["partial"] != sb["partial"]:
@@ -282,7 +282,8 @@ def search(index, query: str, limit: int = 20, licences=None) -> list[dict]:
     """Ranked hits for `query` in `index` (a loaded index.json, or a Prepared one).
 
     licences: None for all, else licence keys or SPDX ids (case-insensitive).
-    Each hit: id, name, tier (0..4), match (tier name), reason, licence, missed.
+    Each hit: id, name, tier (0..4), match (tier name), reason, licence, and
+    missed: the query words (folded, in query order) this icon does not match.
     """
     prepared = index if isinstance(index, Prepared) else Prepared(index)
     q = query_words(query)
@@ -305,7 +306,7 @@ def search(index, query: str, limit: int = 20, licences=None) -> list[dict]:
         return found
 
     found = run(None)
-    if sum(1 for _, s in found if s["missed"] == 0) < limit:
+    if sum(1 for _, s in found if not s["missed"]) < limit:
         fuzzy = []
         for w in q:
             cap = fuzzy_budget(w)
