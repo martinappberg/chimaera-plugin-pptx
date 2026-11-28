@@ -345,7 +345,6 @@ pub fn off_slide(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
 /// box or vertical text, a slide colour that isn't known): nothing is said
 /// then rather than a wrong ratio.
 fn behind_text(slide: &Slide, s: &Shape) -> Option<Vec<crate::pptx::Rgb>> {
-    use crate::pptx::Rgb;
     let paint = match &s.paint {
         None => return slide.bg.map(|b| vec![b]),
         Some(p) if p.name == "noFill" => return slide.bg.map(|b| vec![b]),

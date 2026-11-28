@@ -521,6 +521,17 @@ impl Slide {
     pub fn shape(&self, id: u32) -> Option<&Shape> {
         self.shapes.iter().find(|s| s.id == id)
     }
+
+    /// The `k`-th shape (from 0) with this id, in the order the slide
+    /// lists them: a repeated id addressed by its place; the first when
+    /// there are fewer.
+    pub fn nth_shape(&self, id: u32, k: usize) -> Option<&Shape> {
+        self.shapes
+            .iter()
+            .filter(|s| s.id == id)
+            .nth(k)
+            .or_else(|| self.shape(id))
+    }
 }
 
 impl Deck {

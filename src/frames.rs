@@ -168,6 +168,65 @@ fn index<'a, 'i>(tree: Node<'a, 'i>) -> HashMap<u32, Vec<Node<'a, 'i>>> {
     out
 }
 
+/// The branch of an `mc:AlternateContent` the model reads: its first
+/// Choice when that holds a shape, else its Fallback.
+fn read_branch<'a, 'i>(wrap: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    let choice = elems(wrap).find(|c| is(*c, NS_MC, "Choice"));
+    choice
+        .filter(|c| c.descendants().any(|d| d != *c && is_shape(d)))
+        .or_else(|| elems(wrap).find(|c| is(*c, NS_MC, "Fallback")))
+}
+
+/// Each shape element's place among the shapes with its id as the model
+/// reads them (document order, one branch of each `mc:AlternateContent`),
+/// keyed by where the element starts. An element in a branch the model
+/// doesn't read stands for its counterpart: the place of the first shape
+/// with its id in the branch that is read.
+fn model_nth(tree: Node) -> HashMap<usize, usize> {
+    // The outermost unread branch an element is in, if any.
+    let unread = |n: Node| {
+        n.ancestors()
+            .filter(|a| is(*a, NS_MC, "Choice") || is(*a, NS_MC, "Fallback"))
+            .filter(|b| {
+                b.parent()
+                    .filter(|w| is(*w, NS_MC, "AlternateContent"))
+                    .and_then(read_branch)
+                    != Some(*b)
+            })
+            .last()
+            .and_then(|b| b.parent())
+            .map(|w| w.range().start)
+    };
+    let mut seen: HashMap<u32, usize> = HashMap::new();
+    // Per AlternateContent wrapper and id: the place its read branch gave.
+    let mut at_wrap: HashMap<(usize, u32), usize> = HashMap::new();
+    let mut out = HashMap::new();
+    let shapes: Vec<Node> = tree.descendants().filter(|n| is_shape(*n)).collect();
+    for n in &shapes {
+        let Some(id) = shape_id(*n) else { continue };
+        if unread(*n).is_some() {
+            continue;
+        }
+        let k = seen.entry(id).or_default();
+        out.insert(n.range().start, *k);
+        for w in n.ancestors().filter(|a| is(*a, NS_MC, "AlternateContent")) {
+            at_wrap.entry((w.range().start, id)).or_insert(*k);
+        }
+        *k += 1;
+    }
+    for n in &shapes {
+        let (Some(id), Some(w)) = (shape_id(*n), unread(*n)) else {
+            continue;
+        };
+        let k = at_wrap
+            .get(&(w, id))
+            .copied()
+            .unwrap_or_else(|| seen.get(&id).copied().unwrap_or(0));
+        out.insert(n.range().start, k);
+    }
+    out
+}
+
 /// What to cut for a shape: the `mc:AlternateContent` around it when its
 /// branch holds that shape alone, else the shape (its counterpart in the
 /// other branch carries the same id and is cut too).
@@ -1455,6 +1514,7 @@ fn held_edits(
     text: &str,
     n: Node,
     id: u32,
+    nth: usize,
     place: Option<Place>,
     state: &State,
     keys: &Keys,
@@ -1465,6 +1525,9 @@ fn held_edits(
 ) {
     let look = look_of(n, id, state);
     let who = label(slide, id);
+    // The model's shape for this element: by its place among the shapes
+    // with its id, as the model reads them (a repeated id is two shapes).
+    let model = slide.nth_shape(id, nth);
     let palette = &slide.palette;
     let mut pe = PrEdit::default();
     // A body grown on its own (R32): how far each side of the box moves out
@@ -1482,12 +1545,7 @@ fn held_edits(
                     attr_i64(e, "cy").unwrap_or(0) as f64 * gy,
                 )
             })
-            .or_else(|| {
-                slide
-                    .shape(id)
-                    .and_then(|s| s.rect)
-                    .map(|r| (r.w as f64, r.h as f64))
-            })?;
+            .or_else(|| model.and_then(|s| s.rect).map(|r| (r.w as f64, r.h as f64)))?;
         let (sx, sy) = p.scale;
         let e = (
             w * sx * (p.body.0 - 1.0) / 2.0,
@@ -1496,7 +1554,7 @@ fn held_edits(
         (e.0.is_finite() && e.1.is_finite()).then_some(e)
     });
     if let Some(p) = place.filter(|p| *p != Place::NONE) {
-        let inherited = slide.shape(id).and_then(|s| s.rect);
+        let inherited = model.and_then(|s| s.rect);
         match placed_xfrm(text, n, p, inherited, span) {
             Some(x) => pe.xfrm = Some(x),
             None => {
@@ -1545,8 +1603,7 @@ fn held_edits(
     } else {
         // Fill: as drawn (its own, its style's, its layout's or master's
         // placeholder's, its group's).
-        let drawn = slide
-            .shape(id)
+        let drawn = model
             .and_then(|s| s.paint.clone())
             .or_else(|| drawn_fill(n, &slide.styles));
         let real = drawn
@@ -1726,7 +1783,6 @@ fn held_edits(
             a: 1.0,
         });
         if let Some(body) = kid(n, NS_P, "txBody") {
-            let model = slide.shape(id);
             let insets = model.map(|m| m.insets);
             match extra {
                 Some(e) => body_edit(text, body, look.font, e, insets, edits),
@@ -1934,6 +1990,9 @@ fn label(slide: &Slide, id: u32) -> String {
 struct Prepared<'a, 'i> {
     xml: &'i str,
     index: HashMap<u32, Vec<Node<'a, 'i>>>,
+    /// Each shape element's place among the model's shapes with its id
+    /// (by where the element starts).
+    nth: HashMap<usize, usize>,
     common: Vec<Edit>,
 }
 
@@ -1969,6 +2028,7 @@ fn prepare<'a, 'i>(
     Ok(Prepared {
         xml,
         index: index(tree),
+        nth: model_nth(tree),
         common,
     })
 }
@@ -2098,8 +2158,9 @@ fn frame_of(p: &Prepared, state: &State, w: i64, h: i64, slide: &Slide) -> Frame
             let place = placed.get(id).copied();
             let mut e = Vec::new();
             let mut nn = BTreeSet::new();
+            let nth = p.nth.get(&n.range().start).copied().unwrap_or(0);
             held_edits(
-                xml, *n, *id, place, state, &keys, slide, span, &mut e, &mut nn,
+                xml, *n, *id, nth, place, state, &keys, slide, span, &mut e, &mut nn,
             );
             if moved_only.contains(id) && nn.iter().any(|x| x.contains("it has no box of its own"))
             {
@@ -4658,6 +4719,48 @@ mod tests {
                 && out.contains(r#"bIns="30000""#),
             "{out}"
         );
+    }
+
+    /// Two shapes with one id each draw their own paint, by their place
+    /// among the shapes with that id; both branches of an
+    /// `mc:AlternateContent` stand for the shape the model reads.
+    #[test]
+    fn a_repeated_id_is_drawn_from_its_own_shape() {
+        let sp = |fill: &str| {
+            format!(
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="5" name="Twin"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="{fill}"/></a:solidFill></p:spPr></p:sp>"#
+            )
+        };
+        let xml = sld(&format!("{}{}", sp("FF0000"), sp("0000FF")));
+        let bytes = repack("paragraphs", &[("ppt/slides/slide1.xml", xml.clone())], &[]);
+        let z = Zip::open(&bytes).unwrap();
+        let d = pptx::read(&z, &bytes).unwrap();
+        let s = &d.slides[0];
+        let st = State {
+            opacity: [("5".to_string(), 0.5)].into_iter().collect(),
+            ..State::default()
+        };
+        let f = frame_xml(&xml, &st, d.w, d.h, s).unwrap();
+        for c in ["FF0000", "0000FF"] {
+            assert!(
+                f.xml
+                    .contains(&format!(r#"<a:srgbClr val="{c}"><a:alpha val="50000"/>"#)),
+                "{c}: {}",
+                f.xml
+            );
+        }
+        let ac = format!(
+            r#"<p:sld {NS}><p:cSld><p:spTree>{}<mc:AlternateContent><mc:Choice Requires="x">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent></p:spTree></p:cSld></p:sld>"#,
+            sp("111111"),
+            sp("222222"),
+            sp("333333")
+        );
+        let doc = roxmltree::Document::parse(&ac).unwrap();
+        let tree = doc.descendants().find(|n| is(*n, NS_P, "spTree")).unwrap();
+        let nth = model_nth(tree);
+        let mut got: Vec<(usize, usize)> = nth.into_iter().collect();
+        got.sort_unstable();
+        assert_eq!(got.iter().map(|(_, k)| *k).collect::<Vec<_>>(), [0, 1, 1]);
     }
 
     #[test]
