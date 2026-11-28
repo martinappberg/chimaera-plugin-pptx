@@ -1953,7 +1953,7 @@ fn builds_answer(cx: &Context, path: &str, pkg: &Pkg, chosen: &[Chosen], c: &Cac
             builds::PICTURES
         ));
     }
-    t.push_str("\nNo picture shows motion (a path is drawn where it ends), emphasis (spin, grow, colour, transparency: shapes look as before it) or a chart built by series or category (drawn whole). LOOK at every state: what appears, leaves, covers or moves at each click.\n");
+    t.push_str("\nEach state shows what emphasis holds after its click, as PowerPoint keeps it until the slide is left: a grow or shrink at its size (about the shape's centre, text with it), a spin at its turn, transparency, fill, line and font colours. No picture shows motion (a path is drawn where it ends), emphasis while it plays (a pulse or teeter that ends where it began shows nothing), or a chart built by series or category (drawn whole). LOOK at every state: what appears, leaves, grows, covers or changes colour at each click.\n");
     let roots = platform::roots(cx);
     t.push_str(&format!(
         "Each state's picture: {}/{dir}/<hash>.png (the paths above).\n",

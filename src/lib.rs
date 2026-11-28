@@ -16,6 +16,7 @@ pub mod snapshot;
 pub mod themes;
 pub mod timing;
 pub mod view;
+pub mod viewer;
 pub mod zip;
 
 use plugin::Pptx;

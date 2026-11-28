@@ -811,6 +811,39 @@ fn solid_clr(holder: Node) -> Option<Clr> {
     fill.children().find(|c| c.is_element()).map(timing::clr_el)
 }
 
+/// The one colour a fill stands for: a solid fill's, a gradient's first
+/// stop (what PowerPoint shifts a colour change from), a pattern's
+/// foreground; None for no fill or a picture.
+pub fn paint_clr(x: &XEl) -> Option<Clr> {
+    let colour = |e: &XEl| {
+        e.kids
+            .iter()
+            .find(|k| {
+                matches!(
+                    k.name.as_str(),
+                    "srgbClr" | "schemeClr" | "sysClr" | "prstClr" | "hslClr" | "scrgbClr"
+                )
+            })
+            .map(XEl::clr)
+    };
+    match x.name.as_str() {
+        "solidFill" => colour(x),
+        "gradFill" => x
+            .kid("gsLst")?
+            .kids
+            .iter()
+            .filter(|g| g.name == "gs")
+            .min_by_key(|g| {
+                g.attr("pos")
+                    .and_then(|p| p.parse::<i64>().ok())
+                    .unwrap_or(0)
+            })
+            .and_then(colour),
+        "pattFill" => x.kid("fgClr").and_then(colour),
+        _ => None,
+    }
+}
+
 /// A `p:style` reference's colour element (`fillRef`, `lnRef`, `fontRef`)
 /// and its index.
 fn style_ref(n: Node, name: &str) -> Option<(String, Option<Clr>)> {
@@ -1127,20 +1160,35 @@ fn raw_shapes_in(
                 )
             })
         }) {
-            Some(f) if f.tag_name().name() == "solidFill" => {
-                f.children().find(|c| c.is_element()).map(timing::clr_el)
-            }
-            Some(_) => None,
-            None => style_ref(n, "fillRef")
-                .filter(|(idx, _)| idx != "0")
-                .and_then(|(_, c)| c),
+            Some(f) => paint_clr(&XEl::of(f)),
+            // The style's fill, its placeholder colour the reference's.
+            None => style_ref(n, "fillRef").and_then(|(idx, c)| {
+                let c = c?;
+                let idx: u32 = idx.parse().ok()?;
+                match colors.theme.styles.fill(idx) {
+                    Some(x) => paint_clr(x).map(|p| subst_ph(&p, &c)),
+                    None if idx > 0 => Some(c),
+                    None => None,
+                }
+            }),
         };
         let line_clr = match sp_pr.and_then(|sp| child(sp, "ln")) {
             Some(ln) if child(ln, "noFill").is_some() => None,
             Some(ln) if child(ln, "solidFill").is_some() => solid_clr(ln),
-            _ => style_ref(n, "lnRef")
-                .filter(|(idx, _)| idx != "0")
-                .and_then(|(_, c)| c),
+            _ => style_ref(n, "lnRef").and_then(|(idx, c)| {
+                let c = c?;
+                let idx: u32 = idx.parse().ok()?;
+                match colors.theme.styles.line(idx) {
+                    Some(x) => x
+                        .kids
+                        .iter()
+                        .find(|k| k.name == "solidFill")
+                        .and_then(paint_clr)
+                        .map(|p| subst_ph(&p, &c)),
+                    None if idx > 0 => Some(c),
+                    None => None,
+                }
+            }),
         };
         out.push(RawShape {
             id,

@@ -4,14 +4,25 @@
 with the paragraph hidden, then with it shown) and style-control.pptx (per
 case: the slide with that paragraph removed). LibreOffice converts both;
 pdftoppm rasterizes them; the hidden frame must equal the control pixel for
-pixel, and the shown frame must not. Usage: python3 tests/style_check.py"""
+pixel, and the shown frame must not.
+
+Emphasis that holds: the same test writes emph-<deck>.pptx (frames with a
+held grow, turn, group grow, transparency, fill colour on a style fill, a
+gradient and a picture fill, line colour, font colour on a box and by
+paragraph, darken on a gradient, transparency on a picture) and
+emph-<deck>-control.pptx (each slide written by hand with that final
+geometry and colours). Each frame must equal its control within TOLERANCE:
+every pixel's channels within 2 of 255 (rasterizer rounding), at most
+0.05% of pixels beyond. Usage: python3 tests/style_check.py"""
 import os, subprocess, sys, tempfile, zlib, struct
+
+TOLERANCE = (2, 0.0005)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DIR = os.path.join(HERE, "..", "target", "frames-check")
 CASES = ["master body style (outline, shadow, highlight, underline)", "shape list style (outline, shadow, highlight, double underline)",
          "hyperlink run", "fields (empty run, self-closing slide number, date)"]
-work = os.environ.get("FRAMES_CHECK_DIR") or tempfile.mkdtemp(prefix="style-check-")
+work = os.path.abspath(os.environ.get("FRAMES_CHECK_DIR") or tempfile.mkdtemp(prefix="style-check-"))
 os.makedirs(work, exist_ok=True)
 
 
@@ -46,5 +57,49 @@ for i, case in enumerate(CASES):
     differs = pixels(shown) != pixels(control)
     ok &= same and differs
     print(f"{case}: hidden == control {'yes' if same else 'NO'}; shown != control {'yes' if differs else 'NO'}")
+
+
+def rgb_rows(path):
+    """Unfiltered RGB rows of a pdftoppm PNG (8-bit RGB, any PNG filter)."""
+    w, h, raw = pixels(path)
+    bpp, stride, rows, prev, i = 3, w * 3, [], bytearray(w * 3), 0
+    for _ in range(h):
+        f = raw[i]; line = bytearray(raw[i + 1:i + 1 + stride]); i += 1 + stride
+        for x in range(stride):
+            a = line[x - bpp] if x >= bpp else 0
+            b = prev[x]; c = prev[x - bpp] if x >= bpp else 0
+            if f == 1: line[x] = (line[x] + a) & 255
+            elif f == 2: line[x] = (line[x] + b) & 255
+            elif f == 3: line[x] = (line[x] + (a + b) // 2) & 255
+            elif f == 4:
+                p = a + b - c; pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(line); prev = line
+    return w, h, rows
+
+
+def compare(a, b):
+    wa, ha, ra = rgb_rows(a); wb, hb, rb = rgb_rows(b)
+    if (wa, ha) != (wb, hb):
+        return None
+    worst, off = 0, 0
+    for x, y in zip(ra, rb):
+        for k in range(0, len(x), 3):
+            d = max(abs(x[k] - y[k]), abs(x[k + 1] - y[k + 1]), abs(x[k + 2] - y[k + 2]))
+            worst = max(worst, d)
+            off += d > TOLERANCE[0]
+    return worst, off / (wa * ha)
+
+
+cases = [l.split("\t") for l in open(os.path.join(DIR, "emph-cases.tsv")).read().splitlines() if l]
+for deck in dict.fromkeys(d for d, _ in cases):
+    names = [c for d, c in cases if d == deck]
+    convert(f"emph-{deck}"); convert(f"emph-{deck}-control")
+    for i, what in enumerate(names):
+        a = page(f"emph-{deck}", i + 1, len(names)); b = page(f"emph-{deck}-control", i + 1, len(names))
+        r = compare(a, b)
+        good = r is not None and r[1] <= TOLERANCE[1]
+        ok &= good
+        print(f"{deck} · {what}: " + ("size differs" if r is None else f"largest channel difference {r[0]}, {r[1] * 100:.3f}% of pixels beyond {TOLERANCE[0]}") + (" · ok" if good else " · FAIL"))
 print("pictures in", work, "->", "ok" if ok else "FAIL")
 sys.exit(0 if ok else 1)

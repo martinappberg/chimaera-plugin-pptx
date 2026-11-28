@@ -29,8 +29,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use roxmltree::{Document, Node};
 
-use crate::pptx::{self, Rect, Slide};
-use crate::timing::{self, State};
+use crate::color::{self, Palette, Rgba};
+use crate::pptx::{self, Rect, Shape, Slide, Styles, XEl};
+use crate::timing::{self, Clr, HeldColor, State};
 use crate::zip::{Source, Writer, Zip};
 
 const NS_P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
@@ -43,7 +44,7 @@ const CT_SLIDE: &str = "application/vnd.openxmlformats-officedocument.presentati
 /// One output write: the frames deck is written whole.
 pub const DECK_MAX: u64 = 8 << 20;
 /// Bumped when a frame's XML or the deck around it changes meaning.
-pub const FRAMES_V: u32 = 1;
+pub const FRAMES_V: u32 = 2;
 const PARTS_MAX: usize = 4_000;
 
 /// Relationships a frame does not follow: what LibreOffice never draws
@@ -405,85 +406,910 @@ fn clamp_pos(v: i64, span: i64) -> i64 {
     v.clamp(-lim, lim)
 }
 
-/// Shifts the shape by (dx, dy) slide EMU. False when it has no position
-/// of its own to shift and none to give it.
-fn move_shape(
+/// Where a shape's own geometry lands in a frame: its summed path offset
+/// (slide EMU), its held size factors about its centre and its held turn
+/// (degrees, clockwise on the slide, on top of its own rotation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    pub d: (i64, i64),
+    pub scale: (f64, f64),
+    pub turn: f64,
+}
+
+impl Place {
+    pub const NONE: Place = Place {
+        d: (0, 0),
+        scale: (1.0, 1.0),
+        turn: 0.0,
+    };
+}
+
+/// The DrawingML prefix in scope at `n` (`a:`; empty when it is the
+/// default namespace).
+fn a_prefix(n: Node) -> Option<String> {
+    n.lookup_prefix(NS_A).map(|p| {
+        if p.is_empty() {
+            String::new()
+        } else {
+            format!("{p}:")
+        }
+    })
+}
+
+/// A shape's new transform, written whole (its other children, a group's
+/// `chOff`/`chExt`, kept): the offset shifted by the path in its groups'
+/// child space, the box scaled about its centre there (a group's map is
+/// linear, so its centre stays its centre on the slide), and the turn
+/// added to `rot`, mirrored under an odd number of flipping groups (a
+/// flip turns a child's clockwise into anticlockwise). None when it has
+/// no box of its own to change and none to give it.
+fn placed_xfrm(
     text: &str,
     n: Node,
-    (dx, dy): (i64, i64),
+    p: Place,
     inherited: Option<Rect>,
     span: i64,
-    edits: &mut Vec<Edit>,
-) -> bool {
+) -> Option<String> {
     let groups = groups_of(n);
-    let (cdx, cdy) = child_delta(&groups, (dx as f64, dy as f64));
+    let (cdx, cdy) = child_delta(&groups, (p.d.0 as f64, p.d.1 as f64));
     let (cdx, cdy) = (cdx.round() as i64, cdy.round() as i64);
-    let shift = |x: i64, y: i64| {
-        (
-            clamp_pos(x.saturating_add(cdx), span),
-            clamp_pos(y.saturating_add(cdy), span),
-        )
-    };
+    let flips = groups.iter().filter(|g| g.flip_h != g.flip_v).count();
     let xfrm = xfrm_of(n);
-    if let Some(off) = xfrm.and_then(|x| kid(x, NS_A, "off")) {
-        let (x, y) = shift(
-            attr_i64(off, "x").unwrap_or(0),
-            attr_i64(off, "y").unwrap_or(0),
-        );
-        edits.push((
-            off.range().start,
-            off.range().end,
-            format!(r#"<{} x="{x}" y="{y}"/>"#, qname(text, off)),
-        ));
-        return true;
-    }
     let base = if groups.is_empty() { inherited } else { None };
-    if let Some(x) = xfrm {
-        // An xfrm without an offset: the offset goes inside it.
-        let a = prefix_of(qname(text, x));
-        let (bx, by) = base.map_or((0, 0), |r| (r.x, r.y));
-        let (px, py) = shift(bx, by);
-        let off = format!(r#"<{a}off x="{px}" y="{py}"/>"#);
-        if self_closing(text, x) {
-            let open = open_tag(text, x);
-            let ext = base
-                .map(|r| format!(r#"<{a}ext cx="{}" cy="{}"/>"#, r.w, r.h))
-                .unwrap_or_default();
-            edits.push((
-                x.range().start,
-                x.range().end,
-                format!("{open}{off}{ext}</{}>", qname(text, x)),
-            ));
+    let off = xfrm.and_then(|x| kid(x, NS_A, "off"));
+    let ext = xfrm.and_then(|x| kid(x, NS_A, "ext"));
+    let (x, y) = match off {
+        Some(o) => (attr_i64(o, "x").unwrap_or(0), attr_i64(o, "y").unwrap_or(0)),
+        None => base.map(|r| (r.x, r.y)).or(xfrm.map(|_| (0, 0)))?,
+    };
+    let size = match ext {
+        Some(e) => Some((
+            attr_i64(e, "cx").unwrap_or(0),
+            attr_i64(e, "cy").unwrap_or(0),
+        )),
+        None => base.map(|r| (r.w, r.h)),
+    };
+    let (sx, sy) = p.scale;
+    let ok = |v: f64| v.is_finite() && v >= 0.0;
+    let lim = span.saturating_mul(10) as f64;
+    let new_size = size.map(|(w, h)| {
+        if ok(sx) && ok(sy) {
+            (
+                ((w as f64) * sx).round().min(lim) as i64,
+                ((h as f64) * sy).round().min(lim) as i64,
+            )
         } else {
-            let at = tag_end(text, x.range().start);
-            edits.push((at, at, off));
+            (w, h)
         }
-        return true;
+    });
+    let (gx, gy) = match (size, new_size) {
+        (Some((w, h)), Some((nw, nh))) => ((w - nw) / 2, (h - nh) / 2),
+        _ => (0, 0),
+    };
+    let nx = clamp_pos(x.saturating_add(cdx).saturating_add(gx), span);
+    let ny = clamp_pos(y.saturating_add(cdy).saturating_add(gy), span);
+    let rot0 = xfrm.and_then(|x| attr_i64(x, "rot")).unwrap_or(0);
+    let turn = if flips % 2 == 1 { -p.turn } else { p.turn };
+    let rot = if turn.is_finite() && turn != 0.0 {
+        (rot0 + (turn * 60_000.0).round() as i64).rem_euclid(21_600_000)
+    } else {
+        rot0
+    };
+    let a = a_prefix(xfrm.unwrap_or(n))?;
+    let (xq, mut open) = match xfrm {
+        Some(x) => {
+            let t = open_tag(text, x);
+            let t = match find_attr(&t, "rot") {
+                Some((s, e)) => format!("{}{}", &t[..s], &t[e..]),
+                None => t,
+            };
+            (qname(text, x).to_string(), t)
+        }
+        // A graphic frame always has its `p:xfrm`; anything else's goes in
+        // its `spPr`.
+        None if n.tag_name().name() == "graphicFrame" => return None,
+        None => (format!("{a}xfrm"), format!("<{a}xfrm>")),
+    };
+    if rot != 0 {
+        open = format!(r#"{} rot="{rot}">"#, open.trim_end_matches('>').trim_end());
     }
-    // A placeholder that takes its place from the layout: give it one.
-    let (Some(r), Some(sppr)) = (base, kid(n, NS_P, "spPr")) else {
-        return false;
-    };
-    let Some(a) = sppr.lookup_prefix(NS_A).map(|p| format!("{p}:")) else {
-        return false;
-    };
-    let (px, py) = shift(r.x, r.y);
-    let xfrm = format!(
-        r#"<{a}xfrm><{a}off x="{px}" y="{py}"/><{a}ext cx="{}" cy="{}"/></{a}xfrm>"#,
-        r.w, r.h
-    );
-    let open = open_tag(text, sppr);
-    if self_closing(text, sppr) {
+    let mut s = format!(r#"{open}<{a}off x="{nx}" y="{ny}"/>"#);
+    if let Some((w, h)) = new_size {
+        s.push_str(&format!(r#"<{a}ext cx="{w}" cy="{h}"/>"#));
+    }
+    if let Some(x) = xfrm {
+        for c in elems(x).filter(|c| !is(*c, NS_A, "off") && !is(*c, NS_A, "ext")) {
+            s.push_str(&text[c.range()]);
+        }
+    }
+    s.push_str(&format!("</{xq}>"));
+    Some(s)
+}
+
+/// What a shape's properties element (`spPr`, `grpSpPr`) gets: a new
+/// transform, fill and outline, each replacing the one it has or put where
+/// the schema puts it.
+#[derive(Default)]
+struct PrEdit {
+    xfrm: Option<String>,
+    fill: Option<String>,
+    ln: Option<String>,
+}
+
+const FILLS: &[&str] = &[
+    "noFill",
+    "solidFill",
+    "gradFill",
+    "blipFill",
+    "pattFill",
+    "grpFill",
+];
+
+fn pr_of<'a, 'i>(n: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    match n.tag_name().name() {
+        "grpSp" => kid(n, NS_P, "grpSpPr"),
+        "graphicFrame" => None,
+        _ => kid(n, NS_P, "spPr"),
+    }
+}
+
+fn explicit_fill<'a, 'i>(pr: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    elems(pr)
+        .find(|c| c.tag_name().namespace() == Some(NS_A) && FILLS.contains(&c.tag_name().name()))
+}
+
+fn pr_edits(text: &str, n: Node, pe: PrEdit, edits: &mut Vec<Edit>) {
+    if pe.xfrm.is_none() && pe.fill.is_none() && pe.ln.is_none() {
+        return;
+    }
+    // A graphic frame's transform is its own child.
+    if n.tag_name().name() == "graphicFrame" {
+        if let (Some(x), Some(s)) = (xfrm_of(n), pe.xfrm) {
+            edits.push((x.range().start, x.range().end, s));
+        }
+        return;
+    }
+    let Some(pr) = pr_of(n) else { return };
+    if self_closing(text, pr) {
+        let open = open_tag(text, pr);
+        let body = [pe.xfrm, pe.fill, pe.ln]
+            .into_iter()
+            .flatten()
+            .collect::<String>();
         edits.push((
-            sppr.range().start,
-            sppr.range().end,
-            format!("{open}{xfrm}</{}>", qname(text, sppr)),
+            pr.range().start,
+            pr.range().end,
+            format!("{open}{body}</{}>", qname(text, pr)),
+        ));
+        return;
+    }
+    let after_open = tag_end(text, pr.range().start);
+    let xfrm = kid(pr, NS_A, "xfrm");
+    let geom = elems(pr).find(|c| is(*c, NS_A, "prstGeom") || is(*c, NS_A, "custGeom"));
+    let fill = explicit_fill(pr);
+    let ln = kid(pr, NS_A, "ln");
+    if let Some(s) = pe.xfrm {
+        match xfrm {
+            Some(x) => edits.push((x.range().start, x.range().end, s)),
+            None => edits.push((after_open, after_open, s)),
+        }
+    }
+    // Where a missing fill goes: after the geometry (or the transform).
+    let fill_at = geom.or(xfrm).map_or(after_open, |g| g.range().end);
+    if let Some(s) = pe.fill {
+        match fill {
+            Some(f) => edits.push((f.range().start, f.range().end, s)),
+            None => edits.push((fill_at, fill_at, s)),
+        }
+    }
+    if let Some(s) = pe.ln {
+        match ln {
+            Some(l) => edits.push((l.range().start, l.range().end, s)),
+            None => {
+                let at = fill.map_or(fill_at, |f| f.range().end);
+                edits.push((at, at, s));
+            }
+        }
+    }
+}
+
+// ---- what emphasis holds: colours and opacity ----
+
+const COLOR_ELS: &[&str] = &[
+    "srgbClr",
+    "schemeClr",
+    "sysClr",
+    "prstClr",
+    "hslClr",
+    "scrgbClr",
+];
+
+/// Folds a colour's alpha transforms into one `alpha`, times `op`.
+fn faded(c: &Clr, op: f64) -> Clr {
+    if op >= 1.0 {
+        return c.clone();
+    }
+    let mut a = 1.0f64;
+    let mut mods = Vec::new();
+    for (name, v) in &c.mods {
+        let f = v
+            .as_deref()
+            .and_then(|v| v.parse::<i64>().ok())
+            .map(|v| v as f64 / 100000.0);
+        match (name.as_str(), f) {
+            ("alpha", Some(f)) => a = f.clamp(0.0, 1.0),
+            ("alphaMod", Some(f)) => a = (a * f).clamp(0.0, 1.0),
+            ("alphaOff", Some(f)) => a = (a + f).clamp(0.0, 1.0),
+            ("alpha" | "alphaMod" | "alphaOff", None) => {}
+            _ => mods.push((name.clone(), v.clone())),
+        }
+    }
+    mods.push((
+        "alpha".to_string(),
+        Some(((a * op.clamp(0.0, 1.0)) * 100000.0).round().to_string()),
+    ));
+    Clr {
+        ty: c.ty.clone(),
+        attrs: c.attrs.clone(),
+        mods,
+    }
+}
+
+/// A computed colour as PowerPoint writes one: `srgbClr` with its alpha.
+fn srgb(c: Rgba, op: f64) -> Clr {
+    let a = (c.a * op).clamp(0.0, 1.0);
+    Clr {
+        ty: "srgbClr".into(),
+        attrs: vec![("val".into(), color::hex(c))],
+        mods: if a < 1.0 {
+            vec![("alpha".into(), Some((a * 100000.0).round().to_string()))]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+fn clr_el(c: &Clr) -> XEl {
+    XEl {
+        name: c.ty.clone(),
+        drawing: true,
+        attrs: c.attrs.clone(),
+        kids: c
+            .mods
+            .iter()
+            .map(|(n, v)| XEl {
+                name: n.clone(),
+                drawing: true,
+                attrs: v.iter().map(|v| ("val".to_string(), v.clone())).collect(),
+                kids: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
+/// Every colour element in a paint replaced by `f`'s (None: unresolvable).
+fn map_colors(x: &XEl, f: &dyn Fn(&Clr) -> Option<Clr>, ok: &mut bool) -> XEl {
+    let mut out = x.clone();
+    out.kids = x
+        .kids
+        .iter()
+        .map(|k| {
+            if k.drawing && COLOR_ELS.contains(&k.name.as_str()) {
+                match f(&k.clr()) {
+                    Some(c) => clr_el(&c),
+                    None => {
+                        *ok = false;
+                        k.clone()
+                    }
+                }
+            } else {
+                map_colors(k, f, ok)
+            }
+        })
+        .collect();
+    out
+}
+
+/// A style's paint with its placeholder colour (`phClr`) filled in.
+fn with_ph(x: &XEl, ph: &Clr) -> XEl {
+    let mut ok = true;
+    map_colors(x, &|c| Some(pptx::subst_ph(c, ph)), &mut ok)
+}
+
+/// `p:style`'s reference (`fillRef`, `lnRef`): its index and colour.
+fn style_ref(n: Node, name: &str) -> Option<(u32, Clr)> {
+    let r = kid(n, NS_P, "style").and_then(|s| kid(s, NS_A, name))?;
+    let idx = r.attribute("idx")?.parse().ok()?;
+    let c = elems(r).next().map(timing::clr_el)?;
+    Some((idx, c))
+}
+
+/// What fills a shape as drawn: its own fill, else its style's.
+fn drawn_fill(n: Node, styles: &Styles) -> Option<XEl> {
+    if let Some(f) = pr_of(n).and_then(explicit_fill) {
+        return Some(XEl::of(f));
+    }
+    let (idx, ph) = style_ref(n, "fillRef")?;
+    styles.fill(idx).map(|x| with_ph(x, &ph))
+}
+
+/// What outlines a shape as drawn: its own `a:ln` over its style's line
+/// (the shape's own properties win one by one).
+fn drawn_line(n: Node, styles: &Styles) -> (Option<XEl>, Option<XEl>) {
+    let own = pr_of(n).and_then(|p| kid(p, NS_A, "ln")).map(XEl::of);
+    let style =
+        style_ref(n, "lnRef").and_then(|(idx, ph)| styles.line(idx).map(|x| with_ph(x, &ph)));
+    (own, style)
+}
+
+fn paint_fill(x: &XEl) -> Option<&XEl> {
+    x.kids
+        .iter()
+        .find(|k| k.drawing && FILLS.contains(&k.name.as_str()))
+}
+
+/// The new paint of a fill (`solidFill`, `gradFill`, `pattFill`; for a
+/// line, its fill child) under a held colour and opacity: None when it
+/// stays as it is. `ok` turns false when a colour couldn't be resolved.
+fn repaint(
+    x: &XEl,
+    held: Option<&HeldColor>,
+    op: f64,
+    palette: &Palette,
+    ok: &mut bool,
+) -> Option<XEl> {
+    let by = held.filter(|h| h.to.is_none() && !h.by.is_empty());
+    if by.is_none() && op >= 1.0 {
+        return None;
+    }
+    if !matches!(x.name.as_str(), "solidFill" | "gradFill" | "pattFill") {
+        return None;
+    }
+    // A colour change on a gradient: PowerPoint makes the fill solid, from
+    // the gradient's first stop (its own modifiers resolved) shifted by the
+    // change (its movie export, frame by frame).
+    if let (Some(h), "gradFill") = (by, x.name.as_str()) {
+        let first = pptx::paint_clr(x)?;
+        return match color::held_color(color::resolve(&first, palette), h, palette) {
+            Some(c) => Some(solid_el(&srgb(c, op))),
+            None => {
+                *ok = false;
+                None
+            }
+        };
+    }
+    Some(map_colors(
+        x,
+        &|c| match by {
+            Some(h) => {
+                color::held_color(color::resolve(c, palette), h, palette).map(|r| srgb(r, op))
+            }
+            None => Some(faded(c, op)),
+        },
+        ok,
+    ))
+}
+
+fn solid_el(c: &Clr) -> XEl {
+    XEl {
+        name: "solidFill".into(),
+        drawing: true,
+        attrs: Vec::new(),
+        kids: vec![clr_el(c)],
+    }
+}
+
+fn solid(c: &Clr, a: &str) -> String {
+    solid_el(c).xml(a)
+}
+
+/// A picture's blip with its alpha times `op` (`alphaModFix`), and a held
+/// colour shift, as far as LibreOffice draws one: a full desaturation as
+/// `a:grayscl`, and on a picture (not a shape's picture fill, where
+/// LibreOffice 26.8 ignores it) lightness as `a:lum` brightness. Returns
+/// the new blip and whether a shift could not be drawn.
+fn blip_with(
+    text: &str,
+    blip: Node,
+    op: f64,
+    shift: Option<(f64, f64, f64)>,
+    lum_ok: bool,
+) -> (String, bool) {
+    let a = prefix_of(qname(text, blip));
+    let mut extra = String::new();
+    let mut amt = op;
+    let mut kept = String::new();
+    for c in elems(blip) {
+        if is(c, NS_A, "alphaModFix") {
+            let v = c
+                .attribute("amt")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(100000.0);
+            amt *= v / 100000.0;
+            continue;
+        }
+        kept.push_str(&text[c.range()]);
+    }
+    if amt < 1.0 {
+        extra.push_str(&format!(
+            r#"<{a}alphaModFix amt="{}"/>"#,
+            (amt.clamp(0.0, 1.0) * 100000.0).round()
+        ));
+    }
+    let mut lost = false;
+    if let Some((h, s, l)) = shift {
+        if l != 0.0 && !lum_ok {
+            lost = true;
+        } else if l != 0.0 {
+            extra.push_str(&format!(
+                r#"<{a}lum bright="{}"/>"#,
+                (l.clamp(-1.0, 1.0) * 100000.0).round()
+            ));
+        }
+        if s <= -1.0 {
+            extra.push_str(&format!("<{a}grayscl/>"));
+        } else if s != 0.0 || h != 0.0 {
+            lost = true;
+        }
+    }
+    let open = open_tag(text, blip);
+    // `extLst` stays last.
+    let (body, ext) = match kept.find(&format!("<{a}extLst")) {
+        Some(i) => (kept[..i].to_string(), kept[i..].to_string()),
+        None => (kept, String::new()),
+    };
+    (
+        format!("{open}{extra}{body}{ext}</{}>", qname(text, blip)),
+        lost,
+    )
+}
+
+/// `"5"` → 5; `"5:p0-2"` → (5, "p0-2").
+fn split_key(key: &str) -> Option<(u32, &str)> {
+    let (id, rest) = key.split_once(':').unwrap_or((key, ""));
+    Some((id.parse().ok()?, rest))
+}
+
+fn para_range(rest: &str) -> Option<(u32, u32)> {
+    let (a, b) = rest.strip_prefix('p')?.split_once('-')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+/// A held scale as one factor for text, which can't be stretched: the
+/// factor itself when uniform, else the smaller.
+pub fn text_factor((sx, sy): (f64, f64)) -> f64 {
+    let f = if (sx - sy).abs() < 1e-9 {
+        sx
+    } else {
+        sx.min(sy)
+    };
+    if f.is_finite() && f > 0.0 {
+        f
+    } else {
+        1.0
+    }
+}
+
+/// What a state holds for one shape, its own and its groups' together.
+#[derive(Debug, Clone)]
+struct Look {
+    font: f64,
+    opacity: f64,
+    /// The box behind its text: its fill and outline's own opacity.
+    box_opacity: f64,
+    fill: Option<HeldColor>,
+    line: Option<HeldColor>,
+    text: Option<HeldColor>,
+}
+
+/// The groups around `n` (ids), nearest first.
+fn group_ids(n: Node) -> Vec<u32> {
+    n.ancestors()
+        .skip(1)
+        .filter(|g| is(*g, NS_P, "grpSp"))
+        .filter_map(shape_id)
+        .collect()
+}
+
+fn look_of(n: Node, id: u32, state: &State) -> Look {
+    let key = id.to_string();
+    let bg = format!("{id}:bg");
+    let groups = group_ids(n);
+    let gkeys: Vec<String> = groups.iter().map(u32::to_string).collect();
+    let mut font = state.scale.get(&key).copied().map_or(1.0, text_factor);
+    let mut opacity = state.opacity.get(&key).copied().unwrap_or(1.0);
+    for g in &gkeys {
+        font *= state.scale.get(g).copied().map_or(1.0, text_factor);
+        opacity *= state.opacity.get(g).copied().unwrap_or(1.0);
+    }
+    let part = |p: &str| -> Option<HeldColor> {
+        std::iter::once(&key)
+            .chain(std::iter::once(&bg).filter(|_| p != "text"))
+            .chain(gkeys.iter())
+            .find_map(|k| {
+                let c = state.color.get(k)?;
+                match p {
+                    "fill" => c.fill.clone(),
+                    "line" => c.line.clone(),
+                    _ => c.text.clone(),
+                }
+            })
+    };
+    Look {
+        font,
+        opacity,
+        box_opacity: state.opacity.get(&bg).copied().unwrap_or(1.0),
+        fill: part("fill"),
+        line: part("line"),
+        text: part("text"),
+    }
+}
+
+/// Paragraph `i`'s own held text colour and opacity (keys `id:pA-B`).
+fn para_look(state: &State, id: u32, i: u32) -> (Option<HeldColor>, f64) {
+    let mut text = None;
+    let mut op = 1.0;
+    let pre = format!("{id}:p");
+    for (k, c) in state.color.range(pre.clone()..) {
+        if !k.starts_with(&pre) {
+            break;
+        }
+        if let Some((a, b)) = split_key(k).and_then(|(_, r)| para_range(r)) {
+            if a <= i && i <= b && c.text.is_some() {
+                text = c.text.clone();
+            }
+        }
+    }
+    for (k, o) in state.opacity.range(pre.clone()..) {
+        if !k.starts_with(&pre) {
+            break;
+        }
+        if let Some((a, b)) = split_key(k).and_then(|(_, r)| para_range(r)) {
+            if a <= i && i <= b {
+                op *= o;
+            }
+        }
+    }
+    (text, op)
+}
+
+/// A run's properties with a new size (hundredths of a point) and fill,
+/// the rest as written; the edit that puts them in.
+fn run_edit(text: &str, r: Node, sz: Option<i64>, fill: Option<&str>, edits: &mut Vec<Edit>) {
+    if sz.is_none() && fill.is_none() {
+        return;
+    }
+    let q = qname(text, r);
+    let a = prefix_of(q);
+    let size = |open: String| -> String {
+        let Some(sz) = sz else { return open };
+        let open = match find_attr(&open, "sz") {
+            Some((s, e)) => format!("{}{}", &open[..s], &open[e..]),
+            None => open,
+        };
+        format!(r#"{} sz="{sz}">"#, open.trim_end_matches('>').trim_end())
+    };
+    let rpr_name = "rPr";
+    let new_rpr = |rpr: Option<Node>| -> String {
+        let Some(rpr) = rpr else {
+            let open = size(format!("<{a}{rpr_name}>"));
+            return format!("{open}{}</{a}{rpr_name}>", fill.unwrap_or(""));
+        };
+        let open = size(open_tag(text, rpr));
+        let mut s = open;
+        let mut placed = fill.is_none();
+        for c in elems(rpr) {
+            let name = c.tag_name().name();
+            if fill.is_some() && FILLS.contains(&name) {
+                continue;
+            }
+            if !placed && name != "ln" {
+                s.push_str(fill.unwrap_or(""));
+                placed = true;
+            }
+            s.push_str(&text[c.range()]);
+        }
+        if !placed {
+            s.push_str(fill.unwrap_or(""));
+        }
+        s.push_str(&format!("</{}>", qname(text, rpr)));
+        s
+    };
+    match kid(r, NS_A, "rPr") {
+        Some(rpr) => edits.push((rpr.range().start, rpr.range().end, new_rpr(Some(rpr)))),
+        None if self_closing(text, r) => {
+            let open = open_tag(text, r);
+            edits.push((
+                r.range().start,
+                r.range().end,
+                format!("{open}{}</{q}>", new_rpr(None)),
+            ));
+        }
+        None => {
+            let at = tag_end(text, r.range().start);
+            edits.push((at, at, new_rpr(None)));
+        }
+    }
+}
+
+/// A paragraph's end properties (`a:endParaRPr`) with a new size.
+fn end_edit(text: &str, p: Node, sz: i64, edits: &mut Vec<Edit>) {
+    let Some(e) = kid(p, NS_A, "endParaRPr") else {
+        return;
+    };
+    let open = open_tag(text, e);
+    let open = match find_attr(&open, "sz") {
+        Some((s, en)) => format!("{}{}", &open[..s], &open[en..]),
+        None => open,
+    };
+    let open = format!(r#"{} sz="{sz}">"#, open.trim_end_matches('>').trim_end());
+    let body: String = elems(e).map(|c| &text[c.range()]).collect();
+    edits.push((
+        e.range().start,
+        e.range().end,
+        format!("{open}{body}</{}>", qname(text, e)),
+    ));
+}
+
+/// The body's insets scaled with its text (they are points on the box).
+fn body_edit(text: &str, body: Node, f: f64, edits: &mut Vec<Edit>) {
+    let Some(bp) = kid(body, NS_A, "bodyPr") else {
+        return;
+    };
+    let mut open = open_tag(text, bp);
+    for (name, def) in [
+        ("lIns", 91440i64),
+        ("tIns", 45720),
+        ("rIns", 91440),
+        ("bIns", 45720),
+    ] {
+        let v = attr_i64(bp, name).unwrap_or(def);
+        if let Some((s, e)) = find_attr(&open, name) {
+            open = format!("{}{}", &open[..s], &open[e..]);
+        }
+        open = format!(
+            r#"{} {name}="{}">"#,
+            open.trim_end_matches('>').trim_end(),
+            ((v as f64) * f).round() as i64
+        );
+    }
+    let end = tag_end(text, bp.range().start);
+    if self_closing(text, bp) {
+        edits.push((
+            bp.range().start,
+            bp.range().end,
+            format!("{open}</{}>", qname(text, bp)),
         ));
     } else {
-        let at = tag_end(text, sppr.range().start);
-        edits.push((at, at, xfrm));
+        edits.push((bp.range().start, end, open));
     }
-    true
+}
+
+/// The edits that draw what a state holds on one shape element (`n`, id
+/// `id`): its box (with its path, `place`), fill, outline, picture and
+/// text. Notes say what the picture can't show.
+#[allow(clippy::too_many_arguments)]
+fn held_edits(
+    text: &str,
+    n: Node,
+    id: u32,
+    place: Option<Place>,
+    state: &State,
+    keys: &Keys,
+    slide: &Slide,
+    span: i64,
+    edits: &mut Vec<Edit>,
+    notes: &mut BTreeSet<String>,
+) {
+    let look = look_of(n, id, state);
+    let who = label(slide, id);
+    let palette = &slide.palette;
+    let mut pe = PrEdit::default();
+    if let Some(p) = place.filter(|p| *p != Place::NONE) {
+        let inherited = slide.shape(id).and_then(|s| s.rect);
+        match placed_xfrm(text, n, p, inherited, span) {
+            Some(x) => pe.xfrm = Some(x),
+            None => {
+                notes.insert(format!(
+                    "{who}: not drawn moved, grown or turned (it has no box of its own)"
+                ));
+            }
+        }
+    }
+    let elem = n.tag_name().name();
+    let a = a_prefix(n).unwrap_or_else(|| "a:".into());
+    let mut ok = true;
+    let fill_op = look.opacity * look.box_opacity;
+    if elem == "graphicFrame" {
+        if look.fill.is_some() || look.line.is_some() || look.text.is_some() || look.opacity < 1.0 {
+            notes.insert(format!(
+                "{who}: its held colour or transparency is not drawn (a table, chart or diagram)"
+            ));
+        }
+        if look.font != 1.0 {
+            notes.insert(format!(
+                "{who}: drawn at its held size, its text at its own size"
+            ));
+        }
+    } else if elem != "grpSp" {
+        // Fill.
+        let drawn = drawn_fill(n, &slide.styles);
+        let real = drawn
+            .as_ref()
+            .is_some_and(|d| d.name != "noFill" && d.name != "grpFill");
+        match look.fill.as_ref() {
+            Some(h) if h.to.is_some() => {
+                if real || h.solid || h.on == Some(true) || elem == "pic" {
+                    pe.fill = Some(solid(&faded(h.to.as_ref().unwrap(), fill_op), &a));
+                }
+            }
+            held => {
+                if let Some(d) = drawn.as_ref() {
+                    if d.name == "blipFill" {
+                        // A picture fill: its blip, in place.
+                        if let Some(blip) = pr_of(n)
+                            .and_then(explicit_fill)
+                            .and_then(|f| kid(f, NS_A, "blip"))
+                        {
+                            let shift = held.and_then(color::picture_shift);
+                            if fill_op < 1.0 || shift.is_some() {
+                                let (b, lost) = blip_with(text, blip, fill_op, shift, false);
+                                edits.push((blip.range().start, blip.range().end, b));
+                                if lost || held.is_some_and(|h| shift.is_none() && !h.by.is_empty())
+                                {
+                                    notes.insert(format!("{who}: the colour change on its picture fill is not drawn (only a full desaturation, as grey, is)"));
+                                }
+                            }
+                        }
+                    } else if let Some(x) = repaint(d, held, fill_op, palette, &mut ok) {
+                        pe.fill = Some(x.xml(&a));
+                    }
+                }
+            }
+        }
+        // A picture: its own blip.
+        if elem == "pic" {
+            if let Some(blip) = kid(n, NS_P, "blipFill").and_then(|f| kid(f, NS_A, "blip")) {
+                let shift = look.fill.as_ref().and_then(color::picture_shift);
+                if look.opacity < 1.0 || shift.is_some() {
+                    let (b, lost) = blip_with(text, blip, look.opacity, shift, true);
+                    edits.push((blip.range().start, blip.range().end, b));
+                    if lost {
+                        notes.insert(format!("{who}: the colour change on the picture is drawn only as far as lightness and greyscale go"));
+                    }
+                }
+            }
+        }
+        // Outline.
+        let (own, style) = drawn_line(n, &slide.styles);
+        let paint = own
+            .as_ref()
+            .and_then(|o| paint_fill(o).cloned())
+            .or_else(|| style.as_ref().and_then(|s| paint_fill(s).cloned()));
+        let drawn_line = paint.as_ref().is_some_and(|p| p.name != "noFill");
+        let width = own
+            .as_ref()
+            .and_then(|o| o.attr("w"))
+            .or_else(|| style.as_ref().and_then(|s| s.attr("w")))
+            .and_then(|w| w.parse::<i64>().ok());
+        let mut new_paint: Option<XEl> = None;
+        let mut new_w: Option<i64> = None;
+        match look.line.as_ref() {
+            Some(h) if h.to.is_some() => {
+                if drawn_line || h.on == Some(true) {
+                    new_paint = Some(solid_el(&faded(h.to.as_ref().unwrap(), fill_op)));
+                    if !drawn_line && width.is_none() {
+                        new_w = Some(12700);
+                    }
+                }
+            }
+            held => {
+                if let Some(p) = paint.as_ref() {
+                    new_paint = repaint(p, held, fill_op, palette, &mut ok);
+                }
+            }
+        }
+        if look.font != 1.0 && drawn_line {
+            if let Some(w) = width {
+                new_w = Some(((w as f64) * look.font).round() as i64);
+            }
+        }
+        if new_paint.is_some() || new_w.is_some() {
+            let mut ln = own.clone().unwrap_or(XEl {
+                name: "ln".into(),
+                drawing: true,
+                ..XEl::default()
+            });
+            if let Some(w) = new_w {
+                ln.attrs.retain(|(k, _)| k != "w");
+                ln.attrs.insert(0, ("w".into(), w.to_string()));
+            }
+            if let Some(p) = new_paint {
+                // The paint is the outline's first child.
+                ln.kids.retain(|k| !FILLS.contains(&k.name.as_str()));
+                ln.kids.insert(0, p);
+            }
+            pe.ln = Some(ln.xml(&a));
+        }
+        // Text.
+        if let Some(body) = kid(n, NS_P, "txBody") {
+            let model = slide.shape(id);
+            if look.font != 1.0 {
+                body_edit(text, body, look.font, edits);
+            }
+            for (i, p) in paragraphs(n).into_iter().enumerate() {
+                if keys.para_hidden(id, i as u32) {
+                    continue;
+                }
+                let (ptext, pop) = para_look(state, id, i as u32);
+                let held = ptext.or_else(|| look.text.clone());
+                let op = look.opacity * pop;
+                if held.is_none() && op >= 1.0 && look.font == 1.0 {
+                    continue;
+                }
+                let mruns = model.and_then(|m| m.paras.get(i)).map(|m| &m.runs);
+                let runs: Vec<Node> = elems(p)
+                    .filter(|r| is(*r, NS_A, "r") || is(*r, NS_A, "fld") || is(*r, NS_A, "br"))
+                    .collect();
+                for (j, r) in runs.iter().enumerate() {
+                    let mrun = mruns.and_then(|m| m.get(j));
+                    let sz = (look.font != 1.0).then(|| {
+                        let pt = mrun.map_or(18.0, |m| f64::from(m.size));
+                        ((pt * 100.0 * look.font).round() as i64).clamp(100, 400_000)
+                    });
+                    let drawn = mrun.and_then(|m| m.clr.clone());
+                    let fill = match held.as_ref() {
+                        Some(h) if h.to.is_some() => {
+                            Some(solid(&faded(h.to.as_ref().unwrap(), op), &a))
+                        }
+                        Some(h) if !h.by.is_empty() => {
+                            let c = drawn.as_ref().and_then(|d| {
+                                color::held_color(color::resolve(d, palette), h, palette)
+                            });
+                            if c.is_none() {
+                                ok = false;
+                            }
+                            c.map(|c| solid(&srgb(c, op), &a))
+                        }
+                        _ if op < 1.0 => drawn.as_ref().map(|d| solid(&faded(d, op), &a)),
+                        _ => None,
+                    };
+                    let fill = if is(*r, NS_A, "br") { None } else { fill };
+                    run_edit(text, *r, sz, fill.as_deref(), edits);
+                }
+                if let Some(sz) = (look.font != 1.0).then(|| {
+                    let pt = mruns
+                        .and_then(|m| m.last())
+                        .map_or(18.0, |m| f64::from(m.size));
+                    ((pt * 100.0 * look.font).round() as i64).clamp(100, 400_000)
+                }) {
+                    end_edit(text, p, sz, edits);
+                }
+            }
+            if let Some(s) = state.scale.get(&id.to_string()) {
+                if (s.0 - s.1).abs() >= 1e-9 && model.is_some_and(Shape::has_text) {
+                    notes.insert(format!(
+                        "{who}: its text is drawn at {}% (PowerPoint stretches it {}% × {}%)",
+                        pct(text_factor(*s)),
+                        pct(s.0),
+                        pct(s.1)
+                    ));
+                }
+            }
+        }
+    }
+    if !ok {
+        notes.insert(format!(
+            "{who}: a held colour couldn't be worked out from the theme, so it is drawn as before"
+        ));
+    }
+    pr_edits(text, n, pe, edits);
+}
+
+fn pct(f: f64) -> String {
+    let v = (f * 1000.0).round() / 10.0;
+    let s = format!("{v:.1}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// A path offset in EMU: None when it is not a finite number.
@@ -635,9 +1461,13 @@ fn frame_of(p: &Prepared, state: &State, w: i64, h: i64, slide: &Slide) -> Frame
         }
     }
     let span = w.max(h);
+    // Paths, held sizes and turns: one transform per shape.
+    let mut placed: BTreeMap<u32, Place> = BTreeMap::new();
+    let mut moved_only: BTreeSet<u32> = BTreeSet::new();
     for (key, f) in &state.moved {
-        let (id, rest) = key.split_once(':').unwrap_or((key, ""));
-        let Ok(id) = id.parse::<u32>() else { continue };
+        let Some((id, rest)) = split_key(key) else {
+            continue;
+        };
         if !rest.is_empty() {
             notes.push(format!(
                 "{} {}: its path is not drawn (only whole shapes move in the pictures)",
@@ -660,16 +1490,68 @@ fn frame_of(p: &Prepared, state: &State, w: i64, h: i64, slide: &Slide) -> Frame
         if cut.contains(&id) || d == (0, 0) {
             continue;
         }
-        let inherited = slide.shape(id).and_then(|s| s.rect);
-        for n in with(&id) {
-            if !move_shape(xml, *n, d, inherited, span, &mut edits) {
-                notes.push(format!(
-                    "{}: not drawn moved (it has no position of its own)",
-                    label(slide, id)
-                ));
+        placed.entry(id).or_insert(Place::NONE).d = d;
+        moved_only.insert(id);
+    }
+    let part_note = |key: &str, what: &str, notes: &mut Vec<String>| {
+        if let Some((id, rest)) = split_key(key) {
+            notes.push(format!(
+                "{} {}: its held {what} is not drawn (only whole shapes grow and turn in the pictures)",
+                label(slide, id),
+                if rest == "bg" {
+                    "box".to_string()
+                } else {
+                    format!("¶{}", para_span(rest))
+                }
+            ));
+        }
+    };
+    for (key, s) in &state.scale {
+        match split_key(key) {
+            Some((id, "")) if !cut.contains(&id) => {
+                placed.entry(id).or_insert(Place::NONE).scale = *s;
+                moved_only.remove(&id);
             }
+            Some((_, "")) => {}
+            _ => part_note(key, "size", &mut notes),
         }
     }
+    for (key, t) in &state.turn {
+        match split_key(key) {
+            Some((id, "")) if !cut.contains(&id) => {
+                placed.entry(id).or_insert(Place::NONE).turn = *t;
+                moved_only.remove(&id);
+            }
+            Some((_, "")) => {}
+            _ => part_note(key, "turn", &mut notes),
+        }
+    }
+    let mut held_notes: BTreeSet<String> = BTreeSet::new();
+    let holds = state.holds();
+    for (id, nodes) in &p.index {
+        if cut.contains(id) || (!holds && !placed.contains_key(id)) {
+            continue;
+        }
+        for n in nodes {
+            let place = placed.get(id).copied();
+            let mut e = Vec::new();
+            let mut nn = BTreeSet::new();
+            held_edits(
+                xml, *n, *id, place, state, &keys, slide, span, &mut e, &mut nn,
+            );
+            if moved_only.contains(id) && nn.iter().any(|x| x.contains("it has no box of its own"))
+            {
+                nn.retain(|x| !x.contains("it has no box of its own"));
+                nn.insert(format!(
+                    "{}: not drawn moved (it has no position of its own)",
+                    label(slide, *id)
+                ));
+            }
+            edits.extend(e);
+            held_notes.extend(nn);
+        }
+    }
+    notes.extend(held_notes);
     Frame {
         xml: apply(xml, edits),
         notes,
@@ -797,7 +1679,109 @@ pub fn frame_slide(slide: &Slide, state: &State, w: i64, h: i64) -> Slide {
             }
         }
     }
+    if state.holds() {
+        hold_on_model(slide, &mut out, state, span);
+    }
     out
+}
+
+/// What emphasis holds, on the frame's model: each box grown about its
+/// centre (and about each grown group's centre around it), turned (a turned
+/// group swings its children round its centre), text sizes scaled, and the
+/// held fill and text colours (for contrast), as the picture draws them.
+fn hold_on_model(orig: &Slide, out: &mut Slide, state: &State, span: i64) {
+    let key = |id: u32| id.to_string();
+    let parent: HashMap<u32, Option<u32>> = orig.shapes.iter().map(|s| (s.id, s.group)).collect();
+    let centre = |r: &Rect| (r.x as f64 + r.w as f64 / 2.0, r.y as f64 + r.h as f64 / 2.0);
+    // Group boxes before any change (their centres are what they grow about).
+    let boxes: HashMap<u32, Rect> = out
+        .shapes
+        .iter()
+        .filter_map(|s| Some((s.id, s.rect?)))
+        .collect();
+    let palette = orig.palette.clone();
+    for s in &mut out.shapes {
+        let (mut sx, mut sy) = state.scale.get(&key(s.id)).copied().unwrap_or((1.0, 1.0));
+        let mut turn = state.turn.get(&key(s.id)).copied().unwrap_or(0.0);
+        let mut font = text_factor((sx, sy));
+        if let Some(r) = s.rect {
+            let (mut cx, mut cy) = centre(&r);
+            let (mut w, mut h) = (r.w as f64 * sx, r.h as f64 * sy);
+            let mut g = s.group;
+            let mut guard = 0;
+            while let (Some(gid), true) = (g, guard < 64) {
+                if let Some(gr) = boxes.get(&gid) {
+                    let (gx, gy) = centre(gr);
+                    if let Some((fx, fy)) = state.scale.get(&key(gid)).copied() {
+                        cx = gx + (cx - gx) * fx;
+                        cy = gy + (cy - gy) * fy;
+                        w *= fx;
+                        h *= fy;
+                        sx *= fx;
+                        sy *= fy;
+                        font *= text_factor((fx, fy));
+                    }
+                    if let Some(t) = state.turn.get(&key(gid)).copied() {
+                        let a = t.to_radians();
+                        let (dx, dy) = (cx - gx, cy - gy);
+                        cx = gx + dx * a.cos() - dy * a.sin();
+                        cy = gy + dx * a.sin() + dy * a.cos();
+                        turn += t;
+                    }
+                }
+                g = parent.get(&gid).copied().flatten();
+                guard += 1;
+            }
+            let ok = [cx, cy, w, h].iter().all(|v| v.is_finite());
+            if ok && ((sx, sy) != (1.0, 1.0) || turn != 0.0) {
+                let lim = span.saturating_mul(10) as f64;
+                s.rect = Some(Rect {
+                    x: clamp_pos((cx - w / 2.0).round().clamp(-lim, lim) as i64, span),
+                    y: clamp_pos((cy - h / 2.0).round().clamp(-lim, lim) as i64, span),
+                    w: w.round().clamp(0.0, lim) as i64,
+                    h: h.round().clamp(0.0, lim) as i64,
+                });
+            }
+        }
+        if turn != 0.0 && turn.is_finite() {
+            s.rot = (s.rot + (turn * 60_000.0).round() as i64).rem_euclid(21_600_000);
+        }
+        let held = state.color.get(&key(s.id));
+        let rgb = |c: Rgba| {
+            crate::pptx::Rgb(
+                color::byte(c.r) as u8,
+                color::byte(c.g) as u8,
+                color::byte(c.b) as u8,
+            )
+        };
+        if let Some(f) = held.and_then(|c| c.fill.as_ref()) {
+            let drawn = s
+                .fill_clr
+                .as_ref()
+                .and_then(|d| color::resolve(d, &palette));
+            if f.to.is_some() || drawn.is_some() {
+                if let Some(c) = color::held_color(drawn, f, &palette) {
+                    s.fill = Some(rgb(c));
+                }
+            }
+        }
+        let text = held.and_then(|c| c.text.clone());
+        for (i, p) in s.paras.iter_mut().enumerate() {
+            let (pt, _) = para_look(state, s.id, i as u32);
+            let t = pt.or_else(|| text.clone());
+            for r in &mut p.runs {
+                if font != 1.0 && font.is_finite() {
+                    r.size = (f64::from(r.size) * font) as f32;
+                }
+                if let Some(t) = &t {
+                    let drawn = r.clr.as_ref().and_then(|d| color::resolve(d, &palette));
+                    if let Some(c) = color::held_color(drawn, t, &palette) {
+                        r.color = Some(rgb(c));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// What the pictures of this slide do not show, one line each.
@@ -811,7 +1795,6 @@ pub fn not_drawn(slide: &Slide) -> Vec<String> {
         ));
         return out;
     }
-    let mut emph: Vec<String> = Vec::new();
     let mut paths: Vec<String> = Vec::new();
     let mut parts: Vec<String> = Vec::new();
     for (_, e) in tl.effects() {
@@ -819,24 +1802,51 @@ pub fn not_drawn(slide: &Slide) -> Vec<String> {
             continue;
         };
         let who = label(slide, id);
-        match e.class_str() {
-            "emph" => {
-                let x = format!("{} {who}", e.name);
-                if !emph.contains(&x) {
-                    emph.push(x);
-                }
-            }
-            "path" if !paths.contains(&who) => paths.push(who.clone()),
-            _ => {}
+        if e.class_str() == "path" && !paths.contains(&who) {
+            paths.push(who.clone());
         }
         if e.part && !parts.contains(&who) {
             parts.push(who);
         }
     }
-    if !emph.is_empty() {
+    // Emphasis that leaves nothing held (a pulse, a teeter, a full turn)
+    // plays only during its click: no picture shows it.
+    let states = timing::states(tl);
+    let held_of = |st: &State, k: &str| {
+        (
+            st.scale.get(k).copied(),
+            st.turn.get(k).copied(),
+            st.opacity.get(k).copied(),
+            st.color.get(k).cloned(),
+        )
+    };
+    let mut passing: Vec<String> = Vec::new();
+    for (k, step) in tl.steps.iter().enumerate() {
+        for e in step.iter().filter(|e| e.class_str() == "emph") {
+            let (Some(t), Some(id)) = (
+                e.target.as_ref(),
+                e.target.as_ref().and_then(timing::Target::id),
+            ) else {
+                continue;
+            };
+            let key = t.key();
+            let before = if k == 0 {
+                held_of(&State::default(), &key)
+            } else {
+                held_of(&states[k - 1], &key)
+            };
+            if before == held_of(&states[k], &key) {
+                let x = format!("{} {}", e.name, label(slide, id));
+                if !passing.contains(&x) {
+                    passing.push(x);
+                }
+            }
+        }
+    }
+    if !passing.is_empty() {
         out.push(format!(
-            "emphasis is not drawn (shapes look as they do before it): {}",
-            emph.join(", ")
+            "emphasis that ends where it began plays only during its click, so no picture shows it: {}",
+            passing.join(", ")
         ));
     }
     if !paths.is_empty() {
@@ -1368,6 +2378,7 @@ mod tests {
         "agent-written",
         "agent-written-raw",
         "autofit",
+        "emphasis",
         "entrances",
         "exits-emphasis",
         "interactive",
@@ -1395,6 +2406,121 @@ mod tests {
             w.deflated(p, x.as_bytes()).unwrap();
         }
         w.finish()
+    }
+
+    fn pairs(v: &Value) -> BTreeMap<String, (f64, f64)> {
+        v.as_object()
+            .map(|o| {
+                o.iter()
+                    .map(|(k, xy)| {
+                        (
+                            k.clone(),
+                            (xy[0].as_f64().unwrap(), xy[1].as_f64().unwrap()),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn nums(v: &Value) -> BTreeMap<String, f64> {
+        v.as_object()
+            .map(|o| {
+                o.iter()
+                    .map(|(k, x)| (k.clone(), x.as_f64().unwrap()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn json_clr(v: &Value) -> Clr {
+        Clr {
+            ty: v["type"].as_str().unwrap().into(),
+            attrs: v["attrs"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, x)| (k.clone(), x.as_str().unwrap().into()))
+                .collect(),
+            mods: v["mods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    (
+                        m["name"].as_str().unwrap().into(),
+                        m["val"].as_str().map(Into::into),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn colors(v: &Value) -> BTreeMap<String, timing::HeldColors> {
+        let part = |p: &Value| -> Option<HeldColor> {
+            p.as_object()?;
+            Some(HeldColor {
+                to: p.get("to").map(json_clr),
+                by: p["by"]
+                    .as_array()
+                    .map_or(Vec::new(), |a| a.iter().map(json_clr).collect()),
+                solid: p["solid"].as_bool().unwrap_or(false),
+                on: p["on"].as_bool(),
+            })
+        };
+        v.as_object()
+            .map(|o| {
+                o.iter()
+                    .map(|(k, c)| {
+                        (
+                            k.clone(),
+                            timing::HeldColors {
+                                fill: part(&c["fill"]),
+                                line: part(&c["line"]),
+                                text: part(&c["text"]),
+                            },
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Where a kept shape lands: its path, its own held size about its
+    /// centre, then each group's around it about the group's centre.
+    fn landed(o: &pptx::Shape, orig: &Slide, st: &State, w: i64, h: i64) -> (f64, f64, f64, f64) {
+        let r = o.rect.unwrap();
+        let (fx, fy) = st
+            .moved
+            .get(&o.id.to_string())
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        let (sx, sy) = st
+            .scale
+            .get(&o.id.to_string())
+            .copied()
+            .unwrap_or((1.0, 1.0));
+        let (mut cx, mut cy) = (
+            r.x as f64 + r.w as f64 / 2.0 + (fx * w as f64).round(),
+            r.y as f64 + r.h as f64 / 2.0 + (fy * h as f64).round(),
+        );
+        let (mut rw, mut rh) = (r.w as f64 * sx, r.h as f64 * sy);
+        let mut g = o.group;
+        while let Some(gid) = g {
+            let gs = orig.shape(gid).unwrap();
+            if let (Some(gr), Some((gx, gy))) = (gs.rect, st.scale.get(&gid.to_string()).copied()) {
+                let (gcx, gcy) = (
+                    gr.x as f64 + gr.w as f64 / 2.0,
+                    gr.y as f64 + gr.h as f64 / 2.0,
+                );
+                cx = gcx + (cx - gcx) * gx;
+                cy = gcy + (cy - gcy) * gy;
+                rw *= gx;
+                rh *= gy;
+            }
+            g = gs.group;
+        }
+        (cx - rw / 2.0, cy - rh / 2.0, rw, rh)
     }
 
     /// The golden states of a deck: (part, [(hidden, moved)]).
@@ -1427,7 +2553,10 @@ mod tests {
                                 )
                             })
                             .collect(),
-                        ..State::default()
+                        scale: pairs(&st["scale"]),
+                        turn: nums(&st["turn"]),
+                        opacity: nums(&st["opacity"]),
+                        color: colors(&st["color"]),
                     })
                     .collect();
                 (s["part"].as_str().unwrap().to_string(), states)
@@ -1471,6 +2600,7 @@ mod tests {
     #[test]
     fn every_corpus_frame_shows_exactly_its_golden_state() {
         let mut frames_seen = 0;
+        let mut fills_checked = 0;
         for name in DECKS {
             let bytes = corpus(name);
             let z = Zip::open(&bytes).unwrap();
@@ -1501,6 +2631,7 @@ mod tests {
                 let orig = &deck.slides[n - 1];
                 let ctx = format!("{name} slide {n} {:?}", st.hidden);
                 let xml = pz.read_text(&pack, &f.part).unwrap();
+                let oxml = z.read_text(&bytes, &orig.part).unwrap();
                 assert!(
                     !xml.contains("p:timing>") && !xml.contains("<p:transition"),
                     "{ctx}"
@@ -1528,22 +2659,92 @@ mod tests {
                 assert_eq!(got, want, "{ctx}");
                 let kept: Vec<&pptx::Shape> = orig.shapes.iter().filter(|s| !gone(s.id)).collect();
                 for (g, o) in f.shapes.iter().zip(kept) {
-                    let (fx, fy) = st
-                        .moved
-                        .get(&g.id.to_string())
-                        .copied()
-                        .unwrap_or((0.0, 0.0));
-                    let r = o.rect.unwrap();
+                    // Paths, held sizes about the centre, held turns.
+                    let (x, y, rw, rh) = landed(o, orig, st, deck.w, deck.h);
+                    let r = g.rect.unwrap();
+                    let near = |a: i64, b: f64| (a as f64 - b).abs() <= 3.0;
+                    assert!(
+                        near(r.x, x) && near(r.y, y) && near(r.w, rw) && near(r.h, rh),
+                        "{ctx} #{}: {r:?} vs {:?}",
+                        g.id,
+                        (x, y, rw, rh)
+                    );
+                    let turn = st.turn.get(&g.id.to_string()).copied().unwrap_or(0.0);
                     assert_eq!(
-                        g.rect.map(|r| (r.x, r.y)),
-                        Some((
-                            r.x + (fx * deck.w as f64).round() as i64,
-                            r.y + (fy * deck.h as f64).round() as i64
-                        )),
+                        g.rot,
+                        (o.rot + (turn * 60_000.0).round() as i64).rem_euclid(21_600_000),
                         "{ctx} #{}",
                         g.id
                     );
                     assert_eq!(g.text(), o.text(), "the text itself stays");
+                    // Held colours: a `to` is the colour as written; a `by` the
+                    // colour model's on what was drawn; transparency an alpha.
+                    let key = g.id.to_string();
+                    let op = st.opacity.get(&key).copied().unwrap_or(1.0);
+                    let held = st.color.get(&key);
+                    let pal = &orig.palette;
+                    if let Some(f) = held.and_then(|c| c.fill.as_ref()) {
+                        // The fill as drawn before (its own, or its style's),
+                        // and as the frame has it.
+                        let odoc = Document::parse(&oxml).unwrap();
+                        let fdoc = Document::parse(&xml).unwrap();
+                        let node = |d: &'_ Document| {
+                            let t = d.descendants().find(|n| is(*n, NS_P, "spTree")).unwrap();
+                            index(t)[&g.id][0].range()
+                        };
+                        let on = odoc
+                            .descendants()
+                            .find(|n| n.range() == node(&odoc))
+                            .unwrap();
+                        let fnode = fdoc
+                            .descendants()
+                            .find(|n| n.range() == node(&fdoc))
+                            .unwrap();
+                        let before = drawn_fill(on, &orig.styles);
+                        let now = pr_of(fnode).and_then(explicit_fill).map(XEl::of);
+                        let mut ok = true;
+                        let want = match &f.to {
+                            Some(to) => Some(solid_el(&faded(to, op))),
+                            None => before
+                                .as_ref()
+                                .and_then(|b| repaint(b, Some(f), op, pal, &mut ok)),
+                        };
+                        if g.elem != "grpSp" && want.is_some() {
+                            assert_eq!(now, want, "{ctx} #{} fill", g.id);
+                            assert!(ok);
+                            fills_checked += 1;
+                        }
+                    }
+                    if let Some(t) = held.and_then(|c| c.text.as_ref()) {
+                        for (pg, po) in g.paras.iter().zip(&o.paras) {
+                            for (rg, ro) in pg.runs.iter().zip(&po.runs) {
+                                if ro.text.trim().is_empty() {
+                                    continue;
+                                }
+                                let want = match &t.to {
+                                    Some(to) => Some(faded(to, op)),
+                                    None => ro.clr.as_ref().and_then(|d| {
+                                        color::held_color(color::resolve(d, pal), t, pal)
+                                            .map(|c| srgb(c, op))
+                                    }),
+                                };
+                                assert_eq!(rg.clr, want, "{ctx} #{} text", g.id);
+                            }
+                        }
+                    }
+                    if op < 1.0 && held.is_none() {
+                        if let Some(c) = &g.fill_clr {
+                            assert_eq!(
+                                c.mods
+                                    .iter()
+                                    .find(|(n, _)| n == "alpha")
+                                    .and_then(|(_, v)| v.clone()),
+                                Some(((op * 100000.0).round() as i64).to_string()),
+                                "{ctx} #{} alpha",
+                                g.id
+                            );
+                        }
+                    }
                 }
                 // Paragraphs, in every copy of the shape (Choice and Fallback).
                 let doc = Document::parse(&xml).unwrap();
@@ -1565,6 +2766,7 @@ mod tests {
             }
         }
         assert!(frames_seen > 80, "{frames_seen}");
+        assert!(fills_checked > 20, "{fills_checked}");
     }
 
     const NS: &str = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#;
@@ -2003,6 +3205,16 @@ mod tests {
         let (packs, control) = style_proof();
         std::fs::write(dir.join("style.pptx"), packs).unwrap();
         std::fs::write(dir.join("style-control.pptx"), control).unwrap();
+        let mut names = Vec::new();
+        for (deck, cases) in emph_proof() {
+            let (frames, controls) = emph_packs(deck, &cases);
+            std::fs::write(dir.join(format!("emph-{deck}.pptx")), frames).unwrap();
+            std::fs::write(dir.join(format!("emph-{deck}-control.pptx")), controls).unwrap();
+            for c in &cases {
+                names.push(format!("{deck}\t{}", c.what));
+            }
+        }
+        std::fs::write(dir.join("emph-cases.tsv"), names.join("\n") + "\n").unwrap();
     }
 
     /// Hidden text whose look comes from its master (outline, shadow,
@@ -2113,6 +3325,361 @@ mod tests {
         for p in [a, b] {
             let z = Zip::open(&p).unwrap();
             assert!(pptx::read(&z, &p).is_ok());
+        }
+    }
+
+    /// One emphasis proof: a frame of `part` in `state`, and a control
+    /// slide written by hand with the final geometry and colours.
+    struct EmphCase {
+        what: &'static str,
+        part: &'static str,
+        state: State,
+        control: String,
+    }
+
+    /// The slide's XML without its timing, a shape's span edited by hand.
+    fn by_hand(xml: &str, edits: &[(&str, &str, &str)]) -> String {
+        let mut x = xml.to_string();
+        if let (Some(a), Some(b)) = (x.find("<p:timing>"), x.find("</p:timing>")) {
+            x.replace_range(a..b + "</p:timing>".len(), "");
+        }
+        for (shape, from, to) in edits {
+            let at = x.find(&format!(r#"name="{shape}""#)).unwrap();
+            let end = at + x[at..].find("</p:sp>").unwrap_or(x.len() - at);
+            let seg = x[at..end].to_string();
+            assert!(seg.contains(from), "{shape}: {from}");
+            x.replace_range(at..end, &seg.replacen(from, to, 1));
+        }
+        x
+    }
+
+    /// The emphasis proof: per deck, cases whose frame must draw exactly as
+    /// their hand-written control (tests/style_check.py).
+    fn emph_proof() -> Vec<(&'static str, Vec<EmphCase>)> {
+        let text = |name: &str, part: &str| corpus_text(name, part);
+        let states = |name: &str, n: usize| {
+            let bytes = corpus(name);
+            let z = Zip::open(&bytes).unwrap();
+            let d = pptx::read(&z, &bytes).unwrap();
+            timing::states(&d.slides[n - 1].timeline)
+        };
+        let e1 = text("emphasis", "ppt/slides/slide1.xml");
+        let e2 = text("emphasis", "ppt/slides/slide2.xml");
+        let e3 = text("emphasis", "ppt/slides/slide3.xml");
+        let (s1, s2, s3) = (
+            states("emphasis", 1),
+            states("emphasis", 2),
+            states("emphasis", 3),
+        );
+        // The theme's third fill style (`fillRef idx="3"`), with accent1.
+        let grad = |alpha: &str| {
+            let a = if alpha.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<a:alpha val="{alpha}"/>"#)
+            };
+            format!(
+                r#"<a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="accent1"><a:tint val="100000"/><a:shade val="100000"/><a:satMod val="130000"/>{a}</a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="accent1"><a:tint val="50000"/><a:shade val="100000"/><a:satMod val="350000"/>{a}</a:schemeClr></a:gs></a:gsLst><a:lin ang="16200000" scaled="0"/></a:gradFill>"#
+            )
+        };
+        let accent2 = r#"<a:solidFill><a:schemeClr val="accent2"/></a:solidFill>"#;
+        // Darken on the style gradient: solid, from its first stop
+        // (accent1 tint 100% shade 100% satMod 130%), l −25.098%, s −12.549%,
+        // worked out by the colour model (vector-tested on its own).
+        let pal = {
+            let bytes = corpus("emphasis");
+            let z = Zip::open(&bytes).unwrap();
+            pptx::read(&z, &bytes).unwrap().slides[2].palette.clone()
+        };
+        let first = Clr {
+            ty: "schemeClr".into(),
+            attrs: vec![("val".into(), "accent1".into())],
+            mods: vec![
+                ("tint".into(), Some("100000".into())),
+                ("shade".into(), Some("100000".into())),
+                ("satMod".into(), Some("130000".into())),
+            ],
+        };
+        let darker = Clr {
+            ty: "hsl".into(),
+            attrs: vec![
+                ("h".into(), "0".into()),
+                ("l".into(), "-25098".into()),
+                ("s".into(), "-12549".into()),
+            ],
+            mods: Vec::new(),
+        };
+        let dk = color::apply_by(color::resolve(&first, &pal).unwrap(), &darker).unwrap();
+        let line_dk = color::apply_by(
+            color::resolve(
+                &Clr {
+                    ty: "schemeClr".into(),
+                    attrs: vec![("val".into(), "accent1".into())],
+                    mods: vec![
+                        ("shade".into(), Some("95000".into())),
+                        ("satMod".into(), Some("105000".into())),
+                    ],
+                },
+                &pal,
+            )
+            .unwrap(),
+            &darker,
+        )
+        .unwrap();
+        let text_dk = color::apply_by(color::parse_css("#ffffff").unwrap(), &darker).unwrap();
+        let emphasis = vec![
+            EmphCase {
+                what: "held grow 225% (two grows), text with it",
+                part: "ppt/slides/slide1.xml",
+                state: s1[2].clone(),
+                control: by_hand(
+                    &e1,
+                    &[(
+                        "GrowTwice",
+                        r#"<a:off x="457200" y="1097280"/><a:ext cx="3383280" cy="2011680"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#,
+                        r#"<a:off x="-1657350" y="-160020"/><a:ext cx="7612380" cy="4526280"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="21431"/>"#,
+                    ), (
+                        "GrowTwice",
+                        r#"<a:bodyPr rtlCol="0" anchor="ctr"/><a:lstStyle/><a:p><a:r><a:t>"#,
+                        r#"<a:bodyPr rtlCol="0" anchor="ctr" lIns="205740" tIns="102870" rIns="205740" bIns="102870"/><a:lstStyle/><a:p><a:r><a:rPr sz="4050"/><a:t>"#,
+                    )],
+                ),
+            },
+            EmphCase {
+                what: "held turn 90° on a shape turned 30°",
+                part: "ppt/slides/slide1.xml",
+                state: State {
+                    turn: s1[6].turn.clone(),
+                    ..State::default()
+                },
+                control: by_hand(&e1, &[("Tilted", r#"<a:xfrm rot="1800000">"#, r#"<a:xfrm rot="7200000">"#), ("Spin90", "<a:xfrm>", r#"<a:xfrm rot="5400000">"#)]),
+            },
+            EmphCase {
+                what: "held grow 150% on a group",
+                part: "ppt/slides/slide1.xml",
+                state: {
+                    let mut s = State::default();
+                    s.scale.insert("7".into(), (1.5, 1.5));
+                    s
+                },
+                control: {
+                    let x = by_hand(&e1, &[]);
+                    let g = r#"<a:off x="7955280" y="3749039"/><a:ext cx="3383280" cy="2011680"/><a:chOff"#;
+                    assert!(x.contains(g));
+                    // A group's held size: its box about its centre (children
+                    // follow), their outlines 1.5× the style's 9525.
+                    x.replacen(g, r#"<a:off x="7109460" y="3246119"/><a:ext cx="5074920" cy="3017520"/><a:chOff"#, 1)
+                        .replace(
+                            r#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:style><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="2"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style><p:txBody><a:bodyPr rtlCol="0" anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:endParaRPr/>"#,
+                            r#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="14288"/></p:spPr><p:style><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="2"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style><p:txBody><a:bodyPr rtlCol="0" anchor="ctr" lIns="137160" tIns="68580" rIns="137160" bIns="68580"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:endParaRPr sz="2700"/>"#,
+                        )
+                        .replace(
+                            r#"<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom></p:spPr><p:style><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="2"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style><p:txBody><a:bodyPr rtlCol="0" anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:endParaRPr/>"#,
+                            r#"<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:ln w="14288"/></p:spPr><p:style><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="2"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style><p:txBody><a:bodyPr rtlCol="0" anchor="ctr" lIns="137160" tIns="68580" rIns="137160" bIns="68580"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:endParaRPr sz="2700"/>"#,
+                        )
+                },
+            },
+            EmphCase {
+                what: "fill colour on a style fill, a gradient and a picture fill; line colour; font colour on a box and by paragraph",
+                part: "ppt/slides/slide2.xml",
+                state: s2[8].clone(),
+                control: by_hand(
+                    &e2,
+                    &[
+                        ("FillSolid", "</a:prstGeom>", &format!("</a:prstGeom>{accent2}")),
+                        ("FillGradient", &grad(""), accent2),
+                        ("FillPicture", r#"<a:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"#, accent2),
+                        ("LineColor", r#"<a:ln w="76200"/>"#, &format!(r#"<a:ln w="76200">{accent2}</a:ln>"#)),
+                        ("FontBox", r#"<a:rPr sz="2800"/><a:t>First"#, &format!(r#"<a:rPr sz="2800">{accent2}</a:rPr><a:t>First"#)),
+                        ("FontBox", r#"<a:rPr sz="2800"/><a:t>Second"#, &format!(r#"<a:rPr sz="2800">{accent2}</a:rPr><a:t>Second"#)),
+                        ("FontBox", r#"<a:rPr sz="2800"/><a:t>Third"#, &format!(r#"<a:rPr sz="2800">{accent2}</a:rPr><a:t>Third"#)),
+                        ("FontParagraphs", r#"<a:rPr sz="2800"/><a:t>First"#, &format!(r#"<a:rPr sz="2800">{accent2}</a:rPr><a:t>First"#)),
+                        ("FontParagraphs", r#"<a:rPr sz="2800"/><a:t>Second"#, &format!(r#"<a:rPr sz="2800">{accent2}</a:rPr><a:t>Second"#)),
+                        ("FontParagraphs", r#"<a:rPr sz="2800"/><a:t>Third"#, &format!(r#"<a:rPr sz="2800">{accent2}</a:rPr><a:t>Third"#)),
+                    ],
+                ),
+            },
+            EmphCase {
+                what: "font colour on the first paragraph only",
+                part: "ppt/slides/slide2.xml",
+                state: {
+                    State {
+                        color: s2[6].color.iter().filter(|(k, _)| k.as_str() == "7:p0-0").map(|(k, v)| (k.clone(), v.clone())).collect(),
+                        ..State::default()
+                    }
+                },
+                control: by_hand(&e2, &[("FontParagraphs", r#"<a:rPr sz="2800"/><a:t>First"#, &format!(r#"<a:rPr sz="2800">{accent2}</a:rPr><a:t>First"#))]),
+            },
+            EmphCase {
+                what: "darken on a style gradient (solid from its first stop), its outline and its text; transparency 50%",
+                part: "ppt/slides/slide3.xml",
+                state: {
+                    let mut s = State::default();
+                    for k in ["6", "7"] {
+                        if let Some(c) = s3[6].color.get(k) {
+                            s.color.insert(k.into(), c.clone());
+                        }
+                        if let Some(o) = s3[6].opacity.get(k) {
+                            s.opacity.insert(k.into(), *o);
+                        }
+                    }
+                    s
+                },
+                control: by_hand(
+                    &e3,
+                    &[
+                        (
+                            "DarkenGradient",
+                            &grad(""),
+                            &format!(
+                                r#"<a:solidFill><a:srgbClr val="{}"/></a:solidFill><a:ln><a:solidFill><a:srgbClr val="{}"/></a:solidFill></a:ln>"#,
+                                color::hex(dk),
+                                color::hex(line_dk)
+                            ),
+                        ),
+                        (
+                            "DarkenGradient",
+                            "<a:r><a:t>",
+                            &format!(r#"<a:r><a:rPr><a:solidFill><a:srgbClr val="{}"/></a:solidFill></a:rPr><a:t>"#, color::hex(text_dk)),
+                        ),
+                        (
+                            "Transparency",
+                            "</a:prstGeom>",
+                            &format!(
+                                r#"</a:prstGeom>{}<a:ln><a:solidFill><a:schemeClr val="accent1"><a:shade val="95000"/><a:satMod val="105000"/><a:alpha val="50000"/></a:schemeClr></a:solidFill></a:ln>"#,
+                                grad("50000")
+                            ),
+                        ),
+                        (
+                            "Transparency",
+                            "<a:r><a:t>",
+                            r#"<a:r><a:rPr><a:solidFill><a:schemeClr val="lt1"><a:alpha val="50000"/></a:schemeClr></a:solidFill></a:rPr><a:t>"#,
+                        ),
+                    ],
+                ),
+            },
+            EmphCase {
+                what: "darken on a picture fill (not drawn, and said so)",
+                part: "ppt/slides/slide2.xml",
+                state: {
+                    let mut s = State::default();
+                    s.color.insert(
+                        "4".into(),
+                        timing::HeldColors {
+                            fill: Some(HeldColor {
+                                by: vec![darker.clone()],
+                                ..HeldColor::default()
+                            }),
+                            ..Default::default()
+                        },
+                    );
+                    s
+                },
+                control: by_hand(&e2, &[]),
+            },
+        ];
+        let o1 = text("objects", "ppt/slides/slide1.xml");
+        let objects = vec![EmphCase {
+            what: "transparency 50% on a picture",
+            part: "ppt/slides/slide1.xml",
+            state: {
+                let mut s = State::default();
+                s.opacity.insert("2".into(), 0.5);
+                s
+            },
+            control: {
+                let x = by_hand(&o1, &[]);
+                let b = r#"<a:blip r:embed="rId2"/>"#;
+                assert!(x.contains(b));
+                x.replacen(
+                    b,
+                    r#"<a:blip r:embed="rId2"><a:alphaModFix amt="50000"/></a:blip>"#,
+                    1,
+                )
+            },
+        }];
+        let mut objects = objects;
+        objects.push(EmphCase {
+            what: "darken (lightness, as a:lum) and full desaturation (a:grayscl) on a picture",
+            part: "ppt/slides/slide1.xml",
+            state: {
+                let mut s = State::default();
+                let by = Clr {
+                    ty: "hsl".into(),
+                    attrs: vec![
+                        ("h".into(), "0".into()),
+                        ("l".into(), "-25098".into()),
+                        ("s".into(), "-100000".into()),
+                    ],
+                    mods: Vec::new(),
+                };
+                s.color.insert(
+                    "2".into(),
+                    timing::HeldColors {
+                        fill: Some(HeldColor {
+                            by: vec![by],
+                            ..HeldColor::default()
+                        }),
+                        ..Default::default()
+                    },
+                );
+                s
+            },
+            control: by_hand(&o1, &[]).replacen(
+                r#"<a:blip r:embed="rId2"/>"#,
+                r#"<a:blip r:embed="rId2"><a:lum bright="-25098"/><a:grayscl/></a:blip>"#,
+                1,
+            ),
+        });
+        vec![("emphasis", emphasis), ("objects", objects)]
+    }
+
+    /// The frames and controls packs of one deck's cases.
+    fn emph_packs(deck: &str, cases: &[EmphCase]) -> (Vec<u8>, Vec<u8>) {
+        let bytes = corpus(deck);
+        let z = Zip::open(&bytes).unwrap();
+        let d = pptx::read(&z, &bytes).unwrap();
+        let mut frames = Vec::new();
+        for c in cases {
+            let s = d.slides.iter().find(|s| s.part == c.part).unwrap();
+            let xml = z.read_text(&bytes, c.part).unwrap();
+            let f = frame_xml(&xml, &c.state, d.w, d.h, s).unwrap();
+            // A shift in saturation on a picture can't be drawn: said so.
+            let said = c.what.contains("(not drawn, and said so)");
+            assert_eq!(
+                f.notes.len(),
+                usize::from(said),
+                "{}: {:?}",
+                c.what,
+                f.notes
+            );
+            frames.push((c.part, f.xml));
+        }
+        let ins: Vec<FrameIn> = frames
+            .iter()
+            .map(|(p, x)| FrameIn { part: p, xml: x })
+            .collect();
+        let ctl: Vec<FrameIn> = cases
+            .iter()
+            .map(|c| FrameIn {
+                part: c.part,
+                xml: &c.control,
+            })
+            .collect();
+        (
+            build(&z, &bytes, &ins).unwrap(),
+            build(&z, &bytes, &ctl).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_emphasis_proof_packs_read_back() {
+        for (deck, cases) in emph_proof() {
+            let (a, b) = emph_packs(deck, &cases);
+            for p in [a, b] {
+                let z = Zip::open(&p).unwrap();
+                assert_eq!(pptx::read(&z, &p).unwrap().slides.len(), cases.len());
+            }
         }
     }
 }

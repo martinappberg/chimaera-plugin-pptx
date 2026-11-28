@@ -627,3 +627,58 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod film_check {
+    use super::*;
+
+    /// PowerPoint's own movie export of `emphasis.pptx` slide 3 (frames
+    /// measured by the viewer's maintainers; true colour ≈ film + 3): the
+    /// darken, lighten, desaturate and complementary colour of the style
+    /// gradient's first stop. Within 5 of each channel: a film is lossy.
+    #[test]
+    fn colour_shifts_land_where_powerpoints_film_does() {
+        let mut p = Palette::default();
+        p.scheme.insert("accent1".into(), "4F81BD".into());
+        let c = |ty: &str, a: &[(&str, &str)], m: &[(&str, &str)]| Clr {
+            ty: ty.into(),
+            attrs: a
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            mods: m
+                .iter()
+                .map(|(k, v)| (k.to_string(), Some(v.to_string())))
+                .collect(),
+        };
+        let base = resolve(
+            &c(
+                "schemeClr",
+                &[("val", "accent1")],
+                &[
+                    ("tint", "100000"),
+                    ("shade", "100000"),
+                    ("satMod", "130000"),
+                ],
+            ),
+            &p,
+        )
+        .unwrap();
+        let near = |r: Rgba, film: [f64; 3]| {
+            [r.r, r.g, r.b]
+                .iter()
+                .zip(film)
+                .all(|(a, f)| (a - (f + 3.0)).abs() <= 5.0)
+        };
+        assert!(near(base, [64.0, 128.0, 204.0]), "{base:?}");
+        for (h, s, l, film) in [
+            ("0", "-12549", "-25098", [33.0, 66.0, 98.0]),
+            ("0", "12549", "25098", [154.0, 192.0, 235.0]),
+            ("0", "-70588", "0", [131.0, 131.0, 131.0]),
+            ("7200000", "0", "0", [200.0, 60.0, 124.0]),
+        ] {
+            let r = apply_by(base, &c("hsl", &[("h", h), ("l", l), ("s", s)], &[])).unwrap();
+            assert!(near(r, film), "{h} {s} {l}: {r:?}");
+        }
+    }
+}

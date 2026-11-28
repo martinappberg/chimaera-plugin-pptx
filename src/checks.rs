@@ -196,6 +196,7 @@ pub fn static_checks(deck: &Deck) -> Vec<Finding> {
         crowded(slide, &mut out);
         placeholders(slide, &mut out);
         animation(slide, &mut out);
+        held(deck, slide, &mut out);
         morph(deck, slide, &mut out);
     }
     fonts(deck, &mut out);
@@ -217,11 +218,32 @@ pub fn static_checks(deck: &Deck) -> Vec<Finding> {
     out
 }
 
+/// The box a turned shape covers on the slide (its rotated corners'
+/// bounds).
+pub fn turned_box(r: Rect, rot: i64) -> Rect {
+    if rot.rem_euclid(21_600_000) == 0 {
+        return r;
+    }
+    let a = (rot as f64 / 60_000.0).to_radians();
+    let (c, s) = (a.cos().abs(), a.sin().abs());
+    let (w, h) = (r.w as f64, r.h as f64);
+    let (bw, bh) = (w * c + h * s, w * s + h * c);
+    let (cx, cy) = (r.x as f64 + w / 2.0, r.y as f64 + h / 2.0);
+    Rect {
+        x: (cx - bw / 2.0).round() as i64,
+        y: (cy - bh / 2.0).round() as i64,
+        w: bw.round() as i64,
+        h: bh.round() as i64,
+    }
+}
+
 pub fn off_slide(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
     let slack_x = deck.w / 100;
     let slack_y = deck.h / 100;
     for s in slide.shapes.iter().filter(|s| s.kind != Kind::Group) {
-        let Some(r) = s.rect else { continue };
+        let Some(r) = s.rect.map(|r| turned_box(r, s.rot)) else {
+            continue;
+        };
         if r.w <= 0 && r.h <= 0 {
             continue;
         }
@@ -639,10 +661,24 @@ fn animation(slide: &Slide, out: &mut Vec<Finding>) {
             "info",
             "anim-outside-vocabulary",
             format!(
-                "Effects outside Chimaera's vocabulary ({}): PowerPoint plays them; Chimaera's viewer plays each as a fade.",
+                "Effects outside the timeline text's vocabulary ({}): PowerPoint and Chimaera's viewer play them from what the file says; deck_read prints them as keep lines.",
                 others.join(", ")
             ),
-            "Nothing to do for PowerPoint. For the same look everywhere, ask the person to use a common effect (fade, fly, wipe, zoom).",
+            "Nothing to fix.",
+        ));
+    }
+    let notes = crate::viewer::motion_notes(tl);
+    if !notes.is_empty() {
+        out.push(Finding::new(
+            slide.n,
+            None,
+            "info",
+            "anim-viewer-approximates",
+            format!(
+                "Chimaera's viewer plays these other than PowerPoint does (PowerPoint plays them as written): {}.",
+                notes.join("; ")
+            ),
+            "Nothing to fix for PowerPoint. For the same look in Chimaera, ask the person to use a common effect (fade, fly, wipe, zoom, grow, spin).",
         ));
     }
     for s in slide.shapes.iter().filter(|s| s.is_title()) {
@@ -659,6 +695,203 @@ fn animation(slide: &Slide, out: &mut Vec<Finding>) {
                     .into(),
                 "Keep titles still and animate the content.",
             ));
+        }
+    }
+}
+
+fn held_step(k: usize) -> String {
+    if k == 0 {
+        "As the slide appears".into()
+    } else {
+        format!("After click {k}")
+    }
+}
+
+/// What emphasis holds, checked click by click on the slide as it then
+/// stands (held sizes and turns, held colours): a shape that runs off the
+/// slide or covers another's text only once grown or turned, text a held
+/// colour makes hard to read, and emphasis on a shape nobody ever sees.
+fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
+    let tl = &slide.timeline;
+    if tl.skipped.is_some() || tl.clicks() == 0 && tl.steps[0].is_empty() {
+        return;
+    }
+    let states = crate::timing::states(tl);
+    // Emphasis on what is never on screen.
+    let mut said: BTreeSet<String> = BTreeSet::new();
+    for (k, step) in tl.steps.iter().enumerate() {
+        for e in step.iter().filter(|e| e.class_str() == "emph") {
+            let Some(t) = &e.target else { continue };
+            let key = t.key();
+            let whole = t.spid().to_string();
+            let never = states
+                .iter()
+                .all(|st| st.hidden.contains(&key) || st.hidden.contains(&whole));
+            if never && said.insert(key.clone()) {
+                out.push(Finding::new(
+                    slide.n,
+                    t.id().and_then(|i| slide.shape(i)),
+                    "warning",
+                    "anim-emphasis-unseen",
+                    format!(
+                        "{} emphasises #{} ({}), but it is never on screen: nobody sees it.",
+                        step_name(k),
+                        key.replace(":p", " ¶").replace(':', " "),
+                        e.name
+                    ),
+                    NO_ANIM_EDIT,
+                ));
+            }
+        }
+    }
+    let mut base_off = Vec::new();
+    off_slide(deck, slide, &mut base_off);
+    let mut base_low = Vec::new();
+    contrast(slide, &mut base_low);
+    let mut seen: BTreeSet<(u32, &'static str)> = BTreeSet::new();
+    let mut covered: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for (k, st) in states.iter().enumerate() {
+        if !st.holds() {
+            continue;
+        }
+        let frame = crate::frames::frame_slide(slide, st, deck.w, deck.h);
+        let held_geo = |id: u32| {
+            let mut g = Some(id);
+            let mut guard = 0;
+            while let (Some(x), true) = (g, guard < 64) {
+                let key = x.to_string();
+                if st.scale.contains_key(&key) || st.turn.contains_key(&key) {
+                    return true;
+                }
+                g = slide.shape(x).and_then(|s| s.group);
+                guard += 1;
+            }
+            false
+        };
+        let size_words = |id: u32| {
+            let key = id.to_string();
+            let mut w = Vec::new();
+            if let Some((x, y)) = st.scale.get(&key) {
+                w.push(if x == y {
+                    format!("held at {}%", (x * 100.0).round())
+                } else {
+                    format!(
+                        "held at {}% × {}%",
+                        (x * 100.0).round(),
+                        (y * 100.0).round()
+                    )
+                });
+            }
+            if let Some(t) = st.turn.get(&key) {
+                w.push(format!("turned {}°", t.round()));
+            }
+            if w.is_empty() {
+                "grown or turned with its group".to_string()
+            } else {
+                w.join(", ")
+            }
+        };
+        let mut off = Vec::new();
+        off_slide(deck, &frame, &mut off);
+        for f in off {
+            let Some(id) = f.id else { continue };
+            if !held_geo(id)
+                || base_off.iter().any(|b| b.id == Some(id))
+                || !seen.insert((id, "off"))
+            {
+                continue;
+            }
+            let mut f = f;
+            f.code = "anim-held-off-slide";
+            f.message = format!(
+                "{}, {} it {}",
+                held_step(k),
+                size_words(id),
+                f.message.trim_start_matches("This shape ")
+            );
+            f.fix = NO_ANIM_EDIT.to_string();
+            out.push(f);
+        }
+        // Covering: a grown or turned shape drawn over another's text.
+        for (i, s) in frame.shapes.iter().enumerate() {
+            // A group's children go with it: the group is what covers.
+            let own = s.id.to_string();
+            if !(st.scale.contains_key(&own) || st.turn.contains_key(&own)) {
+                continue;
+            }
+            let inside = |o: &Shape| {
+                let mut g = o.group;
+                let mut guard = 0;
+                while let (Some(x), true) = (g, guard < 64) {
+                    if x == s.id {
+                        return true;
+                    }
+                    g = slide.shape(x).and_then(|y| y.group);
+                    guard += 1;
+                }
+                false
+            };
+            let Some(r) = s.rect.map(|r| turned_box(r, s.rot)) else {
+                continue;
+            };
+            for o in frame.shapes[..i]
+                .iter()
+                .filter(|o| o.has_text() && o.kind != Kind::Group)
+            {
+                if inside(o) || slide.shape(s.id).and_then(|x| x.group) == Some(o.id) {
+                    continue;
+                }
+                let Some(or) = o.rect else { continue };
+                let before = slide
+                    .shape(s.id)
+                    .and_then(|b| b.rect.map(|r| turned_box(r, b.rot)));
+                let over = |a: Rect, b: Rect| {
+                    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+                };
+                if over(r, or)
+                    && !before.is_some_and(|b| over(b, or))
+                    && covered.insert((s.id, o.id))
+                {
+                    out.push(Finding::new(
+                        slide.n,
+                        slide.shape(s.id),
+                        "warning",
+                        "anim-held-covers",
+                        format!(
+                            "{}, {} it is drawn over #{} {}'s text.",
+                            held_step(k),
+                            size_words(s.id),
+                            o.id,
+                            if o.name.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\"{}\"", o.name)
+                            }
+                        ),
+                        NO_ANIM_EDIT,
+                    ));
+                }
+            }
+        }
+        // Text a held colour makes hard to read.
+        let mut low = Vec::new();
+        contrast(&frame, &mut low);
+        for f in low {
+            let Some(id) = f.id else { continue };
+            let key = id.to_string();
+            let coloured = st.color.contains_key(&key)
+                || st.color.keys().any(|c| c.starts_with(&format!("{id}:")));
+            if !coloured
+                || base_low.iter().any(|b| b.id == Some(id))
+                || !seen.insert((id, "contrast"))
+            {
+                continue;
+            }
+            let mut f = f;
+            f.code = "anim-held-contrast";
+            f.message = format!("{}, with its held colours: {}", held_step(k), f.message);
+            f.fix = NO_ANIM_EDIT.to_string();
+            out.push(f);
         }
     }
 }
@@ -1195,6 +1428,7 @@ mod tests {
         for name in [
             "entrances",
             "exits-emphasis",
+            "emphasis",
             "interactive",
             "morph",
             "objects",
@@ -1206,8 +1440,11 @@ mod tests {
             let bad: Vec<String> = static_checks(&corpus(name))
                 .iter()
                 .filter(|f| {
+                    // A held size that leaves the slide or covers text is the
+                    // deck's layout, not a mistake in its animation.
                     f.severity != "info"
                         && (f.code.starts_with("anim") || f.code.starts_with("morph"))
+                        && !matches!(f.code, "anim-held-off-slide" | "anim-held-covers")
                 })
                 .map(Finding::line)
                 .collect();
@@ -1215,7 +1452,19 @@ mod tests {
         }
         assert_eq!(
             anim_codes(&corpus("entrances")),
-            [(4, "anim-outside-vocabulary")]
+            [
+                (1, "anim-viewer-approximates"),
+                (4, "anim-outside-vocabulary")
+            ]
+        );
+        let notes: Vec<String> = static_checks(&corpus("entrances"))
+            .into_iter()
+            .filter(|f| f.code == "anim-viewer-approximates")
+            .map(|f| f.message)
+            .collect();
+        assert!(
+            notes[0].contains("dissolve-in: plays as a fade (dissolve)"),
+            "{notes:?}"
         );
     }
 
@@ -1292,6 +1541,97 @@ mod tests {
         assert!(
             !codes.iter().any(|(s, c)| *s == 2 && c.starts_with("anim-")),
             "{codes:?}"
+        );
+    }
+
+    #[test]
+    fn what_emphasis_holds_is_checked_where_it_holds() {
+        let d = corpus("emphasis");
+        let all = static_checks(&d);
+        if std::env::var("SHOW").is_ok() {
+            for f in &all {
+                println!("{}", f.line());
+            }
+        }
+        let codes: Vec<(usize, &str, Option<u32>)> =
+            all.iter().map(|f| (f.slide, f.code, f.id)).collect();
+        // GrowTwice at 225% covers GrowShrink's text and runs off nothing
+        // (it stays on the slide); Cycle at 150% turned 90° runs off the top.
+        // GrowTwice at 150% runs off the left edge; the group at 150% is
+        // drawn over Pulse's text (GrowTwice grows under GrowShrink: not
+        // over it).
+        assert!(
+            codes.contains(&(1, "anim-held-off-slide", Some(2))),
+            "{codes:?}"
+        );
+        assert!(
+            codes.contains(&(1, "anim-held-covers", Some(7))),
+            "{codes:?}"
+        );
+        assert!(
+            !codes.contains(&(1, "anim-held-covers", Some(2))),
+            "{codes:?}"
+        );
+        assert!(
+            codes.contains(&(4, "anim-held-off-slide", Some(2))),
+            "{codes:?}"
+        );
+        let off = all
+            .iter()
+            .find(|f| f.code == "anim-held-off-slide" && f.slide == 4)
+            .unwrap();
+        assert!(
+            off.message
+                .starts_with("After click 1, held at 150%, turned 90° it runs off the slide"),
+            "{}",
+            off.message
+        );
+        // Emphasis is no longer on the viewer's fallback list.
+        assert!(
+            !codes.iter().any(|c| c.1 == "anim-viewer-approximates"),
+            "{codes:?}"
+        );
+        // A held colour that makes text unreadable, and emphasis nobody sees.
+        let mut d = corpus("emphasis");
+        let s = &mut d.slides[1];
+        // FontBox's text turned white on the white slide.
+        let tl = &mut s.timeline;
+        for b in tl.steps[5][0].bhv.iter_mut() {
+            if let crate::timing::BKind::Color { to: Some(c), .. } = &mut b.kind {
+                c.attrs = vec![("val".into(), "bg1".into())];
+            }
+        }
+        s.bg = Some(crate::pptx::Rgb(255, 255, 255));
+        let all = static_checks(&d);
+        assert!(
+            all.iter()
+                .any(|f| f.code == "anim-held-contrast" && f.id == Some(6)),
+            "{all:#?}"
+        );
+        let mut d = corpus("emphasis");
+        let s = &mut d.slides[0];
+        // #4 only ever enters when #2 is clicked (an on-shape-click
+        // sequence): in the main sequence it never shows, so its spin is unseen.
+        let entr = crate::timing::parse_text("1 click: appear #4")
+            .unwrap()
+            .steps[1][0]
+            .clone();
+        let mut never = entr;
+        never.vis = vec![crate::timing::Vis {
+            end: Some(0),
+            target: Some(crate::timing::Target::Shape("4".into())),
+            visible: true,
+        }];
+        never.trigger = crate::timing::Trigger::With;
+        s.timeline.interactive.push(crate::timing::Interactive {
+            trigger: Some("2".into()),
+            clicks: vec![vec![never]],
+        });
+        let all = static_checks(&d);
+        assert!(
+            all.iter()
+                .any(|f| f.code == "anim-emphasis-unseen" && f.id == Some(4)),
+            "{all:#?}"
         );
     }
 }

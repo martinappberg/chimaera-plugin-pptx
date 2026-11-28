@@ -1710,6 +1710,21 @@ pub fn path_end(path: &str) -> (f64, f64) {
     (x, y)
 }
 
+/// How a path's end (R19) combines with the offset the target has from
+/// paths before it (R18). The contract at 787ec1eb sums them; PowerPoint's
+/// own rendering replaces (each path is an offset from the shape's layout
+/// position, the latest wins), and the contract will say so: flip
+/// `PATHS_REPLACE` when that wording and its goldens are vendored.
+pub const PATHS_REPLACE: bool = false;
+
+fn combine_paths(before: (f64, f64), end: (f64, f64)) -> (f64, f64) {
+    if PATHS_REPLACE {
+        end
+    } else {
+        (before.0 + end.0, before.1 + end.1)
+    }
+}
+
 /// R18: 4 decimals, half away from zero, never −0.
 fn round4(v: f64) -> f64 {
     let r = v.signum() * (v.abs() * 10_000.0).round() / 10_000.0;
@@ -1850,10 +1865,9 @@ pub fn states(tl: &Timeline) -> Vec<State> {
         for e in step.iter().filter(|e| e.name == "path") {
             for (t, p) in &e.motions {
                 let Some(t) = t else { continue };
-                let (dx, dy) = path_end(p);
+                let end = path_end(p);
                 let m = moved.entry(t.key()).or_insert((0.0, 0.0));
-                m.0 += dx;
-                m.1 += dy;
+                *m = combine_paths(*m, end);
             }
         }
         apply_held(step, &mut held);
@@ -3181,7 +3195,9 @@ pub fn parse_text(text: &str) -> Result<Timeline, String> {
     for (n, line) in text.lines().enumerate() {
         let at = |e: String| format!("line {}: {e}", n + 1);
         let line = line.trim();
-        if line.is_empty() {
+        // Empty, or derived (`= after click 2: …`, what emphasis holds):
+        // nothing to read back.
+        if line.is_empty() || line.starts_with('=') {
             continue;
         }
         let mut t = Toks {

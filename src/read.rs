@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use crate::color;
 use crate::pptx::{Deck, Shape, Slide, EMU_IN};
 use crate::timing::{self, Target, Timeline};
 
@@ -198,13 +199,369 @@ pub fn repeated(slide: &Slide) -> Vec<u32> {
 /// Timeline lines shown per slide (each at most 400 characters).
 pub const TIMELINE_LINES_MAX: usize = 60;
 
-/// The slide's timeline as text to read, shape names from the slide.
+/// Derived lines (what emphasis holds) shown per slide.
+pub const HELD_LINES_MAX: usize = 40;
+
+/// The slide's timeline as text to read, shape names from the slide, with
+/// what emphasis holds after each step as derived lines (`= after click
+/// 2: …`) under that step's lines. Derived lines are not timeline: the
+/// reader skips them.
 pub fn timeline_lines(slide: &Slide) -> Vec<String> {
-    timing::render_display(
+    let mut lines = timing::render_display(
         &slide.timeline,
         &|id| slide.shape(id).map(|s| s.name.clone()),
         TIMELINE_LINES_MAX,
-    )
+    );
+    let held = held_lines(slide);
+    let total: usize = held.iter().map(Vec::len).sum();
+    if total == 0 || lines.last().is_some_and(|l| l.starts_with("… and ")) {
+        return lines;
+    }
+    let mut budget = HELD_LINES_MAX;
+    for (k, derived) in held.iter().enumerate().rev() {
+        if derived.is_empty() {
+            continue;
+        }
+        let head = if k == 0 {
+            "on-load".to_string()
+        } else {
+            format!("{k} click")
+        };
+        let keep = format!("keep {k}.");
+        let Some(at) = lines
+            .iter()
+            .rposition(|l| l.starts_with(&head) || l.starts_with(&keep))
+        else {
+            continue;
+        };
+        let take = derived.len().min(budget);
+        budget -= take;
+        let mut add: Vec<String> = derived[..take].to_vec();
+        if take < derived.len() {
+            add.push(format!(
+                "= … and {} more held changes",
+                derived.len() - take
+            ));
+        }
+        lines.splice(at + 1..at + 1, add);
+    }
+    lines
+}
+
+fn trim_num(v: f64, places: usize) -> String {
+    let s = format!("{v:.places$}");
+    let s = if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    };
+    if s == "-0" {
+        "0".into()
+    } else {
+        s
+    }
+}
+
+/// A colour as written, for people: `accent2`, `#C0504D`, `accent2 lumMod 75%`.
+fn clr_name(c: &timing::Clr) -> String {
+    let base = match c.ty.as_str() {
+        "srgbClr" => format!("#{}", c.attr("val").unwrap_or("?")),
+        "schemeClr" | "prstClr" | "sysClr" => c.attr("val").unwrap_or("?").to_string(),
+        t => t.to_string(),
+    };
+    let mods: Vec<String> = c
+        .mods
+        .iter()
+        .map(
+            |(n, v)| match v.as_deref().and_then(|v| v.parse::<f64>().ok()) {
+                Some(v) => format!("{n} {}%", trim_num(v / 1000.0, 1)),
+                None => n.clone(),
+            },
+        )
+        .collect();
+    if mods.is_empty() {
+        base
+    } else {
+        format!("{base} {}", mods.join(" "))
+    }
+}
+
+/// An `hsl`/`rgb` offset in words: `darker 25%, less saturated 13%`.
+fn by_words(b: &timing::Clr) -> String {
+    let v = |k: &str| b.attr(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let mut w = Vec::new();
+    if b.ty == "hsl" {
+        let (h, sat, l) = (v("h") / 60000.0, v("s") / 1000.0, v("l") / 1000.0);
+        if l != 0.0 {
+            w.push(format!(
+                "{} {}%",
+                if l < 0.0 { "darker" } else { "lighter" },
+                trim_num(l.abs(), 0)
+            ));
+        }
+        if sat != 0.0 {
+            w.push(format!(
+                "{} saturated {}%",
+                if sat < 0.0 { "less" } else { "more" },
+                trim_num(sat.abs(), 0)
+            ));
+        }
+        if h != 0.0 {
+            w.push(format!(
+                "hue {}{}°",
+                if h < 0.0 { "-" } else { "+" },
+                trim_num(h.abs(), 1)
+            ));
+        }
+    } else {
+        for k in ["r", "g", "b"] {
+            if v(k) != 0.0 {
+                w.push(format!("{k} {:+}%", trim_num(v(k) / 1000.0, 0)));
+            }
+        }
+    }
+    if w.is_empty() {
+        "unchanged".into()
+    } else {
+        w.join(", ")
+    }
+}
+
+/// One part's held colour in words, with the colour it lands on when the
+/// slide's theme says: `fill → accent2 (#C0504D)`, `text #FFFFFF → #BFBFBF (darker 25%)`.
+fn held_color_words(
+    part: &str,
+    h: &timing::HeldColor,
+    drawn: Option<&timing::Clr>,
+    slide: &Slide,
+) -> String {
+    let pal = &slide.palette;
+    let hex = |c: color::Rgba| format!("#{}", color::hex(c));
+    if h.on == Some(false) && h.to.is_none() && h.by.is_empty() {
+        return format!("{part} off");
+    }
+    let mut s = String::from(part);
+    if let Some(to) = &h.to {
+        s.push_str(&format!(" → {}", clr_name(to)));
+        if let Some(c) =
+            color::resolve(to, pal).filter(|_| to.ty != "srgbClr" || !to.mods.is_empty())
+        {
+            s.push_str(&format!(" ({})", hex(c)));
+        }
+    }
+    if !h.by.is_empty() {
+        let words: Vec<String> = h.by.iter().map(by_words).collect();
+        let from = match &h.to {
+            Some(_) => None,
+            None => drawn.and_then(|d| color::resolve(d, pal)),
+        };
+        match (from, color::held_color(from, h, pal)) {
+            (Some(a), Some(b)) => s.push_str(&format!(
+                " {} → {} ({})",
+                hex(a),
+                hex(b),
+                words.join("; then ")
+            )),
+            (None, Some(b)) if h.to.is_some() => {
+                s.push_str(&format!(" then {} = {}", words.join("; "), hex(b)))
+            }
+            _ => s.push_str(&format!(" {}", words.join("; then "))),
+        }
+    }
+    s
+}
+
+/// What a state holds for one key, in words (empty when nothing).
+fn held_words(st: &timing::State, key: &str, slide: &Slide) -> Vec<String> {
+    let mut w = Vec::new();
+    if let Some((x, y)) = st.scale.get(key) {
+        if x == y {
+            w.push(format!("stays {}%", trim_num(x * 100.0, 1)));
+        } else {
+            w.push(format!(
+                "stays {}% wide, {}% high",
+                trim_num(x * 100.0, 1),
+                trim_num(y * 100.0, 1)
+            ));
+        }
+    }
+    if let Some(t) = st.turn.get(key) {
+        w.push(format!("turned {}°", trim_num(*t, 1)));
+    }
+    if let Some(o) = st.opacity.get(key) {
+        w.push(format!("{}% transparent", trim_num((1.0 - o) * 100.0, 1)));
+    }
+    if let Some(c) = st.color.get(key) {
+        let id: Option<u32> = key.split(':').next().and_then(|i| i.parse().ok());
+        let shape = id.and_then(|i| slide.shape(i));
+        let para: Option<usize> = key
+            .split_once(":p")
+            .and_then(|(_, r)| r.split('-').next()?.parse().ok());
+        let run_clr = shape.and_then(|s| {
+            let p = match para {
+                Some(i) => s.paras.get(i),
+                None => s.paras.iter().find(|p| !p.text().trim().is_empty()),
+            }?;
+            p.runs
+                .iter()
+                .find(|r| !r.text.trim().is_empty())?
+                .clr
+                .as_ref()
+        });
+        for (part, h) in c.parts() {
+            let Some(h) = h else { continue };
+            let drawn = match part {
+                "fill" => shape.and_then(|s| s.fill_clr.as_ref()),
+                "line" => shape.and_then(|s| s.line_clr.as_ref()),
+                _ => run_clr,
+            };
+            w.push(held_color_words(part, h, drawn, slide));
+        }
+    }
+    w
+}
+
+/// `#4 "Chart"`, `#7 ¶2`, `#5 box` for a target key.
+fn key_label(slide: &Slide, key: &str) -> String {
+    let (id, rest) = key.split_once(':').unwrap_or((key, ""));
+    let name = id
+        .parse::<u32>()
+        .ok()
+        .and_then(|i| slide.shape(i))
+        .filter(|s| !s.name.is_empty())
+        .map(|s| format!(" {}", quote(&s.name)))
+        .unwrap_or_default();
+    let part = if rest == "bg" {
+        " box".to_string()
+    } else if let Some(r) = rest.strip_prefix('p') {
+        let span: Vec<u32> = r
+            .split('-')
+            .filter_map(|v| v.parse::<u32>().ok())
+            .map(|v| v + 1)
+            .collect();
+        match span.as_slice() {
+            [a, b] if a == b => format!(" ¶{a}"),
+            [a, b] => format!(" ¶{a}-{b}"),
+            _ => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    format!("#{id}{name}{part}")
+}
+
+/// Per step, the derived lines saying what emphasis holds once it has
+/// played: one line per target whose held values changed in it, with all
+/// it holds then.
+pub fn held_lines(slide: &Slide) -> Vec<Vec<String>> {
+    let tl = &slide.timeline;
+    let states = timing::states(tl);
+    let empty = timing::State::default();
+    let mut out = Vec::new();
+    for (k, st) in states.iter().enumerate() {
+        let prev = if k == 0 { &empty } else { &states[k - 1] };
+        let mut keys: Vec<&String> = st
+            .scale
+            .keys()
+            .chain(st.turn.keys())
+            .chain(st.opacity.keys())
+            .chain(st.color.keys())
+            .chain(prev.scale.keys())
+            .chain(prev.turn.keys())
+            .chain(prev.opacity.keys())
+            .chain(prev.color.keys())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        let when = if k == 0 {
+            "on load".to_string()
+        } else {
+            format!("after click {k}")
+        };
+        let mut lines = Vec::new();
+        for key in keys {
+            let changed = st.scale.get(key) != prev.scale.get(key)
+                || st.turn.get(key) != prev.turn.get(key)
+                || st.opacity.get(key) != prev.opacity.get(key)
+                || st.color.get(key) != prev.color.get(key);
+            if !changed {
+                continue;
+            }
+            let w = held_words(st, key, slide);
+            let what = if w.is_empty() {
+                "back as drawn".to_string()
+            } else {
+                w.join(" · ")
+            };
+            lines.push(format!("= {when}: {} {what}", key_label(slide, key)));
+        }
+        out.push(lines);
+    }
+    out
+}
+
+/// What a shape holds at the end of its slide's builds, and since which
+/// click: `holds 225% · turned 90° from click 8`; a paragraph's colour
+/// too (`¶2 text → accent2 from click 7`).
+pub fn held_note(slide: &Slide, id: u32) -> Option<String> {
+    let states = timing::states(&slide.timeline);
+    let last = states.last()?;
+    let own = id.to_string();
+    let pre = format!("{id}:");
+    let mut keys: Vec<&String> = last
+        .scale
+        .keys()
+        .chain(last.turn.keys())
+        .chain(last.opacity.keys())
+        .chain(last.color.keys())
+        .filter(|k| **k == own || k.starts_with(&pre))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    let mut parts = Vec::new();
+    for key in keys {
+        let w = held_words(last, key, slide);
+        if w.is_empty() {
+            continue;
+        }
+        let get = |s: &timing::State| {
+            (
+                s.scale.get(key).copied(),
+                s.turn.get(key).copied(),
+                s.opacity.get(key).copied(),
+                s.color.get(key).cloned(),
+            )
+        };
+        let since = (1..states.len())
+            .rev()
+            .find(|k| get(&states[*k]) != get(&states[k - 1]))
+            .unwrap_or(0);
+        let what = w
+            .iter()
+            .map(|x| x.strip_prefix("stays ").unwrap_or(x).to_string())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let label = key_label(slide, key);
+        let sub = label
+            .split_once(' ')
+            .filter(|_| *key != own)
+            .map(|(_, r)| r);
+        let sub = sub.and_then(|r| {
+            r.rsplit_once(' ')
+                .map(|(_, p)| p.to_string())
+                .or(Some(r.to_string()))
+        });
+        parts.push(format!(
+            "{}{what} {}",
+            sub.map(|p| format!("{p} ")).unwrap_or_default(),
+            if since == 0 {
+                "from the start".to_string()
+            } else {
+                format!("from click {since}")
+            }
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("holds {}", parts.join(", ")))
 }
 
 /// `slide 257 · 2 · "Title" · layout "Title and Content" · hidden`.
@@ -279,6 +636,9 @@ pub fn events(tl: &Timeline, id: u32) -> String {
             }
         };
         let list = &mut by_verb[at].1;
+        if list.last() == Some(&(when.clone(), para, bg)) {
+            return;
+        }
         if let (Some(last), Some((a, b))) = (list.last_mut(), para) {
             if last.0 == when {
                 if let Some((la, lb)) = last.1 {
@@ -377,10 +737,16 @@ pub fn inventory(slide: &Slide) -> Vec<String> {
             l.push(' ');
             l.push_str(&quote(&excerpt(&s.text(), TEXT_MAX)));
         }
-        let ev = events(&slide.timeline, s.id);
+        let mut ev = events(&slide.timeline, s.id);
+        if let Some(h) = held_note(slide, s.id) {
+            if !ev.is_empty() {
+                ev.push_str("; ");
+            }
+            ev.push_str(&h);
+        }
         if !ev.is_empty() {
             l.push_str(" — ");
-            l.push_str(&excerpt(&ev, 200));
+            l.push_str(&excerpt(&ev, 300));
         }
         out.push(l);
     }
@@ -637,6 +1003,7 @@ pub fn answer(
     let mut used = 0;
     let mut shown = 0;
     let mut legend_keep = false;
+    let mut legend_held = false;
     let mut legend_trigger = false;
     let mut cut_at = None;
     for (i, pos) in list.iter().enumerate() {
@@ -659,6 +1026,7 @@ pub fn answer(
             block.truncate(block.trim_end().len());
         }
         legend_keep |= block.contains("\n  keep ");
+        legend_held |= block.contains("\n  = ");
         legend_trigger |= block.contains("\n  trigger ");
         used += block.len() + 1;
         shown += 1;
@@ -707,6 +1075,9 @@ pub fn answer(
         }
         if legend_trigger {
             t.push_str(" \"trigger #id\" lines play when that shape is clicked.");
+        }
+        if legend_held {
+            t.push_str(" Lines starting \"=\" are derived, not timeline: what emphasis holds once that click has played (PowerPoint keeps a grow, a turn, transparency and colours until the slide is left), with all the shape holds then.");
         }
         t.push('\n');
     }
@@ -977,5 +1348,47 @@ mod tests {
                 .any(|(_, c, r)| cur.shapes[*c].name == "Box" && *r == Some(Rule::SameName)),
             "{p:?}"
         );
+    }
+
+    #[test]
+    fn what_emphasis_holds_is_said_after_its_click_and_never_read_back() {
+        let d = corpus("emphasis");
+        let t = answer("e.pptx", &d, Some("1-4"), None, ANSWER_MAX).unwrap();
+        if std::env::var("SHOW").is_ok() {
+            println!("{t}");
+        }
+        for want in [
+            "  = after click 1: #2 \"GrowTwice\" stays 150%\n",
+            "  = after click 2: #2 \"GrowTwice\" stays 225%\n",
+            "  = after click 4: #3 \"GrowShrink\" stays 50%\n",
+            "  = after click 6: #5 \"Tilted\" turned 90°\n",
+            "  = after click 1: #2 \"FillSolid\" fill → accent2 (#C0504D)\n",
+            "  = after click 6: #7 \"FontParagraphs\" ¶1 text → accent2 (#C0504D)\n",
+            "  = after click 6: #7 \"Transparency\" 50% transparent\n",
+            "Lines starting \"=\" are derived",
+        ] {
+            assert!(t.contains(want), "{want}\n{t}");
+        }
+        // A pulse plays back: nothing held, no line.
+        assert!(!t.contains("#6 \"Pulse\" stays"), "{t}");
+        // A colour change on a gradient starts from its first stop (it turns solid).
+        assert!(
+            t.contains(
+                "#2 \"Darken\" fill #3F7FCE → #254367 (darker 25%, less saturated 13%) · line #"
+            ),
+            "{t}"
+        );
+        // The inventory says what each shape ends with.
+        assert!(t.contains("holds 225% from click 2"), "{t}");
+        // The derived lines are skipped when the text is read back.
+        for s in &d.slides {
+            let lines = timeline_lines(s);
+            let plain = timing::render(&s.timeline, &|id| s.shape(id).map(|x| x.name.clone()));
+            let back = timing::parse_text(&lines.join("\n")).unwrap();
+            assert_eq!(
+                timing::render(&back, &|id| s.shape(id).map(|x| x.name.clone())),
+                plain
+            );
+        }
     }
 }
