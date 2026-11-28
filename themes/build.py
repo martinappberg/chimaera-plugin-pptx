@@ -6,10 +6,11 @@
 
 Writes into themes/out/ for each theme:
 
-    <theme>.pptx          the template: one master, eleven layouts, zero slides
+    <theme>.pptx          the template: one master, every layout, zero slides
     <theme>-sample.pptx   one slide per layout, a short story, native charts
     <theme>.json          a pptxgenjs defineSlideMaster-ready description
     <theme>-preview.png   contact sheet of the sample (with --preview)
+    <theme>-strip.png     four of its slides in a row, for a list of themes (with --preview)
 
 and themes/layouts.json (the shared layout/placeholder table). The templates and
 the json are also copied to agent/skills/decks/themes/.
@@ -33,25 +34,29 @@ SKILL_THEMES = ROOT / "agent" / "skills" / "decks" / "themes"
 sys.path.insert(0, str(SCRIPTS))
 
 import themekit  # noqa: E402
-from themekit import SLIDE_H, SLIDE_W, THEMES  # noqa: E402
+from themekit import SLIDE_H, SLIDE_W, STORY, THEMES  # noqa: E402
 
-SOFFICE = "/Applications/LibreOffice.app/Contents/MacOS/soffice"
-STORY = {"academic": "research", "classic": "research", "business": "general", "dark": "general"}
+SOFFICE = shutil.which("soffice") or "/Applications/LibreOffice.app/Contents/MacOS/soffice"
+PDFTOPPM = shutil.which("pdftoppm") or "/opt/homebrew/bin/pdftoppm"
+# The strip: the layouts that tell themes apart at a glance.
+STRIP = ("Title", "Title and Content", "Figure", "Statement")
 
 
 def render(pptx_path: Path, outdir: Path, dpi=110):
     """pptx -> pdf (LibreOffice) -> png per slide (pdftoppm). Returns PNG paths."""
+    outdir = outdir.resolve()
     outdir.mkdir(parents=True, exist_ok=True)
-    subprocess.run([SOFFICE, "--headless", "-env:UserInstallation=file:///tmp/lo-themes-profile",
+    # A profile of its own: another LibreOffice running on this machine does not block or change the render.
+    subprocess.run([SOFFICE, "--headless", f"-env:UserInstallation=file://{outdir}/lo-profile",
                     "--convert-to", "pdf", "--outdir", str(outdir), str(pptx_path)],
-                   check=True, capture_output=True, timeout=180)
+                   check=True, capture_output=True, timeout=300)
     pdf = outdir / (pptx_path.stem + ".pdf")
     prefix = outdir / pptx_path.stem
-    subprocess.run(["/opt/homebrew/bin/pdftoppm", "-png", "-r", str(dpi), str(pdf), str(prefix)], check=True)
+    subprocess.run([PDFTOPPM, "-png", "-r", str(dpi), str(pdf), str(prefix)], check=True)
     return sorted(outdir.glob(pptx_path.stem + "-*.png"))
 
 
-def contact_sheet(pngs, dest: Path, width=1600, cols=3, gap=16, bg="#E6E7EA"):
+def contact_sheet(pngs, dest: Path, width=1600, cols=4, gap=14, bg="#E6E7EA"):
     from PIL import Image
     tw = (width - gap * (cols + 1)) // cols
     th = round(tw * SLIDE_H / SLIDE_W)
@@ -86,10 +91,13 @@ def main(argv):
         print(f"{key}: ok  (lowest text contrast {worst}:1, "
               f"CVD first-4 min dE {min(v for k, v in cvd.items() if 'first 4' in k):.1f})")
         if "--preview" in argv:
+            from pptx import Presentation
+            order = [s.slide_layout.name for s in Presentation(str(sample)).slides]
             with tempfile.TemporaryDirectory() as tmp:
                 pngs = render(sample, Path(tmp))
-                assert len(pngs) == 11, f"{key}: rendered {len(pngs)} pages"
+                assert len(pngs) == len(order) == len(themekit.LAYOUT_NAMES), f"{key}: rendered {len(pngs)} pages"
                 contact_sheet(pngs, OUT / f"{key}-preview.png")
+                contact_sheet([pngs[order.index(name)] for name in STRIP], OUT / f"{key}-strip.png", gap=12)
             print(f"{key}: preview -> {OUT / (key + '-preview.png')}")
 
 

@@ -95,7 +95,9 @@ FIGURES: A PLOT, AN SVG, A SCHEMATIC
 - Numbers you have (a table, a CSV): a native chart, add_chart. It stays editable
   and takes the theme's colours.
 - A figure that exists as PNG or JPG: add_picture(slide, idx, path) into a figure
-  placeholder (Figure, Figure and Text, Two Figures). On an existing slide with no
+  placeholder (Figure, Figure and Text, Two Figures, Figure and Takeaways; a
+  photograph edge to edge: the Picture layout with fit="cover", which crops its
+  edges). On an existing slide with no
   free figure box, add_picture(slide, (left, top, width, height), path) with a box
   in inches: take the free area from deck_read's boxes, make room by narrowing the
   text box if you must (text left, figure right), never over the text. The
@@ -123,10 +125,15 @@ THE LOOP (a new deck)
      ("use our lab template"), or a look they describe ("dark green, serif, our
      logo"). deck_themes also says if a theme or template is set for this
      workspace (when one is, this guide opens with it).
-   - Otherwise pick by purpose: Academic for research talks, conferences and lab
-     meetings; Classic for reports, reviews, humanities and policy; Business for
-     business updates and proposals; Dark for keynotes in large, dim rooms.
-   - Not clear (a talk or a document? for whom?): ask in one short question.
+   - Otherwise pick by purpose: Academic for research talks to a mixed audience;
+     Journal for results talks where each slide is one figure and its claim (lab
+     meetings, journal clubs); Classic for reports, reviews, humanities and
+     policy; Editorial for talks that tell a story to a general audience;
+     Business for updates, proposals and reviews; Minimal for one idea per slide
+     (keynotes, pitches); Dark for large, dim rooms; Contrast for a weak
+     projector, a bright room or viewers with low vision.
+   - Not clear (a talk or a document? for whom? what room?): ask in one short
+     question.
 2. Write the story first: one sentence per slide, what each slide shows.
 3. Build the deck from the theme's layouts with python-pptx (recipe below).
 4. render_slides {path}: LOOK at the contact sheet. Then look closely at slides
@@ -171,7 +178,8 @@ THE RULES
   on runs. If text doesn't fit, cut words or change layout; never shrink type.
 - Titles say what the slide shows, in a line or two ("Cool nights delay flowering
   by 11 days" or "Experimental design"). The content carries the talk: figures,
-  results, methods, tables. Don't turn a slide into one big number or slogan.
+  results, methods, tables. Statement and Big Number are for the one or two
+  moments a talk turns on, not a way to fill slides.
 - One topic per slide: at most ~6 bullets / ~40 words of body text, one level of
   sub-bullets. Split rather than cram; detail goes in the speaker notes
   (notes="...").
@@ -179,17 +187,35 @@ THE RULES
   a caption that says what is shown and how it was measured ("Figure 1. ..."). A
   picture only for a figure that already exists (a plot from analysis code, a
   micrograph, a map). Two panels side by side: the Two Figures layout.
-- Tables: Title Only plus add_table, a few rows and columns.
+- Tables: the Table layout plus add_table(slide, rows, idx=1), a few rows and
+  columns; its idx 2 is a line under the table (a source, an assumption).
+- Each placeholder is sized for what it is for: a heading, a label or a number
+  holds a few words. add() says on stderr when a text is too long for its
+  placeholder: shorten it or put it where it belongs; never shrink the type.
 - Cite on the slide in short form (Author et al., 2024); the full list goes on a
   References slide.
 - A footer line (presenter · venue or date) on content slides: open_theme(...,
   footer="...").
 - Fill or delete every placeholder: an empty one shows "Click to add text".
 
-THE LAYOUTS (every curated theme, and every theme made with themekit)
+THE LAYOUTS (the same names and placeholder idx in every curated theme and every
+theme made with themekit, so a script works on any of them)
 Title · Section · Title and Content · Two Content · Comparison · Title Only ·
-Figure · Figure and Text · Two Figures · References · Closing.
-Placeholders are filled by idx; deck_themes {name} lists each layout's idx's.
+Figure · Figure and Text · Two Figures · References · Closing, and:
+- Statement: one sentence that carries a slide (a question, a claim, a
+  quotation), with an optional source. Sparingly.
+- Big Number: one number the talk turns on, and what it measures.
+- Key Numbers: two or three headline figures, each with what it measures.
+- Picture: a photograph or micrograph edge to edge (add_picture(s, 1, path,
+  fit="cover")), its title and caption beneath.
+- Three Columns: three parallel items, a heading and a short paragraph each.
+- Agenda: the outline, numbered by the layout, six items at most.
+- Timeline: three to five steps or dates in a row (add_steps).
+- Table: a table (add_table(s, rows, idx=1)) with a line under it.
+- Figure and Takeaways: a figure, its caption, and two or three takeaways.
+- Appendix: the divider before backup slides.
+Placeholders are filled by idx; deck_themes {name} lists each layout's idx's and
+shows a picture of every layout in that theme.
 
 PYTHON-PPTX RECIPE
 If `python3 -c "import pptx"` fails, make a venv in the project and use it:
@@ -201,7 +227,7 @@ placeholder idx, removes what you leave empty, keeps slide numbers and the foote
 and styles native charts and tables in the theme's colours.
 
     import sys; sys.path.insert(0, "<output>/scripts")
-    from deck import open_theme, add, add_chart, add_picture, add_table
+    from deck import open_theme, add, add_chart, add_picture, add_table, add_steps
 
     prs = open_theme("academic", footer="A. Researcher  ·  Annual Meeting 2026")
     add(prs, "Title", title="Night temperature sets flowering time",
@@ -212,21 +238,29 @@ and styles native charts and tables in the theme's colours.
         notes="Detail for the speaker.")
     s = add(prs, "Figure", title="The colder the night, the later the flowering",
             p2="Figure 1. Days to bolting against night temperature.")
-    add_chart(s, 1, "scatter", None, {"Col-0": [(10, 44.5), (16, 37.4), (22, 31.2)]})
+    add_chart(s, 1, "scatter", None, {"Col-0": [(10, 44.5), (16, 37.4), (22, 31.2)]},
+              x_title="Night temperature (°C)", y_title="Days to bolting")
     s = add(prs, "Two Figures", title="Leaf number and bolting time agree",
             p2="Figure 2. Rosette leaves.", p4="Figure 3. Days to bolting.")
     add_chart(s, 1, "column", ["Col-0", "flc-3"], {"22 °C": [12.1, 11.8], "12 °C": [16.4, 12.0]})
     add_picture(s, 3, "figures/bolting.png")  # fitted in the box, aspect kept
-    s = add(prs, "Title Only", title="Growth conditions")
-    add_table(s, [["Condition", "Day / night", "Plants"], ["Warm", "22 / 22 °C", "96"]])
+    s = add(prs, "Table", title="Growth conditions", p2="All chambers: 16 h light.")
+    add_table(s, [["Condition", "Day / night", "Plants"], ["Warm", "22 / 22 °C", "96"]], idx=1)
+    add(prs, "Big Number", title="Ten degrees of night cooling cost eleven days",
+        p1="11 days", p2="later flowering at 12 °C nights than at 22 °C")
+    s = add(prs, "Timeline", title="The experiment ran for eight weeks")
+    add_steps(s, 1, [("Week 0", "Sow"), ("Week 2", "Move to chambers"), ("Week 8", "Score")])
     add(prs, "References", title="References", p1=["Michaels SD, Amasino RM. Plant Cell. 1999;11:949–956."])
     prs.save("deck.pptx")                 # in the workspace
 
 add(): title= is idx 0, p1= idx 1, p2= idx 2 …; a value is a string or a list of
 bullets, a bullet may be (text, level). add_chart types: column, bar,
-stacked_column, stacked_bar, line, area, pie, doughnut, scatter; options
-number_format='0"%"', labels=True, legend=False. Charts take the theme's colours
-on their own.
+stacked_column, stacked_bar, line, area, pie, doughnut, scatter, scatter_lines
+(x is a number such as days or a dose; each series' points are joined); options
+x_title=, y_title= (what each axis measures, with its unit), log_y=True,
+number_format='0"%"', labels=True (not for scatter), legend=False. Charts and
+tables take the theme's colours, type sizes and style on their own; a scatter's
+axis range is set from the data.
 
 NODE (pptxgenjs): pptxgenjs can't open a template. deck_themes writes each curated
 theme as defineSlideMaster data (<theme>.json beside the template); define those
