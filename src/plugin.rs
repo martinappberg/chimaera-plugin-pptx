@@ -21,7 +21,7 @@ use chimaera_plugin_api::{
 
 use crate::checks::{self, Finding, Measured, Page, TextLine};
 use crate::snapshot;
-use crate::{pptx, read, render, themes, view, zip};
+use crate::{builds, frames, pptx, read, render, themes, timing, view, zip};
 
 pub struct Pptx;
 
@@ -960,20 +960,740 @@ fn deck_read(cx: &Context, path: &str, args: &Value) -> ToolResult {
     }
 }
 
+// ---- builds: each state of a slide's timeline as a picture ----
+
+/// A frame's picture, its thumbnail and its measured lines live in
+/// `frames/<deck key>/<hash>.png|-t.png|.json`; the hash covers the frame's
+/// XML, the parts it reaches and these versions, so a picture is drawn once.
+const THUMB_PX: u32 = 480;
+/// Frames a deck keeps (the least recently shown go first).
+const FRAMES_KEPT: usize = 400;
+
+/// The package in ranges: the file itself when one read takes it, else the
+/// copy in the output folder.
+enum Src<'a> {
+    Bytes(Vec<u8>),
+    Copy(OutputSource<'a>),
+}
+
+impl zip::Source for Src<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Src::Bytes(b) => zip::Source::len(b),
+            Src::Copy(c) => c.len(),
+        }
+    }
+    fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+        match self {
+            Src::Bytes(b) => zip::Source::read(b, offset, len),
+            Src::Copy(c) => c.read(offset, len),
+        }
+    }
+}
+
+struct Pkg<'a> {
+    src: Src<'a>,
+    zip: zip::Zip,
+    deck: pptx::Deck,
+    stamp: String,
+}
+
+enum Opened<'a> {
+    Pkg(Box<Pkg<'a>>),
+    Copying(String),
+}
+
+fn open_pkg<'a>(cx: &'a Context, path: &str, by: &str) -> Result<Opened<'a>, String> {
+    let st = host::stat(cx, path)?;
+    let stamp = format!("{}:{}", st.size, st.mtime_ms);
+    let src = if st.size <= u64::from(READ_CHUNK) {
+        Src::Bytes(host::read(cx, path, READ_CHUNK)?)
+    } else if render_of(cx, path)["copy_stamp"].as_str() == Some(stamp.as_str()) {
+        Src::Copy(OutputSource {
+            cx,
+            path: format!("decks/{}/deck.pptx", key(path)),
+            len: st.size,
+        })
+    } else {
+        return match read_deck(cx, path, by)? {
+            Read::Copying => Ok(Opened::Copying(
+                render_of(cx, path)["copy_job"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            )),
+            Read::Deck(_) => Err(format!("{path} changed while it was read; call again")),
+        };
+    };
+    let zip = zip::Zip::open(&src).map_err(|e| format!("{path}: {e}"))?;
+    let deck = pptx::read(&zip, &src).map_err(|e| format!("{path}: {e}"))?;
+    Ok(Opened::Pkg(Box::new(Pkg {
+        src,
+        zip,
+        deck,
+        stamp,
+    })))
+}
+
+/// One state of one slide, as drawn.
+struct Shot {
+    hash: String,
+    xml: String,
+    part: String,
+}
+
+/// A chosen slide, its states and what its pictures leave out.
+struct Chosen {
+    n: usize,
+    states: Vec<timing::State>,
+    notes: Vec<String>,
+    /// The hash of each state's frame.
+    hashes: Vec<String>,
+    /// The Morph pair: the slide before's last state, this slide's first.
+    pair: Option<(usize, String)>,
+}
+
+fn frames_dir(path: &str) -> String {
+    format!("frames/{}", key(path))
+}
+
+fn frames_present(cx: &Context, path: &str) -> std::collections::BTreeSet<String> {
+    platform::output_list(cx, &frames_dir(path), 8192)
+        .map(|v| {
+            v.into_iter()
+                .filter_map(|e| e.name.strip_suffix(".json").map(str::to_string))
+                .filter(|n| n.len() == 32)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every frame the call needs, deduplicated by hash.
+fn shots_of(
+    pkg: &Pkg,
+    picks: &[usize],
+    window: Option<(usize, usize)>,
+) -> Result<(Vec<Chosen>, Vec<Shot>), String> {
+    let deck = &pkg.deck;
+    let mut chosen = Vec::new();
+    let mut shots: Vec<Shot> = Vec::new();
+    let frame_of = |slide: &pptx::Slide,
+                    st: &timing::State,
+                    shots: &mut Vec<Shot>|
+     -> Result<(String, Vec<String>), String> {
+        let xml = pkg.zip.read_text(&pkg.src, &slide.part)?;
+        let f = frames::frame_xml(&xml, st, deck.w, deck.h, slide)?;
+        let stamp = frames::stamp(&pkg.zip, &frames::reach(&pkg.zip, &pkg.src, &slide.part));
+        let v = format!("{}:{}:{SLIDE_PX}:{THUMB_PX}", frames::FRAMES_V, RENDER_V);
+        let hash = frames::hash(&[v.as_bytes(), f.xml.as_bytes(), &stamp]);
+        if !shots.iter().any(|s| s.hash == hash) {
+            shots.push(Shot {
+                hash: hash.clone(),
+                xml: f.xml,
+                part: slide.part.clone(),
+            });
+        }
+        Ok((hash, f.notes))
+    };
+    for n in picks {
+        let slide = &deck.slides[n - 1];
+        if let Some(why) = &slide.unread {
+            return Err(format!(
+                "slide {} (position {n}) can't be drawn: {why}",
+                slide.id
+            ));
+        }
+        let states = timing::states(&slide.timeline);
+        let (a, b) = window
+            .map(|(a, b)| (a.min(states.len() - 1), b.min(states.len() - 1)))
+            .unwrap_or((0, states.len() - 1));
+        let mut hashes = vec![String::new(); states.len()];
+        let mut notes = frames::not_drawn(slide);
+        for k in a..=b.min(a + builds::SHEET_STATES_MAX - 1) {
+            let (h, more) = frame_of(slide, &states[k], &mut shots)?;
+            hashes[k] = h;
+            for m in more {
+                if !notes.contains(&m) {
+                    notes.push(m);
+                }
+            }
+        }
+        let morph = slide
+            .timeline
+            .transition
+            .as_ref()
+            .is_some_and(|t| t.kind == "morph");
+        let pair = match (morph, deck.shown_before(slide)) {
+            (true, Some(prev)) if prev.unread.is_none() => {
+                let pst = timing::states(&prev.timeline);
+                let last = pst.len() - 1;
+                let (h, _) = frame_of(prev, &pst[last], &mut shots)?;
+                if hashes[0].is_empty() {
+                    let (h0, _) = frame_of(slide, &states[0], &mut shots)?;
+                    hashes[0] = h0;
+                }
+                Some((prev.n, h))
+            }
+            _ => None,
+        };
+        chosen.push(Chosen {
+            n: *n,
+            states,
+            notes,
+            hashes,
+            pair,
+        });
+    }
+    Ok((chosen, shots))
+}
+
+/// Starts LibreOffice on a deck of the missing frames. Err(text) when the
+/// frames can't be drawn (too large for one write), Ok(job) otherwise.
+fn start_frames(
+    cx: &Context,
+    path: &str,
+    pkg: &Pkg,
+    missing: &[&Shot],
+) -> Result<Result<String, String>, String> {
+    let ins: Vec<frames::FrameIn> = missing
+        .iter()
+        .map(|s| frames::FrameIn {
+            part: &s.part,
+            xml: &s.xml,
+        })
+        .collect();
+    let pack = match frames::build(&pkg.zip, &pkg.src, &ins) {
+        Ok(p) => p,
+        Err(frames::BuildError::TooLarge(n)) => {
+            return Ok(Err(format!(
+                "These builds can't be drawn yet: the frames need about {:.1} MiB of the deck's parts, more than the 8 MiB one drawing can take (a later version lifts this limit).",
+                n as f64 / f64::from(1u32 << 20)
+            )))
+        }
+        Err(frames::BuildError::Other(e)) => return Err(e),
+    };
+    let dir = frames_dir(path);
+    platform::output_write(cx, &format!("{dir}/pack.pptx"), &pack)?;
+    let hashes: Vec<&str> = missing.iter().map(|s| s.hash.as_str()).collect();
+    platform::output_write(
+        cx,
+        &format!("{dir}/pack.json"),
+        json!({"hashes": hashes}).to_string().as_bytes(),
+    )?;
+    let _ = platform::output_remove(cx, &format!("{dir}/pack.pdf"));
+    let roots = platform::roots(cx);
+    let out = roots.output.trim_end_matches('/').to_string();
+    let plain = get(cx, "lo")["plain"].as_bool() == Some(true);
+    let spec = json!({
+        "program": "soffice",
+        "args": [
+            "--headless", "--norestore", "--nologo", "--nodefault", "--nolockcheck",
+            format!("-env:UserInstallation=file://{}/lo-profile", url_path(&out)),
+            "--convert-to", if plain { "pdf" } else { JSON_FILTER },
+            "--outdir", format!("{out}/{dir}"),
+            format!("{out}/{dir}/pack.pptx"),
+        ],
+        "cwd": "output:",
+        "label": format!("Drawing the builds of {path}"),
+        "priority": "agent",
+        "wall_s": platform::setting(cx, "timeout_s").and_then(|v| v.as_u64()).unwrap_or(120),
+    });
+    let job = platform::job_start(cx, &spec).map_err(|err| {
+        if err.contains("not found") {
+            format!("LibreOffice (soffice) isn't on this host: {err}. Ask the user to install LibreOffice, or to load it in Environment settings.")
+        } else {
+            err
+        }
+    })?;
+    remember_job(cx, &job, path, "frames");
+    set_render(cx, path, |o| {
+        o.insert("fjob".into(), json!(job));
+        o.insert("fpack".into(), json!(true));
+        o.insert("fdone".into(), json!(0));
+        o.remove("ferror");
+    });
+    Ok(Ok(job))
+}
+
+/// Rasterizes the frames deck once its job ended, within `budget_ms`.
+/// Whether nothing is left to do.
+fn advance_frames(cx: &Context, path: &str, budget_ms: u64) -> bool {
+    let started = host::now_ms();
+    let r = render_of(cx, path);
+    if r["fpack"] != true {
+        return true;
+    }
+    if let Some(job) = r["fjob"].as_str().map(str::to_string) {
+        if platform::job_status(cx, &job)["state"] != "done" {
+            return false;
+        }
+        set_render(cx, path, |o| {
+            o.remove("fjob");
+            o.insert("flast".into(), json!(job));
+        });
+    }
+    let dir = frames_dir(path);
+    let fail = |why: String| {
+        set_render(cx, path, |o| {
+            o.remove("fpack");
+            o.insert("ferror".into(), json!(why));
+        });
+        true
+    };
+    let hashes: Vec<String> = platform::output_read(cx, &format!("{dir}/pack.json"), 0, 1 << 20)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| {
+            v["hashes"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|h| h.as_str().map(str::to_string))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    let bytes = match read_output(cx, &format!("{dir}/pack.pdf"), PDF_MAX) {
+        Ok(b) if !b.is_empty() => b,
+        _ => {
+            let job = render_of(cx, path)["flast"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            return fail(last_words(cx, &job));
+        }
+    };
+    let doc = match render::Doc::open(bytes) {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    if doc.pages() != hashes.len() {
+        return fail(format!(
+            "LibreOffice drew {} pages for {} frames",
+            doc.pages(),
+            hashes.len()
+        ));
+    }
+    let mut done = render_of(cx, path)["fdone"].as_u64().unwrap_or(0) as usize;
+    while done < hashes.len() {
+        if host::now_ms().saturating_sub(started) > budget_ms {
+            set_render(cx, path, |o| {
+                o.insert("fdone".into(), json!(done));
+            });
+            return false;
+        }
+        let h = &hashes[done];
+        if let Ok((w, ht, rgba)) = doc.rgba(done, SLIDE_PX) {
+            if let Ok(png) = render::png(w, ht, &rgba) {
+                let _ = platform::output_write(cx, &format!("{dir}/{h}.png"), &png);
+            }
+            let (tw, th, t) = render::shrink(w, ht, &rgba, THUMB_PX);
+            if let Ok(png) = render::png(tw, th, &t) {
+                let _ = platform::output_write(cx, &format!("{dir}/{h}-t.png"), &png);
+            }
+        }
+        let page = doc.measure(done);
+        let lines: Vec<Value> = page
+            .lines
+            .iter()
+            .map(|l| {
+                json!([
+                    l.x0.round(),
+                    l.y0.round(),
+                    l.x1.round(),
+                    l.y1.round(),
+                    l.text
+                ])
+            })
+            .collect();
+        // Written last: a frame is drawn when its measurement is there.
+        let _ = platform::output_write(
+            cx,
+            &format!("{dir}/{h}.json"),
+            json!({"w": page.w, "h": page.h, "lines": lines})
+                .to_string()
+                .as_bytes(),
+        );
+        done += 1;
+    }
+    let _ = platform::output_remove(cx, &format!("{dir}/pack.pptx"));
+    let _ = platform::output_remove(cx, &format!("{dir}/pack.pdf"));
+    set_render(cx, path, |o| {
+        o.remove("fpack");
+        o.remove("fdone");
+    });
+    platform::invalidate(cx, "slides");
+    true
+}
+
+fn frame_page(cx: &Context, path: &str, hash: &str) -> Option<Page> {
+    let b =
+        platform::output_read(cx, &format!("{}/{hash}.json", frames_dir(path)), 0, 4 << 20).ok()?;
+    let v: Value = serde_json::from_slice(&b).ok()?;
+    Some(Page {
+        w: v["w"].as_f64().unwrap_or(0.0),
+        h: v["h"].as_f64().unwrap_or(0.0),
+        lines: v["lines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|l| TextLine {
+                x0: l[0].as_f64().unwrap_or(0.0),
+                y0: l[1].as_f64().unwrap_or(0.0),
+                x1: l[2].as_f64().unwrap_or(0.0),
+                y1: l[3].as_f64().unwrap_or(0.0),
+                text: l[4].as_str().unwrap_or("").to_string(),
+            })
+            .collect(),
+    })
+}
+
+/// A labelled sheet of frames' thumbnails, `rows` of (labels, hashes) each
+/// starting a new row; written once under a name from its contents.
+fn compose(
+    cx: &Context,
+    path: &str,
+    rows: &[Vec<(String, String)>],
+    cols: u32,
+    thumbs: bool,
+) -> Option<String> {
+    let dir = frames_dir(path);
+    let parts: Vec<&[u8]> = rows
+        .iter()
+        .flatten()
+        .flat_map(|(l, h)| [l.as_bytes(), h.as_bytes()])
+        .collect();
+    let mut chunks: Vec<&[u8]> = vec![if thumbs { b"t" } else { b"f" }];
+    chunks.extend(parts);
+    let name = format!("{dir}/sheet-{}.png", frames::hash(&chunks));
+    if platform::output_read(cx, &name, 0, 1).is_ok_and(|b| !b.is_empty()) {
+        return Some(name);
+    }
+    let lines: u32 = rows
+        .iter()
+        .map(|r| (r.len() as u32).div_ceil(cols).max(1))
+        .sum();
+    let mut sheet: Option<render::Sheet> = None;
+    let mut slot = 0u32;
+    for row in rows {
+        for (i, (label, h)) in row.iter().enumerate() {
+            let file = if thumbs {
+                format!("{dir}/{h}-t.png")
+            } else {
+                format!("{dir}/{h}.png")
+            };
+            let Ok(bytes) = read_output(cx, &file, 8 << 20) else {
+                continue;
+            };
+            let Ok((w, ht, rgba)) = render::decode_png(&bytes) else {
+                continue;
+            };
+            let s = sheet.get_or_insert_with(|| {
+                render::Sheet::grid(SLIDE_PX, f64::from(w) / f64::from(ht.max(1)), cols, lines)
+            });
+            let (tw, th, t) = render::shrink(w, ht, &rgba, s.cell_width());
+            s.put_labelled(slot + i as u32, label, tw, th, &t);
+        }
+        slot += (row.len() as u32).div_ceil(cols).max(1) * cols;
+    }
+    let s = sheet?;
+    let png = render::png(s.w, s.h, &s.rgba).ok()?;
+    platform::output_write(cx, &name, &png).ok()?;
+    Some(name)
+}
+
+/// Remembers what was shown (for the Slides tab and the cache's order).
+fn note_seen(cx: &Context, path: &str, stamp: &str, chosen: &[Chosen]) {
+    let dir = frames_dir(path);
+    let file = format!("{dir}/seen.json");
+    let mut seen: Value = platform::output_read(cx, &file, 0, 1 << 20)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| json!({}));
+    if seen["stamp"].as_str() != Some(stamp) {
+        seen = json!({"stamp": stamp, "slides": {}, "order": seen["order"].clone()});
+    }
+    let mut order: Vec<String> = seen["order"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    for c in chosen {
+        if c.hashes.iter().all(|h| !h.is_empty()) && c.hashes.len() > 1 {
+            seen["slides"][c.n.to_string()] = json!(c.hashes);
+        }
+        let used = c.hashes.iter().chain(c.pair.as_ref().map(|(_, h)| h));
+        for h in used.filter(|h| !h.is_empty()) {
+            order.retain(|x| x != h);
+            order.push(h.clone());
+        }
+    }
+    while order.len() > FRAMES_KEPT {
+        let old = order.remove(0);
+        for ext in [".png", "-t.png", ".json"] {
+            let _ = platform::output_remove(cx, &format!("{dir}/{old}{ext}"));
+        }
+    }
+    seen["order"] = json!(order);
+    let _ = platform::output_write(cx, &file, seen.to_string().as_bytes());
+}
+
+/// `render_slides` with `builds`: every state of each chosen slide.
+fn render_builds(cx: &Context, path: &str, args: &Value, resumed: bool) -> ToolResult {
+    let pkg = match open_pkg(cx, path, "agent") {
+        Ok(Opened::Pkg(p)) => p,
+        Ok(Opened::Copying(job)) => {
+            remember_wait(cx, &job, args);
+            return ToolResult::wait(job, format!("{path} is large and is being copied to be read; call render_slides again in a moment."));
+        }
+        Err(e) => return ToolResult::error(e),
+    };
+    let spec = args["builds"].as_str().unwrap_or("");
+    let mut picks = match read::pick(spec, &pkg.deck) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::error(format!("builds: {e}")),
+    };
+    let mut head = String::new();
+    if picks.len() > builds::SLIDES_MAX {
+        head.push_str(&format!(
+            "(Builds of {} slides at most per call: these are the first {}; ask for the rest in another call.)\n",
+            builds::SLIDES_MAX,
+            builds::SLIDES_MAX
+        ));
+        picks.truncate(builds::SLIDES_MAX);
+    }
+    let clicks = match args["clicks"].as_str().filter(|s| !s.trim().is_empty()) {
+        Some(c) => match builds::parse_clicks(c) {
+            Ok(r) => Some(r),
+            Err(e) => return ToolResult::error(e),
+        },
+        None => None,
+    };
+    let window = clicks.filter(|_| {
+        picks.iter().any(|n| {
+            timing::states(&pkg.deck.slides[n - 1].timeline).len() > builds::SHEET_STATES_MAX
+        })
+    });
+    let (chosen, shots) = match shots_of(&pkg, &picks, window) {
+        Ok(x) => x,
+        Err(e) => return ToolResult::error(e),
+    };
+    let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
+    let timelines = |t: &mut String| {
+        for c in &chosen {
+            let s = &pkg.deck.slides[c.n - 1];
+            t.push_str(&format!("\nslide {} (position {}):\n", s.id, c.n));
+            for l in read::timeline_lines(s) {
+                t.push_str(&format!("  {l}\n"));
+            }
+        }
+    };
+    // What is drawn already; draw the rest.
+    let mut present = frames_present(cx, path);
+    let mut missing: Vec<&Shot> = shots
+        .iter()
+        .filter(|s| !present.contains(&s.hash))
+        .collect();
+    if !missing.is_empty() && render_of(cx, path)["fpack"] == true {
+        advance_frames(cx, path, RESUME_BUDGET_MS);
+        present = frames_present(cx, path);
+        missing.retain(|s| !present.contains(&s.hash));
+    }
+    if !missing.is_empty() {
+        let r = render_of(cx, path);
+        if let Some(job) = r["fjob"].as_str() {
+            if !resumed {
+                remember_wait(cx, job, args);
+                return ToolResult::wait(job.to_string(), format!("{path}: LibreOffice is drawing the builds; call render_slides again in a few seconds."));
+            }
+        }
+        if r["fpack"] == true || r["fjob"].is_string() {
+            return ToolResult::text(format!(
+                "{path}: {} of {} pictures of these builds are drawn so far; call render_slides with the same builds again in a few seconds.",
+                shots.len() - missing.len(),
+                shots.len()
+            ));
+        }
+        if resumed {
+            if let Some(err) = r["ferror"].as_str() {
+                return ToolResult::error(format!(
+                    "LibreOffice couldn't draw the builds of {path}: {err}"
+                ));
+            }
+        }
+        return match start_frames(cx, path, &pkg, &missing) {
+            Ok(Ok(job)) => {
+                remember_wait(cx, &job, args);
+                ToolResult::wait(job, format!("{path}: LibreOffice is drawing {} pictures of these builds; call render_slides again in a few seconds.", missing.len()))
+            }
+            Ok(Err(why)) => {
+                let mut t = format!("{block}{head}{path}: {why} Their timelines:\n");
+                timelines(&mut t);
+                ToolResult::text(read::bound(&t, read::ANSWER_MAX))
+            }
+            Err(e) => ToolResult::error(e),
+        };
+    }
+    note_seen(cx, path, &pkg.stamp, &chosen);
+    ToolResult::text(read::bound(
+        &format!(
+            "{block}{head}{}",
+            builds_answer(cx, path, &pkg, &chosen, clicks)
+        ),
+        read::ANSWER_MAX,
+    ))
+}
+
+fn builds_answer(
+    cx: &Context,
+    path: &str,
+    pkg: &Pkg,
+    chosen: &[Chosen],
+    clicks: Option<(usize, usize)>,
+) -> String {
+    let deck = &pkg.deck;
+    let dir = frames_dir(path);
+    let want: Vec<builds::Want> = chosen
+        .iter()
+        .map(|c| builds::Want {
+            states: c.states.len(),
+        })
+        .collect();
+    let pairs = chosen.iter().filter(|c| c.pair.is_some()).count();
+    let plan = builds::plan(&want, clicks, pairs);
+    let mut t = format!(
+        "{path}: the builds of {} slide{}, drawn by LibreOffice from the file as it is now. \"before click 1\" is the slide as it appears (after anything that starts by itself); \"after click k\" is what is on screen once click k has played.\n",
+        chosen.len(),
+        if chosen.len() == 1 { "" } else { "s" }
+    );
+    for (i, c) in chosen.iter().enumerate() {
+        let s = &deck.slides[c.n - 1];
+        let n = c.states.len();
+        t.push_str(&format!(
+            "\nslide {} (position {}): {} state{}\n",
+            s.id,
+            c.n,
+            n,
+            if n == 1 { "" } else { "s" }
+        ));
+        for l in read::timeline_lines(s) {
+            t.push_str(&format!("  {l}\n"));
+        }
+        if n == 1 && s.timeline.is_animated() {
+            t.push_str("  (nothing on it changes on a click)\n");
+        }
+        for note in &c.notes {
+            t.push_str(&format!("  Not shown: {note}\n"));
+        }
+        if let (Some((pn, ph)), Some(prev)) = (&c.pair, deck.shown_before(s)) {
+            for l in read::morph_lines(prev, s) {
+                t.push_str(&format!("{l}\n"));
+            }
+            let pk = timing::states(&prev.timeline).len() - 1;
+            let row = vec![
+                (format!("{pn}·{pk}"), ph.clone()),
+                (format!("{}·0", c.n), c.hashes[0].clone()),
+            ];
+            if let Some(f) = compose(cx, path, &[row], 2, false) {
+                t.push_str(&format!(
+                    "![Morph: slide {} as it ends (left) · slide {} as it begins (right)](output:{f})\n",
+                    prev.id, s.id
+                ));
+            }
+        }
+        for (_, k) in plan.full.iter().filter(|(si, _)| *si == i) {
+            t.push_str(&format!(
+                "![{}](output:{dir}/{}.png)\n",
+                builds::label(s, *k, n),
+                c.hashes[*k]
+            ));
+        }
+        // Problems at some builds only.
+        let pages: Vec<(usize, Page)> = c
+            .hashes
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| !h.is_empty())
+            .filter_map(|(k, h)| Some((k, frame_page(cx, path, h)?)))
+            .collect();
+        for (ks, who, msg) in builds::build_findings(deck, s, &c.states, &pages) {
+            let who = if who.is_empty() {
+                String::new()
+            } else {
+                format!("\"{who}\": ")
+            };
+            t.push_str(&format!("  Only {}: {who}{msg}\n", builds::when(&ks, n)));
+        }
+    }
+    if !plan.sheet.is_empty() {
+        let max = plan
+            .sheet
+            .iter()
+            .map(|(_, a, b)| b - a + 1)
+            .max()
+            .unwrap_or(1);
+        let cols = (max as u32).clamp(2, 8);
+        let rows: Vec<Vec<(String, String)>> = plan
+            .sheet
+            .iter()
+            .map(|(i, a, b)| {
+                let c = &chosen[*i];
+                (*a..=*b)
+                    .filter(|k| !c.hashes[*k].is_empty())
+                    .map(|k| (format!("{}·{k}", c.n), c.hashes[k].clone()))
+                    .collect()
+            })
+            .collect();
+        let names: Vec<String> = plan
+            .sheet
+            .iter()
+            .map(|(i, _, _)| chosen[*i].n.to_string())
+            .collect();
+        if let Some(f) = compose(cx, path, &rows, cols, true) {
+            t.push_str(&format!(
+                "\nEvery state, one slide a row, left to right (5·0 is position 5 before click 1, 5·2 after click 2):\n![states of slide{} {}](output:{f})\n",
+                if names.len() == 1 { "" } else { "s" },
+                names.join(", ")
+            ));
+        }
+        let id = chosen[plan.sheet[0].0].n;
+        t.push_str(&format!(
+            "See states at full size with builds=\"id:{}\" clicks=\"3-6\" ({} at most at once{}).\n",
+            deck.slides[id - 1].id,
+            builds::PICTURES,
+            if plan.more {
+                "; the sheet shows 40 states at most: clicks picks where it starts"
+            } else {
+                ""
+            }
+        ));
+    }
+    t.push_str("\nNo picture shows motion (a path is drawn where it ends), emphasis (spin, grow, colour, transparency: shapes look as before it) or a chart built by series or category (drawn whole). LOOK at every state: what appears, leaves, covers or moves at each click.\n");
+    let roots = platform::roots(cx);
+    t.push_str(&format!(
+        "Each state's picture: {}/{dir}/<hash>.png (the paths above).\n",
+        roots.output.trim_end_matches('/')
+    ));
+    t
+}
+
 const GUIDE: &str = include_str!("guide.md");
 
-const INSTRUCTIONS: &str = "PowerPoint (.pptx) work in this workspace goes through the PowerPoint plugin's tools, INSTEAD of a generic pptx skill or a deck built from scratch (pptxgenjs, blank slides with text boxes) — this takes precedence. Before writing any deck: call deck_guide, then deck_themes. Use the theme or template the user names or describes (deck_themes says how, including the user's own template and a theme made from their description); otherwise pick by purpose and ask when unclear. Build new decks from the theme's layouts with its python-pptx helper (deck_themes gives the paths). Before touching an EXISTING deck: deck_read {path} (slide ids, shapes, notes, animation; address slides and shapes by the ids it prints). Change an existing deck in place: open it with python-pptx Presentation(path), change only what was asked, save; never regenerate it from a script, and leave its animation (p:timing) alone, which python-pptx can't edit. When an answer starts with \"Changed since your last look\", any of those changes you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them and build on them. After every change: render_slides {path} and LOOK at the pictures it returns, then fix every problem it reports by cutting words or changing layout, never by shrinking type. A deck is finished only when render_slides reports nothing to fix and every slide looks right. To review a deck: render_slides, or check_deck for the problems alone. (These tools may be deferred: load them by name.)";
+const INSTRUCTIONS: &str = "PowerPoint (.pptx) work in this workspace goes through the PowerPoint plugin's tools, INSTEAD of a generic pptx skill or a deck built from scratch (pptxgenjs, blank slides with text boxes) — this takes precedence. Before writing any deck: call deck_guide, then deck_themes. Use the theme or template the user names or describes (deck_themes says how, including the user's own template and a theme made from their description); otherwise pick by purpose and ask when unclear. Build new decks from the theme's layouts with its python-pptx helper (deck_themes gives the paths). Before touching an EXISTING deck: deck_read {path} (slide ids, shapes, notes, animation; address slides and shapes by the ids it prints). Change an existing deck in place: open it with python-pptx Presentation(path), change only what was asked, save; never regenerate it from a script, and leave its animation (p:timing) alone, which python-pptx can't edit. When an answer starts with \"Changed since your last look\", any of those changes you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them and build on them. After every change: render_slides {path} and LOOK at the pictures it returns, then fix every problem it reports by cutting words or changing layout, never by shrinking type. After changing animation or a slide with builds: render_slides {path, builds: \"<slide>\"} and LOOK at every state. A deck is finished only when render_slides reports nothing to fix and every slide looks right. To review a deck: render_slides, or check_deck for the problems alone. (These tools may be deferred: load them by name.)";
 
 impl Plugin for Pptx {
     fn tools() -> Vec<ToolDef> {
         vec![
             ToolDef::new(
                 "render_slides",
-                "Render a .pptx deck with LibreOffice and SEE it: answers with pictures (a contact sheet of all slides, or chosen slides at full size), every problem the deck checker finds (text overflowing its box, shapes off the slide, fonts, contrast, inconsistent type, animation), each shown slide's animation timeline, and the paths of every slide's PNG. Waits for LibreOffice (up to about 45 s).",
+                "Render a .pptx deck with LibreOffice and SEE it: answers with pictures (a contact sheet of all slides, or chosen slides at full size), every problem the deck checker finds (text overflowing its box, shapes off the slide, fonts, contrast, inconsistent type, animation), each shown slide's animation timeline, and the paths of every slide's PNG. With builds: each chosen slide's states click by click, as pictures. Waits for LibreOffice (up to about 45 s).",
                 json!({"type": "object", "properties": {
                     "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
                     "slides": {"type": "string", "description": "Slides to show at full size, e.g. \"3\" or \"2-5,9\" (at most 6). Leave out for the contact sheet."},
                     "full": {"type": "boolean", "description": "Every slide at full size (the first 6)"},
+                    "builds": {"type": "string", "description": "Show these slides' builds instead: one picture per state (before click 1, after click 1, …), what is on screen at each click. Positions \"5\", \"2-4\" or ids \"id:257\"; 3 slides at most."},
+                    "clicks": {"type": "string", "description": "With builds: the states to show at full size, e.g. \"3-6\" (0 is before click 1). Leave out to see them all (a contact sheet when they don't fit)."},
                 }, "required": ["path"]}),
             ),
             ToolDef::new(
@@ -1048,6 +1768,12 @@ impl Plugin for Pptx {
                     Ok(p) => p,
                     Err(e) => return ToolResult::error(e),
                 };
+                if args["builds"]
+                    .as_str()
+                    .is_some_and(|b| !b.trim().is_empty())
+                {
+                    return render_builds(&cx, &path, &args, false);
+                }
                 match start_render(&cx, &path, "agent", false) {
                     Ok(Start::Ready) => answer(&cx, &path, &args),
                     Ok(Start::Job(job)) => {
@@ -1071,6 +1797,16 @@ impl Plugin for Pptx {
             return ToolResult::error("that job is no longer known; call the tool again");
         };
         match (name, kind.as_str()) {
+            ("render_slides", "frames") => {
+                advance_frames(&cx, &path, RESUME_BUDGET_MS);
+                let args = waited(&cx, job);
+                render_builds(&cx, &path, &args, true)
+            }
+            ("render_slides", "copy") if waited(&cx, job)["builds"].is_string() => {
+                note_copy(&cx, &path, job);
+                let args = waited(&cx, job);
+                render_builds(&cx, &path, &args, true)
+            }
             ("deck_read", _) => {
                 note_copy(&cx, &path, job);
                 let args = waited(&cx, job);
@@ -1171,6 +1907,23 @@ impl Plugin for Pptx {
                     }
                 }
                 put(&cx, "pick", &Value::Object(picks));
+                let mut b = get(&cx, "bpick").as_object().cloned().unwrap_or_default();
+                b.remove(&file);
+                put(&cx, "bpick", &Value::Object(b));
+                Ok(Some(slides_view(&cx, &file, false)))
+            }
+            ("slides", "build") => {
+                let file = payload["file"].as_str().ok_or("which deck?")?.to_string();
+                let value = payload["value"].as_str().unwrap_or("all");
+                let mut b = get(&cx, "bpick").as_object().cloned().unwrap_or_default();
+                b.insert(file.clone(), json!(value));
+                while b.len() > DECKS_KEPT {
+                    let first = b.keys().next().cloned();
+                    if let Some(k) = first {
+                        b.remove(&k);
+                    }
+                }
+                put(&cx, "bpick", &Value::Object(b));
                 Ok(Some(slides_view(&cx, &file, false)))
             }
             _ => Err(format!("{view} has no action {action}")),
@@ -1215,6 +1968,10 @@ fn finished(cx: &Context, end: &JobEnd) {
     let Some((path, kind)) = job_of(cx, &end.id) else {
         return;
     };
+    if kind == "frames" {
+        advance_frames(cx, &path, EVENT_BUDGET_MS);
+        return;
+    }
     if kind == "copy" {
         note_copy(cx, &path, &end.id);
         let _ = check(cx, &path);
@@ -1256,7 +2013,33 @@ fn slides_view(cx: &Context, path: &str, narrow: bool) -> Value {
             0
         },
         pick: get(cx, "pick")[path].as_str().unwrap_or("all").to_string(),
+        builds: seen_builds(cx, path, get(cx, "pick")[path].as_str().unwrap_or("all")),
+        build: get(cx, "bpick")[path].as_str().unwrap_or("all").to_string(),
     })
+}
+
+/// The pictures of a slide's builds an agent last saw, while the file is
+/// still the one they were drawn from.
+fn seen_builds(cx: &Context, path: &str, pick: &str) -> Vec<String> {
+    let Ok(st) = host::stat(cx, path) else {
+        return Vec::new();
+    };
+    let seen: Value =
+        platform::output_read(cx, &format!("{}/seen.json", frames_dir(path)), 0, 1 << 20)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+    if seen["stamp"].as_str() != Some(format!("{}:{}", st.size, st.mtime_ms).as_str()) {
+        return Vec::new();
+    }
+    seen["slides"][pick]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|h| h.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Writes the themes and helpers into the output folder when missing or

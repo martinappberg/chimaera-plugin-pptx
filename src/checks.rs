@@ -214,7 +214,7 @@ pub fn static_checks(deck: &Deck) -> Vec<Finding> {
     out
 }
 
-fn off_slide(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
+pub fn off_slide(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
     let slack_x = deck.w / 100;
     let slack_y = deck.h / 100;
     for s in slide.shapes.iter().filter(|s| s.kind != Kind::Group) {

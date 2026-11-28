@@ -269,7 +269,7 @@ fn dir_of(part: &str) -> &str {
 }
 
 /// A relationship target, resolved against its source part.
-fn resolve(base_part: &str, target: &str) -> String {
+pub fn resolve(base_part: &str, target: &str) -> String {
     if let Some(abs) = target.strip_prefix('/') {
         return abs.to_string();
     }
@@ -289,7 +289,7 @@ fn resolve(base_part: &str, target: &str) -> String {
     parts.join("/")
 }
 
-fn rels_name(part: &str) -> String {
+pub fn rels_name(part: &str) -> String {
     let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
     if dir.is_empty() {
         format!("_rels/{file}.rels")
