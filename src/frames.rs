@@ -2229,6 +2229,8 @@ fn hold_on_model(orig: &Slide, out: &mut Slide, state: &State, span: i64) {
                 if let Some(c) = color::held_color(drawn, f, &palette) {
                     s.fill = Some(rgb(c));
                     s.fill_rgbs = vec![rgb(c)];
+                    // A colour the animation sets is not the theme's.
+                    s.style_fill = None;
                 }
             }
         }
@@ -2245,6 +2247,7 @@ fn hold_on_model(orig: &Slide, out: &mut Slide, state: &State, span: i64) {
                     let drawn = r.clr.as_ref().and_then(|d| color::resolve(d, &palette));
                     if let Some(c) = color::held_color(drawn, t, &palette) {
                         r.color = Some(rgb(c));
+                        r.themed = false;
                     }
                 }
             }

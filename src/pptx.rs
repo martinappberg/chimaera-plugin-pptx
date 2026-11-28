@@ -100,6 +100,9 @@ pub struct Run {
     /// `tx1` when nothing sets one.
     pub clr: Option<Clr>,
     pub bold: bool,
+    /// Its colour is the shape's style's (`fontRef`) untouched: nothing on
+    /// the run or in the shape's own list style sets one.
+    pub themed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1617,9 +1620,17 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                         chain = chain.under(st);
                     }
                 }
+                let own_lst = s
+                    .lst
+                    .get(&lvl)
+                    .is_some_and(|st| st.color.is_some() || st.clr.is_some());
                 let runs = runs
                     .iter()
                     .map(|(text, own)| {
+                        let themed = s.font_ref.is_some()
+                            && !own_lst
+                            && own.color.is_none()
+                            && own.clr.is_none();
                         let st = own.clone().under(&chain);
                         let font = st.font.unwrap_or_else(|| {
                             if is_title {
@@ -1646,6 +1657,7 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                                 })
                             }),
                             bold: st.bold.unwrap_or(false),
+                            themed,
                         }
                     })
                     .collect();
