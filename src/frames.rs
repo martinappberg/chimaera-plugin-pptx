@@ -1063,11 +1063,10 @@ fn table_edits(
                 run_edit(text, r, sz, fill.as_deref(), edits);
             }
         }
-        // The cell's fill and borders.
-        let Some(tcpr) = kid(tc, NS_A, "tcPr") else {
-            continue;
-        };
-        let own_fill = explicit_fill(tcpr);
+        // The cell's fill, borders and margins (a cell without `tcPr`
+        // gets one when it has something to hold).
+        let tcpr = kid(tc, NS_A, "tcPr");
+        let own_fill = tcpr.and_then(explicit_fill);
         let new_fill = match look.fill.as_ref() {
             Some(h) if h.to.is_some() => Some(solid(&faded(h.to.as_ref().unwrap(), op), a)),
             held => match own_fill.map(XEl::of) {
@@ -1080,6 +1079,42 @@ fn table_edits(
                 }
             },
         };
+        // Margins are lengths on the cell: they grow with its text.
+        let margins: Option<Vec<(&str, i64)>> = grow.then(|| {
+            [
+                ("marL", 91440),
+                ("marR", 91440),
+                ("marT", 45720),
+                ("marB", 45720),
+            ]
+            .into_iter()
+            .map(|(n, d)| (n, sc(tcpr.and_then(|t| attr_i64(t, n)).unwrap_or(d))))
+            .collect()
+        });
+        let Some(tcpr) = tcpr else {
+            if new_fill.is_some() || margins.is_some() {
+                let attrs: String = margins
+                    .iter()
+                    .flatten()
+                    .map(|(n, v)| format!(r#" {n}="{v}""#))
+                    .collect();
+                let xml = format!("<{a}tcPr{attrs}>{}</{a}tcPr>", new_fill.unwrap_or_default());
+                // After the text, before any extLst.
+                let at = elems(tc).find(|c| is(*c, NS_A, "extLst")).map_or_else(
+                    || tc.range().end - format!("</{}>", qname(text, tc)).len(),
+                    |x| x.range().start,
+                );
+                edits.push((at, at, xml));
+            }
+            continue;
+        };
+        let mut open = open_tag(text, tcpr);
+        for (name, v) in margins.iter().flatten() {
+            if let Some((s0, e0)) = find_attr(&open, name) {
+                open = format!("{}{}", &open[..s0], &open[e0..]);
+            }
+            open = format!(r#"{} {name}="{v}">"#, open.trim_end_matches('>').trim_end());
+        }
         let mut new_lines: Vec<(Node, String)> = Vec::new();
         for ln in
             elems(tcpr).filter(|c| matches!(c.tag_name().name(), "lnL" | "lnR" | "lnT" | "lnB"))
@@ -1102,17 +1137,27 @@ fn table_edits(
         for (ln, xml) in new_lines {
             edits.push((ln.range().start, ln.range().end, xml));
         }
+        if self_closing(text, tcpr) {
+            if new_fill.is_some() || margins.is_some() {
+                edits.push((
+                    tcpr.range().start,
+                    tcpr.range().end,
+                    format!(
+                        "{open}{}</{}>",
+                        new_fill.unwrap_or_default(),
+                        qname(text, tcpr)
+                    ),
+                ));
+            }
+            continue;
+        }
+        if margins.is_some() {
+            let s0 = tcpr.range().start;
+            edits.push((s0, tag_end(text, s0), open));
+        }
         if let Some(fill) = new_fill {
             match own_fill {
                 Some(f0) => edits.push((f0.range().start, f0.range().end, fill)),
-                None if self_closing(text, tcpr) => {
-                    let open = open_tag(text, tcpr);
-                    edits.push((
-                        tcpr.range().start,
-                        tcpr.range().end,
-                        format!("{open}{fill}</{}>", qname(text, tcpr)),
-                    ));
-                }
                 None => {
                     // After the borders, before headers and extLst.
                     let at = elems(tcpr)
@@ -4274,6 +4319,11 @@ mod tests {
                 &format!(r#"<a:r><a:rPr sz="2700"></a:rPr><a:t>{c}</a:t>"#),
             );
         }
+        // Cell margins are lengths on the cell: 150% of the defaults.
+        t = t.replace(
+            "<a:tcPr/>",
+            r#"<a:tcPr marL="137160" marR="137160" marT="68580" marB="68580"/>"#,
+        );
         // A fill colour on the table: every cell.
         let filled = by_hand(&o1, &[]).replace(
             "<a:tcPr/>",
@@ -4301,6 +4351,17 @@ mod tests {
         });
         objects.push(EmphCase {
             what: "fill colour on a table (every cell)",
+            part: "ppt/slides/slide1.xml",
+            state: State {
+                color: [("3".to_string(), accent2_fill.clone())]
+                    .into_iter()
+                    .collect(),
+                ..State::default()
+            },
+            control: filled.clone(),
+        });
+        objects.push(EmphCase {
+            what: "fill colour on a table whose cells without tcPr get one",
             part: "ppt/slides/slide1.xml",
             state: State {
                 color: [("3".to_string(), accent2_fill)].into_iter().collect(),
@@ -4427,6 +4488,12 @@ mod tests {
         for c in cases {
             let s = d.slides.iter().find(|s| s.part == c.part).unwrap();
             let xml = z.read_text(&bytes, c.part).unwrap();
+            // The table's cells written without their (empty) properties.
+            let xml = if c.what.contains("cells without tcPr") {
+                xml.replace("<a:tcPr/>", "")
+            } else {
+                xml
+            };
             let f = frame_xml(&xml, &c.state, d.w, d.h, s).unwrap();
             // A shift in saturation on a picture can't be drawn: said so.
             let said = c.what.contains("(not drawn, and said so)")
