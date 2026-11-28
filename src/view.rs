@@ -225,7 +225,7 @@ pub fn gallery(pick: &str) -> Value {
         {"type": "keyvalue", "items": [
             {"key": "Fonts", "value": t.fonts},
             {"key": "For", "value": t.for_},
-            {"key": "Layouts", "value": "Title · Section · Title and Content · Two Content · Comparison · Title Only · Figure · Figure and Text · Two Figures · References · Closing"},
+            {"key": "Layouts", "value": "Title · Section · Title and Content · Two Content · Comparison · Title Only · Figure · Figure and Text · Two Figures · References · Closing · Statement · Big Number · Key Numbers · Picture · Three Columns · Agenda · Timeline · Table · Figure and Takeaways · Appendix"},
         ]},
         {"type": "row", "children": [
             {"type": "button", "label": "Ask agent", "action": "ask-agent", "icon": "bolt", "tone": "accent",

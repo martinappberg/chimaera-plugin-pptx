@@ -23,7 +23,7 @@ chimaera_plugin_api::export!(Pptx);
 
 #[cfg(test)]
 mod fixture_tests {
-    use crate::{checks, pptx, read, render, snapshot, zip};
+    use crate::{checks, pptx, read, render, snapshot, themes, zip};
 
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(format!("{}/tests/decks/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -82,7 +82,7 @@ mod fixture_tests {
 
     #[test]
     fn every_themes_sample_deck_passes_its_own_checks() {
-        for theme in ["academic", "classic", "business", "dark"] {
+        for theme in themes::THEMES.iter().map(|t| t.id) {
             let bytes = std::fs::read(format!(
                 "{}/themes/out/{theme}-sample.pptx",
                 env!("CARGO_MANIFEST_DIR")
@@ -90,7 +90,8 @@ mod fixture_tests {
             .unwrap();
             let z = zip::Zip::open(&bytes).unwrap();
             let deck = pptx::read(&z, &bytes).unwrap();
-            assert_eq!(deck.slides.len(), 11, "{theme}");
+            // One slide for every layout.
+            assert_eq!(deck.slides.len(), 21, "{theme}");
             let bad: Vec<String> = checks::static_checks(&deck)
                 .iter()
                 .filter(|f| f.severity != "info")
@@ -98,6 +99,41 @@ mod fixture_tests {
                 .collect();
             assert!(bad.is_empty(), "{theme}: {bad:#?}");
         }
+    }
+
+    /// Any decks, checked as `check_deck` checks them, for whoever changes a
+    /// theme: `CHECK_DECKS` names a file of lines `deck.pptx<TAB>deck.pdf`
+    /// (the PDF is LibreOffice's render; leave it out for the static checks
+    /// alone). Prints every finding, notes included, and how many ask for a
+    /// fix. `themes/README.md` has the commands.
+    #[test]
+    #[ignore = "set CHECK_DECKS to a list of decks"]
+    fn check_the_decks_a_file_names() {
+        let Ok(list) = std::env::var("CHECK_DECKS") else {
+            return;
+        };
+        let mut fix = 0;
+        for line in std::fs::read_to_string(list).unwrap().lines() {
+            let (deck_path, pdf_path) = line.split_once('\t').unwrap_or((line, ""));
+            let bytes = std::fs::read(deck_path).unwrap();
+            let z = zip::Zip::open(&bytes).unwrap();
+            let deck = pptx::read(&z, &bytes).unwrap();
+            let mut all = checks::static_checks(&deck);
+            if !pdf_path.is_empty() {
+                let pdf = std::fs::read(pdf_path).unwrap();
+                let doc = render::Doc::open(pdf.clone()).unwrap();
+                let measured = checks::Measured {
+                    pages: (0..doc.pages()).map(|i| doc.measure(i)).collect(),
+                    fonts: render::Doc::fonts(&pdf),
+                };
+                all.extend(checks::measured_checks(&deck, &measured));
+            }
+            for f in checks::sorted(all) {
+                fix += usize::from(f.severity != "info");
+                println!("{deck_path}\t{}\t{}", f.severity, f.line());
+            }
+        }
+        println!("to fix: {fix}");
     }
 
     #[test]
