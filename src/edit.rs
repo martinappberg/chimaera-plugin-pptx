@@ -1,0 +1,1748 @@
+//! `deck_edit`'s core, pure: a package's XML parts in memory (`Pkg`), small
+//! id-addressed operations applied to them as splices (everything outside a
+//! touched span stays byte for byte), and what fits no longer when the file
+//! changed since the agent last looked. No host calls here: the tool
+//! (`edit_tool`) reads the package, calls `apply`, and writes what changed.
+//!
+//! Operations live beside this file: slides and notes (`edit/slides.rs`),
+//! shapes, text and tables (`edit/shapes.rs`), pictures (`picture.rs`), and
+//! animation (`timing_write.rs`, called through the wrappers at the end of
+//! this file).
+
+pub mod shapes;
+pub mod slides;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+
+use chimaera_plugin_api::serde_json::Value;
+use roxmltree::{Document, Node};
+
+use crate::pptx::{self, Deck};
+use crate::snapshot::{ShapeSnap, SlideSnap, Snapshot};
+use crate::timing;
+use crate::zip;
+
+/// Operations in one call.
+pub const OPS_MAX: usize = 64;
+/// One call's operations as JSON.
+pub const OPS_BYTES_MAX: usize = 256 << 10;
+/// Text given to one operation (a shape's text, notes, a timeline).
+pub const TEXT_MAX: usize = 64 << 10;
+/// Loaded XML of one package (the component has 64 MiB).
+pub const XML_MAX: u64 = 12 << 20;
+/// A text an answer quotes is cut to this many characters.
+pub const QUOTE_MAX: usize = 60;
+
+pub const NS_P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+pub const NS_A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+pub const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub const NS_REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+pub const NS_CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+pub const CT_NAME: &str = "[Content_Types].xml";
+pub const PRES: &str = "ppt/presentation.xml";
+
+// ---- the package ----
+
+/// Where a new or replaced part's bytes come from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Bytes {
+    Mem(Vec<u8>),
+    /// A workspace file, streamed by the host.
+    File(String),
+    /// A file in the plugin's output folder, streamed by the host.
+    Output(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listed {
+    pub size: u64,
+    pub crc: u32,
+}
+
+/// What one write changes, in the host's terms.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Changes {
+    pub replaced: Vec<(String, Bytes)>,
+    pub added: Vec<(String, Bytes)>,
+    pub removed: Vec<String>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.replaced.is_empty() && self.added.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// A package being edited: every part's name as on disk, the XML parts
+/// loaded, and what the edit changes so far.
+#[derive(Debug, Clone, Default)]
+pub struct Pkg {
+    /// Every part of the package on disk.
+    pub listed: BTreeMap<String, Listed>,
+    /// The loaded parts as they are now (XML, relationships, content types).
+    parts: BTreeMap<String, Vec<u8>>,
+    /// A changed loaded part as it was on disk.
+    before: BTreeMap<String, Vec<u8>>,
+    /// Parts the package on disk lacks.
+    added: BTreeMap<String, Bytes>,
+    /// Parts on disk replaced by a streamed file (a picture).
+    swapped: BTreeMap<String, Bytes>,
+    removed: BTreeSet<String>,
+    /// Counts changes: a model built at one count is stale at another.
+    pub gen: u64,
+}
+
+fn lower(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
+impl Pkg {
+    /// A package from its part list and the parts that were loaded.
+    pub fn new(listed: BTreeMap<String, Listed>, parts: BTreeMap<String, Vec<u8>>) -> Pkg {
+        Pkg {
+            listed,
+            parts,
+            ..Pkg::default()
+        }
+    }
+
+    /// The part exists now.
+    pub fn has(&self, name: &str) -> bool {
+        (self.listed.contains_key(name) && !self.removed.contains(name))
+            || self.added.contains_key(name)
+    }
+
+    /// A loaded (or added in memory) part's bytes as they are now.
+    pub fn bytes(&self, name: &str) -> Option<&[u8]> {
+        if self.removed.contains(name) {
+            return None;
+        }
+        match self.added.get(name) {
+            Some(Bytes::Mem(b)) => Some(b),
+            Some(_) => None,
+            None => self.parts.get(name).map(Vec::as_slice),
+        }
+    }
+
+    /// A loaded part as text.
+    pub fn text(&self, name: &str) -> Result<&str, String> {
+        let b = self
+            .bytes(name)
+            .ok_or_else(|| format!("{name} is not in the deck"))?;
+        std::str::from_utf8(b).map_err(|_| format!("{name} is not UTF-8"))
+    }
+
+    /// Replace a part's content (a loaded part, or one added in this edit).
+    pub fn set(&mut self, name: &str, bytes: Vec<u8>) -> Result<(), String> {
+        self.gen += 1;
+        if let Some(a) = self.added.get_mut(name) {
+            *a = Bytes::Mem(bytes);
+            return Ok(());
+        }
+        if !self.has(name) {
+            return Err(format!("{name} is not in the deck"));
+        }
+        if let Some(old) = self.parts.insert(name.to_string(), bytes) {
+            self.before.entry(name.to_string()).or_insert(old);
+            Ok(())
+        } else {
+            self.parts.remove(name);
+            Err(format!("{name} was not loaded"))
+        }
+    }
+
+    /// Replace a part on disk by a streamed file (a picture's bytes).
+    pub fn swap(&mut self, name: &str, with: Bytes) -> Result<(), String> {
+        self.gen += 1;
+        if let Some(a) = self.added.get_mut(name) {
+            *a = with;
+            return Ok(());
+        }
+        if !self.has(name) {
+            return Err(format!("{name} is not in the deck"));
+        }
+        self.swapped.insert(name.to_string(), with);
+        Ok(())
+    }
+
+    /// Add a part the package lacks. A name that was on disk (even removed
+    /// in this edit) is refused: the host takes a name once per write.
+    pub fn add(&mut self, name: &str, bytes: Bytes) -> Result<(), String> {
+        let taken = |n: &String| lower(n) == lower(name);
+        if self.listed.keys().any(taken) || self.added.keys().any(taken) {
+            return Err(format!("{name} is already in the deck"));
+        }
+        self.gen += 1;
+        self.added.insert(name.to_string(), bytes);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, name: &str) -> Result<(), String> {
+        if !self.has(name) {
+            return Err(format!("{name} is not in the deck"));
+        }
+        self.gen += 1;
+        if self.added.remove(name).is_none() {
+            self.removed.insert(name.to_string());
+            self.swapped.remove(name);
+        }
+        Ok(())
+    }
+
+    /// The first `<prefix><N><ext>` no part has or had (`ppt/slides/slide`,
+    /// `.xml` → `ppt/slides/slide7.xml`), names compared without case.
+    pub fn free_name(&self, prefix: &str, ext: &str) -> String {
+        let used: BTreeSet<String> = self
+            .listed
+            .keys()
+            .chain(self.added.keys())
+            .map(|n| lower(n))
+            .collect();
+        (1u32..)
+            .map(|n| format!("{prefix}{n}{ext}"))
+            .find(|n| !used.contains(&lower(n)))
+            .unwrap_or_default()
+    }
+
+    /// Every part name there is now.
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.listed
+            .keys()
+            .filter(|n| !self.removed.contains(*n))
+            .chain(self.added.keys())
+    }
+
+    /// A changed part as it was on disk (None: unchanged or new).
+    pub fn before(&self, name: &str) -> Option<&[u8]> {
+        self.before.get(name).map(Vec::as_slice)
+    }
+
+    /// What the edit changes. A part set back to its bytes is no change.
+    pub fn changes(&self) -> Changes {
+        let mut c = Changes::default();
+        for (name, old) in &self.before {
+            if self.removed.contains(name) {
+                continue;
+            }
+            match self.parts.get(name) {
+                Some(new) if new != old => {
+                    c.replaced.push((name.clone(), Bytes::Mem(new.clone())));
+                }
+                _ => {}
+            }
+        }
+        for (name, with) in &self.swapped {
+            c.replaced.push((name.clone(), with.clone()));
+        }
+        c.added = self
+            .added
+            .iter()
+            .map(|(n, b)| (n.clone(), b.clone()))
+            .collect();
+        c.removed = self.removed.iter().cloned().collect();
+        c
+    }
+
+    /// The deck as the reader sees it now (loaded parts only: the reader
+    /// needs no media).
+    pub fn deck(&self) -> Result<Deck, String> {
+        let mut w = zip::Writer::new();
+        for name in self.names() {
+            if let Some(b) = self.bytes(name) {
+                w.stored(name, b)?;
+            }
+        }
+        let bytes = w.finish();
+        let z = zip::Zip::open(&bytes)?;
+        pptx::read(&z, &bytes)
+    }
+}
+
+/// Workspace files an operation reads (a picture's header), and pictures
+/// the tool prepared before the edit ran.
+pub trait Files {
+    /// Size and mtime (ms).
+    fn stat(&self, path: &str) -> Result<(u64, u64), String>;
+    /// At most `cap` bytes from `offset`.
+    fn read(&self, path: &str, offset: u64, cap: u32) -> Result<Vec<u8>, String>;
+    /// The PNG to store beside an SVG (found beside it, or made by the
+    /// tool before the edit): where it is and its first bytes.
+    fn fallback(&self, svg: &str) -> Option<(Bytes, Vec<u8>)>;
+}
+
+/// No files: for operations that read none.
+pub struct NoFiles;
+
+impl Files for NoFiles {
+    fn stat(&self, path: &str) -> Result<(u64, u64), String> {
+        Err(format!("{path}: no file access here"))
+    }
+    fn read(&self, path: &str, _: u64, _: u32) -> Result<Vec<u8>, String> {
+        Err(format!("{path}: no file access here"))
+    }
+    fn fallback(&self, _: &str) -> Option<(Bytes, Vec<u8>)> {
+        None
+    }
+}
+
+// ---- XML as text: escapes and splices ----
+
+/// Text content escaped; characters XML 1.0 forbids are dropped.
+pub fn esc(text: &str) -> String {
+    let mut s = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => s.push_str("&amp;"),
+            '<' => s.push_str("&lt;"),
+            '>' => s.push_str("&gt;"),
+            '\t' | '\n' | '\r' => s.push(c),
+            c if (c as u32) < 0x20 || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => s.push(c),
+        }
+    }
+    s
+}
+
+/// An attribute value escaped; characters XML 1.0 forbids are dropped.
+pub fn esc_attr(v: &str) -> String {
+    let clean: String = v
+        .chars()
+        .filter(|c| {
+            matches!(c, '\t' | '\n' | '\r')
+                || ((*c as u32) >= 0x20 && *c != '\u{fffe}' && *c != '\u{ffff}')
+        })
+        .collect();
+    pptx::escape_attr(&clean)
+}
+
+/// A span of a part replaced by new text (an empty span inserts).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Splice {
+    pub at: Range<usize>,
+    pub with: String,
+}
+
+impl Splice {
+    pub fn new(at: Range<usize>, with: impl Into<String>) -> Splice {
+        Splice {
+            at,
+            with: with.into(),
+        }
+    }
+    pub fn insert(at: usize, with: impl Into<String>) -> Splice {
+        Splice::new(at..at, with)
+    }
+}
+
+/// `xml` with the splices applied. They may come in any order; two that
+/// overlap, or one off a character boundary, are refused. Inserts at one
+/// offset keep the order they were given in.
+pub fn splice(xml: &str, mut splices: Vec<Splice>) -> Result<String, String> {
+    splices.sort_by_key(|s| s.at.start);
+    let mut out =
+        String::with_capacity(xml.len() + splices.iter().map(|s| s.with.len()).sum::<usize>());
+    let mut at = 0;
+    for s in &splices {
+        if s.at.start < at
+            || s.at.end < s.at.start
+            || s.at.end > xml.len()
+            || !xml.is_char_boundary(s.at.start)
+            || !xml.is_char_boundary(s.at.end)
+        {
+            return Err("edits overlap in the slide's XML".into());
+        }
+        out.push_str(&xml[at..s.at.start]);
+        out.push_str(&s.with);
+        at = s.at.end;
+    }
+    out.push_str(&xml[at..]);
+    Ok(out)
+}
+
+/// A part parsed; a part that isn't well-formed XML is an error to report.
+pub fn parse<'a>(name: &str, xml: &'a str) -> Result<Document<'a>, String> {
+    Document::parse(xml).map_err(|e| format!("{name}: {e}"))
+}
+
+/// The prefix an element's namespace has where `n` stands (`p`, `a`, …),
+/// with its colon; empty for the default namespace.
+pub fn prefix(n: Node, ns: &str) -> String {
+    match n.lookup_prefix(ns) {
+        Some(p) if !p.is_empty() => format!("{p}:"),
+        _ => String::new(),
+    }
+}
+
+/// The start tag's span (`<p:sp …>` or `<p:sp …/>`) of an element.
+pub fn start_tag(xml: &str, n: Node) -> Range<usize> {
+    let r = n.range();
+    let mut quote = None;
+    for (i, b) in xml.as_bytes()[r.start..r.end].iter().enumerate() {
+        match (quote, *b) {
+            (None, b'"') | (None, b'\'') => quote = Some(*b),
+            (Some(q), b) if b == q => quote = None,
+            (None, b'>') => return r.start..r.start + i + 1,
+            _ => {}
+        }
+    }
+    r
+}
+
+/// Where an element's content ends (the offset of its `</tag>`); None for
+/// a self-closing element.
+pub fn content_end(xml: &str, n: Node) -> Option<usize> {
+    let r = n.range();
+    let open = start_tag(xml, n);
+    if xml[open.clone()].ends_with("/>") {
+        return None;
+    }
+    xml[..r.end].rfind("</").filter(|at| *at >= open.end)
+}
+
+/// An attribute's value span (between the quotes) in an element's start
+/// tag, by the name as written (`id`, `r:id`).
+pub fn attr_span(xml: &str, n: Node, written: &str) -> Option<Range<usize>> {
+    let tag = start_tag(xml, n);
+    let b = xml.as_bytes();
+    let mut i = tag.start;
+    // Skip the element's name.
+    while i < tag.end && !b[i].is_ascii_whitespace() && b[i] != b'>' && b[i] != b'/' {
+        i += 1;
+    }
+    while i < tag.end {
+        while i < tag.end && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_at = i;
+        while i < tag.end
+            && b[i] != b'='
+            && !b[i].is_ascii_whitespace()
+            && b[i] != b'>'
+            && b[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &xml[name_at..i];
+        while i < tag.end && (b[i].is_ascii_whitespace() || b[i] == b'=') {
+            i += 1;
+        }
+        if i >= tag.end || (b[i] != b'"' && b[i] != b'\'') {
+            return None;
+        }
+        let q = b[i];
+        let from = i + 1;
+        i = from;
+        while i < tag.end && b[i] != q {
+            i += 1;
+        }
+        if name == written {
+            return Some(from..i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Set an attribute on an element's start tag: its value replaced when it
+/// is there, else ` name="value"` added at the tag's end.
+pub fn set_attr(xml: &str, n: Node, written: &str, value: &str) -> Splice {
+    match attr_span(xml, n, written) {
+        Some(span) => Splice::new(span, esc_attr(value)),
+        None => {
+            let tag = start_tag(xml, n);
+            let at = if xml[tag.clone()].ends_with("/>") {
+                tag.end - 2
+            } else {
+                tag.end - 1
+            };
+            Splice::insert(at, format!(" {written}=\"{}\"", esc_attr(value)))
+        }
+    }
+}
+
+/// Remove an attribute (with the space before it), if it is there.
+pub fn drop_attr(xml: &str, n: Node, written: &str) -> Option<Splice> {
+    let span = attr_span(xml, n, written)?;
+    let from = xml[..span.start].rfind(written)?;
+    let from = xml[..from]
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_whitespace())
+        .last()
+        .map_or(from, |(i, _)| i);
+    Some(Splice::new(from..span.end + 1, ""))
+}
+
+// ---- relationships and content types ----
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rel {
+    pub id: String,
+    /// The full `Type` URI.
+    pub kind: String,
+    /// `Target` as written.
+    pub target: String,
+    pub external: bool,
+}
+
+impl Rel {
+    /// The type's last segment: `slideLayout`, `image`, `notesSlide`, …
+    pub fn short(&self) -> &str {
+        self.kind.rsplit('/').next().unwrap_or(&self.kind)
+    }
+}
+
+pub const REL_BASE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+
+/// A part's relationships (none when it has no relationships part).
+pub fn rels(pkg: &Pkg, part: &str) -> Result<Vec<Rel>, String> {
+    let name = pptx::rels_name(part);
+    if !pkg.has(&name) {
+        return Ok(Vec::new());
+    }
+    let text = pkg.text(&name)?;
+    let doc = parse(&name, text)?;
+    Ok(doc
+        .root_element()
+        .children()
+        .filter(|n| n.has_tag_name((NS_REL, "Relationship")))
+        .filter_map(|r| {
+            Some(Rel {
+                id: r.attribute("Id")?.to_string(),
+                kind: r.attribute("Type")?.to_string(),
+                target: r.attribute("Target")?.to_string(),
+                external: r.attribute("TargetMode") == Some("External"),
+            })
+        })
+        .collect())
+}
+
+/// The part a relationship of `part` points to (internal ones).
+pub fn rel_target(part: &str, rel: &Rel) -> String {
+    pptx::resolve(part, &rel.target)
+}
+
+/// `to` as a relationship target written in `from`'s relationships
+/// (`ppt/slides/slide1.xml` → `ppt/media/image1.png` is `../media/image1.png`).
+pub fn relative(from: &str, to: &str) -> String {
+    let a: Vec<&str> = from.split('/').collect();
+    let b: Vec<&str> = to.split('/').collect();
+    let dir = &a[..a.len().saturating_sub(1)];
+    let same = dir.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    let mut out: Vec<&str> = vec![".."; dir.len() - same];
+    out.extend(&b[same..]);
+    out.join("/")
+}
+
+/// Add a relationship from `part` to the package part `to`; the id it got.
+/// The relationships part is made when `part` has none.
+pub fn add_rel(pkg: &mut Pkg, part: &str, kind: &str, to: &str) -> Result<String, String> {
+    add_rel_as(pkg, part, kind, &relative(part, to), false)
+}
+
+/// Add a relationship with the target as given (`external`: a link).
+pub fn add_rel_as(
+    pkg: &mut Pkg,
+    part: &str,
+    kind: &str,
+    target: &str,
+    external: bool,
+) -> Result<String, String> {
+    let name = pptx::rels_name(part);
+    let have = rels(pkg, part)?;
+    let id = (1u32..)
+        .map(|n| format!("rId{n}"))
+        .find(|id| have.iter().all(|r| !r.id.eq_ignore_ascii_case(id)))
+        .unwrap_or_default();
+    let mode = if external {
+        " TargetMode=\"External\""
+    } else {
+        ""
+    };
+    let rel = format!(
+        "<Relationship Id=\"{id}\" Type=\"{}\" Target=\"{}\"{mode}/>",
+        esc_attr(kind),
+        esc_attr(target)
+    );
+    if !pkg.has(&name) {
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{NS_REL}\">{rel}</Relationships>"
+        );
+        pkg.add(&name, Bytes::Mem(xml.into_bytes()))?;
+        return Ok(id);
+    }
+    let text = pkg.text(&name)?.to_string();
+    let new = {
+        let doc = parse(&name, &text)?;
+        let root = doc.root_element();
+        match content_end(&text, root) {
+            Some(at) => splice(&text, vec![Splice::insert(at, rel)])?,
+            None => {
+                let tag = start_tag(&text, root);
+                let open = format!("{}>{rel}</Relationships>", &text[tag.start..tag.end - 2]);
+                splice(&text, vec![Splice::new(tag, open)])?
+            }
+        }
+    };
+    pkg.set(&name, new.into_bytes())?;
+    Ok(id)
+}
+
+/// Remove a relationship of `part` by id (nothing when it has none such).
+pub fn drop_rel(pkg: &mut Pkg, part: &str, id: &str) -> Result<(), String> {
+    let name = pptx::rels_name(part);
+    if !pkg.has(&name) {
+        return Ok(());
+    }
+    let text = pkg.text(&name)?.to_string();
+    let cut = {
+        let doc = parse(&name, &text)?;
+        doc.root_element()
+            .children()
+            .find(|n| n.has_tag_name((NS_REL, "Relationship")) && n.attribute("Id") == Some(id))
+            .map(|n| n.range())
+    };
+    if let Some(r) = cut {
+        pkg.set(&name, splice(&text, vec![Splice::new(r, "")])?.into_bytes())?;
+    }
+    Ok(())
+}
+
+fn content_types_edit(
+    pkg: &mut Pkg,
+    f: impl FnOnce(&str, Node) -> Option<Splice>,
+) -> Result<(), String> {
+    let text = pkg.text(CT_NAME)?.to_string();
+    let s = {
+        let doc = parse(CT_NAME, &text)?;
+        f(&text, doc.root_element())
+    };
+    if let Some(s) = s {
+        pkg.set(CT_NAME, splice(&text, vec![s])?.into_bytes())?;
+    }
+    Ok(())
+}
+
+/// `<Default Extension=ext ContentType=…/>`, unless the extension has one.
+pub fn ensure_default(pkg: &mut Pkg, ext: &str, content_type: &str) -> Result<(), String> {
+    content_types_edit(pkg, |text, root| {
+        let has = root.children().any(|n| {
+            n.has_tag_name((NS_CT, "Default"))
+                && n.attribute("Extension")
+                    .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+        });
+        if has {
+            return None;
+        }
+        // Defaults come before overrides: right after the root's start tag.
+        let at = start_tag(text, root).end;
+        Some(Splice::insert(
+            at,
+            format!(
+                "<Default Extension=\"{}\" ContentType=\"{}\"/>",
+                esc_attr(ext),
+                esc_attr(content_type)
+            ),
+        ))
+    })
+}
+
+/// `<Override PartName="/part" ContentType=…/>`, unless the part has one.
+pub fn ensure_override(pkg: &mut Pkg, part: &str, content_type: &str) -> Result<(), String> {
+    let want = format!("/{part}");
+    content_types_edit(pkg, |text, root| {
+        let has = root.children().any(|n| {
+            n.has_tag_name((NS_CT, "Override"))
+                && n.attribute("PartName")
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&want))
+        });
+        if has {
+            return None;
+        }
+        let at = content_end(text, root)?;
+        Some(Splice::insert(
+            at,
+            format!(
+                "<Override PartName=\"{}\" ContentType=\"{}\"/>",
+                esc_attr(&want),
+                esc_attr(content_type)
+            ),
+        ))
+    })
+}
+
+/// Remove a part's override (a removed part must not keep one).
+pub fn drop_override(pkg: &mut Pkg, part: &str) -> Result<(), String> {
+    let want = format!("/{part}");
+    content_types_edit(pkg, |_, root| {
+        root.children()
+            .find(|n| {
+                n.has_tag_name((NS_CT, "Override"))
+                    && n.attribute("PartName")
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&want))
+            })
+            .map(|n| Splice::new(n.range(), ""))
+    })
+}
+
+// ---- slides and shapes, found in the XML ----
+
+/// A slide in `ppt/presentation.xml`'s list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlideAt {
+    pub id: u32,
+    /// 1-based position in the show.
+    pub pos: usize,
+    pub part: String,
+    /// Its relationship id in `ppt/_rels/presentation.xml.rels`.
+    pub rid: String,
+}
+
+/// The deck's slides in the show's order.
+pub fn slide_list(pkg: &Pkg) -> Result<Vec<SlideAt>, String> {
+    let text = pkg.text(PRES)?;
+    let doc = parse(PRES, text)?;
+    let prels = rels(pkg, PRES)?;
+    let Some(list) = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name((NS_P, "sldIdLst")))
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(list
+        .children()
+        .filter(|n| n.has_tag_name((NS_P, "sldId")))
+        .filter_map(|s| {
+            let rid = s.attribute((NS_R, "id"))?;
+            let rel = prels.iter().find(|r| r.id == rid)?;
+            Some((
+                s.attribute("id")?.parse().ok()?,
+                rid.to_string(),
+                rel_target(PRES, rel),
+            ))
+        })
+        .enumerate()
+        .map(|(i, (id, rid, part))| SlideAt {
+            id,
+            pos: i + 1,
+            part,
+            rid,
+        })
+        .collect())
+}
+
+/// The slide with this id.
+pub fn slide_at(pkg: &Pkg, id: u32) -> Result<SlideAt, Fail> {
+    slide_list(pkg)
+        .map_err(Fail::Bad)?
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| Fail::Gone(format!("slide {id} is not in the deck")))
+}
+
+/// A shape element found in a slide's XML.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeAt {
+    /// The whole element.
+    pub range: Range<usize>,
+    /// What to move or delete with it: the `mc:AlternateContent` that wraps
+    /// it, else the element itself.
+    pub outer: Range<usize>,
+    /// `sp`, `pic`, `graphicFrame`, `cxnSp`, `grpSp` or `contentPart`.
+    pub elem: String,
+    pub id: u32,
+    pub name: String,
+    pub cid: Option<String>,
+    /// The group (its id) it sits in.
+    pub group: Option<u32>,
+    /// It is a placeholder: `(type, idx)` as written (type `body` and idx 0
+    /// when left out… as written: None for an attribute not there).
+    pub ph: Option<(Option<String>, Option<String>)>,
+}
+
+fn is_shape(n: Node) -> bool {
+    n.is_element()
+        && matches!(
+            n.tag_name().name(),
+            "sp" | "pic" | "graphicFrame" | "cxnSp" | "grpSp" | "contentPart"
+        )
+}
+
+fn nv<'a, 'i>(n: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    n.children()
+        .find(|c| c.is_element() && c.tag_name().name().starts_with("nv"))
+}
+
+fn shape_of(n: Node, outer: Range<usize>, group: Option<u32>) -> ShapeAt {
+    let nvp = nv(n);
+    let c = nvp.and_then(|v| v.children().find(|c| c.has_tag_name((NS_P, "cNvPr"))));
+    let ph = nvp
+        .and_then(|v| v.children().find(|c| c.has_tag_name((NS_P, "nvPr"))))
+        .and_then(|v| v.children().find(|c| c.has_tag_name((NS_P, "ph"))))
+        .map(|p| {
+            (
+                p.attribute("type").map(str::to_string),
+                p.attribute("idx").map(str::to_string),
+            )
+        });
+    ShapeAt {
+        range: n.range(),
+        outer,
+        elem: n.tag_name().name().to_string(),
+        id: c
+            .and_then(|c| c.attribute("id"))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        name: c
+            .and_then(|c| c.attribute("name"))
+            .unwrap_or("")
+            .to_string(),
+        cid: c.and_then(|c| {
+            c.descendants()
+                .find(|d| d.tag_name().name() == "creationId")
+                .and_then(|d| d.attribute("id"))
+                .map(str::to_string)
+        }),
+        group,
+        ph,
+    }
+}
+
+fn shapes_in(tree: Node, group: Option<u32>, depth: u32, out: &mut Vec<ShapeAt>) {
+    for n in tree.children().filter(|c| c.is_element()) {
+        if n.tag_name().name() == "AlternateContent" {
+            // As the reader does: the first Choice's shapes, else the
+            // Fallback's; the wrapper moves and goes with them.
+            let before = out.len();
+            for branch in ["Choice", "Fallback"] {
+                if out.len() > before {
+                    break;
+                }
+                if let Some(b) = n.children().find(|c| c.tag_name().name() == branch) {
+                    shapes_in(b, group, depth, out);
+                }
+            }
+            for s in &mut out[before..] {
+                if s.group == group {
+                    s.outer = n.range();
+                }
+            }
+            continue;
+        }
+        if !is_shape(n) {
+            continue;
+        }
+        let s = shape_of(n, n.range(), group);
+        let id = s.id;
+        out.push(s);
+        if n.tag_name().name() == "grpSp" && depth < pptx::GROUP_DEPTH_MAX {
+            shapes_in(n, Some(id), depth + 1, out);
+        }
+    }
+}
+
+/// The slide's `p:spTree`.
+pub fn sp_tree<'a, 'i>(doc: &'a Document<'i>) -> Option<Node<'a, 'i>> {
+    doc.root_element()
+        .children()
+        .find(|n| n.has_tag_name((NS_P, "cSld")))?
+        .children()
+        .find(|n| n.has_tag_name((NS_P, "spTree")))
+}
+
+/// Every shape of a slide (or layout) part, back to front, groups before
+/// what they hold: the reader's order.
+pub fn shapes_at(part: &str, xml: &str) -> Result<Vec<ShapeAt>, String> {
+    let doc = parse(part, xml)?;
+    let mut out = Vec::new();
+    if let Some(tree) = sp_tree(&doc) {
+        shapes_in(tree, None, 0, &mut out);
+    }
+    Ok(out)
+}
+
+/// What an operation says to pick one shape: `257/5`, with `name` and `cid`
+/// as checks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeRef {
+    pub slide: u32,
+    pub id: u32,
+    pub name: Option<String>,
+    pub cid: Option<String>,
+}
+
+/// The shape a reference names, in the slide's XML as it is now. A check
+/// that fails, or an id two shapes share, says so.
+pub fn shape_at(part: &str, xml: &str, r: &ShapeRef) -> Result<ShapeAt, Fail> {
+    let all = shapes_at(part, xml).map_err(Fail::Bad)?;
+    let mut hits: Vec<&ShapeAt> = all.iter().filter(|s| s.id == r.id).collect();
+    if hits.is_empty() {
+        return Err(Fail::Gone(format!(
+            "slide {} has no shape #{}",
+            r.slide, r.id
+        )));
+    }
+    if hits.len() > 1 {
+        if let Some(name) = &r.name {
+            hits.retain(|s| s.name == *name);
+        }
+        if hits.len() != 1 {
+            return Err(Fail::Bad(format!(
+                "slide {}: {} shapes have id #{} (a script repeated it); name the one you mean with \"name\", or let PowerPoint repair the ids by saving the deck there",
+                r.slide,
+                all.iter().filter(|s| s.id == r.id).count(),
+                r.id
+            )));
+        }
+    }
+    let s = hits[0];
+    if let Some(name) = r.name.as_ref().filter(|n| **n != s.name) {
+        return Err(Fail::Gone(format!(
+            "slide {} #{} is named {}, not {}",
+            r.slide,
+            r.id,
+            timing::label(&s.name),
+            timing::label(name)
+        )));
+    }
+    if let Some(cid) = r
+        .cid
+        .as_ref()
+        .filter(|c| Some(c.as_str()) != s.cid.as_deref())
+    {
+        return Err(Fail::Gone(format!(
+            "slide {} #{} has another creation id than {}: it is not the shape you read",
+            r.slide,
+            r.id,
+            timing::label(cid)
+        )));
+    }
+    Ok(s.clone())
+}
+
+/// A shape id no shape of the slide has: one more than the largest.
+pub fn free_shape_id(part: &str, xml: &str) -> Result<u32, String> {
+    let all = shapes_at(part, xml)?;
+    // The tree itself has an id too (usually 1).
+    let doc = parse(part, xml)?;
+    let tree_id = sp_tree(&doc)
+        .and_then(nv)
+        .and_then(|v| v.children().find(|c| c.has_tag_name((NS_P, "cNvPr"))))
+        .and_then(|c| c.attribute("id"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1);
+    let max = all.iter().map(|s| s.id).max().unwrap_or(0).max(tree_id);
+    max.checked_add(1)
+        .filter(|v| *v < 0x7fff_ffff)
+        .ok_or_else(|| "the slide's shape ids are used up".to_string())
+}
+
+// ---- operations ----
+
+/// Why an operation didn't run.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fail {
+    /// The request is wrong (a missing argument, a value out of range, a
+    /// thing this tool doesn't do): nothing of the call is written.
+    Bad(String),
+    /// What it names isn't in the file (any more), or a check (`name`,
+    /// `cid`, `from`) fails. When the file changed since the agent looked,
+    /// only this operation is left out and said so; otherwise it is the
+    /// agent's mistake, as `Bad`.
+    Gone(String),
+}
+
+impl Fail {
+    pub fn text(&self) -> &str {
+        match self {
+            Fail::Bad(s) | Fail::Gone(s) => s,
+        }
+    }
+}
+
+impl From<String> for Fail {
+    fn from(s: String) -> Fail {
+        Fail::Bad(s)
+    }
+}
+
+/// What an operation made, for `@n` in later operations and the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Made {
+    Slide(u32),
+    Shape { slide: u32, id: u32 },
+}
+
+/// An operation that ran.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Done {
+    /// What changed, one line, in `deck_read`'s words (`slide 258 #5 "Body":
+    /// text is now "…"`). Deck strings in it are quoted with `timing::label`
+    /// or cut with `read::excerpt`.
+    pub line: String,
+    pub made: Option<Made>,
+    /// Things the agent should know (an effect now points at a paragraph
+    /// that is gone, a picture was upscaled, …).
+    pub notes: Vec<String>,
+    /// Slides (ids) whose timeline the answer should print as it is now.
+    pub timelines: Vec<u32>,
+}
+
+impl Done {
+    pub fn line(line: impl Into<String>) -> Done {
+        Done {
+            line: line.into(),
+            ..Done::default()
+        }
+    }
+}
+
+/// What operations work in: the package, files, and what earlier
+/// operations of the call made.
+pub struct Cx<'a> {
+    pub pkg: &'a mut Pkg,
+    pub files: &'a dyn Files,
+    /// Randomness for new creation ids (from the clock; not a secret).
+    pub seed: u64,
+    /// `made[i]`: what operation i+1 made.
+    pub made: Vec<Option<Made>>,
+    model: Option<(u64, Deck)>,
+}
+
+impl<'a> Cx<'a> {
+    pub fn new(pkg: &'a mut Pkg, files: &'a dyn Files, seed: u64) -> Cx<'a> {
+        Cx {
+            pkg,
+            files,
+            seed,
+            made: Vec::new(),
+            model: None,
+        }
+    }
+
+    /// The deck as the reader sees it now (inherited boxes, layouts'
+    /// names, paragraph counts). Rebuilt only after a change: ask for it
+    /// when the XML alone doesn't say.
+    pub fn model(&mut self) -> Result<&Deck, String> {
+        if self.model.as_ref().is_none_or(|(g, _)| *g != self.pkg.gen) {
+            self.model = Some((self.pkg.gen, self.pkg.deck()?));
+        }
+        Ok(&self.model.as_ref().expect("just set").1)
+    }
+
+    /// The next pseudo-random number (xorshift), for ids.
+    pub fn random(&mut self) -> u64 {
+        let mut x = self.seed | 1;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.seed = x;
+        x
+    }
+
+    /// A slide argument: an id (`257`, `"257"`, `"id:257"`) or `"@2"`, the
+    /// slide operation 2 of this call made.
+    pub fn slide_arg(&self, a: &Value, key: &str) -> Result<u32, Fail> {
+        let v = &a[key];
+        if let Some(n) = v.as_u64() {
+            return u32::try_from(n)
+                .map_err(|_| Fail::Bad(format!("{key}: {n} is not a slide id")));
+        }
+        let s = v
+            .as_str()
+            .ok_or_else(|| {
+                Fail::Bad(format!(
+                    "give `{key}`: a slide id, as deck_read prints it (slide 257)"
+                ))
+            })?
+            .trim();
+        if let Some(n) = s.strip_prefix('@') {
+            return match self.made_by(n)? {
+                Made::Slide(id) => Ok(id),
+                Made::Shape { slide, .. } => Ok(slide),
+            };
+        }
+        s.strip_prefix("id:").unwrap_or(s).parse().map_err(|_| {
+            Fail::Bad(format!(
+                "{key}: {} is not a slide id (deck_read prints them: slide 257)",
+                timing::label(s)
+            ))
+        })
+    }
+
+    fn made_by(&self, n: &str) -> Result<Made, Fail> {
+        let i: usize = n
+            .parse()
+            .ok()
+            .filter(|i| *i >= 1)
+            .ok_or_else(|| Fail::Bad(format!("@{n}: give an operation's number, like @1")))?;
+        self.made.get(i - 1).copied().flatten().ok_or_else(|| {
+            Fail::Bad(format!(
+                "@{i}: no earlier operation {i} of this call made a slide or shape"
+            ))
+        })
+    }
+
+    /// A shape argument: `"257/5"` (slide id / shape id), or `"@3"`, the
+    /// shape operation 3 made; `name` and `cid` beside it are checks.
+    pub fn shape_arg(&self, a: &Value, key: &str) -> Result<ShapeRef, Fail> {
+        let s = a[key]
+            .as_str()
+            .ok_or_else(|| {
+                Fail::Bad(format!(
+                    "give `{key}`: \"<slide id>/<shape id>\", like \"257/5\""
+                ))
+            })?
+            .trim();
+        let (slide, id) = if let Some(n) = s.strip_prefix('@').filter(|n| !n.contains('/')) {
+            match self.made_by(n)? {
+                Made::Shape { slide, id } => (slide, id),
+                Made::Slide(_) => {
+                    return Err(Fail::Bad(format!(
+                        "{key}: operation {n} made a slide, not a shape"
+                    )))
+                }
+            }
+        } else {
+            let bad = || {
+                Fail::Bad(format!(
+                    "{key}: {} is not \"<slide id>/<shape id>\" (like \"257/5\")",
+                    timing::label(s)
+                ))
+            };
+            let (sl, sh) = s.split_once('/').ok_or_else(bad)?;
+            let slide = if let Some(n) = sl.strip_prefix('@') {
+                match self.made_by(n)? {
+                    Made::Slide(id) => id,
+                    Made::Shape { slide, .. } => slide,
+                }
+            } else {
+                sl.strip_prefix("id:")
+                    .unwrap_or(sl)
+                    .parse()
+                    .map_err(|_| bad())?
+            };
+            (
+                slide,
+                sh.trim_start_matches('#').parse().map_err(|_| bad())?,
+            )
+        };
+        Ok(ShapeRef {
+            slide,
+            id,
+            name: a["name"].as_str().map(str::to_string),
+            cid: a["cid"].as_str().map(str::to_string),
+        })
+    }
+
+    /// The slide's part and its XML now.
+    pub fn slide_xml(&self, id: u32) -> Result<(SlideAt, String), Fail> {
+        let at = slide_at(self.pkg, id)?;
+        let xml = self.pkg.text(&at.part).map_err(Fail::Bad)?.to_string();
+        Ok((at, xml))
+    }
+}
+
+/// A text argument within `TEXT_MAX`.
+pub fn text_arg<'v>(a: &'v Value, key: &str) -> Result<&'v str, Fail> {
+    let s = a[key]
+        .as_str()
+        .ok_or_else(|| Fail::Bad(format!("give `{key}` (text)")))?;
+    if s.len() > TEXT_MAX {
+        return Err(Fail::Bad(format!(
+            "{key}: over {} KiB of text",
+            TEXT_MAX >> 10
+        )));
+    }
+    Ok(s)
+}
+
+/// Inches → EMU, for a box argument (at most 100 in, at least -100).
+pub fn emu_arg(v: &Value, what: &str) -> Result<i64, Fail> {
+    let f = v
+        .as_f64()
+        .filter(|f| f.is_finite() && f.abs() <= 100.0)
+        .ok_or_else(|| Fail::Bad(format!("{what}: give inches, like 1.25")))?;
+    Ok((f * pptx::EMU_IN).round() as i64)
+}
+
+/// A `box` argument `{x, y, w, h}` in inches (as deck_read prints boxes).
+pub fn box_arg(a: &Value, key: &str) -> Result<pptx::Rect, Fail> {
+    let b = &a[key];
+    if !b.is_object() {
+        return Err(Fail::Bad(format!(
+            "give `{key}`: {{\"x\": 1, \"y\": 1.5, \"w\": 6, \"h\": 3}} in inches"
+        )));
+    }
+    let r = pptx::Rect {
+        x: emu_arg(&b["x"], "box x")?,
+        y: emu_arg(&b["y"], "box y")?,
+        w: emu_arg(&b["w"], "box w")?,
+        h: emu_arg(&b["h"], "box h")?,
+    };
+    if r.w <= 0 || r.h <= 0 {
+        return Err(Fail::Bad("box: w and h must be over 0".into()));
+    }
+    Ok(r)
+}
+
+/// What an operation reads or changes: what a person's change since the
+/// agent's last look would be overwritten by.
+#[derive(Debug, Clone, PartialEq)]
+enum Touch {
+    /// The shape's text.
+    Text(ShapeRef),
+    /// Its box.
+    Box(ShapeRef),
+    /// Its name.
+    Name(ShapeRef),
+    /// All of it (deleting it).
+    Shape(ShapeRef),
+    Notes(u32),
+    Hidden(u32),
+    Transition(u32),
+    Effects(u32),
+    /// Everything on the slide (deleting it).
+    Slide(u32),
+}
+
+/// The operations, by name: what each touches (for the changed-file
+/// check) and the function that runs it.
+type Run = fn(&mut Cx, &Value) -> Result<Done, Fail>;
+
+fn op_fn(name: &str) -> Option<Run> {
+    Some(match name {
+        "add_slide" => slides::add_slide,
+        "duplicate_slide" => slides::duplicate_slide,
+        "delete_slide" => slides::delete_slide,
+        "move_slide" => slides::move_slide,
+        "hide_slide" => slides::hide_slide,
+        "set_notes" => slides::set_notes,
+        "morph_from" => slides::morph_from,
+        "set_text" => shapes::set_text,
+        "set_box" => shapes::set_box,
+        "rename" => shapes::rename,
+        "delete_shape" => shapes::delete_shape,
+        "z_order" => shapes::z_order,
+        "add_text" => shapes::add_text,
+        "add_table" => shapes::add_table,
+        "add_picture" => crate::picture::add_picture,
+        "replace_picture" => crate::picture::replace_picture,
+        "set_transition" => set_transition,
+        "add_effect" => add_effect,
+        "remove_effect" => remove_effect,
+        "set_timeline" => set_timeline,
+        _ => return None,
+    })
+}
+
+/// Every operation's name, for the error that lists them.
+pub const OPS: &[&str] = &[
+    "add_slide",
+    "duplicate_slide",
+    "delete_slide",
+    "move_slide",
+    "hide_slide",
+    "set_notes",
+    "set_text",
+    "set_box",
+    "rename",
+    "delete_shape",
+    "z_order",
+    "add_text",
+    "add_table",
+    "add_picture",
+    "replace_picture",
+    "set_transition",
+    "morph_from",
+    "add_effect",
+    "remove_effect",
+    "set_timeline",
+];
+
+fn touches(cx: &Cx, name: &str, a: &Value) -> Vec<Touch> {
+    let slide = |k: &str| cx.slide_arg(a, k).ok();
+    let shape = || cx.shape_arg(a, "shape").ok();
+    let one = |t: Option<Touch>| t.into_iter().collect();
+    match name {
+        "delete_slide" => one(slide("slide").map(Touch::Slide)),
+        "hide_slide" => one(slide("slide").map(Touch::Hidden)),
+        "set_notes" => one(slide("slide").map(Touch::Notes)),
+        "set_text" => one(shape().map(Touch::Text)),
+        "set_box" => one(shape().map(Touch::Box)),
+        "rename" => one(shape().map(Touch::Name)),
+        "delete_shape" => one(shape().map(Touch::Shape)),
+        "set_transition" => one(slide("slide").map(Touch::Transition)),
+        "add_effect" | "remove_effect" | "set_timeline" => one(slide("slide").map(Touch::Effects)),
+        _ => Vec::new(),
+    }
+}
+
+fn find_slide(s: &Snapshot, id: u32) -> Option<&SlideSnap> {
+    s.slides.iter().find(|x| x.id == id)
+}
+
+fn find_shape<'s>(s: &'s Snapshot, r: &ShapeRef) -> Option<&'s ShapeSnap> {
+    let mut hits = find_slide(s, r.slide)?
+        .shapes
+        .iter()
+        .filter(|x| x.id == r.id && r.name.as_ref().is_none_or(|n| *n == x.name));
+    let first = hits.next()?;
+    hits.next().is_none().then_some(first)
+}
+
+fn cut(s: &str) -> String {
+    timing::label(&crate::read::excerpt(s, QUOTE_MAX))
+}
+
+/// What changed, between what the agent saw (`seen`) and the file now
+/// (`now`), in the thing an operation touches: the reason to leave the
+/// operation out. None: nothing it would overwrite changed.
+fn conflict(seen: &Snapshot, now: &Snapshot, t: &Touch) -> Option<String> {
+    let slide_gone = |id: u32| {
+        (find_slide(seen, id).is_some() && find_slide(now, id).is_none())
+            .then(|| format!("slide {id} was deleted since your last look"))
+    };
+    let shape = |r: &ShapeRef, what: &dyn Fn(&ShapeSnap, &ShapeSnap) -> Option<String>| {
+        if let Some(gone) = slide_gone(r.slide) {
+            return Some(gone);
+        }
+        let old = find_shape(seen, r)?;
+        match find_shape(now, r) {
+            None => Some(format!(
+                "slide {} #{} {} was deleted or renumbered since your last look",
+                r.slide,
+                r.id,
+                timing::label(&old.name)
+            )),
+            Some(new) => what(old, new),
+        }
+    };
+    let who = |r: &ShapeRef| format!("slide {} #{}", r.slide, r.id);
+    match t {
+        Touch::Text(r) => shape(r, &|a, b| {
+            (a.text_hash != b.text_hash).then(|| {
+                format!(
+                    "{}: its text changed since your last look (now {})",
+                    who(r),
+                    cut(&b.text)
+                )
+            })
+        }),
+        Touch::Box(r) => shape(r, &|a, b| {
+            (a.rect != b.rect)
+                .then(|| format!("{}: it was moved or resized since your last look", who(r)))
+        }),
+        Touch::Name(r) => shape(r, &|a, b| {
+            (a.name != b.name).then(|| {
+                format!(
+                    "{}: it was renamed since your last look (now {})",
+                    who(r),
+                    timing::label(&b.name)
+                )
+            })
+        }),
+        Touch::Shape(r) => shape(r, &|a, b| {
+            (a != b).then(|| format!("{}: it was changed since your last look", who(r)))
+        }),
+        Touch::Notes(id) => slide_gone(*id).or_else(|| {
+            let (a, b) = (find_slide(seen, *id)?, find_slide(now, *id)?);
+            (a.notes != b.notes)
+                .then(|| format!("slide {id}: its notes changed since your last look"))
+        }),
+        Touch::Hidden(id) => slide_gone(*id).or_else(|| {
+            let (a, b) = (find_slide(seen, *id)?, find_slide(now, *id)?);
+            (a.hidden != b.hidden).then(|| {
+                format!(
+                    "slide {id}: it was {} since your last look",
+                    if b.hidden { "hidden" } else { "shown again" }
+                )
+            })
+        }),
+        Touch::Transition(id) => slide_gone(*id).or_else(|| {
+            let (a, b) = (find_slide(seen, *id)?, find_slide(now, *id)?);
+            (a.transition != b.transition)
+                .then(|| format!("slide {id}: its transition changed since your last look"))
+        }),
+        Touch::Effects(id) => slide_gone(*id).or_else(|| {
+            let (a, b) = (find_slide(seen, *id)?, find_slide(now, *id)?);
+            (a.effects != b.effects)
+                .then(|| format!("slide {id}: its animation changed since your last look"))
+        }),
+        Touch::Slide(id) => slide_gone(*id).or_else(|| {
+            let (a, b) = (find_slide(seen, *id)?, find_slide(now, *id)?);
+            let same = a.hidden == b.hidden
+                && a.notes == b.notes
+                && a.transition == b.transition
+                && a.effects == b.effects
+                && a.shapes == b.shapes;
+            (!same).then(|| format!("slide {id}: it was changed since your last look"))
+        }),
+    }
+}
+
+/// One operation's end.
+#[derive(Debug, Clone, PartialEq)]
+pub enum End {
+    Done(Done),
+    /// Left out: it no longer fits the file (a person's change stands).
+    Left(String),
+}
+
+/// A call's operations applied to the package.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Applied {
+    /// One per operation, in order: its name and its end.
+    pub ends: Vec<(String, End)>,
+}
+
+impl Applied {
+    pub fn done(&self) -> usize {
+        self.ends
+            .iter()
+            .filter(|(_, e)| matches!(e, End::Done(_)))
+            .count()
+    }
+    pub fn left(&self) -> usize {
+        self.ends.len() - self.done()
+    }
+}
+
+/// The call's operations checked before anything runs: a list of 1 to
+/// `OPS_MAX` objects, each naming a known `op`.
+pub fn check_ops(ops: &Value) -> Result<&Vec<Value>, String> {
+    let list = ops
+        .as_array()
+        .filter(|l| !l.is_empty())
+        .ok_or("give `ops`: a list of operations, like [{\"op\": \"set_text\", \"shape\": \"257/5\", \"text\": \"…\"}]")?;
+    if list.len() > OPS_MAX {
+        return Err(format!(
+            "{} operations: at most {OPS_MAX} in one call (send the rest in the next)",
+            list.len()
+        ));
+    }
+    if ops.to_string().len() > OPS_BYTES_MAX {
+        return Err(format!(
+            "the operations are over {} KiB",
+            OPS_BYTES_MAX >> 10
+        ));
+    }
+    for (i, op) in list.iter().enumerate() {
+        let name = op["op"].as_str().unwrap_or("");
+        if name != "create" && op_fn(name).is_none() {
+            return Err(format!(
+                "operation {}: {} is not an operation. They are: create, {}",
+                i + 1,
+                timing::label(name),
+                OPS.join(", ")
+            ));
+        }
+        if name == "create" && i > 0 {
+            return Err("create starts a new deck: it must be the first operation".into());
+        }
+    }
+    Ok(list)
+}
+
+/// Apply `ops` (after `check_ops`; a leading `create` is the tool's and is
+/// skipped here) to the package. `changed`: the file is not the one the
+/// agent last looked at, as `(seen, now)` snapshots; then an operation
+/// whose target a person changed, or whose target is gone, is left out and
+/// said so, and the rest run. Without it any failure refuses the call:
+/// `Err` with the operation's number, nothing to write.
+pub fn apply(
+    cx: &mut Cx,
+    ops: &[Value],
+    changed: Option<(&Snapshot, &Snapshot)>,
+) -> Result<Applied, String> {
+    let mut out = Applied::default();
+    for (i, op) in ops.iter().enumerate() {
+        let name = op["op"].as_str().unwrap_or("").to_string();
+        if name == "create" {
+            cx.made.push(None);
+            out.ends.push((name, End::Done(Done::line("a new deck"))));
+            continue;
+        }
+        let run = op_fn(&name).ok_or_else(|| format!("operation {}: unknown", i + 1))?;
+        if let Some((seen, now)) = changed {
+            if let Some(why) = touches(cx, &name, op)
+                .iter()
+                .find_map(|t| conflict(seen, now, t))
+            {
+                cx.made.push(None);
+                out.ends.push((name, End::Left(why)));
+                continue;
+            }
+        }
+        // An operation that fails leaves the package as it was.
+        let keep = cx.pkg.clone();
+        match run(cx, op) {
+            Ok(done) => {
+                cx.made.push(done.made);
+                out.ends.push((name, End::Done(done)));
+            }
+            Err(Fail::Gone(why)) if changed.is_some() => {
+                *cx.pkg = keep;
+                cx.made.push(None);
+                out.ends.push((name, End::Left(why)));
+            }
+            Err(f) => {
+                return Err(format!("operation {} ({name}): {}", i + 1, f.text()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---- animation operations: thin wrappers over timing_write ----
+
+/// What the timeline writer needs to know of a slide's shapes.
+fn shape_infos(cx: &mut Cx, slide: u32) -> Result<Vec<crate::timing_write::ShapeInfo>, Fail> {
+    let deck = cx.model().map_err(Fail::Bad)?;
+    let s = deck
+        .slides
+        .iter()
+        .find(|s| s.id == slide)
+        .ok_or_else(|| Fail::Gone(format!("slide {slide} is not in the deck")))?;
+    Ok(s.shapes
+        .iter()
+        .map(|sh| crate::timing_write::ShapeInfo {
+            id: sh.id,
+            name: sh.name.clone(),
+            paras: sh.paras.len() as u32,
+        })
+        .collect())
+}
+
+fn timing_op(
+    cx: &mut Cx,
+    a: &Value,
+    what: &str,
+    f: impl FnOnce(&str, &[crate::timing_write::ShapeInfo]) -> Result<crate::timing_write::Wrote, Fail>,
+) -> Result<Done, Fail> {
+    let id = cx.slide_arg(a, "slide")?;
+    let infos = shape_infos(cx, id)?;
+    let (at, xml) = cx.slide_xml(id)?;
+    let wrote = f(&xml, &infos)?;
+    cx.pkg
+        .set(&at.part, wrote.xml.into_bytes())
+        .map_err(Fail::Bad)?;
+    Ok(Done {
+        line: format!("slide {id}: {what}{}", wrote.line),
+        notes: wrote.notes,
+        timelines: vec![id],
+        ..Done::default()
+    })
+}
+
+fn from_arg(a: &Value) -> Result<Option<&str>, Fail> {
+    match &a["from"] {
+        Value::Null => Ok(None),
+        _ => text_arg(a, "from").map(Some),
+    }
+}
+
+/// `set_transition {slide, transition: "morph by-object 1.5s" | "none", from?}`.
+fn set_transition(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
+    let text = text_arg(a, "transition")?;
+    let from = from_arg(a)?;
+    timing_op(cx, a, "transition ", |xml, _| {
+        crate::timing_write::set_transition(xml, text, from)
+    })
+}
+
+/// `add_effect {slide, effect, at?}`.
+fn add_effect(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
+    let effect = text_arg(a, "effect")?;
+    let at = a["at"].as_str();
+    timing_op(cx, a, "", |xml, shapes| {
+        crate::timing_write::add_effect(xml, shapes, at, effect)
+    })
+}
+
+/// `remove_effect {slide, at, from?}`.
+fn remove_effect(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
+    let at = text_arg(a, "at")?;
+    let from = from_arg(a)?;
+    timing_op(cx, a, "", |xml, shapes| {
+        crate::timing_write::remove_effect(xml, shapes, at, from)
+    })
+}
+
+/// `set_timeline {slide, timeline, from?}`.
+fn set_timeline(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
+    let text = text_arg(a, "timeline")?;
+    let from = from_arg(a)?;
+    timing_op(cx, a, "", |xml, shapes| {
+        crate::timing_write::set_timeline(xml, shapes, text, from)
+    })
+}
+
+#[cfg(test)]
+pub mod testkit {
+    //! A package from a deck file, and back to bytes, for the lanes' tests.
+    use super::*;
+
+    /// The parts `deck_edit` loads: XML and relationships.
+    pub fn loads(name: &str) -> bool {
+        let n = name.to_ascii_lowercase();
+        n.ends_with(".xml") || n.ends_with(".rels")
+    }
+
+    /// A deck file's bytes as a package.
+    pub fn pkg_of(bytes: &[u8]) -> Pkg {
+        let bytes = &bytes.to_vec();
+        let z = zip::Zip::open(bytes).unwrap();
+        let mut listed = BTreeMap::new();
+        let mut parts = BTreeMap::new();
+        for e in &z.entries {
+            listed.insert(
+                e.name.clone(),
+                Listed {
+                    size: e.size,
+                    crc: e.crc,
+                },
+            );
+            if loads(&e.name) {
+                parts.insert(e.name.clone(), z.read(bytes, &e.name).unwrap());
+            }
+        }
+        Pkg::new(listed, parts)
+    }
+
+    /// A corpus deck (`tests/fixtures/timing/decks/<name>.pptx`).
+    pub fn corpus(name: &str) -> Vec<u8> {
+        std::fs::read(format!(
+            "{}/tests/fixtures/timing/decks/{name}.pptx",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    /// The edited package as a deck file: untouched parts copied as stored
+    /// in `original`, changed and new ones deflated; `files` gives the
+    /// bytes of a streamed part by its path.
+    pub fn written(original: &[u8], pkg: &Pkg, files: &dyn Fn(&Bytes) -> Vec<u8>) -> Vec<u8> {
+        let original = &original.to_vec();
+        let z = zip::Zip::open(original).unwrap();
+        let c = pkg.changes();
+        let mut w = zip::Writer::new();
+        let get = |b: &Bytes| match b {
+            Bytes::Mem(v) => v.clone(),
+            other => files(other),
+        };
+        for e in &z.entries {
+            if c.removed.contains(&e.name) {
+                continue;
+            }
+            if let Some((_, b)) = c.replaced.iter().find(|(n, _)| *n == e.name) {
+                w.deflated(&e.name, &get(b)).unwrap();
+            } else {
+                let raw = z.raw(original, &e.name, u64::MAX).unwrap();
+                w.raw(&e.name, &raw).unwrap();
+            }
+        }
+        for (name, b) in &c.added {
+            w.deflated(name, &get(b)).unwrap();
+        }
+        w.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testkit::*;
+    use super::*;
+
+    #[test]
+    fn splices_apply_in_order_and_refuse_overlap() {
+        let s = splice(
+            "abcdef",
+            vec![
+                Splice::new(4..5, "E"),
+                Splice::insert(0, "<"),
+                Splice::new(1..2, ""),
+            ],
+        )
+        .unwrap();
+        assert_eq!(s, "<acdEf");
+        assert!(splice("abc", vec![Splice::new(0..2, ""), Splice::new(1..3, "")]).is_err());
+        assert!(splice("é", vec![Splice::new(1..2, "")]).is_err());
+    }
+
+    #[test]
+    fn attributes_are_set_in_place_added_and_dropped() {
+        let xml = r#"<a x="1" ns:id = 'q&amp;' ><b/></a>"#;
+        let doc = Document::parse(r#"<a x="1"><b/></a>"#).unwrap();
+        let _ = doc;
+        let xml2 = r#"<a x="1" y='2'><b/></a>"#;
+        let doc = Document::parse(xml2).unwrap();
+        let a = doc.root_element();
+        assert_eq!(&xml2[attr_span(xml2, a, "y").unwrap()], "2");
+        let set = splice(xml2, vec![set_attr(xml2, a, "x", "<9>")]).unwrap();
+        assert_eq!(set, r#"<a x="&lt;9&gt;" y='2'><b/></a>"#);
+        let add = splice(xml2, vec![set_attr(xml2, a, "z", "3")]).unwrap();
+        assert_eq!(add, r#"<a x="1" y='2' z="3"><b/></a>"#);
+        let b = a.first_element_child().unwrap();
+        let add = splice(xml2, vec![set_attr(xml2, b, "k", "v")]).unwrap();
+        assert_eq!(add, r#"<a x="1" y='2'><b k="v"/></a>"#);
+        let gone = splice(xml2, vec![drop_attr(xml2, a, "y").unwrap()]).unwrap();
+        assert_eq!(gone, r#"<a x="1"><b/></a>"#);
+        assert!(xml.contains("ns:id"));
+    }
+
+    #[test]
+    fn a_package_knows_its_slides_shapes_and_changes() {
+        let bytes = corpus("paragraphs");
+        let mut pkg = pkg_of(&bytes);
+        let slides = slide_list(&pkg).unwrap();
+        let deck = pkg.deck().unwrap();
+        assert_eq!(slides.len(), deck.slides.len());
+        for (a, b) in slides.iter().zip(&deck.slides) {
+            assert_eq!((a.id, a.pos, &a.part), (b.id, b.n, &b.part));
+            let xml = pkg.text(&a.part).unwrap();
+            let ids: Vec<u32> = shapes_at(&a.part, xml)
+                .unwrap()
+                .iter()
+                .map(|s| s.id)
+                .collect();
+            let model: Vec<u32> = b.shapes.iter().map(|s| s.id).collect();
+            assert_eq!(ids, model, "slide {}", a.id);
+        }
+        assert!(pkg.changes().is_empty());
+        // A relationship, a content type, a new part: three changes, and
+        // the written deck reads back.
+        let part = slides[0].part.clone();
+        pkg.add("ppt/media/zz1.png", Bytes::Mem(vec![1, 2, 3]))
+            .unwrap();
+        let rid = add_rel(
+            &mut pkg,
+            &part,
+            &format!("{REL_BASE}image"),
+            "ppt/media/zz1.png",
+        )
+        .unwrap();
+        assert!(rels(&pkg, &part)
+            .unwrap()
+            .iter()
+            .any(|r| r.id == rid && r.target == "../media/zz1.png"));
+        ensure_default(&mut pkg, "png", "image/png").unwrap();
+        ensure_override(&mut pkg, "ppt/slides/slide99.xml", "application/x").unwrap();
+        drop_override(&mut pkg, "ppt/slides/slide99.xml").unwrap();
+        let c = pkg.changes();
+        assert_eq!(c.added.len(), 1);
+        assert!(c.replaced.iter().any(|(n, _)| *n == pptx::rels_name(&part)));
+        assert!(pkg.add("PPT/media/ZZ1.png", Bytes::Mem(vec![])).is_err());
+        assert_eq!(pkg.free_name("ppt/media/zz", ".png"), "ppt/media/zz2.png");
+        let out = written(&bytes, &pkg, &|_| Vec::new());
+        let z = zip::Zip::open(&out).unwrap();
+        assert_eq!(
+            pptx::read(&z, &out).unwrap().slides.len(),
+            deck.slides.len()
+        );
+        drop_rel(&mut pkg, &part, &rid).unwrap();
+        assert!(rels(&pkg, &part).unwrap().iter().all(|r| r.id != rid));
+    }
+}

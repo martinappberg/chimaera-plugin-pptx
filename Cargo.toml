@@ -1,6 +1,6 @@
 [package]
 name = "chimaera-plugin-pptx"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/martinappberg/chimaera-plugin-pptx"
@@ -11,9 +11,9 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-# The chimaera:plugin WIT world (API 0.2) and its Rust bindings, from the
+# The chimaera:plugin WIT world (API 0.5: package reads and writes, holds) and its Rust bindings, from the
 # daemon's repository, pinned to a commit so a release is reproducible.
-chimaera-plugin-api = { git = "https://github.com/martinappberg/chimaera.git", rev = "a31a8f4e5f625a299ddcac7721b734c7ee65f8b9" }
+chimaera-plugin-api = { git = "https://github.com/martinappberg/chimaera.git", rev = "eae1583b9d56e5730fe67d2dbe87049cd8d6e576" }
 # PDF → pixels inside the component: LibreOffice is the only program it runs.
 hayro = "0.9.0"
 png = "0.18"

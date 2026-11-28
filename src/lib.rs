@@ -7,7 +7,9 @@
 pub mod builds;
 pub mod checks;
 pub mod color;
+pub mod edit;
 pub mod frames;
+pub mod picture;
 pub mod plugin;
 pub mod pptx;
 pub mod read;
@@ -15,6 +17,7 @@ pub mod render;
 pub mod snapshot;
 pub mod themes;
 pub mod timing;
+pub mod timing_write;
 pub mod view;
 pub mod zip;
 
