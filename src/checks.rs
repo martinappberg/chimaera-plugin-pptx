@@ -719,6 +719,75 @@ fn step_name(k: usize) -> String {
 const NO_ANIM_EDIT: &str =
     "Ask the person to fix it in PowerPoint's Animation Pane: agents can't change animations yet.";
 
+/// The filters (`p:animEffect filter`, by the name before any
+/// parenthesis) Chimaera's viewer plays as a fade, each with why: the
+/// timing contract's `fallbacks.json`, vendored as it is. A new viewer
+/// release changes the file, never code here.
+fn viewer_fallbacks() -> &'static [(String, String)] {
+    static LIST: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        use chimaera_plugin_api::serde_json::{self, Value};
+        let v: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/timing/fallbacks.json"))
+                .unwrap_or(Value::Null);
+        v["filters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| {
+                Some((
+                    f["filter"].as_str()?.to_string(),
+                    f["reason"].as_str().unwrap_or("").to_string(),
+                ))
+            })
+            .collect()
+    })
+}
+
+/// The entrances and exits on a slide whose filter the viewer plays as a
+/// fade: (what, which effect, the filter's reason), in order.
+fn fades_in_viewer(tl: &crate::timing::Timeline) -> Vec<(String, String, String)> {
+    let list = viewer_fallbacks();
+    let mut out = Vec::new();
+    let all = tl
+        .effects()
+        .map(|(k, e)| (step_name(k), e))
+        .chain(tl.interactive.iter().flat_map(|i| {
+            i.clicks
+                .iter()
+                .flatten()
+                .map(|e| ("A shape's click".to_string(), e))
+        }));
+    for (when, e) in all {
+        if !matches!(e.class_str(), "entr" | "exit") {
+            continue;
+        }
+        let hit = e.bhv.iter().find_map(|b| {
+            let crate::timing::BKind::Effect {
+                filter: Some(f), ..
+            } = &b.kind
+            else {
+                return None;
+            };
+            let name = f.split('(').next().unwrap_or("").trim();
+            list.iter().find(|(n, _)| n == name)
+        });
+        if let Some((name, reason)) = hit {
+            let on = e
+                .target
+                .as_ref()
+                .map_or(String::new(), |t| format!(" on #{}", t.spid()));
+            let what = if e.name == "other" {
+                format!("{} {}", e.class_str(), e.preset)
+            } else {
+                e.name.clone()
+            };
+            out.push((format!("{when}'s {what}{on}"), name.clone(), reason.clone()));
+        }
+    }
+    out
+}
+
 /// What the slide's animation gets wrong: effects on shapes that aren't
 /// there, entrances on what is already showing, exits of what isn't, too
 /// many clicks, effects the viewer only approximates, an animated title.
@@ -853,6 +922,26 @@ fn animation(slide: &Slide, out: &mut Vec<Finding>) {
                 others.join(", ")
             ),
             "Nothing to fix for PowerPoint. For the same look in Chimaera, use an effect in the vocabulary (fade, fly, wipe, zoom, grow, spin).",
+        ));
+    }
+    let fades = fades_in_viewer(tl);
+    if !fades.is_empty() {
+        let filters: BTreeSet<&str> = fades.iter().map(|(_, f, _)| f.as_str()).collect();
+        let why: BTreeSet<&str> = fades.iter().map(|(_, _, r)| r.as_str()).collect();
+        out.push(Finding::new(
+            slide.n,
+            None,
+            "info",
+            "anim-viewer-fade",
+            format!(
+                "{} use{} the {} filter, which Chimaera's viewer plays as a fade ({}); PowerPoint plays {} as written.",
+                fades.iter().map(|(w, _, _)| w.as_str()).collect::<Vec<_>>().join(", "),
+                if fades.len() == 1 { "s" } else { "" },
+                filters.into_iter().collect::<Vec<_>>().join(", "),
+                why.into_iter().collect::<Vec<_>>().join("; "),
+                if fades.len() == 1 { "it" } else { "them" },
+            ),
+            "Nothing to fix for PowerPoint. For the same look in Chimaera, use another entrance or exit (fade, fly, wipe, zoom, split, wheel).",
         ));
     }
     for s in slide.shapes.iter().filter(|s| s.is_title()) {
@@ -1855,6 +1944,38 @@ mod tests {
                 .any(|f| f.code == "anim-emphasis-unseen" && f.id == Some(4)),
             "{all:#?}"
         );
+    }
+
+    /// What the viewer plays as a fade comes from the contract's
+    /// `fallbacks.json`: an exit on the `slide` filter is named, every
+    /// filter PowerPoint's own `filters` deck uses is drawn.
+    #[test]
+    fn viewer_fades_come_from_the_contracts_list() {
+        assert!(viewer_fallbacks()
+            .iter()
+            .any(|(f, r)| f == "slide" && !r.is_empty()));
+        let fx = |filter: &str, class: &str| {
+            format!(
+                r#"<p:par><p:cTn presetClass="{class}" presetID="12" nodeType="clickEffect"><p:childTnLst><p:animEffect transition="out" filter="{filter}"><p:cBhvr><p:cTn dur="500"/><p:tgtEl><p:spTgt spid="2"/></p:tgtEl></p:cBhvr></p:animEffect></p:childTnLst></p:cTn></p:par>"#
+            )
+        };
+        let tl = |g: &str| {
+            crate::timing::parse_xml(&format!(
+                r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:timing><p:tnLst><p:par><p:cTn nodeType="tmRoot"><p:childTnLst><p:seq><p:cTn nodeType="mainSeq"><p:childTnLst><p:par><p:cTn><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:childTnLst>{g}</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing></p:sld>"#
+            ))
+        };
+        let f = fades_in_viewer(&tl(&fx("slide(fromBottom)", "exit")));
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f[0].0.as_str(), f[0].1.as_str()),
+            ("Click 1's exit 12 on #2", "slide")
+        );
+        assert!(fades_in_viewer(&tl(&fx("wipe(down)", "exit"))).is_empty());
+        // Only entrances and exits fall back.
+        assert!(fades_in_viewer(&tl(&fx("slide(fromBottom)", "emph"))).is_empty());
+        for s in &corpus("filters").slides {
+            assert!(fades_in_viewer(&s.timeline).is_empty(), "slide {}", s.n);
+        }
     }
 
     /// By hand: finding counts by code for the corpus and any decks named
