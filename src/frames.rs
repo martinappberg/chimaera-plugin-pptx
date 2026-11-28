@@ -400,6 +400,35 @@ fn groups_of(n: Node) -> Vec<GroupXf> {
     out
 }
 
+/// How much a shape's own width and height are stretched on the slide by
+/// the groups around it: its axes (turned by its own rotation) taken
+/// through each group's scale and turn, innermost first.
+fn group_stretch(n: Node) -> (f64, f64) {
+    let groups = groups_of(n);
+    if groups.is_empty() {
+        return (1.0, 1.0);
+    }
+    let rad = |rot: i64| (rot as f64 / 60_000.0).to_radians();
+    let r = rad(xfrm_of(n).and_then(|x| attr_i64(x, "rot")).unwrap_or(0));
+    let mut axes = [(r.cos(), r.sin()), (-r.sin(), r.cos())];
+    for g in groups.iter().rev() {
+        let t = rad(g.rot);
+        for v in &mut axes {
+            let (x, y) = (v.0 * g.sx, v.1 * g.sy);
+            *v = (x * t.cos() - y * t.sin(), x * t.sin() + y * t.cos());
+        }
+    }
+    let len = |v: (f64, f64)| {
+        let l = v.0.hypot(v.1);
+        if l.is_finite() {
+            l
+        } else {
+            1.0
+        }
+    };
+    (len(axes[0]), len(axes[1]))
+}
+
 /// A position kept within ten slide sizes of the slide.
 fn clamp_pos(v: i64, span: i64) -> i64 {
     let lim = span.saturating_mul(10).max(1);
@@ -1329,17 +1358,27 @@ fn end_edit(text: &str, p: Node, sz: i64, edits: &mut Vec<Edit>) {
 /// The body's insets scaled with its text (they are points on the box),
 /// and widened by `extra` (EMU, each side: x for left and right, y for top
 /// and bottom) where the box grew without its text (R32), so the text
-/// keeps the place and width it had.
-fn body_edit(text: &str, body: Node, f: f64, extra: (f64, f64), edits: &mut Vec<Edit>) {
+/// keeps the place and width it had. An inset the body doesn't write is
+/// the one it inherits (`inherited`: its layout's or master's placeholder,
+/// as the model resolves it), else PowerPoint's default.
+fn body_edit(
+    text: &str,
+    body: Node,
+    f: f64,
+    extra: (f64, f64),
+    inherited: Option<(i64, i64, i64, i64)>,
+    edits: &mut Vec<Edit>,
+) {
     let Some(bp) = kid(body, NS_A, "bodyPr") else {
         return;
     };
     let mut open = open_tag(text, bp);
+    let (l, t, r, b) = inherited.unwrap_or((91440, 45720, 91440, 45720));
     for (name, def, more) in [
-        ("lIns", 91440i64, extra.0),
-        ("tIns", 45720, extra.1),
-        ("rIns", 91440, extra.0),
-        ("bIns", 45720, extra.1),
+        ("lIns", l, extra.0),
+        ("tIns", t, extra.1),
+        ("rIns", r, extra.0),
+        ("bIns", b, extra.1),
     ] {
         let v = attr_i64(bp, name).unwrap_or(def);
         if let Some((s, e)) = find_attr(&open, name) {
@@ -1387,19 +1426,27 @@ fn held_edits(
     // past where the shape's own size puts it, so its text can stay put.
     let body_grow = place.map_or((1.0, 1.0), |p| p.body);
     let extra = place.filter(|p| p.body != (1.0, 1.0)).and_then(|p| {
+        // The box as drawn: its own size through its groups' scales (the
+        // insets are EMU on the slide), else the box it inherits.
         let (w, h) = xfrm_of(n)
             .and_then(|x| kid(x, NS_A, "ext"))
             .map(|e| {
+                let (gx, gy) = group_stretch(n);
                 (
-                    attr_i64(e, "cx").unwrap_or(0),
-                    attr_i64(e, "cy").unwrap_or(0),
+                    attr_i64(e, "cx").unwrap_or(0) as f64 * gx,
+                    attr_i64(e, "cy").unwrap_or(0) as f64 * gy,
                 )
             })
-            .or_else(|| slide.shape(id).and_then(|s| s.rect).map(|r| (r.w, r.h)))?;
+            .or_else(|| {
+                slide
+                    .shape(id)
+                    .and_then(|s| s.rect)
+                    .map(|r| (r.w as f64, r.h as f64))
+            })?;
         let (sx, sy) = p.scale;
         let e = (
-            w as f64 * sx * (p.body.0 - 1.0) / 2.0,
-            h as f64 * sy * (p.body.1 - 1.0) / 2.0,
+            w * sx * (p.body.0 - 1.0) / 2.0,
+            h * sy * (p.body.1 - 1.0) / 2.0,
         );
         (e.0.is_finite() && e.1.is_finite()).then_some(e)
     });
@@ -1635,9 +1682,12 @@ fn held_edits(
         });
         if let Some(body) = kid(n, NS_P, "txBody") {
             let model = slide.shape(id);
+            let insets = model.map(|m| m.insets);
             match extra {
-                Some(e) => body_edit(text, body, look.font, e, edits),
-                None if look.font != 1.0 => body_edit(text, body, look.font, (0.0, 0.0), edits),
+                Some(e) => body_edit(text, body, look.font, e, insets, edits),
+                None if look.font != 1.0 => {
+                    body_edit(text, body, look.font, (0.0, 0.0), insets, edits)
+                }
                 None => {}
             }
             if body_grow != (1.0, 1.0) && extra.is_none() {
@@ -4518,6 +4568,31 @@ mod tests {
         assert!(!out.contains("spcPct"), "{out}");
     }
 
+    /// A grow keeps the insets a placeholder inherits (its layout's
+    /// `lIns="0"`) instead of PowerPoint's defaults; its own still win.
+    #[test]
+    fn a_grow_scales_the_insets_a_body_inherits() {
+        let xml = r#"<p:txBody xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:bodyPr tIns="10000"/></p:txBody>"#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let mut e = Vec::new();
+        body_edit(
+            xml,
+            doc.root_element(),
+            1.5,
+            (0.0, 0.0),
+            Some((0, 20000, 0, 20000)),
+            &mut e,
+        );
+        let out = apply(xml, e);
+        assert!(
+            out.contains(r#"lIns="0""#)
+                && out.contains(r#"tIns="15000""#)
+                && out.contains(r#"rIns="0""#)
+                && out.contains(r#"bIns="30000""#),
+            "{out}"
+        );
+    }
+
     #[test]
     fn the_emphasis_proof_packs_read_back() {
         for (deck, cases) in emph_proof() {
@@ -4723,6 +4798,25 @@ mod tests {
                 r#"<p:sp><p:nvSpPr><p:cNvPr id="30" name="Body"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr><p:spPr>{xfrm}<a:solidFill><a:srgbClr val="7030A0"/></a:solidFill></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp>"#
             )
         };
+        // 4. A text box in a group drawn at half its child size, its body
+        // grown 150% (R32): the box grows on the slide, the text keeps its
+        // place and width, widened by the box's drawn size.
+        let tb = |xfrm: &str, ins: &str| {
+            format!(
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="41" name="T"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr>{xfrm}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FFC000"/></a:solidFill></p:spPr><p:txBody><a:bodyPr wrap="square" {ins} anchor="t"/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="1800"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:rPr><a:t>Hello there</a:t></a:r></a:p></p:txBody></p:sp>"#
+            )
+        };
+        let scaled = format!(
+            r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="40" name="H"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="1000000" y="1000000"/><a:ext cx="2000000" cy="1000000"/><a:chOff x="0" y="0"/><a:chExt cx="4000000" cy="2000000"/></a:xfrm></p:grpSpPr>{}</p:grpSp>"#,
+            tb(
+                &x("", 0, 0, 4000000, 2000000),
+                r#"lIns="0" tIns="0" rIns="0" bIns="0""#
+            )
+        );
+        let scaled_ctl = tb(
+            &x("", 500000, 750000, 3000000, 1500000),
+            r#"lIns="500000" tIns="250000" rIns="500000" bIns="250000""#,
+        );
         let rels2 = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout2.xml"/></Relationships>"#;
         let base = repack(
             "paragraphs",
@@ -4731,6 +4825,7 @@ mod tests {
                 ("ppt/slides/slide2.xml", sld(&flipped)),
                 ("ppt/slides/slide3.xml", sld(&ph(""))),
                 ("ppt/slides/_rels/slide3.xml.rels", rels2.to_string()),
+                ("ppt/slides/slide4.xml", sld(&scaled)),
             ],
             &[],
         );
@@ -4770,6 +4865,12 @@ mod tests {
                 "ppt/slides/slide3.xml",
                 one("30", (1.5, 1.5)),
                 sld(&ph_ctl),
+            ),
+            (
+                "body grown 150% in a group drawn at half size, its text kept (control: the box alone, insets widened by its drawn size)",
+                "ppt/slides/slide4.xml",
+                one("41:bg", (1.5, 1.5)),
+                sld(&scaled_ctl),
             ),
         ];
         let mut frames = Vec::new();
