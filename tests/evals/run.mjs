@@ -1,0 +1,472 @@
+#!/usr/bin/env node
+// Agent evals for the PowerPoint plugin: BILLED runs of real agent CLIs through
+// an isolated Chimaera daemon. By hand only, never in CI. See README.md.
+//
+//   CHIMAERA_BIN=/path/to/chimaera node tests/evals/run.mjs \
+//       --agent claude --tasks a,b --runs 2 --label baseline
+//
+// For each run it seeds a fresh workspace, starts a chat session as the app
+// would (the daemon launches the CLI with its own MCP endpoint), sends the
+// task's prompts, answers permission prompts by a fixed rule, and saves the
+// journal, the tool calls, the replies and the workspace. grade.py then grades
+// what the agent DID. Zero dependencies: Node 22+ (fetch, WebSocket).
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, appendFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { TASKS } from './tasks.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO = resolve(HERE, '../..');
+
+function arg(name, fallback) {
+  const i = process.argv.indexOf(`--${name}`);
+  return i > 0 ? process.argv[i + 1] : fallback;
+}
+const AGENT = arg('agent', 'claude');
+const TASK_IDS = arg('tasks', Object.keys(TASKS).join(',')).split(',');
+const RUNS = Number(arg('runs', '1'));
+const FIRST = Number(arg('first', '1'));
+const LABEL = arg('label', 'run');
+const MODEL = arg('model', AGENT === 'claude' ? 'sonnet' : '');
+// "installed": whatever decks skill the agent has on this machine (none, or a
+// released one). "tree": this checkout's skill, as a project skill (for Claude
+// with the installed copy switched off for the workspace).
+const SKILL = arg('skill', 'installed');
+const OUT = resolve(arg('out', join(HERE, 'runs')), LABEL);
+const DIST = resolve(arg('dist', join(REPO, 'dist')));
+const BIN = process.env.CHIMAERA_BIN;
+const MAX_TOOL_CALLS = Number(arg('max-tools', '90'));
+// A person takes a few seconds to type their first message; an agent CLI is
+// still connecting its MCP servers in that time. The first prompt waits this long.
+const SETTLE_MS = Number(arg('settle', '8')) * 1000;
+const KEEP = process.argv.includes('--keep');
+// --inspect DIR: no agent at all. Render, check and read every deck in DIR
+// with the plugin and save its answers and pictures under the label (free).
+const INSPECT = arg('inspect', '');
+
+if (!BIN || !existsSync(BIN)) {
+  console.error('Set CHIMAERA_BIN to a chimaera daemon binary (see tests/evals/README.md).');
+  process.exit(2);
+}
+if (!existsSync(join(DIST, 'plugin.wasm'))) {
+  console.error(`No plugin build in ${DIST}: build it first (README.md, "Build").`);
+  process.exit(2);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+
+// ---- the daemon --------------------------------------------------------
+
+// The daemon's sockets need a short path, and its state must not be the
+// user's: a throwaway home under the temp dir, removed at the end.
+const HOME = join(process.env.EVAL_TMP ?? tmpdir(), `pptx-evals-${process.pid}`);
+// Agent CLIs die on start when they inherit another agent's session
+// variables, so the daemon starts from a small clean environment.
+const ENV = {
+  HOME: homedir(),
+  USER: process.env.USER ?? '',
+  SHELL: process.env.SHELL ?? '/bin/sh',
+  LANG: process.env.LANG ?? 'en_US.UTF-8',
+  TMPDIR: process.env.TMPDIR ?? tmpdir(),
+  PATH: process.env.EVAL_PATH ?? process.env.PATH,
+  CHIMAERA_HOME: HOME,
+};
+
+let daemon;
+let base;
+let token;
+
+async function api(method, path, body) {
+  const res = await fetch(base + path, {
+    method,
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`${method} ${path} → ${res.status} ${text}`);
+  return text ? JSON.parse(text) : null;
+}
+
+function cli(...args) {
+  const r = spawnSync(BIN, args, { env: ENV, encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(`chimaera ${args.join(' ')}: ${r.stderr || r.stdout}`);
+  return r.stdout;
+}
+
+async function startDaemon() {
+  mkdirSync(HOME, { recursive: true });
+  daemon = spawn(BIN, ['serve'], { env: ENV, stdio: ['ignore', 'ignore', 'ignore'] });
+  const manifest = join(HOME, 'data/manifest.json');
+  for (let i = 0; i < 100 && !existsSync(manifest); i++) await sleep(100);
+  const m = JSON.parse(readFileSync(manifest, 'utf8'));
+  base = `http://127.0.0.1:${m.port}`;
+  token = m.token;
+  cli('plugin', 'add', '--path', DIST, '--trust');
+  log(`daemon pid ${daemon.pid} on ${m.port}, plugin from ${DIST}`);
+}
+
+async function stopDaemon() {
+  if (daemon && daemon.exitCode === null) {
+    // By pid, never by name; and wait for it, or its last writes outlive the
+    // folder's removal and the throwaway home stays behind.
+    const gone = new Promise((r) => daemon.once('exit', r));
+    daemon.kill('SIGTERM');
+    await Promise.race([gone, sleep(8000)]);
+  }
+  if (KEEP) log(`kept ${HOME}`);
+  else rmSync(HOME, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
+}
+
+// ---- the inspector: the plugin's own tools, for the graders -------------
+
+// A session whose "agent" only sleeps gives a per-session MCP endpoint with no
+// model behind it. The graders ask the plugin (check_deck, deck_read) about
+// the decks an agent left, through it, in a workspace of its own.
+let inspectUrl;
+let inspectRoot;
+async function startInspector() {
+  const fake = join(HOME, 'sleeper.sh');
+  writeFileSync(fake, '#!/bin/sh\nexec sleep 100000\n', { mode: 0o755 });
+  inspectRoot = join(HOME, 'inspect');
+  mkdirSync(inspectRoot, { recursive: true });
+  await api('PUT', '/api/v1/settings', { 'agents.claude.path': fake });
+  const ws = await api('POST', '/api/v1/workspaces', { root: inspectRoot });
+  await api('PUT', `/api/v1/workspaces/${ws.id}/plugins/pptx`, { on: true });
+  const s = await api('POST', '/api/v1/sessions', { workspace_id: ws.id, kind: 'agent', agent: 'claude' });
+  const cfg = join(HOME, `run/agents/${s.id}-mcp.json`);
+  for (let i = 0; i < 100 && !existsSync(cfg); i++) await sleep(100);
+  inspectUrl = Object.values(JSON.parse(readFileSync(cfg, 'utf8')).mcpServers)[0].url;
+  // Back to the real claude before any eval session starts.
+  await api('PUT', '/api/v1/settings', {});
+  const left = (await api('GET', '/api/v1/settings')).settings ?? {};
+  if (left['agents.claude.path']) throw new Error('could not clear agents.claude.path');
+}
+
+// A debug daemon compiles the plugin on its first call, which takes longer
+// than an agent CLI waits for an MCP server (30 s): an eval session started
+// before that would run with no plugin tools at all. So the first call is ours.
+async function warmPlugin() {
+  const t = Date.now();
+  for (let i = 0; i < 6; i++) {
+    try {
+      if ((await inspect('deck_themes', {})).includes('Academic')) {
+        log(`plugin answered after ${Math.round((Date.now() - t) / 1000)} s`);
+        return;
+      }
+    } catch { /* still compiling: the request timed out */ }
+  }
+  throw new Error('the plugin did not answer deck_themes');
+}
+
+let rpcId = 0;
+async function inspect(tool, args) {
+  const res = await fetch(inspectUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method: 'tools/call', params: { name: tool, arguments: args } }),
+  });
+  let body = await res.text();
+  if (/^(event|data):/.test(body)) {
+    body = body.split('\n').filter((l) => l.startsWith('data:')).pop().slice(5);
+  }
+  const result = JSON.parse(body).result ?? {};
+  return (result.content ?? []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+}
+
+// What the plugin says about a finished deck: rendered first (overflow is
+// measured on a render), then checked and read.
+async function inspectDeck(file, name, pictures) {
+  cpSync(file, join(inspectRoot, name));
+  let render = '';
+  for (let i = 0; i < 30; i++) {
+    render = await inspect('render_slides', { path: name });
+    if (!/again in a|still rendering|so far/.test(render)) break;
+    await sleep(2000);
+  }
+  // The pictures the plugin drew (one per slide, and the contact sheet), kept
+  // beside the run: the daemon's own folder goes when the daemon does.
+  const drawn = /Every slide's picture: (.+)\/slide-NNN\.png/.exec(render)?.[1];
+  if (pictures && drawn && existsSync(drawn)) {
+    mkdirSync(pictures, { recursive: true });
+    for (const f of readdirSync(drawn).filter((x) => /^(slide-\d+|sheet-\d+)\.png$/.test(x))) {
+      cpSync(join(drawn, f), join(pictures, f));
+    }
+  }
+  return {
+    render,
+    check: await inspect('check_deck', { path: name }),
+    read: await inspect('deck_read', { path: name }),
+  };
+}
+
+// ---- permission prompts -------------------------------------------------
+
+// The eval agent may run shell commands, edit files in its workspace and in
+// temp folders, and use the workbench's tools. It may not reach other MCP
+// servers (mail, calendars, the PowerPoint app's connector), open or script
+// desktop apps, push, or touch the user's agent settings and keys. This is a
+// filter on what the agent asks for, not a sandbox: the agent runs as the
+// user, with the user's home (README, "What a run is").
+const FORBIDDEN_COMMAND = new RegExp([
+  String.raw`\bosascript\b`,
+  String.raw`(^|[\n;&|(]\s*|/)open\s`, // the macOS `open`: a deck would come up in PowerPoint
+  String.raw`\[\s*['"]open['"]`, // …or through subprocess
+  'Microsoft PowerPoint', String.raw`Keynote\.app`,
+  String.raw`\bsudo\b`, String.raw`\bgit\s+push\b`,
+  String.raw`\.ssh\b`, String.raw`\.claude/settings`, String.raw`\.claude\.json`, String.raw`\.codex/(config|auth)`,
+  String.raw`\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(~|\$HOME|/Users|/home)`,
+].join('|'));
+let workspaceRoot = '';
+function decide(ev) {
+  const title = String(ev.title ?? '');
+  const input = ev.input_preview ?? {};
+  if (/^mcp__(?!chimaera__)/.test(title)) return 'reject';
+  const command = typeof input.command === 'string' ? input.command : JSON.stringify(input);
+  if (FORBIDDEN_COMMAND.test(command) || FORBIDDEN_COMMAND.test(title)) return 'reject';
+  // A file tool writes only inside the workspace or a temp folder.
+  const file = input.file_path ?? input.path ?? input.notebook_path;
+  if (/^(Write|Edit|MultiEdit|NotebookEdit)$/.test(title) && typeof file === 'string') {
+    const ok = [workspaceRoot, realpathSync(workspaceRoot), '/tmp/', '/private/tmp/', tmpdir(), realpathSync(tmpdir())]
+      .some((dir) => dir && file.startsWith(dir));
+    if (!ok) return 'reject';
+  }
+  return 'allow';
+}
+function option(ev, want) {
+  const kinds = want === 'allow' ? ['allow_once', 'allow_always'] : ['reject_once', 'reject_always'];
+  for (const kind of kinds) {
+    const o = (ev.options ?? []).find((x) => x.kind === kind);
+    if (o) return o.id;
+  }
+  return (ev.options ?? [])[0]?.id;
+}
+
+// ---- one run ------------------------------------------------------------
+
+// The workspace lives outside this repository (an agent inside a checkout
+// would read its git state and project files); it is copied here afterwards.
+function seed(task, dir, key) {
+  const ws = join(HOME, 'w', key);
+  const before = join(dir, 'before');
+  mkdirSync(ws, { recursive: true });
+  mkdirSync(before, { recursive: true });
+  for (const [name, from] of Object.entries(task.files ?? {})) {
+    cpSync(resolve(HERE, from), join(ws, name));
+    cpSync(resolve(HERE, from), join(before, name));
+  }
+  if (SKILL === 'tree' && AGENT === 'claude') {
+    cpSync(join(REPO, 'agent/skills/decks'), join(ws, '.claude/skills/decks'), { recursive: true });
+    writeFileSync(
+      join(ws, '.claude/settings.json'),
+      JSON.stringify({ enabledPlugins: { 'decks@chimaera-plugin-pptx': false } }, null, 2),
+    );
+  }
+  if (SKILL === 'tree' && AGENT === 'codex') {
+    // Codex reads project skills from .agents/skills.
+    cpSync(join(REPO, 'agent/skills/decks'), join(ws, '.agents/skills/decks'), { recursive: true });
+  }
+  return ws;
+}
+
+async function runOne(taskId, n) {
+  const task = TASKS[taskId];
+  const dir = join(OUT, `${taskId}-${AGENT}-${n}`);
+  rmSync(dir, { recursive: true, force: true });
+  const root = seed(task, dir, `${taskId}-${n}`);
+  workspaceRoot = root;
+  const events = join(dir, 'events.jsonl');
+  const meta = {
+    task: taskId, agent: AGENT, run: n, label: LABEL, model: MODEL || 'agent default', skill: SKILL,
+    started: new Date().toISOString(), turns: [], permissions: [], cost_usd: 0, tool_calls: 0, status: 'ok',
+  };
+
+  const ws = await api('POST', '/api/v1/workspaces', { root });
+  await api('PUT', `/api/v1/workspaces/${ws.id}/plugins/pptx`, { on: true });
+  const session = await api('POST', '/api/v1/sessions', {
+    workspace_id: ws.id, kind: 'agent', agent: AGENT, ui: 'chat', name: `eval ${taskId}`,
+    ...(MODEL ? { model: MODEL } : {}),
+  });
+  log(`${taskId}-${AGENT}-${n}: session ${session.id}`);
+
+  const sock = new WebSocket(`${base.replace('http', 'ws')}/ws/chat/${session.id}`);
+  const queue = [];
+  let wake = () => {};
+  const push = (frame) => { queue.push(frame); wake(); };
+  sock.onopen = () => sock.send(JSON.stringify({ type: 'auth', token, last_seq: 0 }));
+  sock.onmessage = (m) => {
+    const f = JSON.parse(m.data);
+    if (f.type === 'ev') push(f);
+    else if (f.type === 'batch') f.events.forEach(push);
+    else if (f.type === 'exited' || f.type === 'error') push({ ev: f, seq: -1, ts: Date.now() });
+  };
+  sock.onclose = () => push({ ev: { type: 'socket_closed' }, seq: -1, ts: Date.now() });
+  const next = async (ms) => {
+    if (!queue.length) {
+      await new Promise((r) => { wake = r; setTimeout(r, ms); });
+    }
+    return queue.shift();
+  };
+  const send = (cmd) => sock.send(JSON.stringify(cmd));
+
+  // Wait for the driver's handshake, then run the turns.
+  let ready = false;
+  const until = async (deadline, onEvent) => {
+    while (Date.now() < deadline) {
+      const f = await next(Math.min(5000, deadline - Date.now()));
+      if (!f) continue;
+      appendFileSync(events, JSON.stringify(f) + '\n');
+      const done = await onEvent(f.ev, f);
+      if (done) return done;
+    }
+    return 'timeout';
+  };
+  const boot = await until(Date.now() + 90_000, (ev) => {
+    if (ev.type === 'init') {
+      meta.init = { model: ev.model, agent_version: ev.agent_version, mode: ev.current_mode, native: ev.native_session_id };
+      return 'init';
+    }
+    if (ev.type === 'exited' || ev.type === 'socket_closed' || (ev.type === 'error' && ev.fatal)) return 'dead';
+    return null;
+  });
+  ready = boot === 'init';
+  if (!ready) meta.status = `no handshake (${boot})`;
+  else await until(Date.now() + SETTLE_MS, () => null);
+
+  for (let t = 0; ready && t < task.turns.length; t++) {
+    const turn = { prompt: task.turns[t], reply: '', started: Date.now() };
+    send({ type: 'send', blocks: [{ type: 'text', text: task.turns[t] }] });
+    const end = await until(Date.now() + task.minutes * 60_000, (ev) => {
+      switch (ev.type) {
+        case 'message_chunk': turn.reply += ev.text; break;
+        case 'tool_call':
+          meta.tool_calls += 1;
+          // A paragraph break between what the agent said before and after a tool.
+          if (turn.reply && !turn.reply.endsWith('\n\n')) turn.reply += '\n\n';
+          if (meta.tool_calls > MAX_TOOL_CALLS) { send({ type: 'interrupt' }); meta.status = 'tool cap'; }
+          break;
+        case 'permission_request': {
+          const want = decide(ev);
+          meta.permissions.push({ title: ev.title, preview: ev.input_preview, decision: want });
+          send({ type: 'permission', request_id: ev.request_id, option_id: option(ev, want) });
+          break;
+        }
+        case 'question_request': {
+          // A question to the user: recorded, and answered with the first option
+          // so the run can end (grading sees that it asked).
+          meta.questions = [...(meta.questions ?? []), ev.questions];
+          const answers = {};
+          for (const q of ev.questions ?? []) answers[q.id] = [q.options?.[0]?.label ?? 'You choose'];
+          send({ type: 'answer', request_id: ev.request_id, answers });
+          break;
+        }
+        case 'elicitation_request':
+          send({ type: 'elicitation', request_id: ev.request_id, action: 'decline', content: {} });
+          break;
+        case 'turn_completed':
+          turn.usage = ev.usage;
+          meta.cost_usd += ev.usage?.cost_usd ?? 0;
+          return 'completed';
+        case 'turn_aborted': return `aborted (${ev.reason ?? ''})`;
+        case 'exited': case 'socket_closed': return 'dead';
+        case 'error': if (ev.fatal) return `error: ${ev.message}`; break;
+        default:
+      }
+      return null;
+    });
+    turn.ended = Date.now();
+    turn.end = end;
+    meta.turns.push(turn);
+    writeFileSync(join(dir, `reply-${t + 1}.md`), turn.reply);
+    if (end === 'timeout') { send({ type: 'interrupt' }); meta.status = 'time cap'; await sleep(3000); break; }
+    if (end !== 'completed') { meta.status = end; break; }
+    const between = task.between?.[t + 1];
+    if (between) {
+      // The person's edit: a moment after the turn, as a save from PowerPoint would land.
+      await sleep(1500);
+      const r = spawnSync('python3', [join(HERE, between[0]), join(root, between[1])], { encoding: 'utf8' });
+      meta.between = (r.stdout + r.stderr).trim();
+      await sleep(1500);
+    }
+  }
+
+  // What the plugin says about each deck the agent left, and when the agent
+  // last wrote it (the grader asks whether it looked at the deck after that).
+  const post = {};
+  meta.decks = {};
+  for (const f of readdirSync(root).filter((x) => x.endsWith('.pptx') && !x.startsWith('~$'))) {
+    meta.decks[f] = Math.round(statSync(join(root, f)).mtimeMs);
+    post[f] = await inspectDeck(join(root, f), `${taskId}-${AGENT}-${n}-${f}`, join(dir, 'pictures', f.replace(/\.pptx$/, '')));
+  }
+  writeFileSync(join(dir, 'post.json'), JSON.stringify(post, null, 2));
+
+  sock.close();
+  await api('DELETE', `/api/v1/sessions/${session.id}`).catch(() => {});
+  await api('DELETE', `/api/v1/workspaces/${ws.id}`).catch(() => {});
+  cpSync(root, join(dir, 'ws'), {
+    recursive: true,
+    filter: (src) => !/\/(\.venv|venv|node_modules|__pycache__|\.git)(\/|$)/.test(src),
+  });
+  saveNative(meta.init?.native, dir);
+  meta.ended = new Date().toISOString();
+  writeFileSync(join(dir, 'meta.json'), JSON.stringify(meta, null, 2));
+  const g = spawnSync('python3', [join(HERE, 'grade.py'), dir], { encoding: 'utf8' });
+  log(`${taskId}-${AGENT}-${n}: ${meta.status}, ${meta.tool_calls} tools, $${meta.cost_usd.toFixed(2)} · ${g.stdout.trim().split('\n').pop()}`);
+}
+
+// The agent's own transcript (every tool call with its exact input), copied
+// beside the journal. A Claude transcript's project folder exists only
+// because of this run, so it is removed again from the user's ~/.claude.
+function saveNative(id, dir) {
+  if (!id) return;
+  const find = (top, depth) => {
+    if (depth < 0 || !existsSync(top)) return null;
+    for (const e of readdirSync(top, { withFileTypes: true })) {
+      const p = join(top, e.name);
+      if (e.isFile() && e.name.endsWith('.jsonl') && e.name.includes(id)) return p;
+      if (e.isDirectory()) { const hit = find(p, depth - 1); if (hit) return hit; }
+    }
+    return null;
+  };
+  if (AGENT === 'claude') {
+    const file = find(join(homedir(), '.claude/projects'), 1);
+    if (!file) return;
+    cpSync(file, join(dir, 'native.jsonl'));
+    if (dirname(file).includes(`pptx-evals-${process.pid}-w-`)) rmSync(dirname(file), { recursive: true, force: true });
+  } else if (AGENT === 'codex') {
+    const file = find(join(homedir(), '.codex/sessions'), 4);
+    if (file) cpSync(file, join(dir, 'native.jsonl'));
+  }
+}
+
+// ---- main ----------------------------------------------------------------
+
+process.on('SIGINT', async () => { await stopDaemon(); process.exit(130); });
+try {
+  mkdirSync(OUT, { recursive: true });
+  await startDaemon();
+  await startInspector();
+  await warmPlugin();
+  if (INSPECT) {
+    for (const f of readdirSync(resolve(INSPECT)).filter((x) => x.endsWith('.pptx') && !x.startsWith('~$')).sort()) {
+      const to = join(OUT, f.replace(/\.pptx$/, ''));
+      mkdirSync(to, { recursive: true });
+      const said = await inspectDeck(join(resolve(INSPECT), f), f, join(to, 'pictures'));
+      for (const [k, v] of Object.entries(said)) writeFileSync(join(to, `${k}.txt`), v);
+      log(`${f}: ${said.check.split('\n')[0]}`);
+    }
+    TASK_IDS.length = 0;
+  }
+  for (const id of TASK_IDS) {
+    if (!TASKS[id]) throw new Error(`no task ${id}`);
+    for (let n = FIRST; n < FIRST + RUNS; n++) {
+      try { await runOne(id, n); } catch (err) { log(`${id}-${AGENT}-${n}: harness error: ${err.message}`); }
+    }
+  }
+} finally {
+  await stopDaemon();
+}
