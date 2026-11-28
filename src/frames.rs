@@ -2320,7 +2320,12 @@ pub fn not_drawn(slide: &Slide) -> Vec<String> {
                             .iter()
                             .any(|a| a.eq_ignore_ascii_case("style.color"))
                 });
-            let x = format!("{} {}", e.name, label(slide, id));
+            let what = if e.name == "other" {
+                format!("{} {}", e.class_str(), e.preset)
+            } else {
+                e.name.clone()
+            };
+            let x = format!("{what} {}", label(slide, id));
             let list = if whole_text {
                 &mut text_only
             } else {
