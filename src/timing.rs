@@ -2431,7 +2431,7 @@ mod tests {
             let want = load(format!("{DIR}/goldens/cases/{name}.json"));
             check(name, &got, &want);
         }
-        assert_eq!((decks.len(), cases.len()), (11, 10));
+        assert_eq!((decks.len(), cases.len()), (12, 10));
     }
 
     /// R9: PowerPoint wrote every `after` to start when all before it ended.
