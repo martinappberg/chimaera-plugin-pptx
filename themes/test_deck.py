@@ -145,6 +145,31 @@ def wrong_fill_degrades(theme: str):
         pass
 
 
+def helpers_together(out: Path):
+    """The in-place helpers and the chart options work on the new themes and with each other."""
+    prs = open_theme(HERE / "out" / "journal.pptx", footer="Titre study")
+    first = add(prs, "Title", title="Titres", p1="A. Researcher")
+    s = add(prs, "Figure", title="Titres rose a hundredfold", p2="Figure 1. Titre by day.")
+    chart = add_chart(s, 1, "scatter_lines", None, {"A": [(0, 20), (7, 180), (14, 2400)]}, x_title="Days",
+                      y_title="Titre", log_y=True)
+    scaling = chart.value_axis._element.find(f"{deck.C}scaling")
+    assert scaling[0].tag == f"{deck.C}logBase", "the log base is not the first child of the axis scaling"
+    assert chart.category_axis.minimum_scale is None, "a range was set on an axis whose data starts at zero"
+    inserted = add(prs, "Title and Content", after=first, title="Inserted", p1=["One"])
+    assert [sl.slide_id for sl in prs.slides][1] == inserted.slide_id, "after= did not place the slide"
+    assert deck.slide_by_id(prs, s.slide_id) is not None and deck.shape_by_id(s, s.shapes[0].shape_id) is not None
+    png = out / "helpers-figure.png"
+    figure_png(png)
+    add_picture(inserted, (7.0, 2.0, 5.0, 3.5), png)
+    try:
+        add_picture(inserted, (7.0, 2.0, 5.0, 3.5), out / "figure.svg")
+        raise AssertionError("an SVG was accepted")
+    except ValueError:
+        pass
+    prs.save(str(out / "helpers.pptx"))
+    print("in-place helpers and chart options: ok")
+
+
 def render(path: Path) -> int:
     subprocess.run([SOFFICE, "--headless", f"-env:UserInstallation=file://{path.parent.resolve()}/lo-profile",
                     "--convert-to", "pdf", "--outdir", str(path.parent), str(path)],
@@ -202,6 +227,7 @@ def main(argv):
         pages = render(made) if Path(SOFFICE).exists() else None
         assert pages in (None, 6), f"{theme}: rendered {pages} pages"
         print(f"{theme}: ok  {made}" + (f"  ({pages} pages rendered)" if pages else "  (LibreOffice not found)"))
+    helpers_together(out)
     template_and_made_theme(out)
 
 

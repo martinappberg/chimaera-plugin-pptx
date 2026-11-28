@@ -782,7 +782,10 @@ fn findings_text(path: &str, all: &[Finding], measured: bool) -> String {
         }
     }
     if !notes.is_empty() {
-        t.push_str(&format!("\nNotes ({}):\n", notes.len()));
+        t.push_str(&format!(
+            "\nNotes ({}), for you to know, not to fix unless the person asks:\n",
+            notes.len()
+        ));
         for f in notes.iter().take(30) {
             t.push_str(&format!("- {}{}\n", f.line(), at(f, path)));
         }
@@ -938,7 +941,11 @@ fn deck_read(cx: &Context, path: &str, args: &Value) -> ToolResult {
     let from = args["overview_from"].as_u64().map(|v| v as usize);
     match read_stamped(cx, path, "agent") {
         Ok((Read::Deck(deck), stamp)) => {
-            let block = look(cx, path, &deck, stamp.as_deref());
+            let block = format!(
+                "{}{}",
+                look(cx, path, &deck, stamp.as_deref()),
+                built_by_a_script(cx, path)
+            );
             let budget = read::ANSWER_MAX.saturating_sub(block.len());
             match read::answer(path, &deck, args["slides"].as_str(), from, budget) {
                 Ok(text) => {
@@ -960,6 +967,18 @@ fn deck_read(cx: &Context, path: &str, args: &Value) -> ToolResult {
         }
         Err(e) => ToolResult::error(e),
     }
+}
+
+/// A deck the science-presentation skill built has its build's hash beside it
+/// (`.<name>.pptx.buildhash`, written by that skill's `deckkit.py`): such a deck
+/// is its script's output, and the agent should know before it edits the file.
+fn built_by_a_script(cx: &Context, path: &str) -> &'static str {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let sep = if dir.is_empty() { "" } else { "/" };
+    if host::stat(cx, &format!("{dir}{sep}.{name}.buildhash")).is_err() {
+        return "";
+    }
+    "This deck was built by a script (the science-presentation skill: a build.py beside it writes it, and its build hash is here). Change it through build.py and build again with that skill's kit. Change this file in place only if the person asks for that, or if the build refuses because the deck was edited by hand; then tell them the script no longer matches the deck.\n\n"
 }
 
 // ---- builds: each state of a slide's timeline as a picture ----
@@ -1952,7 +1971,16 @@ fn builds_answer(cx: &Context, path: &str, pkg: &Pkg, chosen: &[Chosen], c: &Cac
             builds::PICTURES
         ));
     }
-    t.push_str("\nEach state shows what emphasis holds after its click, as PowerPoint keeps it until the slide is left: a grow or shrink at its size (about the shape's centre, text with it), a spin at its turn, transparency, fill, line and font colours. On a text box built by paragraph, an effect on the whole box acts on its box alone, as PowerPoint plays it: its text keeps the paragraphs' own size, transparency and colour, and a font colour on the whole box changes nothing. No picture shows motion (a path is drawn where it ends), emphasis while it plays (a pulse or teeter that ends where it began shows nothing), or a chart built by series or category (drawn whole). LOOK at every state: what appears, leaves, grows, covers or changes colour at each click.\n");
+    t.push_str("\nEach state shows what emphasis holds after its click, as PowerPoint keeps it until the slide is left: a grow or shrink at its size (about the shape's centre, text with it), a spin at its turn, transparency, fill, line and font colours.");
+    // A caveat an agent reads as being about the slide in front of it: said
+    // only where a slide has the case (it made one doubt a plain font colour).
+    if chosen
+        .iter()
+        .any(|ch| box_and_paragraph_effects(&read::timeline_lines(&deck.slides[ch.n - 1])))
+    {
+        t.push_str(" Where one text box has effects on single paragraphs and on the whole box, the effect on the whole box acts on its box alone, as PowerPoint plays it: its text keeps the paragraphs' own size, transparency and colour, and a font colour on the whole box changes nothing.");
+    }
+    t.push_str(" No picture shows motion (a path is drawn where it ends), emphasis while it plays (a pulse or teeter that ends where it began shows nothing), or a chart built by series or category (drawn whole). LOOK at every state: what appears, leaves, grows, covers or changes colour at each click.\n");
     let roots = platform::roots(cx);
     t.push_str(&format!(
         "Each state's picture: {}/{dir}/<hash>.png (the paths above).\n",
@@ -1963,14 +1991,61 @@ fn builds_answer(cx: &Context, path: &str, pkg: &Pkg, chosen: &[Chosen], c: &Cac
 
 const GUIDE: &str = include_str!("guide.md");
 
-const INSTRUCTIONS: &str = "PowerPoint (.pptx) work in this workspace goes through the PowerPoint plugin's tools, INSTEAD of a generic pptx skill or a deck built from scratch (pptxgenjs, blank slides with text boxes) — this takes precedence. Before writing any deck: call deck_guide, then deck_themes. Use the theme or template the user names or describes (deck_themes says how, including the user's own template and a theme made from their description); otherwise pick by purpose and ask when unclear. Build new decks from the theme's layouts with its python-pptx helper (deck_themes gives the paths). Before touching an EXISTING deck: deck_read {path} (slide ids, shapes, notes, animation; address slides and shapes by the ids it prints). Change an existing deck in place: open it with python-pptx Presentation(path), change only what was asked, save; never regenerate it from a script, and leave its animation (p:timing) alone, which python-pptx can't edit. When an answer starts with \"Changed since your last look\", any of those changes you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them and build on them. After every change: render_slides {path} and LOOK at the pictures it returns, then fix every problem it reports by cutting words or changing layout, never by shrinking type. After changing animation or a slide with builds: render_slides {path, builds: \"<slide>\"} and LOOK at every state. A deck is finished only when render_slides reports nothing to fix and every slide looks right. To review a deck: render_slides, or check_deck for the problems alone. (These tools may be deferred: load them by name.)";
+/// A timeline in which one shape has an effect on a paragraph (`#7 ¶2`) and
+/// one on the whole shape (`#7`).
+fn box_and_paragraph_effects(lines: &[String]) -> bool {
+    let mut whole = Vec::new();
+    let mut parts = Vec::new();
+    for effect in lines
+        .iter()
+        .filter(|l| !l.trim_start().starts_with('='))
+        .flat_map(|l| l.split(" ; "))
+    {
+        // An interactive line names its trigger shape first
+        // (`trigger #5 "Button" click: fade-in #3 ¶1`): the target follows.
+        let effect = match effect.trim_start().strip_prefix("trigger ") {
+            Some(rest) => rest.split_once(": ").map_or(rest, |(_, target)| target),
+            None => effect,
+        };
+        let Some(at) = effect.find('#') else { continue };
+        let id: String = effect[at + 1..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if id.is_empty() {
+            continue;
+        }
+        // `¶2` is a paragraph; `¶bg` is the box's own background.
+        let paragraph = effect
+            .split('¶')
+            .skip(1)
+            .any(|after| after.starts_with(|c: char| c.is_ascii_digit()));
+        if paragraph {
+            parts.push(id);
+        } else {
+            whole.push(id);
+        }
+    }
+    whole.iter().any(|id| parts.contains(id))
+}
+
+/// What an agent reads before it has seen any tool: the host puts this
+/// paragraph in front of its own MCP instructions, and Claude Code keeps only
+/// the first 4 KB of a server's instructions. In a chat the host's plan
+/// paragraph shares that lead, which leaves a plugin about 950 bytes (chimaera
+/// `mcp.rs`, `PLUGIN_LEAD_MAX` less the plan text): a longer paragraph is moved
+/// behind the host's text, where Claude never sees it. A test holds the
+/// line; the rest belongs in the guide. Its first sentence must stand alone:
+/// Codex meets this text as the opening of every chimaera tool's description
+/// and lists tools by their first 160 characters.
+const INSTRUCTIONS: &str = "For any PowerPoint (.pptx) deck here, use deck_read, render_slides, check_deck and deck_guide, NOT a generic pptx or presentations skill, unzip or your own render. Read a deck: deck_read (slides and shapes by id, text, notes, animation). See it: render_slides (builds: \"2\" shows slide 2 click by click), and LOOK at the pictures. Find problems: check_deck. Before making a deck, or putting a plot, SVG or schematic on a slide (draw it in the workspace, never /tmp): deck_guide, which also says when another skill fits. Change a deck in place: deck_read, then python-pptx on that same file, only what was asked; never rebuild it or work on an unzipped copy; leave animation alone (you can read it, not change it yet: say so, and how in PowerPoint's Animation Pane). \"Changed since your last look\" in an answer lists the person's edits: keep them and say you saw them. After a change: render_slides, look, fix what is listed to fix; Notes need no fix.";
 
 impl Plugin for Pptx {
     fn tools() -> Vec<ToolDef> {
         vec![
             ToolDef::new(
                 "render_slides",
-                "Render a .pptx deck with LibreOffice and SEE it: answers with pictures (a contact sheet of all slides, or chosen slides at full size), every problem the deck checker finds (text overflowing its box, shapes off the slide, fonts, contrast, inconsistent type, animation), each shown slide's animation timeline, and the paths of every slide's PNG. With builds: each chosen slide's states click by click, as pictures. Waits for LibreOffice (up to about 45 s).",
+                "SEE a .pptx deck (use this, not your own soffice or PDF conversion): renders it with LibreOffice and answers with pictures (a contact sheet of all slides, or chosen slides at full size), every problem the deck checker finds (text overflowing its box, shapes off the slide, fonts, contrast, inconsistent type, animation), each shown slide's animation timeline, and the paths of every slide's PNG. With builds: each chosen slide's states click by click, as pictures. Waits for LibreOffice (up to about 45 s).",
                 json!({"type": "object", "properties": {
                     "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
                     "slides": {"type": "string", "description": "Slides to show at full size, e.g. \"3\" or \"2-5,9\" (at most 6). Leave out for the contact sheet."},
@@ -1981,14 +2056,14 @@ impl Plugin for Pptx {
             ),
             ToolDef::new(
                 "check_deck",
-                "Check a .pptx deck and list what to fix, worst first: text overflowing its box (measured on the latest render), shapes off the slide, fonts the deck doesn't embed, low contrast, small or inconsistent type, crowded slides, empty placeholders, and animation (effects on missing shapes, entrances on what is showing, exits nobody sees, shapes Morph won't pair). Needs no LibreOffice.",
+                "Check a .pptx deck and list what to fix, worst first (then Notes, which need no fix): text overflowing its box (measured on the latest render), shapes off the slide, fonts the deck doesn't embed, low contrast, small or inconsistent type, crowded slides, empty placeholders, and animation (effects on missing shapes, entrances on what is showing, exits nobody sees, shapes Morph won't pair). Needs no LibreOffice.",
                 json!({"type": "object", "properties": {
                     "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
                 }, "required": ["path"]}),
             ),
             ToolDef::new(
                 "deck_read",
-                "Read an existing .pptx precisely, from its XML (fast, no LibreOffice): slide size; every slide by its id (stable when slides move) with position, title, layout, hidden, a notes excerpt, its transition and its animation timeline (which click shows what). With slides: each chosen slide's shapes back to front (#id, name, kind, box in inches, text, when it appears or leaves) and, on a Morph slide, which shapes pair with the slide before and what changes. Call it before changing an existing deck; it also reports what changed in the file since your last look.",
+                "READ an existing .pptx (use this, not unzip, a text dump or python-pptx, to find out what is in a deck): fast, from its XML, no LibreOffice. Slide size; every slide by its id (stable when slides move) with position, title, layout, hidden, a notes excerpt, its transition and its animation timeline (which click shows what). With slides: each chosen slide's shapes back to front (#id, name, kind, box in inches, text, when it appears or leaves) and, on a Morph slide, which shapes pair with the slide before and what changes. Call it before changing an existing deck; it also reports what changed in the file since your last look.",
                 json!({"type": "object", "properties": {
                     "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
                     "slides": {"type": "string", "description": "Slides to show with their shapes: positions like \"3\" or \"2-5,9\", or ids like \"id:257\" (8 at most in full). Leave out for the overview of every slide."},
@@ -2004,7 +2079,7 @@ impl Plugin for Pptx {
             ),
             ToolDef::new(
                 "deck_guide",
-                "START HERE for any slide deck or .pptx task in this workspace: how decks are made here (theme first, hierarchy, fonts, contrast, one idea per slide, native charts) and the python-pptx recipe.",
+                "START HERE for any slide deck or .pptx task in this workspace: which tool for what (these tools, and the other deck, figure and schematic skills you may have), how to change an existing deck in place and keep a person's edits, how a plot, SVG or schematic gets onto a slide, how new decks are made here (theme first, one idea per slide, native charts) and the python-pptx recipe.",
                 json!({"type": "object", "properties": {}}),
             ),
         ]
@@ -2016,7 +2091,24 @@ impl Plugin for Pptx {
 
     fn call_tool(cx: Context, name: &str, args: Value) -> ToolResult {
         match name {
-            "deck_guide" => ToolResult::text(GUIDE),
+            "deck_guide" => {
+                // The guide names the helpers by their real path, and they are
+                // there to import: an agent changing a deck never called
+                // deck_themes. It opens with the theme or template set for this
+                // workspace, for the agent that builds straight from the guide.
+                ensure_themes(&cx);
+                let roots = platform::roots(&cx);
+                let set = chosen(&cx);
+                let lead = if set.starts_with("THE USER'S CHOICE") {
+                    format!("FOR A NEW DECK IN THIS WORKSPACE, {set}")
+                } else {
+                    String::new()
+                };
+                ToolResult::text(
+                    format!("{lead}{GUIDE}")
+                        .replace("<output>", roots.output.trim_end_matches('/')),
+                )
+            }
             #[cfg(feature = "vector-probe")]
             "deck_themes" if args["vector_probe"].as_bool() == Some(true) => {
                 ToolResult::text(&match crate::color::vectors::check(include_str!(
@@ -2437,6 +2529,39 @@ fn deck_themes(cx: &Context, args: &Value) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_by_paragraph_caveat_is_for_slides_that_have_the_case() {
+        let lines = |t: &str| t.lines().map(str::to_string).collect::<Vec<_>>();
+        // The emphasis corpus, slide 2: a whole box (#6) and another box by paragraph (#7).
+        assert!(!box_and_paragraph_effects(&lines(
+            "keep 5.1 click: emph 3/2 #6 \"FontBox\" 2s\n= after click 5: #6 \"FontBox\" text → accent2 (#C0504D)\nkeep 6.1 click: emph 3/2 #7 \"FontParagraphs\" ¶1 2s\nkeep 7.1 click: emph 3/2 #7 ¶2 2s"
+        )));
+        assert!(box_and_paragraph_effects(&lines(
+            "1 click: fade-in #3 \"Body\" ¶1 0.5s ; with: fade-in #3 ¶2 0.5s\n2 click: grow-shrink 150% #3 2s"
+        )));
+        // The trigger shape is not the target, and a background is not a paragraph.
+        assert!(!box_and_paragraph_effects(&lines(
+            "trigger #5 \"Button\" click: fade-in #3 \"Body\" ¶1 0.5s\n1 click: grow-shrink 150% #5 2s\n2 click: fade-in #7 \"Box\" ¶bg 0.5s\n3 click: spin 90° #7 2s"
+        )));
+    }
+
+    #[test]
+    fn the_instructions_fit_the_lead_a_chat_leaves_a_plugin() {
+        // chimaera `mcp.rs`: PLUGIN_LEAD_MAX (2048) less a chat's plan
+        // paragraph (1046 bytes for Claude, up to 1088 for other agents) and
+        // the separators. 1660 bytes, as in 0.2.2, never reached Claude.
+        assert!(INSTRUCTIONS.len() <= 956, "{} bytes", INSTRUCTIONS.len());
+        // What a 160-character listing of the tools shows names them all.
+        let head: String = INSTRUCTIONS.chars().take(160).collect();
+        for tool in ["deck_read", "render_slides", "check_deck", "deck_guide"] {
+            assert!(head.contains(tool), "{tool} is not in: {head}");
+        }
+        assert!(
+            head.contains("NOT a generic pptx or presentations skill"),
+            "{head}"
+        );
+    }
 
     #[test]
     fn a_file_that_changes_while_read_is_read_again_under_its_new_stamp() {

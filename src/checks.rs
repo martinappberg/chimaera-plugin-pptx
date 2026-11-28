@@ -79,8 +79,14 @@ impl Finding {
             None if self.slide == 0 => "deck".to_string(),
             None => format!("slide {}", self.slide),
         };
+        // A note is not a problem: its advice is an offer, not a fix to make.
+        let advice = if self.severity == "info" {
+            "If the person wants it"
+        } else {
+            "Fix"
+        };
         one_line(&format!(
-            "{place} [{}]: {} Fix: {}",
+            "{place} [{}]: {} {advice}: {}",
             self.severity, self.message, self.fix
         ))
     }
@@ -200,6 +206,39 @@ fn letters(s: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+/// A rendered line with fewer letters than this, inside a table or a chart, is
+/// taken for a cell or a label of it, not for text of a shape above.
+const FRAME_LABEL: usize = 16;
+
+/// A rendered line that holds a long run of a shape's text beside something
+/// else: two shapes' text drawn on one line. The run must be most of a line's
+/// worth (16 letters, and two fifths of the line), so a word a caption repeats
+/// doesn't count.
+fn shares_a_run(line: &str, own: &str) -> bool {
+    const RUN: usize = 16;
+    let line: Vec<char> = line.chars().collect();
+    if line.len() < RUN || line.len() > 400 {
+        return false;
+    }
+    let need = RUN.max(line.len() * 2 / 5);
+    // Bounded: a slide's worth of text, however long the shape's is.
+    let own: Vec<char> = own.chars().take(6_000).collect();
+    // Longest common substring, one row at a time.
+    let mut row = vec![0usize; line.len() + 1];
+    for o in &own {
+        let mut diagonal = 0;
+        for (j, l) in line.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = if o == l { diagonal + 1 } else { 0 };
+            if row[j + 1] >= need {
+                return true;
+            }
+            diagonal = above;
+        }
+    }
+    false
 }
 
 fn is_mono(font: &str) -> bool {
@@ -1579,17 +1618,47 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
                 .find(|r| !r.text.trim().is_empty())
                 .map_or(18.0, |r| f64::from(r.size))
                 * sy;
-            // Lines with this shape's words, in its column, top to bottom.
+            // Lines with this shape's words, in its column, top to bottom. Text
+            // that ran into another shape's (a body through the footer) comes
+            // back as one line holding both: it is this shape's line too, or the
+            // run of lines breaks there and the worst overflow goes unreported.
             let mut candidates: Vec<&TextLine> = page
                 .lines
                 .iter()
                 .filter(|l| {
                     let t = letters(&l.text);
                     t.chars().count() >= 3
-                        && own.contains(&t)
                         && l.x1 > x0 - 2.0
                         && l.x0 < x1 + 2.0
                         && l.y1 > y0 - 2.0
+                        && (own.contains(&t) || shares_a_run(&t, &own))
+                })
+                // A line outside this box that sits in another text box which
+                // has those very words is that box's. A short one in a table or
+                // a chart is a cell or a label: a header cell "Titre" under a
+                // title that says "Titres" is not the title running on. A whole
+                // line of this shape's text over a chart, and anything over a
+                // picture (which has no text of its own), is still overflow.
+                .filter(|l| {
+                    let (cx, cy) = ((l.x0 + l.x1) / 2.0, (l.y0 + l.y1) / 2.0);
+                    if cy <= y1 && cx <= x1 {
+                        return true;
+                    }
+                    let t = letters(&l.text);
+                    !slide.shapes.iter().any(|o| {
+                        if std::ptr::eq(o, s) {
+                            return false;
+                        }
+                        let Some(r) = o.rect else { return false };
+                        let (ox0, oy0, ox1, oy1) = to_page(r);
+                        let inside = cx > ox0 && cx < ox1 && cy > oy0 && cy < oy1;
+                        inside
+                            && match o.kind {
+                                Kind::Frame => t.chars().count() < FRAME_LABEL,
+                                Kind::Text => letters(&o.text()).contains(&t),
+                                _ => false,
+                            }
+                    })
                 })
                 .collect();
             candidates.sort_by(|a, b| a.y0.total_cmp(&b.y0));
@@ -1611,7 +1680,15 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
                 }
             }
             let bottom = mine.iter().map(|l| l.y1).fold(f64::MIN, f64::max);
-            let right = mine.iter().map(|l| l.x1).fold(f64::MIN, f64::max);
+            // How far right its text reaches is read from lines that are its
+            // alone: a line that holds another shape's text beside it (two
+            // columns drawn on one row come back as one line) ends where the
+            // other shape's text ends, not where this one's does.
+            let right = mine
+                .iter()
+                .filter(|l| own.contains(&letters(&l.text)))
+                .map(|l| l.x1)
+                .fold(f64::MIN, f64::max);
             let size = size_pt / sy;
             let below = bottom - y1;
             let past = right - x1;
@@ -1915,6 +1992,262 @@ mod tests {
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].code, "overflow");
         assert!(f[0].message.contains("past the bottom"), "{}", f[0].message);
+    }
+
+    #[test]
+    fn a_body_that_runs_through_the_footer_and_off_the_slide_is_overflow() {
+        // The last line LibreOffice drew inside the page shares its row with
+        // the footer, so the render gives both as one line; the lines after it
+        // are below the page.
+        let body = shape(
+            "Text Placeholder 2",
+            Some("body"),
+            Rect {
+                x: INCH * 7 / 10,
+                y: INCH * 172 / 100,
+                w: 12 * INCH,
+                h: INCH * 488 / 100,
+            },
+            "Bolting was scored blind by two people, and a third settled every case where they disagreed\nSeed came from one parent plant per genotype, harvested on the same day and stored together\nPlants that died before bolting were counted",
+            18.0,
+        );
+        let footer = shape(
+            "Footer",
+            Some("ftr"),
+            Rect {
+                x: INCH * 7 / 10,
+                y: INCH * 698 / 100,
+                w: INCH * 85 / 10,
+                h: INCH * 28 / 100,
+            },
+            "A. Researcher · Plant Biology Seminar 2026",
+            10.0,
+        );
+        let d = deck(vec![body, footer]);
+        let line = |x0: f64, y0: f64, x1: f64, t: &str| TextLine {
+            x0,
+            y0,
+            x1,
+            y1: y0 + 28.0,
+            text: t.into(),
+        };
+        let measured = Measured {
+            pages: vec![Page {
+                w: 960.0,
+                h: 540.0,
+                lines: vec![
+                    line(50.0, 419.0, 886.0, "• Bolting was scored blind by two people, and a third settled every case where"),
+                    line(73.0, 452.0, 231.0, "they disagreed"),
+                    line(50.0, 497.0, 867.0, "A. Researcher · Plant Biology Seminar 2026•Seedcamefromone parent plant per genotype, harvested on the same da"),
+                    line(73.0, 530.0, 282.0, "and stored together"),
+                    line(50.0, 574.0, 600.0, "• Plants that died before bolting were counted"),
+                ],
+            }],
+            fonts: vec![],
+        };
+        let f = measured_checks(&d, &measured);
+        let body: Vec<_> = f.iter().filter(|f| f.code == "overflow").collect();
+        assert_eq!(body.len(), 1, "{f:?}");
+        assert_eq!(body[0].severity, "error");
+        assert!(
+            body[0].message.contains("off the slide"),
+            "{}",
+            body[0].message
+        );
+    }
+
+    #[test]
+    fn columns_drawn_on_one_row_are_not_each_others_overflow() {
+        // Text boxes side by side (steps of a timeline, columns): the render
+        // gives each row of their text as one line across them. The first
+        // box's text does not run past its right edge.
+        let step = |n: i64, text: &str| {
+            shape(
+                &format!("Step {}", n + 1),
+                None,
+                Rect {
+                    x: INCH * 7 / 10 + n * 4 * INCH,
+                    y: 3 * INCH,
+                    w: INCH * 37 / 10,
+                    h: 2 * INCH,
+                },
+                text,
+                20.0,
+            )
+        };
+        let d = deck(vec![
+            step(0, "Sign the contract and get sandbox access today"),
+            step(1, "Mirror 5% of traffic"),
+        ]);
+        let line = |x0: f64, y0: f64, x1: f64, t: &str| TextLine {
+            x0,
+            y0,
+            x1,
+            y1: y0 + 24.0,
+            text: t.into(),
+        };
+        // Most of each rendered line is the first box's text; the rest is its
+        // neighbour's, and the line ends where the neighbour's text ends.
+        let measured = Measured {
+            pages: vec![Page {
+                w: 960.0,
+                h: 540.0,
+                lines: vec![
+                    line(
+                        50.0,
+                        220.0,
+                        470.0,
+                        "Sign the contract and get sandbox Mirror 5% of",
+                    ),
+                    line(50.0, 248.0, 400.0, "access today traffic"),
+                ],
+            }],
+            fonts: vec![],
+        };
+        let f = measured_checks(&d, &measured);
+        assert!(f.iter().all(|f| f.code != "overflow"), "{f:?}");
+    }
+
+    #[test]
+    fn a_table_cell_that_repeats_a_title_word_is_not_the_title_running_on() {
+        let title = || {
+            shape(
+                "Title 1",
+                Some("title"),
+                Rect {
+                    x: INCH * 7 / 10,
+                    y: INCH * 38 / 100,
+                    w: 12 * INCH,
+                    h: INCH * 95 / 100,
+                },
+                "Titres peaked at 35x the pre-booster level",
+                28.0,
+            )
+        };
+        let frame = || {
+            let mut table = shape(
+                "Table 3",
+                None,
+                Rect {
+                    x: INCH * 7 / 10,
+                    y: INCH * 135 / 100,
+                    w: 12 * INCH,
+                    h: 3 * INCH,
+                },
+                "",
+                18.0,
+            );
+            table.kind = Kind::Frame;
+            table
+        };
+        let line = |x0: f64, y0: f64, t: &str| TextLine {
+            x0,
+            y0,
+            x1: x0 + 90.0,
+            y1: y0 + 26.0,
+            text: t.into(),
+        };
+        // The cells sit within a title line's distance of the title (28 pt
+        // type follows on for 45 pt), so only where they are tells them apart.
+        let measured = Measured {
+            pages: vec![Page {
+                w: 960.0,
+                h: 540.0,
+                lines: vec![
+                    TextLine {
+                        x0: 50.0,
+                        y0: 40.0,
+                        x1: 640.0,
+                        y1: 73.0,
+                        text: "Titres peaked at 35x the pre-booster level".into(),
+                    },
+                    line(420.0, 102.0, "Titre"),
+                    line(58.0, 140.0, "Pre-booster"),
+                ],
+            }],
+            fonts: vec![],
+        };
+        let with_table = deck(vec![title(), frame()]);
+        assert!(
+            measured_checks(&with_table, &measured).is_empty(),
+            "{:?}",
+            measured_checks(&with_table, &measured)
+        );
+        // Without the table there, the same lines are the title running on.
+        let alone = deck(vec![title()]);
+        assert_eq!(measured_checks(&alone, &measured).len(), 1);
+    }
+
+    #[test]
+    fn a_whole_line_of_a_body_over_a_chart_below_it_is_still_overflow() {
+        let body = shape(
+            "Text Placeholder 2",
+            Some("body"),
+            Rect {
+                x: INCH * 7 / 10,
+                y: INCH * 17 / 10,
+                w: 12 * INCH,
+                h: INCH,
+            },
+            "Same day length and day temperature in both chambers\nCool nights against warm nights, scored daily for bolting by two people",
+            18.0,
+        );
+        let mut chart = shape(
+            "Chart 6",
+            None,
+            Rect {
+                x: INCH * 7 / 10,
+                y: INCH * 28 / 10,
+                w: 12 * INCH,
+                h: 3 * INCH,
+            },
+            "",
+            18.0,
+        );
+        chart.kind = Kind::Frame;
+        let d = deck(vec![body, chart]);
+        let line = |y0: f64, x1: f64, t: &str| TextLine {
+            x0: 58.0,
+            y0,
+            x1,
+            y1: y0 + 26.0,
+            text: t.into(),
+        };
+        let measured = Measured {
+            pages: vec![Page {
+                w: 960.0,
+                h: 540.0,
+                lines: vec![
+                    line(
+                        128.0,
+                        620.0,
+                        "• Same day length and day temperature in both chambers",
+                    ),
+                    line(
+                        166.0,
+                        700.0,
+                        "• Cool nights against warm nights, scored daily for",
+                    ),
+                    line(204.0, 330.0, "bolting by two people"),
+                ],
+            }],
+            fonts: vec![],
+        };
+        let f = measured_checks(&d, &measured);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].message.contains("past the bottom"), "{}", f[0].message);
+    }
+
+    #[test]
+    fn a_caption_that_repeats_a_phrase_of_the_body_is_not_its_line() {
+        assert!(!shares_a_run(
+            &letters("Figure 1. Days to bolting"),
+            &letters("Days to bolting rose as nights cooled")
+        ));
+        assert!(shares_a_run(
+            &letters("A. Researcher · Seminar 2026•Seed came from one parent plant per genotype"),
+            &letters("Seed came from one parent plant per genotype, harvested on the same day")
+        ));
     }
 
     #[test]

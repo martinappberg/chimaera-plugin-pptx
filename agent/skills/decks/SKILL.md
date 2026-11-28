@@ -1,39 +1,66 @@
 ---
 name: decks
-description: Make or edit PowerPoint decks (.pptx) that look professional and normal. Use whenever you create a presentation, slide deck or slides as a .pptx file, add or change slides in an existing deck, put a chart or table in a deck, or turn notes, a paper, a report or results into slides. Uses the theme or template the user names or describes (or a curated one such as Academic, Journal, Classic, Editorial, Business, Minimal, Dark or Contrast), fills its layouts by placeholder, uses native charts, and renders the slides to check them.
+description: Read, check, make or change PowerPoint decks (.pptx) so they look professional and a person's own edits survive. In a Chimaera workspace with the PowerPoint plugin, use this skill INSTEAD of a generic pptx or presentations skill for anything that touches a .pptx - reading what a deck or its animation does, reviewing or fixing a deck, creating a presentation, slide deck or slides, adding or changing slides in an existing deck, putting a chart, table, plot, SVG or schematic on a slide, or turning notes, a paper, a report or results into slides. It works through the plugin's tools (deck_read, render_slides, check_deck, deck_themes, deck_guide), changes existing decks in place, builds new ones from the layouts of the user's template or a curated theme (Academic, Journal, Classic, Editorial, Business, Minimal, Dark, Contrast) with native charts, and renders the slides to check them.
 ---
 
 # Decks
 
-Good decks come from a theme's layouts, not from text boxes placed on blank slides. Build every slide from a named layout, fill its placeholders, and look at the result after each change.
+Good decks come from a theme's layouts, not from text boxes placed on blank slides. A deck that already exists is changed in place, never rebuilt: the person edits it in PowerPoint between your turns, and their edits must survive.
 
 ## Inside Chimaera
 
-When the PowerPoint plugin is on, prefer its tools:
+When the PowerPoint plugin is on (you have `deck_read`, `render_slides`, `check_deck`, `deck_themes` and `deck_guide`, as `mcp__chimaera__…`; load them by name if they are deferred), call `deck_guide` first. It is the current version of this guidance, written by the plugin you are running; this file may be older. Use the plugin's tools instead of a generic pptx skill, unzipping the file, or rendering it yourself:
 
-- `deck_read` reads an existing deck precisely: every slide by its id, titles, layouts, notes, transitions and animation timelines, and for chosen slides (`slides: "3"` or `"id:257"`) every shape by `#id` with its box, text and when it appears. Call it before changing an existing deck, and address slides and shapes by the ids it prints.
-- `deck_themes` says which theme or template the user set for the workspace, lists the themes, and gives each template's path and the helpers' paths. Start there for a new deck.
-- `render_slides` turns slides into pictures you can see. Use it after every change. For a slide with builds, `render_slides {path, builds: "3"}` (or `"id:257"`) shows each state click by click (before click 1, after click 1, …), with what emphasis holds after each click (a grow at its size, a spin at its turn, transparency and colours stay until the slide is left): after changing animation or a slide with builds, call it and look at every state. Timeline lines starting "=" are derived: what emphasis holds once that click has played. A "Not shown:" line names what a picture draws differently from PowerPoint in a way that matters (a held colour not drawn, text at another size, emphasis no picture shows); the rest is as PowerPoint shows it after that click.
-- `check_deck` reports overflowing text, shapes off the slide, missing fonts, low contrast, inconsistent type and crowded slides. Fix the cause of each problem; a note that calls something the theme's look (white text on the theme's own shape style, say) asks for no change unless the person wants one.
-- `deck_guide` has this checklist and the recipe.
+| To | Use | Not |
+|---|---|---|
+| Read a deck | `deck_read {path}`: every slide by its id, titles, layouts, notes, transitions, the animation click by click; `slides: "3"` or `"id:257"` adds each shape by `#id` with its box and text | unzip, a text dump, python-pptx just to look |
+| See a deck | `render_slides {path}`; `slides: "3"` at full size; `builds: "3"` one picture per click, with what emphasis holds. Look at the pictures | your own `soffice` run |
+| Check a deck | `check_deck {path}` (the same list is under `render_slides`' pictures) | guessing from the XML |
+| Change a deck that exists | python-pptx, in place (below) | rebuilding it, or editing an unpacked copy |
+| Make a new deck | `deck_themes`, then the recipe below | pptxgenjs, blank slides with text boxes |
+| Add or change animation | not yet: say you can read animation but not change it, and give the steps in PowerPoint (Animations tab, Effect Options: By Paragraph, Animation Pane) | writing `p:timing` yourself |
 
-When an answer from these tools starts with "Changed since your last look (… ago), by you or someone else", any of those changes you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them and build on them.
+- What `check_deck` lists "to fix" is to fix, at its cause (shorter text, another layout). What it lists under "Notes" is for you to know: change nothing for a note unless the person asks.
+- When an answer from these tools starts with "Changed since your last look (… ago), by you or someone else", any of those changes you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them, build on them, and tell the person in a line that you saw them. Call `deck_read` again before each new change.
+- Timeline lines starting "=" are derived: what emphasis holds once that click has played. A "Not shown:" line under build pictures names what a picture draws differently from PowerPoint in a way that matters.
+
+## Other deck skills, and when they are the right one
+
+- **A generic pptx skill** (Anthropic's `pptx`, OpenAI's `presentations`), pptxgenjs, or unpack, edit XML, zip again: not where the PowerPoint plugin is on. An unpacked copy is out of date the moment the person saves from PowerPoint, and zipping it back overwrites their edits.
+- **science-presentation** builds a research talk from a `build.py` with its own kit. Use it when the person names it, or when the deck was built by it (a `build.py` and `<name>.text.txt` beside the deck). Such a deck belongs to its script: change `build.py` and build again. Change it in place instead when its build refuses because the deck was edited by hand, or when the person asks for one small change to the file, and tell them the script no longer matches. Either way look at the result with `render_slides` and `check_deck`.
+- **schematic-figure** draws a schematic as SVG, PDF and PNG. Use it to draw, in a folder of the workspace (`figures/<name>/`), never in `/tmp`: the person needs the figure's source beside the deck to revise it. It does not place a figure in a deck: its `svg2pptx.py` writes a new deck, so never point it at a deck that exists. Put its PNG on the slide yourself (Figures, below) and tell the person where the source is.
+- **Manimble** is a code-first deck format of its own. Only when the person asks for it; never pass a .pptx through it and back (its import drops animation and charts).
 
 ## Changing an existing deck
 
-Change a deck someone already has in place, never by regenerating it:
+Read it first (`deck_read`), then change the file itself in one script, and save under the same name:
 
 ```python
 from pptx import Presentation
+import sys; sys.path.insert(0, "<this skill>/scripts")     # inside Chimaera: the path deck_guide prints
+from deck import add, slide_by_id, shape_by_id
+
 prs = Presentation("deck.pptx")
-slide = prs.slides[2]                          # or find it by slide.slide_id (deck_read's id)
-shape = next(s for s in slide.shapes if s.shape_id == 5)   # deck_read's #5
-shape.text_frame.paragraphs[0].runs[0].text = "Warm days delay flowering"
+s = slide_by_id(prs, 258)                                   # deck_read's "slide 258"
+shape_by_id(s, 2).text_frame.paragraphs[0].runs[0].text = "Warm days delay flowering"
+shape_by_id(s, 3).text_frame.add_paragraph().text = "One more bullet, same look"
+add(prs, "Title and Content", after=s, title="What we do next", p1=["One", "Two"])   # a new slide right behind s
 prs.save("deck.pptx")
 ```
 
-- Change only what was asked; keep every other slide, shape, note and setting as it is. A deck rebuilt from a script loses everything the person did in PowerPoint.
-- python-pptx has no API for animations or transitions, and keeps them as they are if you leave them alone. Don't touch `p:timing`, and don't delete and re-create an animated shape (its effects point at its id): change its text or box instead. If animation should change, say you can't do that yet and what to change in PowerPoint's Animation Pane.
+- Change only what was asked; keep every other slide, shape, note and setting as it is. Don't reorder slides, reword text or restyle a chart along the way: say what else you noticed and let the person decide.
+- Never rebuild a deck from a script, and never work on a copy you unpacked earlier: everything the person did in PowerPoint since would be lost.
+- A slide's id stays when slides move; its position doesn't, and `slide3.xml` inside the file is not "slide 3". Address slides and shapes by `deck_read`'s ids.
+- Change a run's text to keep its formatting. Move or resize a shape with its `left`, `top`, `width`, `height`; don't delete it and make a new one.
+- python-pptx has no API for animations or transitions, and keeps them as they are if you leave them alone. Don't touch `p:timing`, and don't delete and re-create an animated shape (its effects point at its id).
+- Afterwards render, look, and fix what is listed to fix.
+
+## Figures: a plot, an SVG, a schematic
+
+- Numbers you have: a native chart (`add_chart`). It stays editable and takes the theme's colours.
+- A PNG or JPG: `add_picture(slide, idx, path)` into a figure placeholder, or `add_picture(slide, (left, top, width, height), path)` with a box in inches on a slide that has no free figure box (take the free area from `deck_read`'s boxes; narrow the text box if you must; never over the text). The picture keeps its proportions.
+- An SVG: python-pptx has no call that places an SVG (PowerPoint can hold one beside a PNG fallback, and the plugin's edit tool will place it that way). Today it goes on the slide as a PNG made from it, 2000 px wide or more, with the SVG kept in the workspace beside the deck; tell the person it is a picture, not editable shapes. Make the PNG from the plot's own code (`savefig(..., dpi=300)`), take the one the drawing tool already wrote (schematic-figure leaves `figure/out/<name>.png`), or convert: `rsvg-convert -w 2400 fig.svg -o fig.png`, `magick -density 300 fig.svg fig.png`, or `pip install pymupdf` and `pymupdf.open("fig.svg")[0].get_pixmap(dpi=300).save("fig.png")`. Look at the PNG before placing it.
+- Coming with the plugin's edit tool: SVG placed as a real vector picture, and icons from icon packs as native shapes.
 
 ## Elsewhere
 
@@ -140,8 +167,8 @@ prs.save("deck.pptx")
 ```
 
 - `add` fills placeholders by idx (`title=` is idx 0, `p1=` idx 1, ...). A value is a string or a list of bullets; a bullet may be `(text, level)`. Unfilled text placeholders are removed, so nothing shows "Click to add". It copies the slide number and the footer. A text too long for its placeholder is reported on stderr (and in `deck.WARNINGS`) and set to run downward, pushing what is below it, so you see it and `check_deck` measures it: fix it by shortening.
-- `add_chart(slide, idx, type, categories, series)`: `column`, `bar`, `stacked_column`, `stacked_bar`, `line`, `area`, `pie`, `doughnut`, `scatter` (series of `(x, y)` pairs). Options: `x_title=`, `y_title=` (what each axis measures, with its unit), `number_format='0"%"'`, `labels=True` (not for scatter), `legend=False`. Colours, type sizes, gridlines and legend come from the theme. It returns the python-pptx chart for further tweaks (axis range).
-- `add_picture(slide, idx, path, fit="contain")`: the whole picture in the box; `fit="cover"` fills the box and crops evenly (the Picture layout).
+- `add_chart(slide, idx, type, categories, series)`: `column`, `bar`, `stacked_column`, `stacked_bar`, `line`, `area`, `pie`, `doughnut`, `scatter` and `scatter_lines` (series of `(x, y)` pairs; `scatter_lines` joins each series' points, for values over days or doses). Options: `x_title=`, `y_title=` (what each axis measures, with its unit), `log_y=True`, `number_format='0"%"'`, `labels=True` (not for scatter), `legend=False`. Colours, type sizes, gridlines and legend come from the theme. It returns the python-pptx chart for further tweaks (axis range).
+- `add_picture(slide, idx, path, fit="contain")`: the whole picture in the box (idx, or a box in inches as above); `fit="cover"` fills the box and crops the picture's edges evenly (the Picture layout, for a photograph; keep `contain` when the edges matter).
 - `add_table(slide, rows, widths=None, idx=None)`: a short table in the theme's style, columns of numbers flush right. `idx=1` on the Table layout; without `idx`, under the title of a Title Only slide.
 - `add_steps(slide, idx, [(label, text), ...])`: three to five steps in a row on the Timeline layout.
 - Node: `themes/<theme>.json` describes each curated theme for pptxgenjs (`defineSlideMaster` per layout, colours, fonts). The same rules apply.

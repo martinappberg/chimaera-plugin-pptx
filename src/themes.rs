@@ -123,7 +123,7 @@ pub const THEMEKIT_PY: &str = include_str!("../agent/skills/decks/scripts/themek
 
 /// Bumped when a theme's files change, so a copy written to the output
 /// folder by an older version is replaced.
-pub const VERSION: &str = "3";
+pub const VERSION: &str = "4";
 
 pub fn find(name: &str) -> Option<&'static Theme> {
     let want = name.trim().to_ascii_lowercase();

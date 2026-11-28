@@ -1,6 +1,6 @@
 id = "pptx"
 name = "PowerPoint"
-version = "0.2.2"
+version = "0.2.4"
 summary = "Agents see their slides, build on curated themes, and fix what the deck checker finds."
 description = "Gives every agent in the workspace eyes for .pptx decks: render_slides turns slides into pictures the agent sees in the same answer (with builds, a slide click by click, with what emphasis holds after each click: grown, turned, transparent, recoloured), check_deck finds text overflowing its box, shapes off the slide, fonts the deck doesn't embed, low contrast and inconsistent type, and eight curated themes (Academic, Journal, Classic, Editorial, Business, Minimal, Dark, Contrast), the user's own template, or a theme made from their description, with a guide, teach building from a theme's layouts instead of free text boxes. deck_read reads an existing deck precisely, by the ids PowerPoint keeps: slides, shapes, notes, transitions, Morph pairs and each slide's animation timeline with what emphasis holds after each click, and tells the agent what changed in the file since it last looked, so a person's edits in PowerPoint are kept. Check on any .pptx opens its rendered slides beside their problems. Pictures come from LibreOffice, the one program it runs: the one your terminals have (a module counts), or the macOS app; renders stay in the plugin's own folder, never in your project."
 homepage = "https://github.com/martinappberg/chimaera-plugin-pptx"

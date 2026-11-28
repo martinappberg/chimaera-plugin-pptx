@@ -9,6 +9,14 @@
     add_chart(s, 1, "column", ["Q1", "Q2", "Q3"], {"Mobile": [2.1, 2.9, 4.4]}, y_title="Conversion (%)")
     prs.save("deck.pptx")
 
+An existing deck is changed in place, never rebuilt (ids are deck_read's):
+
+    prs = Presentation("deck.pptx")
+    s = slide_by_id(prs, 258)
+    shape_by_id(s, 2).text_frame.paragraphs[0].runs[0].text = "A new title"
+    add(prs, "Title and Content", after=s, title="What we do next", p1=["One", "Two"])
+    prs.save("deck.pptx")
+
     python deck.py layouts academic|path/to/template.potx   # layout names and placeholder idx
 
 add() says on stderr (and in deck.WARNINGS) when a text will not fit its placeholder.
@@ -46,6 +54,7 @@ CHARTS = {
     "bar": XL_CHART_TYPE.BAR_CLUSTERED, "stacked_bar": XL_CHART_TYPE.BAR_STACKED,
     "line": XL_CHART_TYPE.LINE, "area": XL_CHART_TYPE.AREA, "pie": XL_CHART_TYPE.PIE,
     "doughnut": XL_CHART_TYPE.DOUGHNUT, "scatter": XL_CHART_TYPE.XY_SCATTER,
+    "scatter_lines": XL_CHART_TYPE.XY_SCATTER_LINES,
 }
 # How charts, tables and step rows are drawn; a curated theme changes some of
 # these (its "chart", "table" and "steps" in themekit.THEMES).
@@ -292,8 +301,34 @@ def _copy_chrome(slide, layout_ph, text=None):
     slide.shapes._spTree.append(el)
 
 
-def add(prs, layout_name, fill=None, notes=None, number=True, footer=None, **kw):
+def slide_by_id(prs, slide_id):
+    """The slide deck_read calls `slide <id>` (the id stays when slides move; positions don't)."""
+    for slide in prs.slides:
+        if slide.slide_id == int(slide_id):
+            return slide
+    raise KeyError(f"no slide with id {slide_id}; have: {[s.slide_id for s in prs.slides]}")
+
+
+def shape_by_id(slide, shape_id):
+    """The shape deck_read calls `#<id>` on that slide."""
+    for shape in slide.shapes:
+        if shape.shape_id == int(shape_id):
+            return shape
+    raise KeyError(f"slide {slide.slide_id} has no shape #{shape_id}; have: {[s.shape_id for s in slide.shapes]}")
+
+
+def _footer_of(slide):
+    for ph in slide.placeholders:
+        if ph.placeholder_format.type == PP_PLACEHOLDER.FOOTER and ph.has_text_frame:
+            return ph.text_frame.text or None
+    return None
+
+
+def add(prs, layout_name, fill=None, notes=None, number=True, footer=None, after=None, **kw):
     """Add a slide from a named layout and fill its placeholders by idx.
+
+    after: in an existing deck, the slide (or its id) the new one goes right behind;
+    without it the slide goes last. The new slide takes that slide's footer line.
 
     fill: {idx: text}; or keywords title=... (idx 0) and p1=..., p2=... A value is a
     string (newlines split paragraphs) or a list of bullets, each a string or (text, level).
@@ -308,7 +343,16 @@ def add(prs, layout_name, fill=None, notes=None, number=True, footer=None, **kw)
     for k, v in kw.items():
         values[0 if k == "title" else int(k.lstrip("p_"))] = v
     layout = _layout(prs, layout_name)
+    if after is not None and not hasattr(after, "slide_id"):
+        after = slide_by_id(prs, after)
     slide = prs.slides.add_slide(layout)
+    if after is not None:
+        # Only the order changes: every other slide keeps its id and its part.
+        order = prs.slides._sldIdLst
+        entry = order[-1]
+        order.remove(entry)
+        order.insert([s.slide_id for s in prs.slides].index(after.slide_id) + 1, entry)
+    number_in_deck = [s.slide_id for s in prs.slides].index(slide.slide_id) + 1
     by_idx = {ph.placeholder_format.idx: ph for ph in layout.placeholders}
     theme, long = None, []
     for ph in list(slide.placeholders):
@@ -316,7 +360,7 @@ def add(prs, layout_name, fill=None, notes=None, number=True, footer=None, **kw)
         if idx in values:
             value = values.pop(idx)
             if ph.placeholder_format.type in FIGURE_TYPES - {PP_PLACEHOLDER.OBJECT}:
-                _warn(f"slide {len(prs.slides)} ({layout_name}): idx {idx} \"{ph.name}\" is for a picture, chart or "
+                _warn(f"slide {number_in_deck} ({layout_name}): idx {idx} \"{ph.name}\" is for a picture, chart or "
                       "table (add_picture, add_chart, add_table), and got text.")
             _fill(ph, value)
             if theme is None:
@@ -327,7 +371,7 @@ def add(prs, layout_name, fill=None, notes=None, number=True, footer=None, **kw)
             fit = _fit(by_idx[idx], value, theme) if idx in by_idx and theme else None
             if fit and fit["over"]:
                 long.append((ph, fit))
-                _warn(f"slide {len(prs.slides)} ({layout_name}): idx {idx} \"{by_idx[idx].name}\" holds about "
+                _warn(f"slide {number_in_deck} ({layout_name}): idx {idx} \"{by_idx[idx].name}\" holds about "
                       f"{fit['room']} line{'' if fit['room'] == 1 else 's'} of {fit['size']:g} pt and this text "
                       f"needs {fit['need']}. Shorten it, or use the placeholder or layout made for longer text; "
                       f"never shrink the type.")
@@ -341,6 +385,8 @@ def add(prs, layout_name, fill=None, notes=None, number=True, footer=None, **kw)
     for ph, fit in sorted(long, key=lambda item: item[0].top):
         _settle(slide, ph, fit, grown, anchors)
     line = footer if footer is not None else _FOOTERS.get(id(prs))
+    if line is None and after is not None:
+        line = _footer_of(after)
     for ph in layout.placeholders:
         kind = ph.placeholder_format.type
         if kind == PP_PLACEHOLDER.SLIDE_NUMBER and number:
@@ -429,19 +475,22 @@ def _mix(a: RGBColor, b: RGBColor, t: float) -> RGBColor:
 
 
 def add_chart(slide, idx, chart_type, categories, series, number_format=None, legend=None, labels=False,
-              x_title=None, y_title=None):
+              x_title=None, y_title=None, log_y=False):
     """Native chart in placeholder idx's box, in the theme's colours and type.
 
-    chart_type: column, stacked_column, bar, stacked_bar, line, area, pie, doughnut, scatter
-    series: {name: [values]} (scatter: {name: [(x, y), ...]}; categories ignored).
+    chart_type: column, stacked_column, bar, stacked_bar, line, area, pie, doughnut, scatter,
+    scatter_lines (x is a number, such as days or a dose, and the points of a series are joined)
+    series: {name: [values]} (scatter, scatter_lines: {name: [(x, y), ...]}; categories ignored).
     x_title, y_title: what each axis measures, with its unit ("Night temperature (°C)").
+    log_y=True: a logarithmic value axis (titres, counts over orders of magnitude).
     labels=True writes the values on the marks and drops the value axis (not for scatter); legend=False
     hides the legend.
     Returns the python-pptx chart, for an axis range (chart.value_axis.minimum_scale = 0).
     """
     box = _take(slide, idx)
     kind = CHARTS[chart_type] if isinstance(chart_type, str) else chart_type
-    scatter = kind == XL_CHART_TYPE.XY_SCATTER
+    scatter = kind in (XL_CHART_TYPE.XY_SCATTER, XL_CHART_TYPE.XY_SCATTER_LINES)
+    joined = kind == XL_CHART_TYPE.XY_SCATTER_LINES
     data = XyChartData() if scatter else CategoryChartData(number_format=number_format or "General")
     flip = chart_type in ("bar", "stacked_bar")  # bars draw bottom-up; keep the first category on top
     if not scatter:
@@ -465,7 +514,7 @@ def add_chart(slide, idx, chart_type, categories, series, number_format=None, le
     axis_ink = _mix(c["bg1"], c["tx2"], st["axis_mix"])
     chart.font.name, chart.font.size, chart.font.color.rgb = c["font"], Pt(st["tick"]), ink
     pie = chart_type in ("pie", "doughnut")
-    lines = chart_type in ("line", "scatter")
+    lines = chart_type == "line" or scatter
     chart.has_title = False  # the slide title states the point
     chart.has_legend = legend if legend is not None else (pie or len(data) > 1)
     if chart.has_legend:
@@ -492,8 +541,9 @@ def add_chart(slide, idx, chart_type, categories, series, number_format=None, le
             s.format.line.color.rgb, s.format.line.width, s.smooth = colour, Pt(st["line_pt"]), False
             s.marker.style = XL_MARKER_STYLE.CIRCLE if scatter else XL_MARKER_STYLE.NONE
             if scatter:
-                s.format.line.fill.background()
-                s.marker.size = st["marker"]
+                if not joined:
+                    s.format.line.fill.background()
+                s.marker.size = st["marker"] if not joined else max(5, st["marker"] - 3)
                 s.marker.format.fill.solid()
                 s.marker.format.fill.fore_color.rgb = colour
                 s.marker.format.line.fill.background()
@@ -536,11 +586,22 @@ def add_chart(slide, idx, chart_type, categories, series, number_format=None, le
             # both draw the same chart and the points use the plot.
             points = [p for _, vals in (series.items() if isinstance(series, dict) else series) for p in vals]
             for axis, vals in ((chart.category_axis, [p[0] for p in points]), (va, [p[1] for p in points])):
-                span = _nice_range(vals) if vals else None
+                span = _nice_range(vals) if vals and not (log_y and axis is va) else None
                 if span:
                     axis.minimum_scale, axis.maximum_scale, axis.major_unit = span
         if number_format:
             va.tick_labels.number_format, va.tick_labels.number_format_is_linked = number_format, False
+        if log_y:
+            # Whole decades around the data: PowerPoint would start the axis at 1, LibreOffice at the
+            # decade under the smallest value.
+            ys = [v[1] if scatter else v for _, vals in (series.items() if isinstance(series, dict) else series)
+                  for v in vals]
+            ys = [float(y) for y in ys if y is not None and float(y) > 0]
+            if ys:
+                va.minimum_scale = 10.0 ** math.floor(math.log10(min(ys)))
+                va.maximum_scale = 10.0 ** math.ceil(math.log10(max(ys)) + 1e-9)
+            # python-pptx has no call for a log axis; logBase is the first child of c:scaling
+            va._element.find(f"{C}scaling").insert(0, etree.Element(f"{C}logBase", val="10"))
         for axis, text in ((chart.category_axis, x_title), (va, y_title)):
             if text:
                 axis.has_title = True
@@ -558,8 +619,19 @@ def add_picture(slide, idx, path, fit="contain"):
     fit="cover": the box filled edge to edge, the picture cropped evenly at its edges (a photograph; the
     Picture layout, which cuts about a tenth off the top and bottom of a 16:9 picture). Use "contain"
     when the edges matter: a scale bar in a corner, labels, a plot.
+
+    idx may be a box instead, (left, top, width, height) in inches, for a slide with
+    no free figure placeholder: the free area deck_read's boxes leave, clear of the text.
     """
-    left, top, width, height = _take(slide, idx)
+    if str(path).lower().endswith((".svg", ".svgz")):
+        raise ValueError(
+            f"{path}: python-pptx can't place an SVG. Make a PNG of it at 2000 px wide or more and place that "
+            "(save the plot as PNG at dpi=300 from its code, or convert the SVG: deck_guide, FIGURES), "
+            "and keep the SVG beside the deck.")
+    if isinstance(idx, (tuple, list)):
+        left, top, width, height = (Inches(v) for v in idx)
+    else:
+        left, top, width, height = _take(slide, idx)
     pic = slide.shapes.add_picture(str(path), left, top)
     w, h = pic.width, pic.height
     if fit == "cover":

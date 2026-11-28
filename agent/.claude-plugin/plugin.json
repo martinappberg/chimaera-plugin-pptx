@@ -1,6 +1,6 @@
 {
   "name": "decks",
-  "version": "0.2.1",
+  "version": "0.2.4",
   "description": "Make professional PowerPoint decks from curated themes: layouts and placeholders, native charts, and a checklist.",
   "author": { "name": "Martin Kjellberg", "url": "https://github.com/martinappberg" },
   "homepage": "https://github.com/martinappberg/chimaera-plugin-pptx",
