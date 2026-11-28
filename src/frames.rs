@@ -2051,36 +2051,26 @@ pub fn frame_slide(slide: &Slide, state: &State, w: i64, h: i64) -> Slide {
             }
         }
     }
-    loop {
-        let more: Vec<u32> = slide
-            .shapes
-            .iter()
-            .filter(|s| s.group.is_some_and(|g| gone.contains(&g)) && !gone.contains(&s.id))
-            .map(|s| s.id)
-            .collect();
-        if more.is_empty() {
-            break;
+    // What is in a hidden group goes with it.
+    let hidden = gone.clone();
+    for s in &slide.shapes {
+        if slide.ancestors(s.id).iter().any(|g| hidden.contains(g)) {
+            gone.insert(s.id);
         }
-        gone.extend(more);
     }
     let mut out = slide.clone();
     out.shapes.retain(|s| !gone.contains(&s.id));
     let shift =
         |id: u32| -> Option<(i64, i64)> { offset_emu(*state.moved.get(&id.to_string())?, w, h) };
     let span = w.max(h);
-    let ids: Vec<(u32, Option<u32>)> = out.shapes.iter().map(|s| (s.id, s.group)).collect();
     for s in &mut out.shapes {
         // Its own path and those of the groups around it.
         let (mut dx, mut dy) = shift(s.id).unwrap_or((0, 0));
-        let mut g = s.group;
-        let mut guard = 0;
-        while let (Some(gid), true) = (g, guard < 64) {
+        for gid in slide.ancestors(s.id) {
             if let Some((x, y)) = shift(gid) {
                 dx = dx.saturating_add(x);
                 dy = dy.saturating_add(y);
             }
-            g = ids.iter().find(|(i, _)| *i == gid).and_then(|(_, p)| *p);
-            guard += 1;
         }
         if let Some(r) = &mut s.rect {
             if (dx, dy) != (0, 0) {
@@ -2101,7 +2091,6 @@ pub fn frame_slide(slide: &Slide, state: &State, w: i64, h: i64) -> Slide {
 /// held fill and text colours (for contrast), as the picture draws them.
 fn hold_on_model(orig: &Slide, out: &mut Slide, state: &State, span: i64) {
     let key = |id: u32| id.to_string();
-    let parent: HashMap<u32, Option<u32>> = orig.shapes.iter().map(|s| (s.id, s.group)).collect();
     let centre = |r: &Rect| (r.x as f64 + r.w as f64 / 2.0, r.y as f64 + r.h as f64 / 2.0);
     // Group boxes before any change (their centres are what they grow about).
     let boxes: HashMap<u32, Rect> = out
@@ -2117,9 +2106,7 @@ fn hold_on_model(orig: &Slide, out: &mut Slide, state: &State, span: i64) {
         if let Some(r) = s.rect {
             let (mut cx, mut cy) = centre(&r);
             let (mut w, mut h) = (r.w as f64 * sx, r.h as f64 * sy);
-            let mut g = s.group;
-            let mut guard = 0;
-            while let (Some(gid), true) = (g, guard < 64) {
+            for gid in orig.ancestors(s.id) {
                 if let Some(gr) = boxes.get(&gid) {
                     let (gx, gy) = centre(gr);
                     if let Some((fx, fy)) = state.scale.get(&key(gid)).copied() {
@@ -2139,8 +2126,6 @@ fn hold_on_model(orig: &Slide, out: &mut Slide, state: &State, span: i64) {
                         turn += t;
                     }
                 }
-                g = parent.get(&gid).copied().flatten();
-                guard += 1;
             }
             let ok = [cx, cy, w, h].iter().all(|v| v.is_finite());
             if ok && ((sx, sy) != (1.0, 1.0) || turn != 0.0) {

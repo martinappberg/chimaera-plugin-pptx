@@ -826,17 +826,10 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
         }
         let frame = crate::frames::frame_slide(slide, st, deck.w, deck.h);
         let held_geo = |id: u32| {
-            let mut g = Some(id);
-            let mut guard = 0;
-            while let (Some(x), true) = (g, guard < 64) {
+            std::iter::once(id).chain(slide.ancestors(id)).any(|x| {
                 let key = x.to_string();
-                if st.scale.contains_key(&key) || st.turn.contains_key(&key) {
-                    return true;
-                }
-                g = slide.shape(x).and_then(|s| s.group);
-                guard += 1;
-            }
-            false
+                st.scale.contains_key(&key) || st.turn.contains_key(&key)
+            })
         };
         let size_words = |id: u32| {
             let key = id.to_string();
@@ -896,18 +889,7 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
             if !(st.scale.contains_key(&own) || st.turn.contains_key(&own)) {
                 continue;
             }
-            let inside = |o: &Shape| {
-                let mut g = o.group;
-                let mut guard = 0;
-                while let (Some(x), true) = (g, guard < 64) {
-                    if x == s.id {
-                        return true;
-                    }
-                    g = slide.shape(x).and_then(|y| y.group);
-                    guard += 1;
-                }
-                false
-            };
+            let inside = |o: &Shape| slide.ancestors(o.id).contains(&s.id);
             // Only a painted, opaque shape hides what it is drawn over.
             let opaque = |x: &Shape| {
                 x.paint.as_ref().is_some_and(|p| p.name != "noFill")

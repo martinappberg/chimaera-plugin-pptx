@@ -451,6 +451,18 @@ impl Slide {
             .map(|s| s.text().split_whitespace().collect::<Vec<_>>().join(" "))
     }
 
+    /// The groups around a shape, nearest first (at most 64: a cycle in a
+    /// broken file ends there).
+    pub fn ancestors(&self, id: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut g = self.shape(id).and_then(|s| s.group);
+        while let (Some(x), true) = (g, out.len() < 64) {
+            out.push(x);
+            g = self.shape(x).and_then(|s| s.group);
+        }
+        out
+    }
+
     /// The shape with this id (the first, when a script repeated it).
     pub fn shape(&self, id: u32) -> Option<&Shape> {
         self.shapes.iter().find(|s| s.id == id)
