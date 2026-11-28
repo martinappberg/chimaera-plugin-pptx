@@ -1,0 +1,80 @@
+{
+  "recipe": 1,
+  "set": "phosphor",
+  "name": "Phosphor Icons",
+  "version": "2.1.1-2b75f3a",
+  "home": "https://phosphoricons.com",
+  "built": "2026-11-28",
+  "upstream": {
+    "version": "2b75f3ad12b420c9504ef05df8d2564a28f8500e",
+    "url": "https://github.com/phosphor-icons/core/archive/2b75f3ad12b420c9504ef05df8d2564a28f8500e.tar.gz",
+    "sha256": "0af5d95aa1a57d8f47ef4dbe93623bf18743e233a5fe428519fc0ab3d097696b",
+    "size": 2413775,
+    "format": "tar.gz"
+  },
+  "layout": {
+    "reader": "phosphor",
+    "root": "core-2b75f3ad12b420c9504ef05df8d2564a28f8500e/",
+    "base": "",
+    "catalog": "src/icons.ts",
+    "svg_styles": {
+      "regular": "assets/regular/{name}.svg",
+      "thin": "assets/thin/{name}-thin.svg",
+      "light": "assets/light/{name}-light.svg",
+      "bold": "assets/bold/{name}-bold.svg",
+      "fill": "assets/fill/{name}-fill.svg",
+      "duotone": "assets/duotone/{name}-duotone.svg"
+    }
+  },
+  "styles": [
+    "regular",
+    "thin",
+    "light",
+    "bold",
+    "fill",
+    "duotone"
+  ],
+  "source": "https://phosphoricons.com/?q={id}",
+  "svg_cap": 65536,
+  "read_cap": 1048576,
+  "max_rejected": 0,
+  "exclude": [
+    {
+      "reason": "logo icon: -logo in the name",
+      "name_contains": "-logo"
+    },
+    {
+      "reason": "feature mark (Apple AirPlay)",
+      "names": [
+        "airplay"
+      ]
+    },
+    {
+      "reason": "toy brand mark (LEGO)",
+      "names": [
+        "lego",
+        "lego-smiley"
+      ]
+    }
+  ],
+  "licence_files": {
+    "LICENSES/phosphor-LICENSE.txt": {
+      "file": "licences/phosphor-LICENSE.txt",
+      "sha256": "b5b1f1da112d18ea2147decfd48ddc1bf2b5aeb6c265381579340e95b15a2bb2"
+    }
+  },
+  "licences": [
+    {
+      "key": "mit",
+      "spdx": "MIT",
+      "name": "MIT License",
+      "url": "https://github.com/phosphor-icons/core/blob/2b75f3ad12b420c9504ef05df8d2564a28f8500e/LICENSE",
+      "text": "LICENSES/phosphor-LICENSE.txt",
+      "attribution": true,
+      "credit": "Icons: Phosphor Icons (https://phosphoricons.com), MIT License, Copyright (c) 2023 Phosphor Icons. Recoloured.",
+      "share_alike": false,
+      "state_changes": false
+    }
+  ],
+  "default_licence": "mit"
+}

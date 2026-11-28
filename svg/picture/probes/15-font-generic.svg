@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#ffffff"/>
+<text x="20" y="60" font-family="serif" font-size="22" fill="#000000">generic serif 0123</text>
+<text x="20" y="100" font-family="sans-serif" font-size="22" fill="#000000">generic sans-serif 0123</text>
+<text x="20" y="140" font-family="monospace" font-size="22" fill="#000000">generic monospace 0123</text>
+<text x="20" y="180" font-family="cursive" font-size="22" fill="#000000">generic cursive 0123</text>
+<text x="20" y="220" font-family="fantasy" font-size="22" fill="#000000">generic fantasy 0123</text>
+<text x="200" y="270" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">each line in its generic family: serif, sans, fixed-width, ...</text>
+<text x="8" y="17" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">font-generic</text>
+</svg>

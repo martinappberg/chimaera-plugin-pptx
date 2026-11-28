@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
+  <title>Control (noise floor): axis-aligned filled rectangles only, no stroke, no text. Every converter should reproduce it exactly.</title>
+  <rect x="40" y="40" width="200" height="120" fill="#1F77B4"/>
+  <rect x="280" y="60" width="140" height="240" fill="#FF7F0E"/>
+  <rect x="460" y="40" width="140" height="140" fill="#2CA02C"/>
+  <rect x="60" y="210" width="180" height="100" fill="#D62728"/>
+  <rect x="460" y="220" width="140" height="80" fill="#9467BD"/>
+</svg>

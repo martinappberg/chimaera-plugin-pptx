@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <title>Filled icon: mitochondrion. Flat fills, a rotated group, a wavy cristae path (stroke only).</title>
+  <g transform="rotate(-25 24 24)">
+    <ellipse cx="24" cy="24" rx="21" ry="11" fill="#F28C6A" stroke="#B5442A" stroke-width="2"/>
+    <ellipse cx="24" cy="24" rx="17" ry="7.5" fill="#FBD3C2"/>
+    <path d="M9 24 C11 18 13 18 14 24 C15 30 17 30 19 24 C21 18 23 18 24 24 C25 30 27 30 29 24 C31 18 33 18 34 24 C35 30 37 30 39 24" fill="none" stroke="#B5442A" stroke-width="2" stroke-linecap="round"/>
+  </g>
+</svg>

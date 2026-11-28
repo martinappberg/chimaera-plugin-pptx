@@ -36,6 +36,8 @@ chimaera plugin add --path "$PWD/dist"
 
 The colour vectors also run inside the component: build with `--features vector-probe`, install that build on a test daemon and call `deck_themes {"vector_probe": true}` (never ship that build).
 
+The Python groundwork has its own tests (python-pptx, lxml, pillow, numpy; the submodule checked out with `git submodule update --init`): `python -m unittest discover -s icons/tests -t .` and `python -m unittest discover -s svg/tests -t .`.
+
 Themes: `.venv/bin/python themes/build.py --preview` (see [themes/README.md](themes/README.md)). Test decks: `tests/make_decks.py`. By hand, after `cargo test frames`: `tests/frames_check.py` (every frames pack opens and converts to one page per frame) and `tests/style_check.py` (hidden text leaves no pixel; held emphasis draws as a hand-written or independent control, pixel for pixel; and as PowerPoint's own film, within 8 levels at named points and in how bright text is, and 4 px where white text sits).
 
 ## Layout
@@ -59,5 +61,9 @@ Themes: `.venv/bin/python themes/build.py --preview` (see [themes/README.md](the
 | `themes/` | Builds the curated themes and their previews; `themes/out/` is what ships |
 | `agent/` | The `decks` agent plugin (Claude Code and Codex) |
 | `tests/evals/` | Agent evals: real agent CLIs through an isolated daemon, graded on what they did (by hand, billed) |
+| `docs/icon-sets.md`, `docs/icon-packs.md`, `icons/` | Groundwork for icons on slides: nine icon sets licence by licence, the pack format (a version-pinned, sha256-pinned download with an offline search index), its builder and validator, and the search with its vectors. No tool inserts icons yet |
+| `docs/svg-to-shapes.md`, `svg/` | Groundwork for SVG on slides: how well SVG becomes native shapes, measured on a fixed test set (`svg/measure.py`, `svg/testset/`); the rule that picks native shapes or a picture (`svg/choose.py`); an SVG picture written as PowerPoint writes it, its probes and what PowerPoint draws wrongly (`svg/picture/`) |
+| `third_party/schematic-figure` | Upstream [schematic-figure](https://github.com/lgwrightlab/schematic-figure) (MIT, not ours), a submodule pinned to one commit and never edited |
+| `third_party/schematic-figure-patches/` | Our proposed changes to its SVG converter as patch files against that commit, with `apply.py` to patch a copy; sent upstream as [lgwrightlab/schematic-figure#1](https://github.com/lgwrightlab/schematic-figure/pull/1) |
 
 MIT licensed. The themes are generated from python-pptx's default template (MIT); fonts are referenced, never shipped.

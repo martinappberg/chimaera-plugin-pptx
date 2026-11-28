@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#ffffff"/>
+<image xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAeCAIAAADRv8uKAAAAQklEQVR42mO8pq7BQC7wDOghWy8TwwCBUYtHLR61eNTiUYtHLcYJGHUW6JCt+fL9R6NBPWrxqMWjFo9aPGrxMLIYAGQVBhFEl97tAAAAAElFTkSuQmCC" x="20" y="60" width="100" height="90"/>
+<image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAeCAIAAADRv8uKAAAAQklEQVR42mO8pq7BQC7wDOghWy8TwwCBUYtHLR61eNTiUYtHLcYJGHUW6JCt+fL9R6NBPWrxqMWjFo9aPGrxMLIYAGQVBhFEl97tAAAAAElFTkSuQmCC" x="150" y="60" width="100" height="90"/>
+<rect x="280" y="60" width="50" height="45" fill="#d62728"/><rect x="330" y="60" width="50" height="45" fill="#1f77b4"/><rect x="280" y="105" width="50" height="45" fill="#2ca02c"/><rect x="330" y="105" width="50" height="45" fill="#ff7f0e"/>
+<text x="70" y="175" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">xlink:href PNG</text><text x="200" y="175" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">href PNG</text><text x="330" y="175" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">vector reference</text>
+<text x="200" y="220" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">all three: four colour quadrants, edges may be slightly soft</text>
+<text x="8" y="17" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">image-embedded</text>
+</svg>

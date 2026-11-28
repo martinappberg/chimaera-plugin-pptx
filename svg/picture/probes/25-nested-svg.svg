@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#ffffff"/>
+<rect x="20" y="40" width="160" height="80" fill="none" stroke="#999999"/>
+<svg x="20" y="40" width="160" height="80" viewBox="0 0 10 10" preserveAspectRatio="xMidYMid meet"><circle cx="5" cy="5" r="5" fill="#1f77b4"/></svg>
+<rect x="220" y="40" width="160" height="80" fill="none" stroke="#999999"/><circle cx="300" cy="80" r="40" fill="#1f77b4"/>
+<rect x="20" y="140" width="160" height="60" fill="none" stroke="#999999"/>
+<svg x="20" y="140" width="160" height="60" viewBox="0 0 10 10" preserveAspectRatio="none"><circle cx="5" cy="5" r="5" fill="#2ca02c"/></svg>
+<rect x="220" y="140" width="160" height="60" fill="none" stroke="#999999"/><ellipse cx="300" cy="170" rx="80" ry="30" fill="#2ca02c"/>
+<rect x="20" y="220" width="160" height="60" fill="none" stroke="#999999"/>
+<svg x="20" y="220" width="160" height="60" viewBox="0 0 10 10" preserveAspectRatio="xMinYMin slice"><circle cx="5" cy="5" r="5" fill="#ff7f0e"/></svg>
+<rect x="220" y="220" width="160" height="60" fill="none" stroke="#999999"/>
+<path d="M222.54 280 A80 80 0 0 1 377.46 280 Z" fill="#ff7f0e"/>
+<text x="100" y="34" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">nested svg: meet / none / slice</text><text x="300" y="34" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">reference</text>
+<text x="8" y="17" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">nested-svg</text>
+</svg>

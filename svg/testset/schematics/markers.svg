@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="640" height="360" viewBox="0 0 640 360" font-family="Arial">
+  <title>Markers: marker-end and marker-start on straight lines and curved paths (cubic, quadratic, arc, dashed), orient auto and auto-start-reverse, markerUnits strokeWidth and userSpaceOnUse, markers with their own fill (red dot, T-bar, diamond) and a stroked open head, marker-mid on a polyline, markers set in a style attribute and inherited from a group, marker-mid on a polygon. Labels: text-anchor start, middle, end.</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#333333"/>
+    </marker>
+    <marker id="arrowRev" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#1F77B4"/>
+    </marker>
+    <marker id="arrowUser" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#333333"/>
+    </marker>
+    <marker id="dot" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="5" markerHeight="5">
+      <circle cx="5" cy="5" r="4" fill="#D62728" stroke="#FFFFFF" stroke-width="1.5"/>
+    </marker>
+    <marker id="tbar" viewBox="0 0 4 12" refX="2" refY="6" markerWidth="2" markerHeight="6" orient="auto">
+      <rect x="0" y="0" width="4" height="12" fill="#D62728"/>
+    </marker>
+    <marker id="open" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M1 1 L9 5 L1 9" fill="none" stroke="#2CA02C" stroke-width="1.5"/>
+    </marker>
+    <marker id="diamond" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 5 L5 0 L10 5 L5 10 Z" fill="#FF7F0E"/>
+    </marker>
+  </defs>
+  <text x="320" y="24" font-size="14" fill="#000000" text-anchor="middle" font-weight="bold">Arrowhead markers on lines and paths</text>
+  <text x="20" y="62" font-size="10" fill="#000000" text-anchor="start" font-weight="bold">straight</text>
+  <line x1="20" y1="80" x2="120" y2="80" stroke="#333333" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="70" y="100" font-size="9" fill="#333333" text-anchor="middle">end, orient auto</text>
+  <line x1="150" y1="80" x2="260" y2="80" stroke="#1F77B4" stroke-width="1.5" marker-start="url(#arrowRev)" marker-end="url(#arrowRev)"/>
+  <text x="205" y="100" font-size="9" fill="#333333" text-anchor="middle">start+end, auto-start-reverse</text>
+  <line x1="290" y1="80" x2="390" y2="80" stroke="#333333" stroke-width="4" marker-end="url(#arrow)"/>
+  <text x="340" y="100" font-size="9" fill="#333333" text-anchor="middle">width 4, strokeWidth units</text>
+  <line x1="420" y1="80" x2="520" y2="80" stroke="#333333" stroke-width="4" marker-end="url(#arrowUser)"/>
+  <text x="470" y="100" font-size="9" fill="#333333" text-anchor="middle">width 4, userSpaceOnUse</text>
+  <line x1="545" y1="105" x2="615" y2="60" stroke="#333333" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="615" y="112" font-size="9" fill="#333333" text-anchor="end">diagonal</text>
+  <text x="20" y="142" font-size="10" fill="#000000" text-anchor="start" font-weight="bold">curved</text>
+  <path d="M20 200 C50 140 100 140 130 190" fill="none" stroke="#333333" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="75" y="215" font-size="9" fill="#333333" text-anchor="middle">cubic, end</text>
+  <path d="M160 190 Q215 130 270 190" fill="none" stroke="#1F77B4" stroke-width="1.5" marker-start="url(#arrowRev)" marker-end="url(#arrowRev)"/>
+  <text x="215" y="215" font-size="9" fill="#333333" text-anchor="middle">quadratic, both ends</text>
+  <path d="M300 195 A45 45 0 0 1 390 195" fill="none" stroke="#333333" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="345" y="215" font-size="9" fill="#333333" text-anchor="middle">arc, end</text>
+  <path d="M420 190 C450 150 490 210 520 160" fill="none" stroke="#333333" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+  <text x="470" y="215" font-size="9" fill="#333333" text-anchor="middle">dashed cubic</text>
+  <path d="M545 200 C560 150 600 150 615 170" fill="none" stroke="#2CA02C" stroke-width="1.5" marker-end="url(#open)"/>
+  <text x="615" y="215" font-size="9" fill="#333333" text-anchor="end">open head (stroked marker)</text>
+  <text x="20" y="252" font-size="10" fill="#000000" text-anchor="start" font-weight="bold">own paint, mid, inherited</text>
+  <polyline points="20,320 60,280 100,310 140,270" fill="none" stroke="#555555" stroke-width="1.5" marker-start="url(#dot)" marker-mid="url(#dot)" marker-end="url(#arrow)"/>
+  <text x="80" y="340" font-size="9" fill="#333333" text-anchor="middle">polyline, red dot start/mid</text>
+  <line x1="170" y1="295" x2="260" y2="295" stroke="#D62728" stroke-width="2" marker-end="url(#tbar)"/>
+  <text x="215" y="340" font-size="9" fill="#333333" text-anchor="middle">inhibition T-bar</text>
+  <path d="M290 310 L340 280 L390 300" fill="none" stroke="#333333" stroke-width="1.5" style="marker-end: url(#diamond); marker-start: url(#diamond)"/>
+  <text x="340" y="340" font-size="9" fill="#333333" text-anchor="middle">markers set in style</text>
+  <g stroke="#9467BD" stroke-width="1.5" marker-end="url(#arrow)">
+    <line x1="420" y1="275" x2="510" y2="275"/>
+    <line x1="420" y1="295" x2="510" y2="295"/>
+    <line x1="420" y1="315" x2="510" y2="315"/>
+  </g>
+  <text x="465" y="340" font-size="9" fill="#333333" text-anchor="middle">marker-end on the group</text>
+  <polygon points="550,310 580,265 610,310" fill="#EEEEEE" stroke="#333333" marker-mid="url(#diamond)"/>
+  <text x="615" y="340" font-size="9" fill="#333333" text-anchor="end">polygon, mid markers</text>
+</svg>

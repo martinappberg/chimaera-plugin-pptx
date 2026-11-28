@@ -1,0 +1,90 @@
+{
+  "recipe": 1,
+  "set": "material-symbols",
+  "name": "Material Symbols",
+  "version": "2026.10.23-10ecc14",
+  "home": "https://fonts.google.com/icons",
+  "built": "2026-11-28",
+  "upstream": {
+    "version": "10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7",
+    "url": "https://github.com/google/material-design-icons.git",
+    "sha256": "1bf355dcb8f5a761182182119a16956c3231c3ec86907c166174cfd7f2478019",
+    "size": 12578172,
+    "format": "dir"
+  },
+  "layout": {
+    "reader": "styled",
+    "root": "",
+    "base": "",
+    "svg_styles": {
+      "outlined": "symbols/web/{name}/materialsymbolsoutlined/{name}_24px.svg",
+      "rounded": "symbols/web/{name}/materialsymbolsrounded/{name}_24px.svg",
+      "sharp": "symbols/web/{name}/materialsymbolssharp/{name}_24px.svg",
+      "outlined-fill": "symbols/web/{name}/materialsymbolsoutlined/{name}_fill1_24px.svg",
+      "rounded-fill": "symbols/web/{name}/materialsymbolsrounded/{name}_fill1_24px.svg",
+      "sharp-fill": "symbols/web/{name}/materialsymbolssharp/{name}_fill1_24px.svg"
+    }
+  },
+  "styles": [
+    "outlined",
+    "rounded",
+    "sharp",
+    "outlined-fill",
+    "rounded-fill",
+    "sharp-fill"
+  ],
+  "source": "https://github.com/google/material-design-icons/tree/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7/symbols/web/{p}",
+  "path_in_index": true,
+  "svg_cap": 65536,
+  "read_cap": 1048576,
+  "max_rejected": 0,
+  "licence_files": {
+    "LICENSES/material-symbols-LICENSE.txt": {
+      "file": "licences/material-symbols-LICENSE.txt",
+      "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+    }
+  },
+  "licences": [
+    {
+      "key": "apache-2.0",
+      "spdx": "Apache-2.0",
+      "name": "Apache License 2.0",
+      "url": "https://github.com/google/material-design-icons/blob/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7/LICENSE",
+      "text": "LICENSES/material-symbols-LICENSE.txt",
+      "attribution": false,
+      "credit": "Icons: Material Symbols by Google (https://fonts.google.com/icons), Apache License 2.0. Recoloured.",
+      "share_alike": false,
+      "state_changes": true
+    }
+  ],
+  "default_licence": "apache-2.0",
+  "exclude": [
+    {
+      "reason": "company or platform mark (docs/icon-sets.md)",
+      "names": [
+        "gitlab",
+        "ios",
+        "android"
+      ]
+    },
+    {
+      "reason": "Android platform mark (android_*)",
+      "name_prefix": "android_"
+    },
+    {
+      "reason": "Google product mark (google_*)",
+      "name_prefix": "google_"
+    },
+    {
+      "reason": "YouTube product mark (youtube_*)",
+      "name_prefix": "youtube_"
+    },
+    {
+      "reason": "company or product logo drawn (DEV Community lettering; Google Home app logo)",
+      "names": [
+        "logo_dev",
+        "home_app_logo"
+      ]
+    }
+  ]
+}

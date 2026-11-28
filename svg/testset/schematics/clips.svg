@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="640" height="360" viewBox="0 0 640 360" font-family="Arial">
+  <title>Clip paths: a single convex circle on a group (a), a non-convex kidney path (b), text as a clip (c), a compound clip of two circles (d), an ellipse in objectBoundingBox units on a group (e), and a non-convex star clip with its own transform (rotate) applied to single elements (f). Dashed outline in (b) marks the intended edge.</title>
+  <defs>
+    <clipPath id="cConvex"><circle cx="110" cy="110" r="55"/></clipPath>
+    <clipPath id="cKidney"><path transform="translate(245 50)" d="M40 20 C80 -5 140 10 150 50 C160 90 120 110 95 90 C80 78 70 78 60 92 C35 120 -5 95 5 60 C10 40 20 30 40 20 Z"/></clipPath>
+    <clipPath id="cText"><text x="530" y="140" font-size="64" font-weight="bold" text-anchor="middle">CELL</text></clipPath>
+    <clipPath id="cCompound"><circle cx="90" cy="265" r="45"/><circle cx="140" cy="265" r="45"/></clipPath>
+    <clipPath id="cBBox" clipPathUnits="objectBoundingBox"><ellipse cx="0.5" cy="0.5" rx="0.5" ry="0.32"/></clipPath>
+    <clipPath id="cStar" transform="rotate(10 530 265)"><path d="M 530,210 L 542.93,247.2 L 582.31,248 L 550.92,271.8 L 562.33,309.5 L 530,287 L 497.67,309.5 L 509.08,271.8 L 477.69,248 L 517.07,247.2 Z"/></clipPath>
+  </defs>
+  <text x="320" y="24" font-size="13" fill="#000000" text-anchor="middle" font-weight="bold">Clip paths: convex, non-convex, text, compound, on a group, in bounding-box units</text>
+  <g clip-path="url(#cConvex)">
+    <rect x="50" y="50" width="15.3" height="120" fill="#1F77B4"/>
+    <rect x="65" y="50" width="15.3" height="120" fill="#FF7F0E"/>
+    <rect x="80" y="50" width="15.3" height="120" fill="#2CA02C"/>
+    <rect x="95" y="50" width="15.3" height="120" fill="#D62728"/>
+    <rect x="110" y="50" width="15.3" height="120" fill="#9467BD"/>
+    <rect x="125" y="50" width="15.3" height="120" fill="#8C564B"/>
+    <rect x="140" y="50" width="15.3" height="120" fill="#E377C2"/>
+    <rect x="155" y="50" width="15.3" height="120" fill="#17BECF"/>
+    <circle cx="92" cy="98" r="26.4" fill="#FFFFFF" fill-opacity="0.6"/>
+  </g>
+  <text x="110" y="185" font-size="9" fill="#333333" text-anchor="middle">a  convex circle (one shape)</text>
+  <g clip-path="url(#cKidney)">
+    <rect x="245" y="45" width="20.3" height="125" fill="#1F77B4"/>
+    <rect x="265" y="45" width="20.3" height="125" fill="#FF7F0E"/>
+    <rect x="285" y="45" width="20.3" height="125" fill="#2CA02C"/>
+    <rect x="305" y="45" width="20.3" height="125" fill="#D62728"/>
+    <rect x="325" y="45" width="20.3" height="125" fill="#9467BD"/>
+    <rect x="345" y="45" width="20.3" height="125" fill="#8C564B"/>
+    <rect x="365" y="45" width="20.3" height="125" fill="#E377C2"/>
+    <rect x="385" y="45" width="20.3" height="125" fill="#17BECF"/>
+    <circle cx="301" cy="95" r="27.5" fill="#FFFFFF" fill-opacity="0.6"/>
+  </g>
+  <path transform="translate(245 50)" d="M40 20 C80 -5 140 10 150 50 C160 90 120 110 95 90 C80 78 70 78 60 92 C35 120 -5 95 5 60 C10 40 20 30 40 20 Z" fill="none" stroke="#888888" stroke-width="0.8" stroke-dasharray="3 2"/>
+  <text x="325" y="185" font-size="9" fill="#333333" text-anchor="middle">b  kidney (non-convex path)</text>
+  <g clip-path="url(#cText)">
+    <rect x="430" y="70" width="25.3" height="85" fill="#1F77B4"/>
+    <rect x="455" y="70" width="25.3" height="85" fill="#FF7F0E"/>
+    <rect x="480" y="70" width="25.3" height="85" fill="#2CA02C"/>
+    <rect x="505" y="70" width="25.3" height="85" fill="#D62728"/>
+    <rect x="530" y="70" width="25.3" height="85" fill="#9467BD"/>
+    <rect x="555" y="70" width="25.3" height="85" fill="#8C564B"/>
+    <rect x="580" y="70" width="25.3" height="85" fill="#E377C2"/>
+    <rect x="605" y="70" width="25.3" height="85" fill="#17BECF"/>
+    <circle cx="500" cy="104" r="18.7" fill="#FFFFFF" fill-opacity="0.6"/>
+  </g>
+  <text x="530" y="185" font-size="9" fill="#333333" text-anchor="middle">c  text as the clip</text>
+  <g clip-path="url(#cCompound)">
+    <rect x="40" y="215" width="19.05" height="100" fill="#1F77B4"/>
+    <rect x="58.75" y="215" width="19.05" height="100" fill="#FF7F0E"/>
+    <rect x="77.5" y="215" width="19.05" height="100" fill="#2CA02C"/>
+    <rect x="96.25" y="215" width="19.05" height="100" fill="#D62728"/>
+    <rect x="115" y="215" width="19.05" height="100" fill="#9467BD"/>
+    <rect x="133.75" y="215" width="19.05" height="100" fill="#8C564B"/>
+    <rect x="152.5" y="215" width="19.05" height="100" fill="#E377C2"/>
+    <rect x="171.25" y="215" width="19.05" height="100" fill="#17BECF"/>
+    <circle cx="92.5" cy="255" r="22" fill="#FFFFFF" fill-opacity="0.6"/>
+  </g>
+  <text x="115" y="335" font-size="9" fill="#333333" text-anchor="middle">d  two circles (compound)</text>
+  <g clip-path="url(#cBBox)">
+    <rect x="240" y="215" width="21.55" height="100" fill="#1F77B4"/>
+    <rect x="261.25" y="215" width="21.55" height="100" fill="#FF7F0E"/>
+    <rect x="282.5" y="215" width="21.55" height="100" fill="#2CA02C"/>
+    <rect x="303.75" y="215" width="21.55" height="100" fill="#D62728"/>
+    <rect x="325" y="215" width="21.55" height="100" fill="#9467BD"/>
+    <rect x="346.25" y="215" width="21.55" height="100" fill="#8C564B"/>
+    <rect x="367.5" y="215" width="21.55" height="100" fill="#E377C2"/>
+    <rect x="388.75" y="215" width="21.55" height="100" fill="#17BECF"/>
+    <circle cx="299.5" cy="255" r="22" fill="#FFFFFF" fill-opacity="0.6"/>
+  </g>
+  <text x="325" y="335" font-size="9" fill="#333333" text-anchor="middle">e  ellipse on a group, bbox units</text>
+  <rect x="450" y="210" width="160" height="110" fill="#2CA02C" clip-path="url(#cStar)"/>
+  <circle cx="530" cy="265" r="30" fill="#FFDD57" clip-path="url(#cStar)"/>
+  <text x="530" y="335" font-size="9" fill="#333333" text-anchor="middle">f  rotated star, per element</text>
+</svg>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#ffffff"/>
+<line x1="100" y1="30" x2="100" y2="110" stroke="#d62728" stroke-width="1"/>
+<text x="100" y="50" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#000000" text-anchor="start">start</text>
+<text x="100" y="75" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#000000" text-anchor="middle">middle</text>
+<text x="100" y="100" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#000000" text-anchor="end">end</text>
+<text x="200" y="50" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#000000">A<tspan dx="20" fill="#1f77b4">B</tspan><tspan dy="20" fill="#d62728">C</tspan><tspan dx="-30" dy="20" fill="#2ca02c">D</tspan></text>
+<text x="300" y="60" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#000000" rotate="0 30 60 90 120 150">rotate</text>
+<text x="20" y="150" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#000000" letter-spacing="8">spaced out</text>
+<text x="220" y="150" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#000000">not spaced</text>
+<line x1="20" y1="200" x2="380" y2="200" stroke="#d62728" stroke-width="1"/>
+<text x="20" y="200" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#000000">alphabetic</text>
+<text x="130" y="200" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#000000" dominant-baseline="middle">middle</text>
+<text x="220" y="200" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#000000" dominant-baseline="hanging">hanging</text>
+<text x="310" y="200" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#000000" dominant-baseline="central">central</text>
+<text x="200" y="270" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#000000" transform="rotate(-20 200 270)" text-anchor="middle" font-weight="bold" font-style="italic">bold italic, turned -20</text>
+<text x="8" y="17" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">text-basics</text>
+</svg>

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#ffffff"/>
+<foreignObject x="20" y="50" width="170" height="120">
+<div xmlns="http://www.w3.org/1999/xhtml" style="background:#1f77b4;color:#ffffff;font:16px Helvetica, Arial, sans-serif;padding:8px;height:104px">HTML inside: <b>bold</b> wraps across lines</div>
+</foreignObject>
+<rect x="210" y="50" width="170" height="120" fill="#1f77b4"/>
+<text x="218" y="72" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#ffffff">HTML inside: <tspan font-weight="bold">bold</tspan></text>
+<text x="218" y="92" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#ffffff">wraps across lines</text>
+<text x="200" y="220" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">left: HTML box; right: what it should look like</text>
+<text x="8" y="17" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">foreign-object</text>
+</svg>

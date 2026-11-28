@@ -1,0 +1,174 @@
+{
+  "recipe": 1,
+  "set": "bioicons",
+  "name": "Bioicons",
+  "version": "2026.11.18-30f1dd7",
+  "home": "https://bioicons.com",
+  "built": "2026-11-28",
+  "upstream": {
+    "version": "30f1dd71314bf99d22668318769e5f91834660ee",
+    "url": "https://github.com/duerrsimon/bioicons/archive/30f1dd71314bf99d22668318769e5f91834660ee.tar.gz",
+    "sha256": "76d5e4a63d85e8cc5c4f725df05304f6c27f22b57b59e5682440f8f59aac811c",
+    "size": 229801128,
+    "format": "tar.gz"
+  },
+  "layout": {
+    "reader": "bioicons",
+    "root": "bioicons-30f1dd71314bf99d22668318769e5f91834660ee/",
+    "base": "static/icons/",
+    "svg": "static/icons/{group}/{category}/{author}/{name}.svg",
+    "authors": "static/icons/authors.json"
+  },
+  "source": "https://github.com/duerrsimon/bioicons/blob/30f1dd71314bf99d22668318769e5f91834660ee/static/icons/{p}",
+  "path_in_index": true,
+  "id_collisions": true,
+  "strip": true,
+  "svg_cap": 1048576,
+  "read_cap": 16777216,
+  "max_rejected": 400,
+  "exclude": [
+    {
+      "reason": "CC BY-SA group: share-alike, out of the default pack (docs/icon-sets.md)",
+      "groups": [
+        "cc-by-sa-3.0",
+        "cc-by-sa-4.0"
+      ]
+    },
+    {
+      "reason": "BSD group: three product logos",
+      "groups": [
+        "bsd"
+      ]
+    },
+    {
+      "reason": "product or project logo: logo in the file name",
+      "name_contains": "logo"
+    },
+    {
+      "reason": "product or project logo named by the product",
+      "path_suffixes": [
+        "cc-0/Chemo-_and_Bioinformatics/Galaxy/galaxy.svg",
+        "cc-0/Machine_Learning/Google/colab.svg",
+        "cc-0/Machine_Learning/Julia/Julia.svg",
+        "cc-0/Machine_Learning/Rust/Rust.svg",
+        "cc-0/Molecular_modelling/Gromacs/gromacs.svg",
+        "cc-by-4.0/Machine_Learning/RCoreTeam/R.svg",
+        "mit/Molecular_modelling/OpenMM/openmm.svg"
+      ]
+    },
+    {
+      "reason": "contains a logo: an element whose id or class names a logo (SIB, PacBio)",
+      "element_contains": "logo"
+    }
+  ],
+  "licence_files": {
+    "LICENSES/bioicons-cc-0.txt": {
+      "file": "licences/bioicons-cc-0.txt",
+      "sha256": "5fa996cde3fdf80d5c78a26feb8197640446e390e3bf4f9ffe982b61761ef133"
+    },
+    "LICENSES/bioicons-cc-by-3.0.txt": {
+      "file": "licences/bioicons-cc-by-3.0.txt",
+      "sha256": "4acd91dd67e936154af4a27a04093ff94a6b0eb7783a3cb727877f1919c1bbae"
+    },
+    "LICENSES/bioicons-cc-by-4.0.txt": {
+      "file": "licences/bioicons-cc-by-4.0.txt",
+      "sha256": "94d68dcd271b88cc97a783fe18ddb516ff4ce599550c1603af30e711f6c23998"
+    },
+    "LICENSES/bioicons-mit.txt": {
+      "file": "licences/bioicons-mit.txt",
+      "sha256": "5e531d3dacde0c07f2b864a8483f10e48e219ced5f7a2f8802a0b8224c4acd28"
+    }
+  },
+  "licences": [
+    {
+      "key": "cc-by-4.0",
+      "spdx": "CC-BY-4.0",
+      "name": "Creative Commons Attribution 4.0 International",
+      "url": "https://creativecommons.org/licenses/by/4.0/",
+      "text": "LICENSES/bioicons-cc-by-4.0.txt",
+      "attribution": true,
+      "credit": "{name} icon by {author_ref}, via Bioicons (https://bioicons.com), licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/); modified: recoloured and converted to shapes.",
+      "share_alike": false,
+      "state_changes": true
+    },
+    {
+      "key": "cc-by-3.0",
+      "spdx": "CC-BY-3.0",
+      "name": "Creative Commons Attribution 3.0 Unported",
+      "url": "https://creativecommons.org/licenses/by/3.0/",
+      "text": "LICENSES/bioicons-cc-by-3.0.txt",
+      "attribution": true,
+      "credit": "{name} icon by {author_ref}, via Bioicons (https://bioicons.com), licensed under CC BY 3.0 Unported (https://creativecommons.org/licenses/by/3.0/); modified: recoloured and converted to shapes.",
+      "share_alike": false,
+      "state_changes": true
+    },
+    {
+      "key": "cc-by-3.0-servier",
+      "spdx": "CC-BY-3.0",
+      "name": "Creative Commons Attribution 3.0 Unported (Bioicons' label; Servier states CC BY 4.0)",
+      "url": "https://creativecommons.org/licenses/by/3.0/",
+      "text": "LICENSES/bioicons-cc-by-3.0.txt",
+      "attribution": true,
+      "credit": "Illustrations from Servier Medical Art (https://smart.servier.com), used under CC BY 4.0 license (https://creativecommons.org/licenses/by/4.0/), via Bioicons; modified: recoloured and converted to shapes.",
+      "share_alike": false,
+      "state_changes": true
+    },
+    {
+      "key": "cc0",
+      "spdx": "CC0-1.0",
+      "name": "CC0 1.0 Universal",
+      "url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "text": "LICENSES/bioicons-cc-0.txt",
+      "attribution": false,
+      "credit": "{name} icon by {author}, via Bioicons, CC0 1.0.",
+      "share_alike": false,
+      "state_changes": false
+    },
+    {
+      "key": "mit",
+      "spdx": "MIT",
+      "name": "MIT License (copyright holder: the author folder)",
+      "url": "https://github.com/duerrsimon/bioicons/blob/30f1dd71314bf99d22668318769e5f91834660ee/static/icons/mit/LICENSE",
+      "text": "LICENSES/bioicons-mit.txt",
+      "attribution": true,
+      "credit": "{name} icon by {author}, via Bioicons, MIT License, Copyright © 2021 {author}.",
+      "share_alike": false,
+      "state_changes": false
+    },
+    {
+      "key": "cc-by-3.0-servier-modified",
+      "spdx": "CC-BY-3.0",
+      "name": "Creative Commons Attribution 3.0 Unported (Bioicons' label; Servier states CC BY 4.0), modified by a Bioicons contributor",
+      "url": "https://creativecommons.org/licenses/by/3.0/",
+      "text": "LICENSES/bioicons-cc-by-3.0.txt",
+      "attribution": true,
+      "credit": "{name}: illustration from Servier Medical Art (https://smart.servier.com), used under CC BY 4.0 license (https://creativecommons.org/licenses/by/4.0/), modified by a Bioicons contributor, via Bioicons; modified: recoloured and converted to shapes.",
+      "share_alike": false,
+      "state_changes": true
+    }
+  ],
+  "default_licence": "cc-by-4.0",
+  "licence_values": {
+    "cc-0": "cc0",
+    "cc-by-3.0": "cc-by-3.0",
+    "cc-by-4.0": "cc-by-4.0",
+    "mit": "mit"
+  },
+  "overrides": [
+    {
+      "licence": "cc-by-3.0-servier",
+      "authors": [
+        "Servier"
+      ],
+      "from": "cc-by-3.0"
+    },
+    {
+      "licence": "cc-by-3.0-servier-modified",
+      "authors": [
+        "ModifiedFrom Servier"
+      ],
+      "from": "cc-by-3.0"
+    }
+  ],
+  "embedded_rights": true
+}

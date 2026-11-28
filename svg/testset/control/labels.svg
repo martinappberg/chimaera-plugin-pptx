@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360" font-family="Arial">
+  <title>Control (text noise floor): plain one-line Arial labels, text-anchor start, middle and end, no other feature. Measures the residual of placing text and of two text renderers.</title>
+  <rect x="40" y="40" width="560" height="280" fill="none" stroke="#888888" stroke-width="1"/>
+  <text x="60" y="90" font-size="24" fill="#000000">Start-anchored label</text>
+  <text x="320" y="170" font-size="24" fill="#000000" text-anchor="middle">Middle-anchored label</text>
+  <text x="580" y="250" font-size="24" fill="#000000" text-anchor="end">End-anchored label</text>
+  <text x="60" y="300" font-size="14" fill="#444444">Small 14 pt caption text, regular weight</text>
+  <text x="580" y="300" font-size="14" fill="#444444" text-anchor="end" font-weight="bold">Bold caption</text>
+</svg>

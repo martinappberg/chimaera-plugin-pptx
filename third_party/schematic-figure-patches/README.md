@@ -1,0 +1,161 @@
+# Patches to upstream's SVG to native PowerPoint converter
+
+These are proposed changes to `svg2pptx_native.py` in [lgwrightlab/schematic-figure](https://github.com/lgwrightlab/schematic-figure) (MIT), the converter that turns an SVG into native PowerPoint shapes, live text boxes and groups. The project is not ours: it is pinned as the submodule `third_party/schematic-figure`, and that copy is never edited in place. Each patch here is one topic, written as a commit for upstream's maintainers; whether any of them is sent upstream as a pull request is the maintainer's decision. Nothing here has been sent, filed or discussed with the authors.
+
+Base commit: `09d8b6e98d04b91de6e8b6632b3356b9fc237417` ("Release the schematic-figure skill"). The patches apply in order with `git am` (or `git apply`) to that commit, each after the ones before it. Every patch touches only `.claude/skills/schematic-figure/foundation/tools/svg2pptx_native.py`, adds no dependency (lxml, python-pptx and Pillow as before) and keeps the converter's rule that it never fails the conversion.
+
+## Using them
+
+`apply.py` (standard library and the `git` program) copies the submodule's `foundation/tools` and `foundation/fonts` folders to a destination and applies every patch with `git apply`, stopping with exit status 1 at the first that does not apply. It prints the folder that holds the patched converter:
+
+```sh
+python third_party/schematic-figure-patches/apply.py /tmp/patched            # -> /tmp/patched/tools (a new folder,
+                                                                              #    or one apply.py made before)
+python third_party/schematic-figure-patches/apply.py /tmp/patched --upto 4   # only 0001 to 0004
+python svg/measure.py --converter /tmp/patched/tools --out /tmp/after --compare /tmp/before
+```
+
+The series was sent upstream on 2026-11-28 as one pull request of eleven commits, [lgwrightlab/schematic-figure#1](https://github.com/lgwrightlab/schematic-figure/pull/1), from the branch `svg2pptx-native-fixes` of the fork `martinappberg/schematic-figure`; the patch files here are `git format-patch` of that branch. When upstream merges, move the submodule to the merged commit and delete the patches that landed. To send a patch on its own: clone upstream, check out the base commit, `git am 0001-markers.patch` (and the ones before the one you want), push a branch and open the pull request yourself; the commit message is the description. The tests are `svg/tests/test_converter_patches.py` (run `python -m unittest discover -s svg/tests -t .` from the repository root): they apply the patches to a temporary copy and read the slide XML that tiny SVGs produce; they skip when the submodule or python-pptx/lxml is missing.
+
+## The patches
+
+Numbers below are from `svg/measure.py` on the 39-file test set, LibreOffice 26.8 against resvg 0.47, `graphics_diff_pct` (ink pixels that differ, labels left out) before and after the patches (0010 and 0011 leave the test-set slides byte-identical). LibreOffice stands in for PowerPoint; see the last section for what only PowerPoint can confirm.
+
+### 0001 markers: draw SVG markers from their own geometry
+
+Problem: `marker-start`/`marker-end` became PowerPoint's medium triangle line end whatever the marker looked like, and `marker-mid` was not read; dots, T-bars, diamonds, open heads, markers in user units and markers on curves came out wrong or missing.
+
+Change: every marker is drawn from its own content at each vertex it applies to, with `markerWidth`/`markerHeight`, `viewBox` and `preserveAspectRatio`, `refX`/`refY` (numbers or keywords), `markerUnits` (`strokeWidth`, `userSpaceOnUse`), `orient` (`auto`, `auto-start-reverse`, angles in deg/rad/grad/turn) and `overflow` (cut at the viewport unless visible). The direction at a vertex is the segment's tangent (for a curve the first control point that differs from the end point), the bisector at middle vertices and at the start of a closed subpath; points inside an arc command are not vertices. Marker content takes its style from the marker's ancestors, `context-fill`/`context-stroke` from the element. The line and its markers become one group named after the element ("Arrow" otherwise), its children "Marker start", "Marker end", "Marker mid", so an arrow stays one editable, animatable object. New stats key: `markers drawn`.
+
+Why not PowerPoint's own line ends: `a:headEnd`/`a:tailEnd` offer five shapes in three sizes, all in multiples of the line width, placed by PowerPoint's own rule (the line is shortened under the head); an SVG marker matches one of them only by chance, and a near match still differs in size or tip position by a visible amount on a thick line. Drawing the geometry is exact in every case, keeps the head's own colour, and the group keeps the arrow one object. A detector that writes `headEnd` when the marker is within tolerance of a preset would make the heads restylable from PowerPoint's arrow menu; it is not in this patch.
+
+Evidence: `schematics/markers.svg` 24.7 to 0.4, `schematics/pathway.svg` 3.9 to 0.3.
+
+Limits: markers on `rect`, `circle` and `ellipse` (SVG 2; browsers do not draw them) are not drawn. A stroked marker cut by `overflow` keeps the half of its stroke past the viewport edge.
+
+### 0002 clip-paths: apply any clip path by cutting the geometry exactly
+
+Problem: a clip was applied only when it was one convex shape; non-convex, compound, `clip-rule`, `objectBoundingBox`, clip-on-clipPath and most nested clips were dropped (shaded art spilled out of its outline), a clip on a picture was ignored without a count.
+
+Change: a polygon boolean in plain Python. A clip is a region (rings with a fill rule, combined with and/or); every edge is split where it meets another (crossings, touching vertices, collinear overlaps), the pieces with the region on one side only are linked into rings. The rings never cross and keep the region on their left, so they fill it exactly under either fill rule, holes and several pieces included; curves are flattened to within 200 EMU (0.016 pt). The region is built from every child of the clipPath (shapes and `use`, transforms, `clip-rule`, a child's own clip), the clipPath's `transform`, `objectBoundingBox` units and `clip-path` on the clipPath; ancestors' clips intersect. A shape inside its clip is left alone with its curves (`clips with no effect`); a shape cut by it becomes a freeform fill plus clipped stroke polylines (`shapes cut by a clip path`, as before); a shape wholly outside is not drawn (`objects hidden by their clip`). A picture partly outside its clip gets the clip as its `custGeom` outline, so it is cropped exactly and stays a picture (`pictures cut to their clip`). Text wholly inside or outside its clip is kept or left out; text cut by a clip, and a clip made of text, are drawn unclipped and counted in `warn`.
+
+Evidence: unit tests on touching edges, shared vertices, a clip inside the subject, a subject outside, identical squares, self-intersecting input under both rules, and 120 random and grid-snapped pairs compared point by point (no mismatch, every ring closed). `schematics/clips.svg` 57.9 to 23.5 (the remainder is the text-as-clip panel, counted); `schematics/illustrated-cell.svg` 18.1 to 17.5.
+
+Limits: a clip made of text, and text partly cut by a clip, are not applied (counted in `warn`). The per-group picture fallback is not included (see below). Where a clip cuts a stroke, the stroke is cut along its centre line, so half its width can show past the clip edge (`approx: clip: stroke reaching past the clip edge kept` when the shape is otherwise inside).
+
+### 0003 fill-rule: fill overlapping and self-crossing paths as SVG does
+
+Problem: PowerPoint has no fill-rule; a freeform with several subpaths is filled by alternation (LibreOffice too), so nonzero paths whose subpaths overlap lost their overlap, and evenodd paths were only noted.
+
+Change: for a filled path whose subpaths' boxes overlap or whose single subpath crosses itself, the area is computed under both rules with the boolean of 0002. Equal areas: the shape is written as before, curves kept. Different areas: the fill is rebuilt as rings bounding the SVG area (correct under any rule), drawn under the original path, which keeps the stroke, as one group (`fills rebuilt for their fill-rule`). Paths over 4,000 flattened points keep the old `approx` key.
+
+Evidence: two circles in one path, a pentagram under both rules and a two-clockwise-ring evenodd frame: 5.9 to 0.4 mean pixel difference on that sheet. Icon paths with counter-wound holes are untouched.
+
+### 0004 gradients: map gradient space, gradientTransform and spreadMethod
+
+Problem: `gradientTransform` was ignored, the linear angle was taken from x1y1 to x2y2 in the box (wrong whenever the gradient space is not a similarity of the box: a bounding-box diagonal on a wide box, any skew), attributes inherited through `href` were lost, `reflect`/`repeat` were drawn as pad, radial stops past the box collapsed to 100 %.
+
+Change: gradient space (bounding-box units, `gradientTransform`, the element's matrix, the shape's own rotation) is one affine map onto the unrotated box. A linear gradient's colour parameter is a linear function on the box: its gradient gives PowerPoint's angle (`lin scaled="0"`, `rotWithShape`), its values at the corners the span PowerPoint fills, so each stop lands where SVG puts it, with end stops of the colour SVG has at the corners; skew is exact. `reflect`/`repeat` are written out as repeated stops up to 40 periods (more: pad, counted in `warn`). Offsets are clamped non-decreasing as in SVG. A radial gradient's centre, focus and radius are mapped into box fractions; PowerPoint's circle path grows from `fillToRect` to the farthest box corner (upstream's 0.7071 calibration is the centred case), stops are scaled by radius over that distance, the colour at the corner added. Approximations counted: an elliptical result is drawn as the circle of the same area, a focus away from the centre is drawn from the focus, `fr` is ignored, a centre outside the box is moved to its edge. New stats key: `gradient transforms applied`. Strokes use the same code.
+
+Evidence: a sheet of 12 cases (bounding-box diagonal, rotation, user space via href, skewX, repeat, reflect, centred, small, elliptical and off-centre radial, gradient strokes) 19.2 to 2.6 mean pixel difference; every linear case matches. `schematics/gradients-effects.svg` 40.1 to 19.6.
+
+Limits: radial gradients are as close as `a:path`/`fillToRect` allows (see the PowerPoint checks).
+
+### 0005 text: place text as SVG does
+
+Problem: tspan `dx` dropped; `dx`/`dy` on `<text>` ignored; a per-glyph x/y list put the text at 0; tspan `style` ignored (size, weight, colour, family); `line-through`, `small-caps`, `baseline-shift` dropped silently; matplotlib's mathtext (one tspan per glyph, grouped by font) became one line per glyph, scrambled; `dominant-baseline` ignored; lines with another x drawn at the first x; halos dropped; text stroke, `fill="none"` text, gradient text fill and filters on text lost without a count.
+
+Change: `dx` at a line start moves the line, inside a line it becomes `spc` on the character before it (PowerPoint adds `spc` after each character), so the next run starts where SVG puts it. `run_style` reads tspan attributes and style. A tspan placed by x that continues the line (its baseline or a script shift, not before the line's end) joins it: the gap becomes spacing, a raised glyph a baseline offset; glyphs placed one by one are read left to right. `dominant-baseline` moves the baseline by the font's ascent, descent or x-height (Arial's when the font file is missing). Lines with another x get `marL`/`marR` chosen by the anchor. A text stroke is the run outline (`a:ln`); a halo is an outline-only copy behind the filled text, grouped under the label's name. The box itself is unchanged: `wrap="none"`, `noAutofit`, zero insets, top anchor, alignment from `text-anchor`, so editing keeps the anchor point; the calibration constants are not touched. New stats keys: `text runs joined on one line`, `texts placed by dominant-baseline`, `text halos (outline copy behind)`.
+
+Evidence: `plots/two-panel.svg` 38.4 to 17.7: every mathtext label reads as one line in order with its scripts (75 tspans joined, none split). A text sheet (dx both signs, three dominant-baselines, styled tspans, a shifted second line, baseline-shift scripts) matches resvg in LibreOffice.
+
+Limits: textLength, per-glyph rotate, overline, a gradient on text (middle colour), textPath (chord, as before).
+
+### 0006 root-paint-currentcolor-theme: paint on the root `<svg>`, currentColor, theme colours
+
+Problem: presentation attributes and style on the root `<svg>` were never read; icon sets put `fill="none" stroke="currentColor" stroke-width="2"` there, so every such icon became black blobs, uncounted. `currentColor` was black whatever `color` said.
+
+Change: conversion starts from the root's style; `color` is inherited and `currentColor` resolves to the painted element's `color` (black by default), in tspans and stops too. Optional theme colours: `Converter(..., theme_colors={colour or 'currentColor': 'tx1' | 'accent1' | ...})`, `build_slide`/`convert(theme_colors=...)`, `--theme-color currentColor=tx1` on the command line (repeatable): that paint is written as `a:schemeClr`, so an icon follows the deck's theme. New stats key: `paints written as theme colours`.
+
+Evidence: the 20 Lucide icons 61 to 83 before, 0.0 to 0.9 after.
+
+### 0007 use-symbol-nested-svg-images: symbols, nested svg, mirrored and letterboxed pictures
+
+Problem: `<use>` of a `<symbol>` drew nothing, uncounted; a nested `<svg>` was dropped; matplotlib's `imshow` pictures (written with `scale(1 -1)`) were dropped as "sheared or mirrored"; `preserveAspectRatio` on images was ignored.
+
+Change: a symbol or nested svg is a group in its own viewport (width/height from the use, else the element, else the viewBox; viewBox with `preserveAspectRatio`; cut at the viewport). A mirrored picture is written with `flipV` plus rotation (only a true shear is still dropped). `meet` letterboxes the picture, `slice` crops it with `a:srcRect`. A small picture with `image-rendering: pixelated` is scaled up by whole pixels before embedding, since PowerPoint smooths. New stats keys: `symbols and nested svg drawn`, `pictures mirrored (flipV)`.
+
+Evidence: `plots/heatmap.svg` 77.6 to 2.2; a symbol at two aspect ratios, a nested svg, a letterboxed and a mirrored sliced picture match resvg.
+
+### 0008 names: names from inkscape:label, aria-label and `<title>`
+
+Problem: only `data-name`, `id` and the engine's data attributes named objects.
+
+Change: `data-name`, `inkscape:label`, `aria-label`, the first `<title>` child, then `id` and the engine's attributes; text boxes use the same rule before "Text: content". Parts can be found in the selection pane and animated by name.
+
+### 0009 css-and-dropped-counts: `<style>` sheets, style properties, and counting what is still dropped
+
+Problem: `<style>` sheets were skipped (Illustrator paints through `.cls-1{fill:...}`); non-inherited properties in `style=""` were ignored (`display:none` elements drawn); `non-scaling-stroke` ignored; `<switch>` (every draw.io label) dropped; dash offset, blend modes, shape paint-order, vertical writing-mode, dashes shorter than the line width, a stroke under a non-uniform scale and filter primitives beside a drop shadow changed the picture without a count; weight 600 drawn regular.
+
+Change: rules with simple selectors (tag, `*`, `:root`, `.class`, `#id`, compounds, comma lists) are applied by specificity as attributes (beating presentation attributes, losing to inline style); other rules and @-rules are counted in `warn`. The `font` shorthand is expanded (style, weight, small-caps, size, family; one it cannot read is counted). Custom properties (`--name`) inherit and `var(--name, fallback)` is replaced by their value; a `var()` with neither is counted and its property dropped. Vendor properties (`-webkit-...`) are ignored, and no property name that is not an XML name is written as an attribute. Non-inherited style properties are copied onto attributes. `non-scaling-stroke` uses the figure's scale. `<switch>` draws its first unconditioned child. Counted in `approx`: `stroke-dashoffset` (an inherited property), a dash shorter than the line width (drawn one width long with flat ends), a stroke under a non-uniform scale (one width), paint-order on filled shapes. Counted in `warn`: blend modes, vertical writing-mode, every filter primitive a drop shadow is drawn without (`feColorMatrix` beside `feDropShadow`).
+
+Evidence: the repository's probe `svg/picture/probes/18-css.svg` (classes, inline style, a custom property set by a class on a group, currentColor) converts with every rectangle in its colour (it raised `ValueError` before the custom-property handling).
+
+### 0010 colours: read every CSS colour; count a paint it cannot read
+
+Problem: `parse_color` knew 28 names and drew every other name (`crimson`, `rebeccapurple`, `darkslategray`), every `hsl()` colour and the space-separated `rgb()` form as black, with nothing counted; `fill="inherit"` replaced the parent's paint with black.
+
+Change: the full CSS keyword table (147 SVG/X11 names and `rebeccapurple`), CSS system colours, `hsl()`/`hsla()` with any angle unit, `rgb()`/`rgba()` with numbers or percentages in the comma form and the space form with `/ alpha`, `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`. A value it still cannot read is not drawn (no black fallback) and is counted in `warn` as `paint: unknown colour <value>`; a gradient stop or shadow flood with an unreadable colour uses black, as SVG does for an invalid `stop-color`, and is counted the same way. `inherit` keeps the parent's value.
+
+### 0011 never-fail-and-ranges: never fail a conversion; write no number PowerPoint cannot read
+
+Problem: an error outside the per-element guard (set-up, viewBox, a style sheet) raised out of `build_slide` with no report; `viewBox="0 0 0 0"` raised `ZeroDivisionError`; `scale(1e30)` wrote extents of 35 digits into `a:ext`, far outside DrawingML's ranges.
+
+Change: `build_slide` guards the whole figure and counts an exception in `warn` (`conversion failed (<type>): figure not drawn`); `SVG2PPTX_DEBUG=1` raises instead. An object whose XML cannot be read is dropped and counted. A malformed viewBox is ignored; a viewBox or size with no area draws nothing, as in SVG. Every object is checked against the DrawingML ranges, kept within 32-bit integers (positions, extents not negative, path sizes, line widths 0 to 20116800, font sizes 100 to 400000, spacing, margins, angles below 21600000, stop positions 0 to 100000, alpha, line spacing, dash and shadow lengths, crop and focus rectangles): an object with a value outside its range, or not an integer, is not written and is counted in `warn` (`shape outside the drawable range dropped`).
+
+Evidence: 133 SVGs (the test set, the probe files and edge cases: zero viewBox, a 1e30 scale, overflowing path numbers, control characters, custom properties) convert with no exception; every deck saves and reopens; the 39 test-set slides are byte-identical to those before 0009's amendment, 0010 and 0011.
+
+## Counters after the patches
+
+No existing key was renamed. Keys that can no longer occur: `marker -> triangle line end`, `gradientTransform ignored`, `tspan dx ignored`, `multi-line text with different x: first x used`, `text halo (paint-order stroke) dropped`, `clip-path dropped (not a single convex shape)`, `text outside its clip path dropped`.
+
+New `stats`: `markers drawn`, `clips with no effect`, `objects hidden by their clip`, `pictures cut to their clip`, `fills rebuilt for their fill-rule`, `gradient transforms applied`, `text runs joined on one line`, `texts placed by dominant-baseline`, `text halos (outline copy behind)`, `paints written as theme colours`, `symbols and nested svg drawn`, `pictures mirrored (flipV)`. Baked clips keep the old key `shapes cut by a clip path`.
+
+New `warn`: `marker: unknown id`, `marker: drawn inside itself, skipped`, `clip-path dropped (unknown id)`, `clip-path dropped (text in a clip path)`, `clip-path dropped (objectBoundingBox of an element with no area)`, `clip-path dropped (geometry could not be cut)`, `clip-path dropped (text partly clipped, drawn whole)`, `gradient spreadMethod <m> with too many repeats: drawn as pad`, `filter on text dropped`, `filter primitive dropped (<primitives>)`, `text: per-glyph rotate dropped`, `CSS @-rule dropped (<rule>)`, `CSS rule with an unsupported selector dropped`, `CSS font shorthand not understood`, `CSS var() with no value dropped (<property>)`, `mix-blend-mode <m> dropped`, `vertical writing-mode drawn horizontally`, `paint: unknown colour <value>`, `conversion failed (<type>): figure not drawn`, `object with unreadable XML dropped`, `shape outside the drawable range dropped`.
+
+New `approx`, each marked small (at most about a pixel, or a dash phase) or look (changes what a person sees):
+
+| key | effect |
+|---|---|
+| `clip: stroke reaching past the clip edge kept` | small: the shape is inside its clip and only the outer half of its stroke crosses the edge, so the excess is at most half the stroke width (under 1 px for strokes up to 1.5 pt on a full-slide figure; more for very thick strokes) |
+| `stroke-dashoffset ignored (dashes start at the line start)` | small: the dashes have the right lengths and gaps and only their phase along the line differs |
+| `dash shorter than the line width: one width long, flat ends` | look: round dots become squares, short dashes grow |
+| `stroke under a non-uniform scale: one width used` | look: SVG's stroke is wider in the stretched direction |
+| `radial gradient: elliptical, drawn as a circle of the same area` | look (shaded art) |
+| `radial gradient: focal point away from the centre, drawn from the focus` | look |
+| `radial gradient: centre outside the shape, moved to its edge` | look |
+| `radial gradient: focal radius ignored` | look |
+| `text: gradient fill drawn in its middle colour`, `text: gradient stroke drawn in solid colour` | look |
+| `text: per-glyph <x/y/dx/dy> list, first value used` | look |
+| `text: chunks on one baseline at different x drawn as lines` | look |
+| `text: textLength ignored (natural width used)` | look |
+| `text: overline dropped`, `text: dominant-baseline <v> ignored` | look |
+| `paint-order stroke on a shape: stroke drawn over the fill` | look |
+
+Of upstream's own approx keys, `pattern fill: solid fallback`, `textPath -> straight text along the chord`, `sheared or mirrored text drawn unsheared`, `group opacity pushed down to children`, `blur filter -> soft edge`, `rounded rect with elliptic corners: circular corners used` and `fill-rule evenodd: PowerPoint decides holes` all change the look. Only the first two keys of the table are small.
+
+## What was checked in real PowerPoint, and what still needs it
+
+PowerPoint for Mac 16.115.2, 2026-11-28 (details and the table: [docs/svg-to-shapes.md](../../docs/svg-to-shapes.md), "In real PowerPoint"). Every deck from the patched converter opened with no repair prompt and exported to PDF, including all 39 test files in one deck and single slides of 1,123 and 1,547 objects; that covers the pictures with `flipV`, `a:srcRect` and a clip outline, gradient strokes and repeated stops as far as opening goes. Scored against resvg, PowerPoint is closer than LibreOffice on almost every file (icons 0.00%, markers 0.03%), and labels sit within 1 px at 1600 px slide width, including labels with a raised run: LibreOffice lowers such a line, PowerPoint does not.
+
+The unpatched converter writes a negative line spacing for matplotlib math text, and PowerPoint for Mac cannot open a deck that holds one (it then opens no other file until restarted). Patches 0005 and 0011 remove it.
+
+Still not inspected one by one in PowerPoint: text outlines and halos (`a:ln` in `a:rPr`), `dominant-baseline` offsets and the `spc` used for `dx`, the radial gradient model (off-centre `fillToRect`), and hard stops in `reflect`/`repeat`. PowerPoint for Windows and the web are unchecked.
+
+## What the patches still do not handle
+
+- The per-group picture fallback (keep the smallest group that needs it as a picture: text clips, masks, glow and blur filters). Upstream's only rasteriser is headless Chrome driven by `render.mjs`/`lib/cdp.mjs` (Node 22 and a local Chrome), built to render a whole figure module; reusing it per group from the Python converter means starting a browser and a server per conversion and a new page script, which could not be made solid within this work. Those cases stay counted in `warn` (`mask dropped`, `glow filter (blur + merge) dropped`, `filter dropped (...)`, the clip keys above), so a caller can choose a picture for the whole figure.
+- Masks, glow and other filters except drop shadow and plain blur; patterns (solid colour); text on a path (straight along the chord); group opacity (pushed to children).
+- Elliptical and strongly off-centre radial gradients are approximated (counted).
+- CSS selectors with combinators, attributes or pseudo-classes, and `@media` rules (counted).
+- matplotlib scatter plots draw one shape per point; each point is a `<use>` of one marker path inside a collection group, so grouping each collection as one PowerPoint group (instead of flattening it past the depth limit) would be cheap, but is not done here.

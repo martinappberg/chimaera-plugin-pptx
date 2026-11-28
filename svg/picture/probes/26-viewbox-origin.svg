@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="-200 -150 400 300">
+<rect x="-200" y="-150" width="400" height="300" fill="#ffffff"/>
+
+<path d="M-200 -120 L-200 -150 L-170 -150" fill="none" stroke="#d62728" stroke-width="6"/>
+<path d="M170 -150 L200 -150 L200 -120" fill="none" stroke="#d62728" stroke-width="6"/>
+<path d="M-200 120 L-200 150 L-170 150" fill="none" stroke="#d62728" stroke-width="6"/>
+<path d="M170 150 L200 150 L200 120" fill="none" stroke="#d62728" stroke-width="6"/>
+<path d="M-20 0 L20 0 M0 -20 L0 20" stroke="#1f77b4" stroke-width="3"/>
+<circle cx="0" cy="0" r="60" fill="none" stroke="#2ca02c" stroke-width="3"/>
+<text x="0" y="110" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">red corners at the picture corners, cross and ring centred</text>
+<text x="-160" y="-130" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">viewbox-origin</text>
+</svg>

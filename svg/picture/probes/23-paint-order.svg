@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#ffffff"/>
+<text x="20" y="90" font-family="Helvetica, Arial, sans-serif" font-size="44" font-weight="bold" fill="#1f77b4" stroke="#ff7f0e" stroke-width="8" stroke-linejoin="round" paint-order="stroke">Halo</text>
+<text x="210" y="90" font-family="Helvetica, Arial, sans-serif" font-size="44" font-weight="bold" fill="none" stroke="#ff7f0e" stroke-width="8" stroke-linejoin="round">Halo</text>
+<text x="210" y="90" font-family="Helvetica, Arial, sans-serif" font-size="44" font-weight="bold" fill="#1f77b4">Halo</text>
+<rect x="40" y="150" width="120" height="70" fill="#2ca02c" stroke="#000000" stroke-width="16" stroke-opacity="0.5" paint-order="stroke fill"/>
+<rect x="230" y="150" width="120" height="70" fill="none" stroke="#000000" stroke-width="16" stroke-opacity="0.5"/><rect x="230" y="150" width="120" height="70" fill="#2ca02c"/>
+<text x="100" y="260" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">paint-order: stroke</text><text x="290" y="260" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="middle">reference</text>
+<text x="8" y="17" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#333333">paint-order</text>
+</svg>

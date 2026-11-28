@@ -2,3 +2,4 @@ target/
 dist/
 .venv/
 __pycache__/
+icons/out/

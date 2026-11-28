@@ -1,0 +1,76 @@
+{
+  "recipe": 1,
+  "set": "fixture",
+  "name": "Fixture",
+  "version": "1.0.0",
+  "home": "https://example.invalid/fixture-icons",
+  "built": "2026-11-28",
+  "upstream": {
+    "version": "1.0.0",
+    "url": "https://example.invalid/fixture-icons/releases/1.0.0/fixture-icons-1.0.0.zip",
+    "sha256": "480d36248ca33393ff7ae36842b35ecb8a35f8156af6c945a99e2221ff9c0d9a",
+    "size": 15231,
+    "format": "zip"
+  },
+  "layout": {
+    "svg_styles": {
+      "regular": "icons/{name}.svg",
+      "bold": "icons/bold/{name}.svg"
+    },
+    "meta": "icons/{name}.json",
+    "meta_required": true
+  },
+  "skip_deprecated": true,
+  "source": "https://example.invalid/fixture-icons/{id}",
+  "svg_cap": 65536,
+  "max_rejected": 0,
+  "licence_files": {
+    "LICENSES/fixture-LICENSE.txt": {
+      "file": "LICENSE.txt",
+      "sha256": "a082b53bdb3d7b766d379f0dfdb52019d1cb75e932107c84f15ac840ae26d335"
+    }
+  },
+  "licences": [
+    {
+      "key": "cc0",
+      "spdx": "CC0-1.0",
+      "name": "CC0 1.0 Universal",
+      "url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "text": "LICENSES/fixture-LICENSE.txt",
+      "attribution": false,
+      "credit": "{name} icon: {set} {version} (CC0)",
+      "share_alike": false,
+      "state_changes": false
+    },
+    {
+      "key": "cc0-credit",
+      "spdx": "CC0-1.0",
+      "name": "CC0 1.0 Universal, courtesy credit",
+      "url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "text": "LICENSES/fixture-LICENSE.txt",
+      "attribution": false,
+      "credit": "{name} icon: {set} {version}, drawn for the plugin's tests (CC0)",
+      "share_alike": false,
+      "state_changes": false
+    }
+  ],
+  "default_licence": "cc0",
+  "licence_values": {
+    "CC0-1.0": "cc0",
+    "CC0-1.0+credit": "cc0-credit"
+  },
+  "overrides": [
+    {
+      "licence": "cc0-credit",
+      "names_in_text": {
+        "file": "LICENSES/fixture-LICENSE.txt",
+        "after": "The following fixture icons ask for a courtesy credit line:",
+        "before": "End of list."
+      }
+    }
+  ],
+  "styles": [
+    "regular",
+    "bold"
+  ]
+}

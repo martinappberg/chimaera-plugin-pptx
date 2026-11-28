@@ -1,0 +1,50 @@
+{
+  "recipe": 1,
+  "set": "reactome",
+  "name": "Reactome icon library",
+  "version": "99-1515550",
+  "home": "https://reactome.org/icon-lib",
+  "built": "2026-11-28",
+  "upstream": {
+    "version": "1515550198fb4001936dc3e69d50cb796d2af46b",
+    "url": "https://github.com/reactome/reactome_illustrations/archive/1515550198fb4001936dc3e69d50cb796d2af46b.tar.gz",
+    "sha256": "fdb06ad50af10223ee107801e509ad52262663a431ec73d72fff8defcf950637",
+    "size": 51208007,
+    "format": "tar.gz"
+  },
+  "layout": {
+    "reader": "reactome",
+    "root": "reactome_illustrations-1515550198fb4001936dc3e69d50cb796d2af46b/",
+    "base": "icons/",
+    "svg": "icons/{name}.svg",
+    "meta": "icons/{name}.xml"
+  },
+  "source": "https://github.com/reactome/reactome_illustrations/blob/1515550198fb4001936dc3e69d50cb796d2af46b/icons/{p}.svg",
+  "path_in_index": true,
+  "id_collisions": true,
+  "strip": true,
+  "svg_cap": 1048576,
+  "read_cap": 16777216,
+  "max_rejected": 100,
+  "licence_files": {
+    "LICENSES/cc-by-4.0-legalcode.txt": {
+      "file": "licences/cc-by-4.0-legalcode.txt",
+      "sha256": "94d68dcd271b88cc97a783fe18ddb516ff4ce599550c1603af30e711f6c23998"
+    }
+  },
+  "licences": [
+    {
+      "key": "cc-by-4.0",
+      "spdx": "CC-BY-4.0",
+      "name": "Creative Commons Attribution 4.0 International (Reactome License Agreement, section 1a)",
+      "url": "https://reactome.org/license",
+      "text": "LICENSES/cc-by-4.0-legalcode.txt",
+      "attribution": true,
+      "credit": "{name} icon by {author}, Reactome icon library (https://reactome.org/icon-lib), CSHL, OICR and EBI, licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/); modified: recoloured and converted to shapes.",
+      "share_alike": false,
+      "state_changes": true
+    }
+  ],
+  "default_licence": "cc-by-4.0",
+  "embedded_rights": true
+}

@@ -1,0 +1,108 @@
+{
+  "recipe": 1,
+  "set": "tabler",
+  "name": "Tabler Icons",
+  "version": "3.53.0",
+  "home": "https://tabler.io/icons",
+  "built": "2026-11-28",
+  "upstream": {
+    "version": "3.53.0",
+    "url": "https://registry.npmjs.org/@tabler/icons/-/icons-3.53.0.tgz",
+    "sha256": "207d929bb9337c22019073df4b997e20735a4a91fede8861af96d05ceed7b396",
+    "size": 1304176,
+    "format": "tar.gz"
+  },
+  "layout": {
+    "reader": "catalog",
+    "root": "package/",
+    "base": "",
+    "catalog": "icons.json",
+    "svg": "icons/{style}/{path}.svg",
+    "fields": {
+      "id": "name",
+      "name": "title",
+      "tags": "tags",
+      "category": "category",
+      "path": "name"
+    }
+  },
+  "styles": [
+    "outline",
+    "filled"
+  ],
+  "source": "https://tabler.io/icons/icon/{id}",
+  "svg_cap": 65536,
+  "read_cap": 4194304,
+  "max_rejected": 0,
+  "exclude": [
+    {
+      "reason": "brand icon: a third-party logo",
+      "name_prefix": "brand-"
+    },
+    {
+      "reason": "company or product mark (docs/icon-sets.md)",
+      "names": [
+        "device-nintendo",
+        "device-nintendo-off",
+        "device-vision-pro-wifi",
+        "lego",
+        "lego-off",
+        "pokeball",
+        "pokeball-off",
+        "olympics",
+        "olympics-off",
+        "pacman",
+        "playstation-circle",
+        "playstation-square",
+        "playstation-triangle",
+        "playstation-x",
+        "xbox-a",
+        "xbox-b",
+        "xbox-x",
+        "xbox-y"
+      ]
+    },
+    {
+      "reason": "cryptocurrency token mark (docs/icon-sets.md)",
+      "names": [
+        "currency-dogecoin",
+        "currency-ethereum",
+        "currency-husd",
+        "currency-litecoin",
+        "currency-monero",
+        "currency-nano",
+        "currency-ripple",
+        "currency-solana",
+        "currency-tether",
+        "currency-xrp",
+        "currency-zcash"
+      ]
+    },
+    {
+      "reason": "character mark (Disney's Mickey Mouse)",
+      "names": [
+        "mickey"
+      ]
+    }
+  ],
+  "licence_files": {
+    "LICENSES/tabler-LICENSE.txt": {
+      "file": "licences/tabler-LICENSE.txt",
+      "sha256": "b740a1d46122672da62833e97f7e7c8a13fa85cbc7445b584b297cc00dde93db"
+    }
+  },
+  "licences": [
+    {
+      "key": "mit",
+      "spdx": "MIT",
+      "name": "MIT License",
+      "url": "https://github.com/tabler/tabler-icons/blob/v3.53.0/LICENSE",
+      "text": "LICENSES/tabler-LICENSE.txt",
+      "attribution": true,
+      "credit": "Icons: Tabler Icons (https://tabler.io/icons), MIT License, Copyright (c) 2020-2026 Paweł Kuna. Recoloured.",
+      "share_alike": false,
+      "state_changes": false
+    }
+  ],
+  "default_licence": "mit"
+}
