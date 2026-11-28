@@ -1,4 +1,5 @@
-Vendored from martinappberg/chimaera at commit 22fe6b18 (branch claude/pptx-builds):
+Vendored from martinappberg/chimaera at commit 787ec1eb (branch claude/pptx-motion, not yet on main):
 web-ui/src/lib/previews/fixtures/pptx-timing/ README.md, decks/, goldens/ and cases/.
-src/timing.rs (golden_parity) holds the Rust parser to every goldens/*.json.
+src/timing.rs (golden_parity) holds the Rust parser to every goldens/*.json, byte for byte.
 A change here is a contract change: re-vendor all four together and update this commit.
+Before a release, point this at the commit that merged it into chimaera's main.

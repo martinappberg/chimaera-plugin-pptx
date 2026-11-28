@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use chimaera_plugin_api::serde_json::{json, Map, Value};
+use chimaera_plugin_api::serde_json::{json, Value};
 use roxmltree::Node;
 
 /// The viewer's caps (the contract's): past one, the slide is not animated.
@@ -148,6 +148,115 @@ pub struct Effect {
     pub vis: Vec<Vis>,
     /// Its motion paths and their own targets (R18).
     pub motions: Vec<(Option<Target>, String)>,
+    /// The effect node's own timing modifiers and `fill`, as written
+    /// (R24, R25): accel/decel in 100000ths, repeat in 1000ths (None:
+    /// `indefinite`).
+    pub accel: i64,
+    pub decel: i64,
+    pub auto_rev: bool,
+    pub repeat: Option<i64>,
+    pub fill: Option<String>,
+    /// Its behaviours, flattened in document order (empty for an effect
+    /// read from the timeline text, which carries none of them).
+    pub bhv: Vec<Bhv>,
+}
+
+/// A time value (`p:strVal`, `p:fltVal`, `p:intVal`, `p:boolVal`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tv {
+    Str(String),
+    Num(f64),
+    Bool(bool),
+}
+
+/// A colour as PowerPoint wrote it (R29): its element's local name, its
+/// attributes sorted by qualified name, its child transforms in order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Clr {
+    pub ty: String,
+    pub attrs: Vec<(String, String)>,
+    pub mods: Vec<(String, Option<String>)>,
+}
+
+impl Clr {
+    pub fn attr(&self, k: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// `p:tav`: its time (100000ths), formula and value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tav {
+    pub tm: Option<i64>,
+    pub fmla: Option<String>,
+    pub val: Option<Tv>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BKind {
+    Set {
+        to: Option<Tv>,
+    },
+    /// `p:animEffect`.
+    Effect {
+        filter: Option<String>,
+        transition: Option<String>,
+    },
+    Anim {
+        calcmode: Option<String>,
+        value_type: Option<String>,
+        by: Option<String>,
+        from: Option<String>,
+        to: Option<String>,
+        tav: Vec<Tav>,
+    },
+    /// `p:animScale`: points in 100000ths.
+    Scale {
+        by: Option<(f64, f64)>,
+        from: Option<(f64, f64)>,
+        to: Option<(f64, f64)>,
+    },
+    /// `p:animRot`: 60000ths of a degree.
+    Rot {
+        by: Option<i64>,
+        from: Option<i64>,
+        to: Option<i64>,
+    },
+    Motion {
+        path: Option<String>,
+    },
+    Color {
+        by: Option<Clr>,
+        from: Option<Clr>,
+        to: Option<Clr>,
+    },
+    /// `p:cmd`, `p:audio`, `p:video`.
+    Other,
+}
+
+/// One behaviour of an effect, as the contract reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bhv {
+    pub target: Option<Target>,
+    /// Ms from the effect's start (R10).
+    pub delay: i64,
+    /// One iteration in ms as written; None: absent, malformed, `indefinite`.
+    pub dur: Option<i64>,
+    /// 1000ths; None: `indefinite`.
+    pub repeat: Option<i64>,
+    pub auto_rev: bool,
+    pub accel: i64,
+    pub decel: i64,
+    /// Its `p:cTn`'s `fill`, as written.
+    pub fill: Option<String>,
+    /// `p:attrNameLst` entries, trimmed.
+    pub attrs: Vec<String>,
+    /// R10: thousandths of a ms from the effect's start; None if never.
+    pub end: Option<i128>,
+    pub kind: BKind,
 }
 
 impl Effect {
@@ -561,6 +670,7 @@ struct Behaviour<'a, 'i> {
     end: Option<i128>,
     /// An `indefinite` repeatCount: the effect never ends (R11).
     forever: bool,
+    bhv: Bhv,
 }
 
 /// The behaviours under an effect, flattened, delays summed from it (R10).
@@ -595,13 +705,238 @@ fn behaviours<'a, 'i>(list: Option<Node<'a, 'i>>, base: i64, out: &mut Vec<Behav
             _ => None,
         };
         let tp = target_part(cb.and_then(|c| el(c, "tgtEl")));
+        let target = tp.as_ref().map(|(t, _)| t.clone());
+        let bhv = Bhv {
+            target: target.clone(),
+            delay: base.saturating_add(ctn.map_or(0, delay_of)),
+            dur: match ctn.and_then(|c| c.attribute("dur")) {
+                Some("indefinite") | None => None,
+                d => nonneg(d),
+            },
+            repeat: rep.map(|r| r as i64),
+            auto_rev: auto_rev(ctn) == 2,
+            accel: ctn.and_then(|c| int(c.attribute("accel"))).unwrap_or(0),
+            decel: ctn.and_then(|c| int(c.attribute("decel"))).unwrap_or(0),
+            fill: ctn.and_then(|c| c.attribute("fill")).map(str::to_string),
+            attrs: cb
+                .and_then(|c| el(c, "attrNameLst"))
+                .into_iter()
+                .flat_map(|l| els(l, "attrName"))
+                .map(|a| js_trim(&node_text(a)).to_string())
+                .collect(),
+            end,
+            kind: behaviour_kind(b),
+        };
         out.push(Behaviour {
             node: b,
             part: tp.as_ref().is_some_and(|(_, p)| *p),
-            target: tp.map(|(t, _)| t),
+            target,
             end,
             forever: rep.is_none(),
+            bhv,
         });
+    }
+}
+
+/// Every text inside `n`, as a string (entities decoded).
+fn node_text(n: Node) -> String {
+    n.descendants()
+        .filter(|d| d.is_text())
+        .filter_map(|d| d.text())
+        .collect()
+}
+
+/// ECMAScript's whitespace (what `String.prototype.trim` and `Number`
+/// strip): the contract's parser is TypeScript.
+pub(crate) fn js_ws(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
+}
+
+pub(crate) fn js_trim(s: &str) -> &str {
+    s.trim_matches(js_ws)
+}
+
+/// ECMAScript's `Number(s)` when it is finite (None otherwise, and for a
+/// blank string, which `Number` would read as 0): what the contract's
+/// parser makes of an in-memory number (scale points, tav values, an
+/// opacity set).
+pub(crate) fn js_number(s: &str) -> Option<f64> {
+    let t = js_trim(s);
+    if t.is_empty() {
+        return None;
+    }
+    for (p, radix) in [
+        ("0x", 16),
+        ("0X", 16),
+        ("0o", 8),
+        ("0O", 8),
+        ("0b", 2),
+        ("0B", 2),
+    ] {
+        if let Some(rest) = t.strip_prefix(p) {
+            if rest.is_empty() || !rest.chars().all(|c| c.is_digit(radix)) {
+                return None;
+            }
+            let mut v = 0f64;
+            for c in rest.chars() {
+                v = v * f64::from(radix) + f64::from(c.to_digit(radix)?);
+            }
+            return v.is_finite().then_some(v);
+        }
+    }
+    let body = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let b = body.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let int_digits = i;
+    let mut frac_digits = 0;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+            frac_digits += 1;
+        }
+    }
+    if int_digits + frac_digits == 0 {
+        return None;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let d = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == d {
+            return None;
+        }
+    }
+    if i != b.len() {
+        return None;
+    }
+    t.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// `numOf`: a number attribute that isn't blank, finite.
+fn num_of(v: Option<&str>) -> Option<f64> {
+    v.and_then(js_number)
+}
+
+/// A time value holder's first element (`p:to`, `p:val`).
+fn time_value(holder: Option<Node>) -> Option<Tv> {
+    let v = holder?.children().find(|c| c.is_element())?;
+    let val = v.attribute("val");
+    match v.tag_name().name() {
+        "strVal" => Some(Tv::Str(val.unwrap_or("").to_string())),
+        "fltVal" | "intVal" => num_of(val).map(Tv::Num),
+        "boolVal" => Some(Tv::Bool(matches!(val, Some("1" | "true")))),
+        _ => val.map(|s| Tv::Str(s.to_string())),
+    }
+}
+
+/// An attribute's name as written: `p:val` for a prefixed one.
+fn qualified(n: Node, a: &roxmltree::Attribute) -> String {
+    match a.namespace().and_then(|ns| n.lookup_prefix(ns)) {
+        Some(p) if !p.is_empty() => format!("{p}:{}", a.name()),
+        _ => a.name().to_string(),
+    }
+}
+
+/// The colour a holder (`p:to`, `p:by`, `p:from`) gives: its first element.
+pub(crate) fn clr_of(holder: Option<Node>) -> Option<Clr> {
+    let c = holder?.children().find(|c| c.is_element())?;
+    Some(clr_el(c))
+}
+
+/// A colour element as written (`a:schemeClr val="accent2"` with its mods).
+pub(crate) fn clr_el(c: Node) -> Clr {
+    let mut attrs: Vec<(String, String)> = c
+        .attributes()
+        .map(|a| (qualified(c, &a), a.value().to_string()))
+        .collect();
+    attrs.sort_by(|x, y| {
+        x.0.encode_utf16()
+            .cmp(y.0.encode_utf16())
+            .then_with(|| x.1.cmp(&y.1))
+    });
+    Clr {
+        ty: c.tag_name().name().to_string(),
+        attrs,
+        mods: c
+            .children()
+            .filter(|m| m.is_element())
+            .map(|m| {
+                (
+                    m.tag_name().name().to_string(),
+                    m.attribute("val").map(str::to_string),
+                )
+            })
+            .collect(),
+    }
+}
+
+fn point(n: Option<Node>) -> Option<(f64, f64)> {
+    let n = n?;
+    Some((num_of(n.attribute("x"))?, num_of(n.attribute("y"))?))
+}
+
+fn behaviour_kind(b: Node) -> BKind {
+    let s = |a: &str| b.attribute(a).map(str::to_string);
+    match b.tag_name().name() {
+        "set" => BKind::Set {
+            to: time_value(el(b, "to")),
+        },
+        "animEffect" => BKind::Effect {
+            filter: s("filter"),
+            transition: s("transition"),
+        },
+        "anim" => BKind::Anim {
+            calcmode: s("calcmode"),
+            value_type: s("valueType"),
+            by: s("by"),
+            from: s("from"),
+            to: s("to"),
+            tav: el(b, "tavLst")
+                .into_iter()
+                .flat_map(|l| els(l, "tav"))
+                .map(|t| Tav {
+                    tm: int(t.attribute("tm")),
+                    fmla: t.attribute("fmla").map(str::to_string),
+                    val: time_value(el(t, "val")),
+                })
+                .collect(),
+        },
+        "animScale" => BKind::Scale {
+            by: point(el(b, "by")),
+            from: point(el(b, "from")),
+            to: point(el(b, "to")),
+        },
+        "animRot" => BKind::Rot {
+            by: int(b.attribute("by")),
+            from: int(b.attribute("from")),
+            to: int(b.attribute("to")),
+        },
+        "animMotion" => BKind::Motion { path: s("path") },
+        "animClr" => BKind::Color {
+            by: clr_of(el(b, "by")),
+            from: clr_of(el(b, "from")),
+            to: clr_of(el(b, "to")),
+        },
+        _ => BKind::Other,
     }
 }
 
@@ -709,15 +1044,14 @@ fn effect(ctn: Node, start: i64, first: bool) -> Effect {
             .filter(|b| b.node.tag_name().name() == "animRot")
             .find_map(|b| int(b.node.attribute("by")))
             .map(|by| Param::Spin(round_signed(i128::from(by), 60))),
+        // R26: `to` wins over `by` (PowerPoint writes a shrink as `to`
+        // beside the default `by`).
         "grow-shrink" => bs
             .iter()
             .filter(|b| b.node.tag_name().name() == "animScale")
             .find_map(|b| {
-                let by = el(b.node, "by")?;
-                Some(Param::Scale(
-                    int(by.attribute("x"))?,
-                    int(by.attribute("y"))?,
-                ))
+                let p = el(b.node, "to").or_else(|| el(b.node, "by"))?;
+                Some(Param::Scale(int(p.attribute("x"))?, int(p.attribute("y"))?))
             }),
         _ => None,
     };
@@ -739,6 +1073,12 @@ fn effect(ctn: Node, start: i64, first: bool) -> Effect {
         path,
         vis,
         motions,
+        accel: int(ctn.attribute("accel")).unwrap_or(0),
+        decel: int(ctn.attribute("decel")).unwrap_or(0),
+        auto_rev: auto_rev(Some(ctn)) == 2,
+        repeat: rep.map(|r| r as i64),
+        fill: ctn.attribute("fill").map(str::to_string),
+        bhv: bs.into_iter().map(|b| b.bhv).collect(),
     }
 }
 
@@ -899,6 +1239,369 @@ pub fn parse_xml(xml: &str) -> Timeline {
     }
 }
 
+// ---- what emphasis holds (R24–R31) ----
+
+/// SMIL acceleration (R25): `accel` and `decel` in 100000ths turn linear
+/// progress `q` into eased progress with the same end points.
+pub fn warp(q: f64, accel: i64, decel: i64) -> f64 {
+    let mut a = (accel.max(0)) as f64 / 100000.0;
+    let mut d = (decel.max(0)) as f64 / 100000.0;
+    if a + d > 1.0 {
+        let s = a + d;
+        a /= s;
+        d /= s;
+    }
+    if a == 0.0 && d == 0.0 {
+        return q;
+    }
+    let r = 1.0 / (1.0 - a / 2.0 - d / 2.0);
+    if q < a {
+        return (r * q * q) / (2.0 * a);
+    }
+    if q <= 1.0 - d {
+        return r * (q - a / 2.0);
+    }
+    let e = 1.0 - q;
+    1.0 - (r * e * e) / (2.0 * d)
+}
+
+/// Progress (0–1) of a timed node `tau` ms after it begins (R25): None
+/// before it begins; `repeat` in 1000ths (None: forever). IEEE doubles in
+/// the contract's order of operations, so both parsers land on the same bits.
+pub fn progress(
+    tau: f64,
+    dur: f64,
+    repeat: Option<f64>,
+    auto_rev: bool,
+    accel: i64,
+    decel: i64,
+) -> Option<f64> {
+    if tau < 0.0 {
+        return None;
+    }
+    if dur <= 0.0 {
+        return Some(if auto_rev { 0.0 } else { 1.0 });
+    }
+    let iter = if auto_rev { 2.0 } else { 1.0 };
+    let total = repeat.map_or(f64::INFINITY, |r| (dur * iter * r) / 1000.0);
+    let s = tau.min(total) / dur;
+    if auto_rev {
+        let mut pos = s % 2.0;
+        if pos == 0.0 && s > 0.0 {
+            return Some(if total == 0.0 {
+                0.0
+            } else {
+                warp(0.0, accel, decel)
+            });
+        }
+        if pos > 1.0 {
+            pos = 2.0 - pos;
+        }
+        return Some(warp(pos, accel, decel));
+    }
+    let mut pos = s % 1.0;
+    if pos == 0.0 && s > 0.0 {
+        pos = 1.0;
+    }
+    Some(warp(pos, accel, decel))
+}
+
+/// A behaviour's dur with PowerPoint's instant set (dur 1) as 0 (R10).
+fn bdur(b: &Bhv) -> Option<i64> {
+    let d = b.dur?;
+    Some(if matches!(b.kind, BKind::Set { .. }) && d == 1 {
+        0
+    } else {
+        d
+    })
+}
+
+/// The behaviour's own progress when its effect has ended, or None when it
+/// never began (R25).
+fn end_progress(e: &Effect, b: &Bhv) -> Option<f64> {
+    let (Some(dur), Some(brep), Some(erep)) = (bdur(b), b.repeat, e.repeat) else {
+        return None;
+    };
+    let mut span = 0.0f64;
+    for o in &e.bhv {
+        let (Some(d), Some(r)) = (bdur(o), o.repeat) else {
+            continue;
+        };
+        let k = if o.auto_rev { 2.0 } else { 1.0 };
+        span = span.max(o.delay as f64 + (d as f64 * r as f64 * k) / 1000.0);
+    }
+    let k = if e.auto_rev { 2.0 } else { 1.0 };
+    let total = (span * erep as f64 * k) / 1000.0;
+    let q = if span > 0.0 {
+        progress(total, span, Some(erep as f64), e.auto_rev, e.accel, e.decel)
+    } else {
+        Some(1.0)
+    };
+    let local = q.map_or(0.0, |q| q * span);
+    progress(
+        local - b.delay as f64,
+        dur as f64,
+        Some(brep as f64),
+        b.auto_rev,
+        b.accel,
+        b.decel,
+    )
+}
+
+/// R24: whether a behaviour's value stays once its effect is over.
+pub fn holds(e: &Effect, b: &Bhv) -> bool {
+    if e.fill.as_deref() == Some("remove") || b.repeat.is_none() || e.repeat.is_none() {
+        return false;
+    }
+    if b.dur.is_none() {
+        return matches!(b.kind, BKind::Set { .. });
+    }
+    matches!(b.fill.as_deref(), Some("hold" | "freeze"))
+}
+
+/// `p:anim`'s value at `q` when every value is a plain number (R28).
+fn anim_number(tav: &[Tav], q: f64) -> Option<f64> {
+    let n = tav.len();
+    if n == 0 {
+        return None;
+    }
+    let mut keys: Vec<(f64, f64)> = Vec::with_capacity(n);
+    for (i, t) in tav.iter().enumerate() {
+        let Some(Tv::Num(v)) = t.val else { return None };
+        if t.fmla.as_deref().is_some_and(|f| !f.is_empty()) {
+            return None;
+        }
+        let at = match t.tm {
+            Some(tm) => tm as f64 / 100000.0,
+            None if n == 1 => 0.0,
+            None => i as f64 / (n - 1) as f64,
+        };
+        keys.push((at, v));
+    }
+    if q <= keys[0].0 {
+        return Some(keys[0].1);
+    }
+    for i in 1..keys.len() {
+        let (a_at, a_v) = keys[i - 1];
+        let (z_at, z_v) = keys[i];
+        if q <= z_at {
+            return Some(if z_at == a_at {
+                z_v
+            } else {
+                a_v + ((z_v - a_v) * (q - a_at)) / (z_at - a_at)
+            });
+        }
+    }
+    Some(keys[n - 1].1)
+}
+
+const ROTATION_ATTRS: &[&str] = &["r", "ppt_r", "style.rotation"];
+
+fn color_part(attr: &str) -> Option<&'static str> {
+    match attr.to_lowercase().as_str() {
+        "fillcolor" | "fill.color" => Some("fill"),
+        "stroke.color" => Some("line"),
+        "style.color" => Some("text"),
+        _ => None,
+    }
+}
+
+/// Held values while the steps are applied, unrounded.
+#[derive(Default)]
+struct Held {
+    scale: BTreeMap<String, (f64, f64)>,
+    turn: BTreeMap<String, f64>,
+    opacity: BTreeMap<String, f64>,
+    color: BTreeMap<String, HeldColors>,
+}
+
+enum Change<'a> {
+    Scale(&'a Bhv, f64),
+    Rot(&'a Bhv, f64),
+    Turn(f64),
+    Opacity(f64),
+    Color(&'static str, &'a Bhv),
+    Switch(&'static str, bool, bool),
+}
+
+/// The held changes one behaviour makes, if any (R26–R29).
+fn change_of(b: &Bhv, q: f64) -> Option<Change<'_>> {
+    let has = |a: &str| b.attrs.iter().any(|x| x == a);
+    match &b.kind {
+        BKind::Scale { .. } => Some(Change::Scale(b, q)),
+        BKind::Rot { .. } => Some(Change::Rot(b, q)),
+        BKind::Anim { tav, .. } if b.attrs.iter().any(|a| ROTATION_ATTRS.contains(&a.as_str())) => {
+            anim_number(tav, q).map(Change::Turn)
+        }
+        BKind::Anim { tav, .. } if has("style.opacity") => anim_number(tav, q).map(Change::Opacity),
+        BKind::Set { to } if has("style.opacity") => {
+            let v = match to {
+                Some(Tv::Num(v)) => Some(*v),
+                Some(Tv::Str(s)) => js_number(s),
+                _ => None,
+            };
+            v.map(Change::Opacity)
+        }
+        BKind::Color { to, by, .. } if q == 1.0 => {
+            let part = b.attrs.iter().find_map(|a| color_part(a))?;
+            (to.is_some() || by.is_some()).then_some(Change::Color(part, b))
+        }
+        BKind::Set { to } if q == 1.0 => {
+            let a = b.attrs.first().map(String::as_str).unwrap_or("");
+            let v = match to {
+                Some(Tv::Str(s)) => s.as_str(),
+                Some(Tv::Bool(true)) => "true",
+                Some(Tv::Bool(false)) => "false",
+                _ => "",
+            };
+            let part = match a {
+                "fill.type" | "fill.on" => "fill",
+                "stroke.on" => "line",
+                _ => return None,
+            };
+            if a == "fill.type" {
+                (v == "solid").then_some(Change::Switch(part, true, false))
+            } else {
+                matches!(v, "true" | "false").then(|| Change::Switch(part, false, v == "true"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn apply_change(key: &str, c: &Change, held: &mut Held) {
+    match c {
+        Change::Scale(b, q) => {
+            let BKind::Scale { by, from, to } = &b.kind else {
+                return;
+            };
+            let cur = held.scale.get(key).copied().unwrap_or((1.0, 1.0));
+            let f = |p: &Option<(f64, f64)>, k: usize| {
+                p.map(|p| if k == 0 { p.0 } else { p.1 } / 100000.0)
+            };
+            let axis = |k: usize| {
+                let from = f(from, k).unwrap_or(if k == 0 { cur.0 } else { cur.1 });
+                if let Some(to) = f(to, k) {
+                    return from + (to - from) * q;
+                }
+                match f(by, k) {
+                    Some(by) => from * (1.0 + (by - 1.0) * q),
+                    None => from,
+                }
+            };
+            held.scale.insert(key.to_string(), (axis(0), axis(1)));
+        }
+        Change::Rot(b, q) => {
+            let BKind::Rot { by, from, to } = &b.kind else {
+                return;
+            };
+            let cur = held.turn.get(key).copied().unwrap_or(0.0);
+            let from = from.map_or(cur, |f| f as f64 / 60000.0);
+            if let Some(to) = to {
+                held.turn
+                    .insert(key.to_string(), from + (*to as f64 / 60000.0 - from) * q);
+            } else if let Some(by) = by {
+                held.turn
+                    .insert(key.to_string(), from + (*by as f64 / 60000.0) * q);
+            }
+        }
+        Change::Turn(v) => {
+            held.turn.insert(key.to_string(), *v);
+        }
+        Change::Opacity(v) => {
+            held.opacity.insert(key.to_string(), *v);
+        }
+        Change::Color(part, b) => {
+            let BKind::Color { to, by, .. } = &b.kind else {
+                return;
+            };
+            let all = held.color.entry(key.to_string()).or_default();
+            let c = all.part_mut(part).get_or_insert_with(HeldColor::default);
+            if let Some(to) = to {
+                c.to = Some(to.clone());
+                c.by.clear();
+            } else if let Some(by) = by {
+                c.by.push(by.clone());
+            }
+        }
+        Change::Switch(part, solid, on) => {
+            let all = held.color.entry(key.to_string()).or_default();
+            let c = all.part_mut(part).get_or_insert_with(HeldColor::default);
+            if *solid {
+                c.solid = true;
+            } else {
+                c.on = Some(*on);
+            }
+        }
+    }
+}
+
+/// One step's held changes, in the order their behaviours end (R30).
+fn apply_held(step: &[Effect], held: &mut Held) {
+    let mut changes: Vec<(Option<i128>, usize, String, Change)> = Vec::new();
+    for e in step {
+        for b in &e.bhv {
+            let Some(t) = &b.target else { continue };
+            if !holds(e, b) {
+                continue;
+            }
+            let q = if b.dur.is_none() {
+                Some(1.0)
+            } else {
+                end_progress(e, b)
+            };
+            let Some(q) = q else { continue };
+            let Some(c) = change_of(b, q) else { continue };
+            let at = b.end.map(|end| i128::from(e.start) * 1000 + end);
+            changes.push((at, changes.len(), t.key(), c));
+        }
+    }
+    changes.sort_by(|a, b| match (a.0, b.0) {
+        (Some(x), Some(y)) => x.cmp(&y).then(a.1.cmp(&b.1)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.1.cmp(&b.1),
+    });
+    for (_, _, key, c) in &changes {
+        apply_change(key, c, held);
+    }
+}
+
+/// R31: the held values as a state carries them.
+fn held_out(held: &Held, st: &mut State) {
+    st.scale = held
+        .scale
+        .iter()
+        .map(|(k, (x, y))| (k.clone(), (round4(*x), round4(*y))))
+        .filter(|(_, v)| *v != (1.0, 1.0))
+        .collect();
+    st.turn = held
+        .turn
+        .iter()
+        .map(|(k, d)| (k.clone(), round4(((d % 360.0) + 360.0) % 360.0)))
+        .filter(|(_, v)| *v != 0.0 && *v != 360.0)
+        .collect();
+    st.opacity = held
+        .opacity
+        .iter()
+        .map(|(k, o)| (k.clone(), round4(o.clamp(0.0, 1.0))))
+        .filter(|(_, v)| *v != 1.0)
+        .collect();
+    st.color = held
+        .color
+        .iter()
+        .filter_map(|(k, c)| {
+            let keep = |p: &Option<HeldColor>| p.clone().filter(|p| !p.is_empty());
+            let out = HeldColors {
+                fill: keep(&c.fill),
+                line: keep(&c.line),
+                text: keep(&c.text),
+            };
+            (out != HeldColors::default()).then(|| (k.clone(), out))
+        })
+        .collect();
+}
+
 // ---- states ----
 
 /// Numbers and command letters, as the contract tokenizes a path.
@@ -1018,11 +1721,74 @@ fn round4(v: f64) -> f64 {
 }
 
 /// The slide after each step: the targets not on screen (sorted as
-/// strings) and each target's summed path offset.
-#[derive(Debug, Clone, PartialEq)]
+/// strings), each target's summed path offset, and what emphasis holds
+/// (R24–R31), each map only with targets away from the identity, rounded
+/// as the contract writes them.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct State {
     pub hidden: Vec<String>,
     pub moved: BTreeMap<String, (f64, f64)>,
+    /// Size factors (x, y) of the shape's own size, about its centre (R26).
+    pub scale: BTreeMap<String, (f64, f64)>,
+    /// Degrees in [0, 360), clockwise, on top of the shape's own rotation (R27).
+    pub turn: BTreeMap<String, f64>,
+    /// 0–1 (R28).
+    pub opacity: BTreeMap<String, f64>,
+    /// Colour changes per part (R29).
+    pub color: BTreeMap<String, HeldColors>,
+}
+
+impl State {
+    /// Whether emphasis holds anything in this state.
+    pub fn holds(&self) -> bool {
+        !(self.scale.is_empty()
+            && self.turn.is_empty()
+            && self.opacity.is_empty()
+            && self.color.is_empty())
+    }
+}
+
+/// One part's held colour (R29): the last colour set, the changes on top
+/// of it in order, and the fill/line switches set with them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HeldColor {
+    pub to: Option<Clr>,
+    pub by: Vec<Clr>,
+    /// `fill.type` set to `solid`.
+    pub solid: bool,
+    /// `fill.on` / `stroke.on`, as set.
+    pub on: Option<bool>,
+}
+
+impl HeldColor {
+    fn is_empty(&self) -> bool {
+        self.to.is_none() && self.by.is_empty() && !self.solid && self.on.is_none()
+    }
+}
+
+/// A target's held colours, by what they colour.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HeldColors {
+    pub fill: Option<HeldColor>,
+    pub line: Option<HeldColor>,
+    pub text: Option<HeldColor>,
+}
+
+impl HeldColors {
+    pub fn parts(&self) -> [(&'static str, Option<&HeldColor>); 3] {
+        [
+            ("fill", self.fill.as_ref()),
+            ("line", self.line.as_ref()),
+            ("text", self.text.as_ref()),
+        ]
+    }
+    fn part_mut(&mut self, part: &str) -> &mut Option<HeldColor> {
+        match part {
+            "fill" => &mut self.fill,
+            "line" => &mut self.line,
+            _ => &mut self.text,
+        }
+    }
 }
 
 /// R16: the targets whose first visibility set, main sequence then the
@@ -1071,6 +1837,7 @@ pub fn step_events(step: &[Effect]) -> Vec<(String, bool)> {
 pub fn states(tl: &Timeline) -> Vec<State> {
     let mut hidden = initially_hidden(tl);
     let mut moved: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    let mut held = Held::default();
     let mut out = Vec::new();
     for step in &tl.steps {
         for (key, visible) in step_events(step) {
@@ -1089,80 +1856,329 @@ pub fn states(tl: &Timeline) -> Vec<State> {
                 m.1 += dy;
             }
         }
-        out.push(State {
+        apply_held(step, &mut held);
+        let mut st = State {
             hidden: hidden.iter().cloned().collect(),
             moved: moved
                 .iter()
                 .map(|(k, (x, y))| (k.clone(), (round4(*x), round4(*y))))
                 .collect(),
-        });
+            ..State::default()
+        };
+        held_out(&held, &mut st);
+        out.push(st);
     }
     out
 }
 
 // ---- the golden JSON ----
 
-fn effect_json(e: &Effect) -> Value {
-    let mut m = Map::new();
-    m.insert("trigger".into(), json!(e.trigger.word()));
-    m.insert("start".into(), json!(e.start));
-    m.insert("dur".into(), json!(e.dur));
-    m.insert("class".into(), json!(e.class));
-    m.insert("preset".into(), json!(e.preset));
-    m.insert("subtype".into(), json!(e.subtype));
-    m.insert("effect".into(), json!(e.name));
-    m.insert("dir".into(), json!(e.dir));
-    m.insert("target".into(), json!(e.target.as_ref().map(Target::key)));
-    m.insert(
-        "sets".into(),
-        json!(e.sets.map(|v| if v { "visible" } else { "hidden" })),
-    );
-    if e.name == "path" {
-        m.insert("path".into(), json!(e.path));
-    }
-    Value::Object(m)
+/// JSON with its keys in the order written: the contract's goldens are
+/// `JSON.stringify(v, null, 2)`, compared byte for byte.
+#[derive(Debug, Clone, PartialEq)]
+pub enum J {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<J>),
+    Obj(Vec<(String, J)>),
 }
 
-/// One slide in the contract's golden format.
-pub fn golden_slide(part: &str, id: u32, tl: &Timeline) -> Value {
-    let transition = tl.transition.as_ref().map(|t| {
-        json!({
-            "kind": t.kind,
-            "dir": t.dir,
-            "dur": t.dur,
-            "advanceAfter": t.advance_after,
-            "advanceOnClick": t.advance_on_click,
-            "morph": t.morph,
-        })
-    });
-    let steps: Vec<Value> = tl
-        .steps
-        .iter()
-        .map(|s| Value::Array(s.iter().map(effect_json).collect()))
-        .collect();
-    let states: Vec<Value> = states(tl)
-        .into_iter()
-        .map(|s| {
-            let moved: Map<String, Value> = s
-                .moved
-                .into_iter()
-                .map(|(k, (x, y))| (k, json!([x, y])))
-                .collect();
-            json!({"hidden": s.hidden, "moved": moved})
-        })
-        .collect();
-    let mut out = json!({
-        "part": part,
-        "id": id,
-        "transition": transition,
-        "steps": steps,
-        "states": states,
-        "interactive": tl.interactive.len(),
-    });
-    if let Some(why) = &tl.skipped {
-        out["approximate"] = json!(why);
+impl J {
+    fn s(v: &str) -> J {
+        J::Str(v.to_string())
     }
-    out
+    fn opt_s(v: Option<&str>) -> J {
+        v.map_or(J::Null, J::s)
+    }
+    fn n(v: i64) -> J {
+        J::Num(v as f64)
+    }
+    fn obj(pairs: Vec<(&str, J)>) -> J {
+        J::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
+
+    /// `JSON.stringify(self, null, 2)` and a final newline.
+    pub fn pretty(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out, 0);
+        out.push('\n');
+        out
+    }
+
+    fn write(&self, out: &mut String, depth: usize) {
+        let pad = |out: &mut String, d: usize| {
+            out.push('\n');
+            for _ in 0..d {
+                out.push_str("  ");
+            }
+        };
+        match self {
+            J::Null => out.push_str("null"),
+            J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            J::Num(v) => out.push_str(&js_number_text(*v)),
+            J::Str(s) => js_string(s, out),
+            J::Arr(a) if a.is_empty() => out.push_str("[]"),
+            J::Obj(o) if o.is_empty() => out.push_str("{}"),
+            J::Arr(a) => {
+                out.push('[');
+                for (i, v) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    pad(out, depth + 1);
+                    v.write(out, depth + 1);
+                }
+                pad(out, depth);
+                out.push(']');
+            }
+            J::Obj(o) => {
+                out.push('{');
+                for (i, (k, v)) in o.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    pad(out, depth + 1);
+                    js_string(k, out);
+                    out.push_str(": ");
+                    v.write(out, depth + 1);
+                }
+                pad(out, depth);
+                out.push('}');
+            }
+        }
+    }
+
+    /// As a serde value, for lookups in tests and tools.
+    pub fn value(&self) -> Value {
+        match self {
+            J::Null => Value::Null,
+            J::Bool(b) => json!(b),
+            J::Num(v) if v.fract() == 0.0 && v.abs() < 9.0e15 => json!(*v as i64),
+            J::Num(v) => json!(v),
+            J::Str(s) => json!(s),
+            J::Arr(a) => Value::Array(a.iter().map(J::value).collect()),
+            J::Obj(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), v.value())).collect()),
+        }
+    }
+}
+
+/// ECMAScript's `Number.prototype.toString` for a finite number.
+pub(crate) fn js_number_text(v: f64) -> String {
+    if v == 0.0 {
+        return "0".into();
+    }
+    if !v.is_finite() {
+        return "null".into();
+    }
+    let a = v.abs();
+    if (1e-6..1e21).contains(&a) {
+        // Rust prints the shortest digits that round-trip, as ECMAScript
+        // does, without an exponent in this range.
+        return format!("{v}");
+    }
+    let s = format!("{v:e}");
+    match s.split_once('e') {
+        Some((m, e)) if !e.starts_with('-') => format!("{m}e+{e}"),
+        _ => s,
+    }
+}
+
+/// `JSON.stringify` of a string.
+fn js_string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn effect_json(e: &Effect) -> J {
+    let mut m = vec![
+        ("trigger", J::s(e.trigger.word())),
+        ("start", J::n(e.start)),
+        ("dur", e.dur.map_or(J::Null, J::n)),
+        ("class", J::opt_s(e.class.as_deref())),
+        ("preset", J::n(e.preset)),
+        ("subtype", J::n(e.subtype)),
+        ("effect", J::s(&e.name)),
+        ("dir", J::opt_s(e.dir)),
+        (
+            "target",
+            e.target.as_ref().map_or(J::Null, |t| J::Str(t.key())),
+        ),
+        (
+            "sets",
+            J::opt_s(e.sets.map(|v| if v { "visible" } else { "hidden" })),
+        ),
+    ];
+    if e.name == "path" {
+        m.push(("path", J::opt_s(e.path.as_deref())));
+    }
+    J::obj(m)
+}
+
+pub fn clr_json(c: &Clr) -> J {
+    J::obj(vec![
+        ("type", J::s(&c.ty)),
+        (
+            "attrs",
+            J::Obj(c.attrs.iter().map(|(k, v)| (k.clone(), J::s(v))).collect()),
+        ),
+        (
+            "mods",
+            J::Arr(
+                c.mods
+                    .iter()
+                    .map(|(n, v)| J::obj(vec![("name", J::s(n)), ("val", J::opt_s(v.as_deref()))]))
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+fn held_color_json(c: &HeldColor) -> J {
+    let mut m = Vec::new();
+    if let Some(to) = &c.to {
+        m.push(("to", clr_json(to)));
+    }
+    if !c.by.is_empty() {
+        m.push(("by", J::Arr(c.by.iter().map(clr_json).collect())));
+    }
+    if c.solid {
+        m.push(("solid", J::Bool(true)));
+    }
+    if let Some(on) = c.on {
+        m.push(("on", J::Bool(on)));
+    }
+    J::obj(m)
+}
+
+/// A state in the golden's form (R31: held maps only when not empty).
+pub fn state_json(s: &State) -> J {
+    let pair = |(x, y): (f64, f64)| J::Arr(vec![J::Num(x), J::Num(y)]);
+    let mut m = vec![
+        ("hidden", J::Arr(s.hidden.iter().map(|h| J::s(h)).collect())),
+        (
+            "moved",
+            J::Obj(s.moved.iter().map(|(k, v)| (k.clone(), pair(*v))).collect()),
+        ),
+    ];
+    if !s.scale.is_empty() {
+        m.push((
+            "scale",
+            J::Obj(s.scale.iter().map(|(k, v)| (k.clone(), pair(*v))).collect()),
+        ));
+    }
+    if !s.turn.is_empty() {
+        m.push((
+            "turn",
+            J::Obj(
+                s.turn
+                    .iter()
+                    .map(|(k, v)| (k.clone(), J::Num(*v)))
+                    .collect(),
+            ),
+        ));
+    }
+    if !s.opacity.is_empty() {
+        m.push((
+            "opacity",
+            J::Obj(
+                s.opacity
+                    .iter()
+                    .map(|(k, v)| (k.clone(), J::Num(*v)))
+                    .collect(),
+            ),
+        ));
+    }
+    if !s.color.is_empty() {
+        m.push((
+            "color",
+            J::Obj(
+                s.color
+                    .iter()
+                    .map(|(k, c)| {
+                        let parts = c
+                            .parts()
+                            .into_iter()
+                            .filter_map(|(n, p)| p.map(|p| (n.to_string(), held_color_json(p))))
+                            .collect();
+                        (k.clone(), J::Obj(parts))
+                    })
+                    .collect(),
+            ),
+        ));
+    }
+    J::obj(m)
+}
+
+/// One slide in the contract's golden format, keys in its order.
+pub fn golden_slide_j(part: &str, id: u32, tl: &Timeline) -> J {
+    let transition = tl.transition.as_ref().map_or(J::Null, |t| {
+        J::obj(vec![
+            ("kind", J::s(&t.kind)),
+            ("dir", J::opt_s(t.dir.as_deref())),
+            ("dur", J::n(t.dur)),
+            ("advanceAfter", t.advance_after.map_or(J::Null, J::n)),
+            ("advanceOnClick", J::Bool(t.advance_on_click)),
+            ("morph", J::opt_s(t.morph.as_deref())),
+        ])
+    });
+    let steps = J::Arr(
+        tl.steps
+            .iter()
+            .map(|s| J::Arr(s.iter().map(effect_json).collect()))
+            .collect(),
+    );
+    let mut m = vec![
+        ("part", J::s(part)),
+        ("id", J::n(i64::from(id))),
+        ("transition", transition),
+        ("steps", steps),
+        (
+            "states",
+            J::Arr(states(tl).iter().map(state_json).collect()),
+        ),
+        ("interactive", J::n(tl.interactive.len() as i64)),
+    ];
+    if let Some(why) = tl.skipped {
+        m.push(("approximate", J::s(why)));
+    }
+    J::obj(m)
+}
+
+/// One slide in the contract's golden format, as a value.
+pub fn golden_slide(part: &str, id: u32, tl: &Timeline) -> Value {
+    golden_slide_j(part, id, tl).value()
+}
+
+/// A deck's golden file, as the TypeScript parser writes it.
+pub fn golden_deck_text(deck: &str, slides: &[(String, u32, &Timeline)]) -> String {
+    J::obj(vec![
+        ("deck", J::s(deck)),
+        (
+            "slides",
+            J::Arr(
+                slides
+                    .iter()
+                    .map(|(p, id, tl)| golden_slide_j(p, *id, tl))
+                    .collect(),
+            ),
+        ),
+    ])
+    .pretty()
 }
 
 // ---- the timeline as text ----
@@ -1803,6 +2819,12 @@ fn blank_effect(trigger: Trigger, delay: i64) -> Effect {
         path: None,
         vis: Vec::new(),
         motions: Vec::new(),
+        accel: 0,
+        decel: 0,
+        auto_rev: false,
+        repeat: Some(1000),
+        fill: None,
+        bhv: Vec::new(),
     }
 }
 
@@ -2333,6 +3355,7 @@ mod tests {
     const DECKS: &[&str] = &[
         "agent-written-raw",
         "agent-written",
+        "emphasis",
         "entrances",
         "exits-emphasis",
         "interactive",
@@ -2415,8 +3438,22 @@ mod tests {
             "a deck without a golden, or a golden without a deck"
         );
         for name in &decks {
-            let want = load(format!("{DIR}/goldens/{name}.json"));
-            check(name, &golden_deck(name, &corpus(name)), &want);
+            let path = format!("{DIR}/goldens/{name}.json");
+            let want = load(path.clone());
+            let deck = corpus(name);
+            check(name, &golden_deck(name, &deck), &want);
+            // Byte for byte, as the TypeScript parser wrote it.
+            let slides: Vec<(String, u32, &Timeline)> = deck
+                .slides
+                .iter()
+                .map(|s| (s.part.clone(), s.id, &s.timeline))
+                .collect();
+            let text = golden_deck_text(&format!("{name}.pptx"), &slides);
+            assert_eq!(
+                text,
+                std::fs::read_to_string(&path).unwrap(),
+                "{name}: bytes"
+            );
         }
         // Cases, from the slide XML directly.
         let cases = jsons(&format!("{DIR}/goldens/cases"));
@@ -2427,11 +3464,18 @@ mod tests {
         );
         for name in &cases {
             let xml = std::fs::read_to_string(format!("{DIR}/cases/{name}.xml")).unwrap();
-            let got = golden_slide(&format!("{name}.xml"), 0, &parse_xml(&xml));
-            let want = load(format!("{DIR}/goldens/cases/{name}.json"));
+            let tl = parse_xml(&xml);
+            let got = golden_slide(&format!("{name}.xml"), 0, &tl);
+            let path = format!("{DIR}/goldens/cases/{name}.json");
+            let want = load(path.clone());
             check(name, &got, &want);
+            assert_eq!(
+                golden_slide_j(&format!("{name}.xml"), 0, &tl).pretty(),
+                std::fs::read_to_string(&path).unwrap(),
+                "{name}: bytes"
+            );
         }
-        assert_eq!((decks.len(), cases.len()), (12, 10));
+        assert_eq!((decks.len(), cases.len()), (13, 10));
     }
 
     /// R9: PowerPoint wrote every `after` to start when all before it ended.
@@ -2589,12 +3633,19 @@ mod tests {
                     assert_eq!(essence(a), essence(b), "{name} slide {}\n{text}", slide.n);
                 }
                 assert_eq!(tl.transition, back.transition, "{name} {}", slide.n);
-                assert_eq!(
-                    states(tl),
-                    states(&back),
-                    "{name} slide {}\n{text}",
-                    slide.n
-                );
+                // Visibility and paths come back; what emphasis holds is
+                // derived from behaviours the text doesn't carry (R24).
+                let seen = |t: &Timeline| -> Vec<State> {
+                    states(t)
+                        .into_iter()
+                        .map(|s| State {
+                            hidden: s.hidden,
+                            moved: s.moved,
+                            ..State::default()
+                        })
+                        .collect()
+                };
+                assert_eq!(seen(tl), seen(&back), "{name} slide {}\n{text}", slide.n);
                 lines += text.lines().count();
             }
         }
@@ -2939,5 +3990,444 @@ mod tests {
         assert!(parse_text(&text).is_ok(), "{text}");
         let _ = golden_slide("x", 0, &tl);
         let _ = states(&tl);
+    }
+    // ---- what emphasis holds: one test per rule, R24–R31 ----
+
+    /// A behaviour: `tag` with its `p:cTn` attributes, on shape `spid`
+    /// (attribute `attr`), and the element's own attributes and children.
+    fn bh(tag: &str, own: &str, ctn: &str, spid: &str, attr: &str, inner: &str) -> String {
+        let names = if attr.is_empty() {
+            String::new()
+        } else {
+            format!("<p:attrNameLst><p:attrName>{attr}</p:attrName></p:attrNameLst>")
+        };
+        format!(
+            r#"<p:{tag} {own}><p:cBhvr><p:cTn {ctn}/><p:tgtEl><p:spTgt spid="{spid}"/></p:tgtEl>{names}</p:cBhvr>{inner}</p:{tag}>"#
+        )
+    }
+
+    /// An effect node (emphasis, a click) with its attributes and behaviours.
+    fn fx(attrs: &str, behaviours: &str) -> String {
+        format!(
+            r#"<p:par><p:cTn presetClass="emph" presetID="6" nodeType="clickEffect" {attrs}><p:childTnLst>{behaviours}</p:childTnLst></p:cTn></p:par>"#
+        )
+    }
+
+    /// A slide whose clicks are these groups of effects.
+    fn clicks(groups: &[Vec<String>]) -> Timeline {
+        let body: String = groups
+            .iter()
+            .map(|g| {
+                format!(
+                    r#"<p:par><p:cTn fill="hold"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:childTnLst>{}</p:childTnLst></p:cTn></p:par>"#,
+                    g.concat()
+                )
+            })
+            .collect();
+        parse_xml(&slide_with(&format!(
+            r#"<p:timing><p:tnLst><p:par><p:cTn nodeType="tmRoot"><p:childTnLst><p:seq><p:cTn nodeType="mainSeq"><p:childTnLst>{body}</p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"#
+        )))
+    }
+
+    fn grow(ctn: &str, spid: &str, xy: u32) -> String {
+        bh(
+            "animScale",
+            "",
+            ctn,
+            spid,
+            "",
+            &format!(r#"<p:by x="{xy}" y="{xy}"/>"#),
+        )
+    }
+
+    fn last(tl: &Timeline) -> State {
+        states(tl).pop().unwrap()
+    }
+
+    #[test]
+    fn r24_only_a_held_or_never_ending_behaviour_stays() {
+        let hold = r#"dur="500" fill="hold""#;
+        let tl = clicks(&[
+            vec![fx(r#"fill="hold""#, &grow(hold, "2", 150000))],
+            // No fill with a dur is SMIL's remove.
+            vec![fx("", &grow(r#"dur="500""#, "3", 150000))],
+            // The effect node says remove: nothing under it holds.
+            vec![fx(r#"fill="remove""#, &grow(hold, "4", 150000))],
+            // Repeating forever never ends: nothing holds.
+            vec![fx(r#"repeatCount="indefinite""#, &grow(hold, "5", 150000))],
+            vec![fx("", &grow(r#"dur="500" fill="freeze""#, "6", 200000))],
+            // A set that never ends holds without a fill.
+            vec![fx(
+                "",
+                &bh(
+                    "set",
+                    "",
+                    r#"dur="indefinite""#,
+                    "7",
+                    "style.opacity",
+                    r#"<p:to><p:strVal val="0.5"/></p:to>"#,
+                ),
+            )],
+            // A timed set without a fill doesn't.
+            vec![fx(
+                "",
+                &bh(
+                    "set",
+                    "",
+                    r#"dur="500""#,
+                    "8",
+                    "style.opacity",
+                    r#"<p:to><p:strVal val="0.25"/></p:to>"#,
+                ),
+            )],
+        ]);
+        let s = last(&tl);
+        assert_eq!(s.scale.keys().collect::<Vec<_>>(), ["2", "6"]);
+        assert_eq!(s.scale["6"], (2.0, 2.0));
+        assert_eq!(s.opacity.keys().collect::<Vec<_>>(), ["7"]);
+        // A slide without emphasis holds nothing, and its golden has only
+        // hidden and moved.
+        let plain = corpus("triggers");
+        for sl in &plain.slides {
+            assert!(states(&sl.timeline).iter().all(|s| !s.holds()));
+        }
+    }
+
+    #[test]
+    fn r25_a_held_value_is_taken_at_its_effects_end() {
+        let tl = clicks(&[
+            // Plays back: ends where it began.
+            vec![fx(
+                "",
+                &grow(r#"dur="500" fill="hold" autoRev="1""#, "2", 150000),
+            )],
+            // Back and forth three times on the effect node: back at 1.
+            vec![fx(
+                r#"repeatCount="3000" autoRev="1""#,
+                &grow(r#"dur="500" fill="hold""#, "3", 150000),
+            )],
+            // One and a half turns: half a turn.
+            vec![fx(
+                "",
+                &bh(
+                    "animRot",
+                    r#"by="21600000""#,
+                    r#"dur="333" fill="hold" repeatCount="1500""#,
+                    "4",
+                    "r",
+                    "",
+                ),
+            )],
+            // Eased: the end is still the end.
+            vec![fx(
+                r#"accel="30000" decel="70000""#,
+                &grow(
+                    r#"dur="700" fill="hold" accel="50000" decel="50000""#,
+                    "5",
+                    300000,
+                ),
+            )],
+            // Begins after its effect has ended: never begun.
+            vec![fx(
+                "",
+                &[
+                    grow(r#"dur="500" fill="hold""#, "6", 150000),
+                    bh(
+                        "animRot",
+                        r#"by="5400000""#,
+                        r#"dur="100" fill="hold""#,
+                        "6",
+                        "r",
+                        "",
+                    ),
+                ]
+                .concat(),
+            )],
+        ]);
+        let s = last(&tl);
+        assert!(!s.scale.contains_key("2"), "{s:?}");
+        assert!(!s.scale.contains_key("3"), "{s:?}");
+        assert_eq!(s.turn["4"], 180.0);
+        assert_eq!(s.scale["5"], (3.0, 3.0));
+        assert_eq!(s.turn["6"], 90.0);
+        assert_eq!(progress(-1.0, 10.0, Some(1000.0), false, 0, 0), None);
+        assert_eq!(progress(5.0, 0.0, Some(1000.0), true, 0, 0), Some(0.0));
+        assert_eq!(warp(0.5, 0, 0), 0.5);
+        assert_eq!(warp(1.0, 0, 100000), 1.0);
+    }
+
+    #[test]
+    fn r26_grows_multiply_and_to_wins_over_by() {
+        let h = r#"dur="500" fill="hold""#;
+        let shrink = bh(
+            "animScale",
+            "",
+            h,
+            "2",
+            "",
+            r#"<p:by x="150000" y="150000"/><p:to x="50000" y="50000"/>"#,
+        );
+        let from = bh(
+            "animScale",
+            "",
+            h,
+            "3",
+            "",
+            r#"<p:from x="200000" y="100000"/><p:by x="150000" y="200000"/>"#,
+        );
+        let tl = clicks(&[
+            vec![fx(r#"fill="hold""#, &grow(h, "2", 150000))],
+            vec![fx(r#"fill="hold""#, &grow(h, "2", 150000))],
+            vec![fx(r#"fill="hold""#, &shrink)],
+            vec![fx(r#"fill="hold""#, &from)],
+        ]);
+        let st = states(&tl);
+        assert_eq!(st[2].scale["2"], (2.25, 2.25));
+        // The shrink is of the shape's own size.
+        assert_eq!(st[3].scale["2"], (0.5, 0.5));
+        assert_eq!(st[4].scale["3"], (3.0, 2.0));
+        // ppt_w/ppt_h never hold.
+        let w = bh(
+            "anim",
+            "",
+            h,
+            "4",
+            "ppt_w",
+            r#"<p:tavLst><p:tav tm="0"><p:val><p:fltVal val="2"/></p:val></p:tav></p:tavLst>"#,
+        );
+        assert!(!last(&clicks(&[vec![fx("", &w)]])).holds());
+    }
+
+    #[test]
+    fn r27_turns_add_on_the_shapes_own_rotation() {
+        let h = r#"dur="500" fill="hold""#;
+        let spin = |by: i64| bh("animRot", &format!(r#"by="{by}""#), h, "2", "r", "");
+        let boom = bh(
+            "anim",
+            r#"calcmode="lin" valueType="num""#,
+            h,
+            "3",
+            "style.rotation",
+            r#"<p:tavLst><p:tav tm="0"><p:val><p:fltVal val="-90"/></p:val></p:tav><p:tav tm="100000"><p:val><p:fltVal val="0"/></p:val></p:tav></p:tavLst>"#,
+        );
+        let to = bh("animRot", r#"from="0" to="-2700000""#, h, "4", "r", "");
+        let tl = clicks(&[
+            vec![fx("", &spin(5400000))],
+            vec![fx("", &spin(16200000))],
+            vec![fx("", &spin(-5400000))],
+            vec![fx("", &boom)],
+            vec![fx("", &to)],
+        ]);
+        let st = states(&tl);
+        assert_eq!(st[1].turn["2"], 90.0);
+        // 360° is upright again: left out.
+        assert!(!st[2].turn.contains_key("2"));
+        assert_eq!(st[3].turn["2"], 270.0);
+        // Boomerang ends at its last value, 0: nothing held.
+        assert!(!st[4].turn.contains_key("3"));
+        assert_eq!(st[5].turn["4"], 315.0);
+    }
+
+    #[test]
+    fn r28_opacity_is_replaced_not_multiplied() {
+        let h = r#"dur="1000" fill="hold""#;
+        let set = |v: &str, spid: &str| {
+            bh(
+                "set",
+                "",
+                r#"dur="indefinite""#,
+                spid,
+                "style.opacity",
+                &format!(r#"<p:to><p:strVal val="{v}"/></p:to>"#),
+            )
+        };
+        let anim = |tav: &str| {
+            bh(
+                "anim",
+                "",
+                h,
+                "3",
+                "style.opacity",
+                &format!("<p:tavLst>{tav}</p:tavLst>"),
+            )
+        };
+        let tl = clicks(&[
+            vec![fx("", &set("0.5", "2"))],
+            vec![fx("", &set("0.25", "2"))],
+            // Spread evenly without tm; linear between; the end is the last.
+            vec![fx(
+                "",
+                &anim(
+                    r#"<p:tav><p:val><p:fltVal val="1"/></p:val></p:tav><p:tav><p:val><p:fltVal val="0.4"/></p:val></p:tav>"#,
+                ),
+            )],
+            vec![fx("", &set("2", "4"))],
+            vec![fx("", &set("nope", "5"))],
+        ]);
+        let st = states(&tl);
+        assert_eq!(st[1].opacity["2"], 0.5);
+        assert_eq!(st[2].opacity["2"], 0.25);
+        assert_eq!(st[3].opacity["3"], 0.4);
+        // Clamped to 1: left out. Not a number: nothing.
+        assert!(!st[5].opacity.contains_key("4"));
+        assert!(!st[5].opacity.contains_key("5"));
+        // A formula makes the anim contribute nothing.
+        let f =
+            anim(r##"<p:tav tm="0" fmla="#ppt_x"><p:val><p:fltVal val="0.3"/></p:val></p:tav>"##);
+        assert!(!last(&clicks(&[vec![fx("", &f)]])).holds());
+        assert_eq!(anim_number(&[], 0.5), None);
+    }
+
+    #[test]
+    fn r29_colours_to_replaces_by_appends_and_switches_are_kept() {
+        let h = r#"dur="500" fill="hold""#;
+        let clr = |attr: &str, spid: &str, inner: &str| {
+            bh("animClr", r#"clrSpc="hsl""#, h, spid, attr, inner)
+        };
+        let to = r#"<p:to><a:schemeClr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" val="accent2"><a:lumMod val="75000"/></a:schemeClr></p:to>"#;
+        let by = r#"<p:by><p:hsl h="0" s="-12549" l="-25098"/></p:by>"#;
+        let switch = |attr: &str, v: &str| {
+            bh(
+                "set",
+                "",
+                r#"dur="1" fill="hold""#,
+                "2",
+                attr,
+                &format!(r#"<p:to><p:strVal val="{v}"/></p:to>"#),
+            )
+        };
+        let tl = clicks(&[
+            vec![fx(
+                "",
+                &[clr("FillColor", "2", by), switch("fill.type", "solid")].concat(),
+            )],
+            vec![fx(
+                "",
+                &[clr("fillcolor", "2", to), switch("fill.on", "true")].concat(),
+            )],
+            vec![fx("", &clr("fill.color", "2", by))],
+            vec![fx(
+                "",
+                &[clr("stroke.color", "2", by), switch("stroke.on", "false")].concat(),
+            )],
+            vec![fx("", &clr("style.color", "3", to))],
+            // Not at its end (it plays back): nothing.
+            vec![fx(
+                "",
+                &bh(
+                    "animClr",
+                    "",
+                    r#"dur="500" fill="hold" autoRev="1""#,
+                    "4",
+                    "fillcolor",
+                    to,
+                ),
+            )],
+            // A colour attribute it doesn't know: nothing.
+            vec![fx("", &clr("ppt_c", "5", to))],
+        ]);
+        let st = states(&tl);
+        let f = st[1].color["2"].fill.as_ref().unwrap();
+        assert_eq!(
+            (f.to.is_none(), f.by.len(), f.solid, f.on),
+            (true, 1, true, None)
+        );
+        assert_eq!(f.by[0].ty, "hsl");
+        assert_eq!(
+            f.by[0].attrs,
+            [
+                ("h".into(), "0".into()),
+                ("l".into(), "-25098".into()),
+                ("s".into(), "-12549".into())
+            ]
+        );
+        // `to` replaces and clears the changes; the switches stay.
+        let f = st[2].color["2"].fill.as_ref().unwrap();
+        assert_eq!(f.to.as_ref().unwrap().attr("val"), Some("accent2"));
+        assert_eq!(
+            f.to.as_ref().unwrap().mods,
+            [("lumMod".into(), Some("75000".into()))]
+        );
+        assert!(f.by.is_empty() && f.solid && f.on == Some(true));
+        assert_eq!(st[3].color["2"].fill.as_ref().unwrap().by.len(), 1);
+        let l = st[4].color["2"].line.as_ref().unwrap();
+        assert_eq!((l.by.len(), l.on), (1, Some(false)));
+        assert!(st[5].color["3"].text.as_ref().unwrap().to.is_some());
+        assert!(!st[7].color.contains_key("4"));
+        assert!(!st[7].color.contains_key("5"));
+        let j = state_json(&st[5]).pretty();
+        assert!(j.contains("\"type\": \"schemeClr\""), "{j}");
+    }
+
+    #[test]
+    fn r30_within_a_step_held_changes_apply_as_they_end() {
+        // Both on #2 in one click: the scale that ends later (written
+        // first) applies last, so `to 50%` after the grow is 50%, and the
+        // grow written second but ending first multiplies 1, not 0.5.
+        let late_to = bh(
+            "animScale",
+            "",
+            r#"dur="900" fill="hold""#,
+            "2",
+            "",
+            r#"<p:to x="50000" y="50000"/>"#,
+        );
+        let early_grow = grow(r#"dur="100" fill="hold""#, "2", 300000);
+        let tl = clicks(&[vec![fx("", &[late_to, early_grow].concat())]]);
+        assert_eq!(last(&tl).scale["2"], (0.5, 0.5));
+        // A behaviour that never ends goes last.
+        let forever = bh(
+            "set",
+            "",
+            r#"dur="indefinite""#,
+            "3",
+            "style.opacity",
+            r#"<p:to><p:strVal val="0.2"/></p:to>"#,
+        );
+        let timed = bh(
+            "anim",
+            "",
+            r#"dur="500" fill="hold""#,
+            "3",
+            "style.opacity",
+            r#"<p:tavLst><p:tav tm="0"><p:val><p:fltVal val="0.7"/></p:val></p:tav></p:tavLst>"#,
+        );
+        let tl = clicks(&[vec![fx("", &[forever, timed].concat())]]);
+        assert_eq!(last(&tl).opacity["3"], 0.2);
+        // Interactive sequences take no part.
+        let xml = std::fs::read_to_string(format!("{DIR}/cases/interactive-trigger.xml")).unwrap();
+        assert!(states(&parse_xml(&xml)).iter().all(|s| !s.holds()));
+    }
+
+    #[test]
+    fn r31_the_written_form_rounds_and_leaves_identities_out() {
+        let h = r#"dur="500" fill="hold""#;
+        let third = bh(
+            "animScale",
+            "",
+            h,
+            "2",
+            "",
+            r#"<p:to x="33333" y="100000"/>"#,
+        );
+        let tl = clicks(&[
+            vec![fx("", &third)],
+            vec![fx("", &bh("animRot", r#"by="-60""#, h, "3", "r", ""))],
+        ]);
+        let s = last(&tl);
+        assert_eq!(s.scale["2"], (0.3333, 1.0));
+        assert_eq!(s.turn["3"], 359.999);
+        let j = state_json(&s).pretty();
+        assert!(j.contains("\"turn\": {\n    \"3\": 359.999\n  }"), "{j}");
+        assert!(!j.contains("opacity") && !j.contains("color"), "{j}");
+        // Numbers print as the TypeScript parser's JSON does.
+        assert_eq!(js_number_text(2.0), "2");
+        assert_eq!(js_number_text(-0.0), "0");
+        assert_eq!(js_number_text(1e-7), "1e-7");
+        assert_eq!(js_number_text(1e21), "1e+21");
+        assert_eq!(js_number(" 0x10 "), Some(16.0));
+        assert_eq!(js_number("1e"), None);
+        assert_eq!(js_number("Infinity"), None);
+        assert_eq!(js_number(".5"), Some(0.5));
     }
 }

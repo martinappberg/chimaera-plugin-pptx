@@ -6,6 +6,7 @@
 
 pub mod builds;
 pub mod checks;
+pub mod color;
 pub mod frames;
 pub mod plugin;
 pub mod pptx;

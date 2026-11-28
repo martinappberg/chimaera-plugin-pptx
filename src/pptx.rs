@@ -7,10 +7,12 @@
 //! host.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use roxmltree::{Document, Node};
 
-use crate::timing::{self, Timeline};
+use crate::color::Palette;
+use crate::timing::{self, Clr, Timeline};
 use crate::zip::{Source, Zip};
 
 const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -96,6 +98,10 @@ pub struct Run {
     pub size: f32,
     pub font: String,
     pub color: Option<Rgb>,
+    /// The colour element that paints it, as written where it is set (the
+    /// run, a list style, the shape's style `fontRef`, the master), or
+    /// `tx1` when nothing sets one.
+    pub clr: Option<Clr>,
     pub bold: bool,
 }
 
@@ -137,6 +143,11 @@ pub struct Shape {
     pub rect: Option<Rect>,
     pub paras: Vec<Para>,
     pub fill: Option<Rgb>,
+    /// The colour of its fill as written (a solid fill, or its style's
+    /// `fillRef` colour), for colour arithmetic.
+    pub fill_clr: Option<Clr>,
+    /// Its outline's colour as written (`a:ln` solid fill, or `lnRef`).
+    pub line_clr: Option<Clr>,
     /// It shrinks its text to fit (`normAutofit`).
     pub autofit: bool,
 }
@@ -208,6 +219,170 @@ pub struct Slide {
     pub unread: Option<String>,
     /// `p14:creationId@val`: PowerPoint gives one to slides made in it.
     pub creation_id: Option<String>,
+    /// Its theme colours and colour map, as the colour model reads them.
+    pub palette: Palette,
+    /// Its theme's fill and line styles (`p:style` refers to them).
+    pub styles: Arc<Styles>,
+}
+
+/// A small owned XML element (DrawingML): the theme's styles, written into
+/// a frame with the slide's own prefix.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct XEl {
+    pub name: String,
+    /// Whether it is in DrawingML's namespace (else written unprefixed).
+    pub drawing: bool,
+    pub attrs: Vec<(String, String)>,
+    pub kids: Vec<XEl>,
+}
+
+pub const NS_A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+
+impl XEl {
+    pub fn of(n: Node) -> XEl {
+        XEl {
+            name: n.tag_name().name().to_string(),
+            drawing: n.tag_name().namespace() == Some(NS_A),
+            attrs: n
+                .attributes()
+                .filter(|a| a.namespace().is_none())
+                .map(|a| (a.name().to_string(), a.value().to_string()))
+                .collect(),
+            kids: n
+                .children()
+                .filter(|c| c.is_element())
+                .map(XEl::of)
+                .collect(),
+        }
+    }
+
+    pub fn kid(&self, name: &str) -> Option<&XEl> {
+        self.kids.iter().find(|k| k.name == name)
+    }
+
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// The element as XML, DrawingML elements with prefix `a` (`a:`).
+    pub fn xml(&self, a: &str) -> String {
+        let mut s = String::new();
+        self.write(a, &mut s);
+        s
+    }
+
+    fn write(&self, a: &str, out: &mut String) {
+        let name = if self.drawing {
+            format!("{a}{}", self.name)
+        } else {
+            self.name.clone()
+        };
+        out.push('<');
+        out.push_str(&name);
+        for (k, v) in &self.attrs {
+            out.push_str(&format!(" {k}=\"{}\"", escape_attr(v)));
+        }
+        if self.kids.is_empty() {
+            out.push_str("/>");
+            return;
+        }
+        out.push('>');
+        for k in &self.kids {
+            k.write(a, out);
+        }
+        out.push_str(&format!("</{name}>"));
+    }
+
+    /// The colour element this is, when it is one.
+    pub fn clr(&self) -> Clr {
+        let mut attrs = self.attrs.clone();
+        attrs.sort();
+        Clr {
+            ty: self.name.clone(),
+            attrs,
+            mods: self
+                .kids
+                .iter()
+                .map(|m| (m.name.clone(), m.attr("val").map(str::to_string)))
+                .collect(),
+        }
+    }
+}
+
+/// An attribute value escaped for XML.
+pub fn escape_attr(v: &str) -> String {
+    let mut s = String::with_capacity(v.len());
+    for c in v.chars() {
+        match c {
+            '&' => s.push_str("&amp;"),
+            '<' => s.push_str("&lt;"),
+            '>' => s.push_str("&gt;"),
+            '"' => s.push_str("&quot;"),
+            '\n' => s.push_str("&#10;"),
+            '\t' => s.push_str("&#9;"),
+            '\r' => s.push_str("&#13;"),
+            c => s.push(c),
+        }
+    }
+    s
+}
+
+/// A colour as XML, DrawingML prefix `a`: `<a:schemeClr val="accent2"/>`.
+pub fn clr_xml(c: &Clr, a: &str) -> String {
+    let mut s = format!("<{a}{}", c.ty);
+    for (k, v) in &c.attrs {
+        s.push_str(&format!(" {k}=\"{}\"", escape_attr(v)));
+    }
+    if c.mods.is_empty() {
+        s.push_str("/>");
+        return s;
+    }
+    s.push('>');
+    for (n, v) in &c.mods {
+        match v {
+            Some(v) => s.push_str(&format!("<{a}{n} val=\"{}\"/>", escape_attr(v))),
+            None => s.push_str(&format!("<{a}{n}/>")),
+        }
+    }
+    s.push_str(&format!("</{a}{}>", c.ty));
+    s
+}
+
+/// The theme's format scheme: what `p:style`'s `fillRef` and `lnRef` name.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Styles {
+    pub fills: Vec<XEl>,
+    pub bg_fills: Vec<XEl>,
+    pub lines: Vec<XEl>,
+}
+
+impl Styles {
+    /// `fillRef@idx`: 1–999 the fill styles, 1001 and up the background
+    /// fills; 0 is no fill.
+    pub fn fill(&self, idx: u32) -> Option<&XEl> {
+        match idx {
+            0 => None,
+            1..=999 => self.fills.get(idx as usize - 1),
+            _ => self.bg_fills.get(idx as usize - 1001),
+        }
+    }
+    pub fn line(&self, idx: u32) -> Option<&XEl> {
+        idx.checked_sub(1).and_then(|i| self.lines.get(i as usize))
+    }
+}
+
+/// A style's colour placeholder (`phClr`) replaced by the reference's
+/// colour: its type and attributes, its transforms then the placeholder's.
+pub fn subst_ph(c: &Clr, by: &Clr) -> Clr {
+    if c.ty == "schemeClr" && c.attr("val") == Some("phClr") {
+        let mut out = by.clone();
+        out.mods.extend(c.mods.iter().cloned());
+        return out;
+    }
+    c.clone()
 }
 
 impl Slide {
@@ -352,6 +527,9 @@ fn int(n: Node, attr: &str) -> Option<i64> {
 #[derive(Debug, Clone, Default)]
 struct Theme {
     colors: HashMap<String, Rgb>,
+    /// Scheme name → hex as written (`srgbClr val`, `sysClr lastClr`).
+    hex: HashMap<String, String>,
+    styles: Arc<Styles>,
     major: String,
     minor: String,
 }
@@ -368,18 +546,44 @@ fn parse_theme(text: &str) -> Theme {
         ))
     }) {
         for c in scheme.children().filter(|c| c.is_element()) {
-            let rgb =
+            let hex =
                 c.children()
                     .filter(|x| x.is_element())
                     .find_map(|x| match x.tag_name().name() {
-                        "srgbClr" => x.attribute("val").and_then(Rgb::hex),
-                        "sysClr" => x.attribute("lastClr").and_then(Rgb::hex),
+                        "srgbClr" => x.attribute("val"),
+                        "sysClr" => x.attribute("lastClr"),
                         _ => None,
                     });
-            if let Some(rgb) = rgb {
+            if let Some(hex) = hex {
+                t.hex
+                    .insert(c.tag_name().name().to_string(), hex.to_string());
+            }
+            if let Some(rgb) = hex.and_then(Rgb::hex) {
                 t.colors.insert(c.tag_name().name().to_string(), rgb);
             }
         }
+    }
+    if let Some(fmt) = doc.descendants().find(|n| {
+        n.has_tag_name((
+            "http://schemas.openxmlformats.org/drawingml/2006/main",
+            "fmtScheme",
+        ))
+    }) {
+        let list = |name: &str| -> Vec<XEl> {
+            child(fmt, name)
+                .map(|l| {
+                    l.children()
+                        .filter(|c| c.is_element())
+                        .map(XEl::of)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        t.styles = Arc::new(Styles {
+            fills: list("fillStyleLst"),
+            bg_fills: list("bgFillStyleLst"),
+            lines: list("lnStyleLst"),
+        });
     }
     let face = |which: &str| {
         doc.descendants()
@@ -541,6 +745,18 @@ impl Colors<'_> {
         Some(rgb)
     }
 
+    /// A colour element read through the colour model (as the viewer does).
+    fn color_of(&self, c: &Clr) -> Option<Rgb> {
+        let p = Palette {
+            scheme: self.theme.hex.clone(),
+            map: self.map.clone(),
+        };
+        crate::color::resolve(c, &p).map(|c| {
+            let b = crate::color::byte;
+            Rgb(b(c.r) as u8, b(c.g) as u8, b(c.b) as u8)
+        })
+    }
+
     /// The colour of a fill-carrying element (`solidFill` inside it).
     fn solid(&self, holder: Node) -> Option<Rgb> {
         let fill = child(holder, "solidFill")?;
@@ -558,6 +774,7 @@ struct RunStyle {
     size: Option<f32>,
     font: Option<String>,
     color: Option<Rgb>,
+    clr: Option<Clr>,
     bold: Option<bool>,
 }
 
@@ -572,6 +789,7 @@ impl RunStyle {
                 .and_then(|l| l.attribute("typeface"))
                 .map(str::to_string),
             color: colors.solid(n),
+            clr: solid_clr(n),
             bold: n.attribute("b").map(|b| b == "1" || b == "true"),
         }
     }
@@ -581,9 +799,26 @@ impl RunStyle {
             size: self.size.or(more.size),
             font: self.font.or_else(|| more.font.clone()),
             color: self.color.or(more.color),
+            clr: self.clr.or_else(|| more.clr.clone()),
             bold: self.bold.or(more.bold),
         }
     }
+}
+
+/// The colour element of a holder's `solidFill`, as written.
+fn solid_clr(holder: Node) -> Option<Clr> {
+    let fill = child(holder, "solidFill")?;
+    fill.children().find(|c| c.is_element()).map(timing::clr_el)
+}
+
+/// A `p:style` reference's colour element (`fillRef`, `lnRef`, `fontRef`)
+/// and its index.
+fn style_ref(n: Node, name: &str) -> Option<(String, Option<Clr>)> {
+    let r = path(n, &["style", name])?;
+    Some((
+        r.attribute("idx").unwrap_or("").to_string(),
+        r.children().find(|c| c.is_element()).map(timing::clr_el),
+    ))
 }
 
 /// A list style (`lstStyle`, `titleStyle`, …): level (1–9) → its defaults.
@@ -631,6 +866,11 @@ struct RawShape {
     /// Paragraphs: level and runs' own properties.
     paras: Vec<(u32, Vec<(String, RunStyle)>)>,
     fill: Option<Rgb>,
+    fill_clr: Option<Clr>,
+    line_clr: Option<Clr>,
+    /// `p:style/a:fontRef`'s colour: the text's colour unless the run or
+    /// the shape's list style says one.
+    font_ref: Option<Clr>,
     autofit: bool,
     has_body: bool,
 }
@@ -759,6 +999,9 @@ fn raw_shapes_in(
                 lst: ListStyle::new(),
                 paras: Vec::new(),
                 fill: None,
+                fill_clr: None,
+                line_clr: None,
+                font_ref: None,
                 autofit: false,
                 has_body: false,
             });
@@ -875,6 +1118,30 @@ fn raw_shapes_in(
                     .filter(|c| c.is_element())
                     .find_map(|c| colors.color(c))
             });
+        let sp_pr = child(n, "spPr");
+        let fill_clr = match sp_pr.and_then(|sp| {
+            sp.children().filter(|c| c.is_element()).find(|c| {
+                matches!(
+                    c.tag_name().name(),
+                    "noFill" | "solidFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill"
+                )
+            })
+        }) {
+            Some(f) if f.tag_name().name() == "solidFill" => {
+                f.children().find(|c| c.is_element()).map(timing::clr_el)
+            }
+            Some(_) => None,
+            None => style_ref(n, "fillRef")
+                .filter(|(idx, _)| idx != "0")
+                .and_then(|(_, c)| c),
+        };
+        let line_clr = match sp_pr.and_then(|sp| child(sp, "ln")) {
+            Some(ln) if child(ln, "noFill").is_some() => None,
+            Some(ln) if child(ln, "solidFill").is_some() => solid_clr(ln),
+            _ => style_ref(n, "lnRef")
+                .filter(|(idx, _)| idx != "0")
+                .and_then(|(_, c)| c),
+        };
         out.push(RawShape {
             id,
             name,
@@ -891,6 +1158,9 @@ fn raw_shapes_in(
             lst,
             paras,
             fill,
+            fill_clr,
+            line_clr,
+            font_ref: style_ref(n, "fontRef").and_then(|(_, c)| c),
             autofit,
             has_body: body.is_some(),
         });
@@ -1204,8 +1474,19 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             for (level, runs) in &s.paras {
                 let lvl = level + 1;
                 let mut chain = RunStyle::default();
+                if let Some(st) = s.lst.get(&lvl) {
+                    chain = chain.under(st);
+                }
+                // A shape's style colours its text unless the shape's own
+                // list style does (PowerPoint's inserted shapes: `lt1`).
+                if let Some(c) = &s.font_ref {
+                    chain = chain.under(&RunStyle {
+                        color: colors.color_of(c),
+                        clr: Some(c.clone()),
+                        ..RunStyle::default()
+                    });
+                }
                 for ls in [
-                    Some(&s.lst),
                     lay.map(|l| &l.lst),
                     mas.map(|m| &m.lst),
                     Some(txstyle),
@@ -1239,6 +1520,13 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                             size: st.size.unwrap_or(18.0),
                             font,
                             color: st.color.or_else(|| colors.scheme("tx1")),
+                            clr: st.clr.or_else(|| {
+                                Some(Clr {
+                                    ty: "schemeClr".into(),
+                                    attrs: vec![("val".into(), "tx1".into())],
+                                    mods: Vec::new(),
+                                })
+                            }),
                             bold: st.bold.unwrap_or(false),
                         }
                     })
@@ -1268,6 +1556,8 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 rect,
                 paras,
                 fill: s.fill,
+                fill_clr: s.fill_clr.clone(),
+                line_clr: s.line_clr.clone(),
                 autofit: s.autofit || lay.is_some_and(|l| l.autofit),
             });
         }
@@ -1285,6 +1575,11 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             unlisted: slide.unlisted,
             unread: None,
             creation_id: slide_cid,
+            palette: Palette {
+                scheme: theme.hex.clone(),
+                map: colors.map.clone(),
+            },
+            styles: theme.styles.clone(),
         });
     }
     Ok(deck)

@@ -1427,6 +1427,7 @@ mod tests {
                                 )
                             })
                             .collect(),
+                        ..State::default()
                     })
                     .collect();
                 (s["part"].as_str().unwrap().to_string(), states)
@@ -1577,7 +1578,7 @@ mod tests {
     fn hide(keys: &[&str]) -> State {
         State {
             hidden: keys.iter().map(|k| k.to_string()).collect(),
-            moved: Default::default(),
+            ..State::default()
         }
     }
 
@@ -1585,8 +1586,8 @@ mod tests {
         let mut m = BTreeMap::new();
         m.insert(key.to_string(), d);
         State {
-            hidden: Vec::new(),
             moved: m,
+            ..State::default()
         }
     }
 

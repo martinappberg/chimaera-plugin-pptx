@@ -893,6 +893,7 @@ mod tests {
                         size,
                         font: "Arial".into(),
                         color: Some(black()),
+                        clr: None,
                         bold: false,
                     }],
                 })
