@@ -123,6 +123,13 @@ class Deck:
     def by_id(self, sid):
         return next((s for s in self.slides if s.id == sid), None)
 
+    def theme(self):
+        """The theme's name as the package carries it ("Academic", "Office Theme")."""
+        try:
+            return ET.fromstring(self.z.read("ppt/theme/theme1.xml")).get("name", "")
+        except KeyError:
+            return ""
+
     def ids(self):
         return [s.id for s in self.slides]
 
@@ -510,6 +517,20 @@ def task_h(r: Run):
 TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h}
 
 
+def decks_left(r: Run):
+    """Each deck in the workspace afterwards: its theme, its layouts slide by
+    slide, and what the plugin's checker said (for a later look at the themes)."""
+    out = {}
+    for path in sorted((r.dir / "ws").glob("*.pptx")):
+        try:
+            deck = Deck(path)
+            findings = [l[2:] for l in (r.post.get(path.name) or {}).get("check", "").splitlines() if l.startswith("- ")]
+            out[path.name] = {"theme": deck.theme(), "layouts": [s.layout for s in deck.slides], "findings": findings}
+        except Exception as err:
+            out[path.name] = {"unreadable": f"{type(err).__name__}: {err}"}
+    return out
+
+
 def grade(d):
     r = Run(d)
     try:
@@ -532,6 +553,7 @@ def grade(d):
         "task": r.task, "agent": r.agent, "run": r.meta["run"], "label": r.meta.get("label"), "pass": passed, "void": void,
         "checks": [{"name": n, "ok": bool(ok), "detail": det} for n, ok, det in checks],
         "plugin_calls": [t for t in tools if t in PLUGIN_TOOLS], "calls": len(tools),
+        "decks": decks_left(r),
         "skills": [c["args"][:80] for c in r.calls if c["tool"] == "Skill"],
         "cost_usd": round(r.meta.get("cost_usd", 0), 3),
         "tokens": sum((t.get("usage") or {}).get("total_tokens", 0) for t in r.meta.get("turns", [])),

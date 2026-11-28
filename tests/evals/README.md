@@ -13,7 +13,7 @@ They cost money (every run is a billed agent session), they depend on the agent 
 3. Sends the task's prompt, waits for the turn to end, and for the two-turn task edits the deck in between as a person would (`person_edit.py`).
 4. Answers permission prompts by a fixed rule: shell commands, file edits inside the workspace and temp folders, and the workbench's own tools are allowed; other MCP servers (mail, calendars, a connector that drives the PowerPoint app), `osascript`, `open`, `sudo`, `git push` and anything naming the user's agent settings or keys are refused.
 5. Asks the plugin itself (through a session with no model behind it) to render, check and read every deck the agent left.
-6. Saves, under `runs/<label>/<task>-<agent>-<n>/`: `events.jsonl` (the chat journal), `native.jsonl` (the agent's own transcript, with every tool call and its input), `reply-N.md`, `before/` and `ws/` (the workspace before and after), `post.json` (the plugin's verdict), `meta.json` (model, cost, permissions asked) and `grade.json`.
+6. Saves, under `runs/<label>/<task>-<agent>-<n>/`: `events.jsonl` (the chat journal), `native.jsonl` (the agent's own transcript, with every tool call and its input), `reply-N.md`, `before/` and `ws/` (the workspace before and after), `post.json` (the plugin's verdict), `pictures/<deck>/` (the plugin's picture of every slide and its contact sheet), `meta.json` (model, cost, permissions asked) and `grade.json` (the checks, and for every deck left its theme, its layouts slide by slide and the checker's findings).
 
 `runs/` is ignored by git: transcripts name paths and skills of the machine they ran on.
 
@@ -51,6 +51,8 @@ node tests/evals/run.mjs --agent claude --tasks a,b --runs 2 --label mine
 node tests/evals/run.mjs --agent codex --label mine          # every task, once
 python3 tests/evals/grade.py --table tests/evals/runs/mine   # the results table
 ```
+
+`--inspect DIR` starts no agent: it renders, checks and reads every deck in DIR with the plugin and saves the answers and pictures under the label. It costs nothing, and it is how decks from earlier runs are looked at again with a newer build of the plugin.
 
 Options: `--agent claude|codex`, `--tasks a,b,…` (default: all), `--runs N`, `--first N` (number runs from N), `--label NAME`, `--model ID` (Claude defaults to `sonnet`, to keep a run cheap and because a text that steers the smaller model steers the larger; Codex uses its configured model), `--skill installed|tree` (below), `--dist DIR`, `--out DIR`, `--settle SECONDS` (how long a person "types" before the first prompt; default 8), `--keep` (keep the daemon's home for a look at its logs). `EVAL_PATH` sets the `PATH` the daemon and its agents get.
 

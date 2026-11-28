@@ -44,6 +44,9 @@ const MAX_TOOL_CALLS = Number(arg('max-tools', '90'));
 // still connecting its MCP servers in that time. The first prompt waits this long.
 const SETTLE_MS = Number(arg('settle', '8')) * 1000;
 const KEEP = process.argv.includes('--keep');
+// --inspect DIR: no agent at all. Render, check and read every deck in DIR
+// with the plugin and save its answers and pictures under the label (free).
+const INSPECT = arg('inspect', '');
 
 if (!BIN || !existsSync(BIN)) {
   console.error('Set CHIMAERA_BIN to a chimaera daemon binary (see tests/evals/README.md).');
@@ -177,13 +180,22 @@ async function inspect(tool, args) {
 
 // What the plugin says about a finished deck: rendered first (overflow is
 // measured on a render), then checked and read.
-async function inspectDeck(file, name) {
+async function inspectDeck(file, name, pictures) {
   cpSync(file, join(inspectRoot, name));
   let render = '';
   for (let i = 0; i < 30; i++) {
     render = await inspect('render_slides', { path: name });
     if (!/again in a|still rendering|so far/.test(render)) break;
     await sleep(2000);
+  }
+  // The pictures the plugin drew (one per slide, and the contact sheet), kept
+  // beside the run: the daemon's own folder goes when the daemon does.
+  const drawn = /Every slide's picture: (.+)\/slide-NNN\.png/.exec(render)?.[1];
+  if (pictures && drawn && existsSync(drawn)) {
+    mkdirSync(pictures, { recursive: true });
+    for (const f of readdirSync(drawn).filter((x) => /^(slide-\d+|sheet-\d+)\.png$/.test(x))) {
+      cpSync(join(drawn, f), join(pictures, f));
+    }
   }
   return {
     render,
@@ -388,7 +400,7 @@ async function runOne(taskId, n) {
   meta.decks = {};
   for (const f of readdirSync(root).filter((x) => x.endsWith('.pptx') && !x.startsWith('~$'))) {
     meta.decks[f] = Math.round(statSync(join(root, f)).mtimeMs);
-    post[f] = await inspectDeck(join(root, f), `${taskId}-${AGENT}-${n}-${f}`);
+    post[f] = await inspectDeck(join(root, f), `${taskId}-${AGENT}-${n}-${f}`, join(dir, 'pictures', f.replace(/\.pptx$/, '')));
   }
   writeFileSync(join(dir, 'post.json'), JSON.stringify(post, null, 2));
 
@@ -439,6 +451,16 @@ try {
   await startDaemon();
   await startInspector();
   await warmPlugin();
+  if (INSPECT) {
+    for (const f of readdirSync(resolve(INSPECT)).filter((x) => x.endsWith('.pptx') && !x.startsWith('~$')).sort()) {
+      const to = join(OUT, f.replace(/\.pptx$/, ''));
+      mkdirSync(to, { recursive: true });
+      const said = await inspectDeck(join(resolve(INSPECT), f), f, join(to, 'pictures'));
+      for (const [k, v] of Object.entries(said)) writeFileSync(join(to, `${k}.txt`), v);
+      log(`${f}: ${said.check.split('\n')[0]}`);
+    }
+    TASK_IDS.length = 0;
+  }
   for (const id of TASK_IDS) {
     if (!TASKS[id]) throw new Error(`no task ${id}`);
     for (let n = FIRST; n < FIRST + RUNS; n++) {
