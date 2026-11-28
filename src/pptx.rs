@@ -7,10 +7,12 @@
 //! host.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use roxmltree::{Document, Node};
 
-use crate::timing::{self, Timeline};
+use crate::color::Palette;
+use crate::timing::{self, Clr, Timeline};
 use crate::zip::{Source, Zip};
 
 const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -27,13 +29,10 @@ pub const NOTES_MAX: usize = 4_000;
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 impl Rgb {
-    fn hex(s: &str) -> Option<Rgb> {
-        let s = s.trim_start_matches('#');
-        if s.len() != 6 {
-            return None;
-        }
-        let v = u32::from_str_radix(s, 16).ok()?;
-        Some(Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+    /// A colour from the colour model, its channels rounded.
+    pub fn of(c: crate::color::Rgba) -> Rgb {
+        let b = crate::color::byte;
+        Rgb(b(c.r) as u8, b(c.g) as u8, b(c.b) as u8)
     }
 
     pub fn css(self) -> String {
@@ -96,13 +95,87 @@ pub struct Run {
     pub size: f32,
     pub font: String,
     pub color: Option<Rgb>,
+    /// The colour element that paints it, as written where it is set (the
+    /// run, a list style, the shape's style `fontRef`, the master), or
+    /// `tx1` when nothing sets one.
+    pub clr: Option<Clr>,
     pub bold: bool,
+    /// Its colour is the shape's style's (`fontRef`) untouched: nothing on
+    /// the run or in the shape's own list style sets one.
+    pub themed: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct Para {
     pub level: u32,
     pub runs: Vec<Run>,
+    /// Its spacing in absolute units, resolved through the list styles:
+    /// what grows with a held grow.
+    pub spacing: Spacing,
+}
+
+/// A paragraph's lengths that are absolute (not percentages): margin and
+/// indent (EMU), line spacing and space before and after (`spcPts`, 100ths
+/// of a point), bullet size (`buSzPts`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Spacing {
+    pub mar_l: Option<i64>,
+    pub indent: Option<i64>,
+    pub ln_spc: Option<i64>,
+    pub spc_bef: Option<i64>,
+    pub spc_aft: Option<i64>,
+    pub bu_sz: Option<i64>,
+    /// The line spacing in percent (`spcPct`, 1000ths of a percent) where
+    /// the level that decides it gives one: 90000 for 90%.
+    pub ln_pct: Option<i64>,
+}
+
+impl Spacing {
+    pub const PERCENT: i64 = i64::MIN;
+
+    /// A paragraph properties element's (`a:pPr`, `a:lvl1pPr`): a length
+    /// given as a percentage is "none" here (it scales by itself), and
+    /// stops an inherited one in points.
+    fn of(n: Node) -> Spacing {
+        // Given in points: Some(points); given another way (a percentage):
+        // Some(PERCENT), which stops what it inherits and is not scaled.
+        let pts = |name: &str| -> Option<i64> {
+            let e = child(n, name)?;
+            Some(
+                child(e, "spcPts")
+                    .and_then(|p| int(p, "val"))
+                    .unwrap_or(Spacing::PERCENT),
+            )
+        };
+        Spacing {
+            mar_l: int(n, "marL"),
+            indent: int(n, "indent"),
+            ln_spc: pts("lnSpc"),
+            spc_bef: pts("spcBef"),
+            spc_aft: pts("spcAft"),
+            bu_sz: child(n, "buSzPts").and_then(|b| int(b, "val")),
+            ln_pct: child(n, "lnSpc")
+                .and_then(|l| child(l, "spcPct"))
+                .and_then(|p| int(p, "val")),
+        }
+    }
+
+    fn under(self, more: &Spacing) -> Spacing {
+        Spacing {
+            mar_l: self.mar_l.or(more.mar_l),
+            indent: self.indent.or(more.indent),
+            ln_spc: self.ln_spc.or(more.ln_spc),
+            spc_bef: self.spc_bef.or(more.spc_bef),
+            spc_aft: self.spc_aft.or(more.spc_aft),
+            bu_sz: self.bu_sz.or(more.bu_sz),
+            // The percentage goes with the line spacing that decides.
+            ln_pct: if self.ln_spc.is_some() {
+                self.ln_pct
+            } else {
+                more.ln_pct
+            },
+        }
+    }
 }
 
 impl Para {
@@ -137,8 +210,59 @@ pub struct Shape {
     pub rect: Option<Rect>,
     pub paras: Vec<Para>,
     pub fill: Option<Rgb>,
+    /// Every colour its fill paints (a gradient's stops), resolved: what
+    /// its text is read against.
+    pub fill_rgbs: Vec<Rgb>,
+    /// The paint that fills it as drawn: its own fill element, else its
+    /// style's (`phClr` filled in), else its layout's or master's
+    /// placeholder's; a group fill is its group's paint.
+    pub paint: Option<XEl>,
+    /// The colour of its fill as written (a solid fill, a gradient's first
+    /// stop), for colour arithmetic.
+    pub fill_clr: Option<Clr>,
+    /// Its outline's colour as written (`a:ln` solid fill, or `lnRef`).
+    pub line_clr: Option<Clr>,
     /// It shrinks its text to fit (`normAutofit`).
     pub autofit: bool,
+    /// Its text body's anchoring (`t`, `ctr`, `b`) and insets (left, top,
+    /// right, bottom, EMU), its own else its placeholder's, else the
+    /// defaults: where its text sits in its box.
+    pub anchor: String,
+    pub insets: (i64, i64, i64, i64),
+    /// It is mirrored (`flipH` or `flipV` on its own box).
+    pub flip: bool,
+    /// Its text runs vertically (`bodyPr vert` other than `horz`), its own
+    /// else its placeholder's.
+    pub vert: bool,
+    /// Its fill comes from its style (`p:style/a:fillRef`): the index and
+    /// colour, so shapes sharing a style can be named together.
+    pub style_fill: Option<StyleFill>,
+}
+
+/// A fill from a shape's style (`p:style/a:fillRef`): the theme's fill
+/// style by index, in the colour the reference names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleFill {
+    pub idx: u32,
+    pub clr: Option<Clr>,
+}
+
+impl StyleFill {
+    /// `fill style 3, accent1`: the colour as written, quoted unless it is a
+    /// plain word, so nothing the file says can break a line of an answer.
+    pub fn name(&self) -> String {
+        let what = self.clr.as_ref().map_or_else(
+            || "?".to_string(),
+            |c| crate::read::plain_or_quoted(c.attr("val").unwrap_or(&c.ty)),
+        );
+        format!("fill style {}, {what}", self.idx)
+    }
+
+    /// Its colour is one of the theme's (a scheme colour), not one the
+    /// author wrote on the reference (`srgbClr`, `sysClr`, …).
+    pub fn themed(&self) -> bool {
+        self.clr.as_ref().is_some_and(|c| c.ty == "schemeClr")
+    }
 }
 
 impl Shape {
@@ -208,9 +332,171 @@ pub struct Slide {
     pub unread: Option<String>,
     /// `p14:creationId@val`: PowerPoint gives one to slides made in it.
     pub creation_id: Option<String>,
+    /// Its theme colours and colour map, as the colour model reads them.
+    pub palette: Palette,
+    /// Its theme's fill and line styles (`p:style` refers to them).
+    pub styles: Arc<Styles>,
+    /// The state after each step, worked out once (`Slide::states`).
+    pub states_cache: std::sync::OnceLock<Arc<Vec<timing::State>>>,
+}
+
+/// A small owned XML element (DrawingML): the theme's styles, written into
+/// a frame with the slide's own prefix.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct XEl {
+    pub name: String,
+    /// Whether it is in DrawingML's namespace (else written unprefixed).
+    pub drawing: bool,
+    pub attrs: Vec<(String, String)>,
+    pub kids: Vec<XEl>,
+}
+
+pub const NS_A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+
+impl XEl {
+    pub fn of(n: Node) -> XEl {
+        XEl {
+            name: n.tag_name().name().to_string(),
+            drawing: n.tag_name().namespace() == Some(NS_A),
+            attrs: n
+                .attributes()
+                .filter(|a| a.namespace().is_none())
+                .map(|a| (a.name().to_string(), a.value().to_string()))
+                .collect(),
+            kids: n
+                .children()
+                .filter(|c| c.is_element())
+                .map(XEl::of)
+                .collect(),
+        }
+    }
+
+    pub fn kid(&self, name: &str) -> Option<&XEl> {
+        self.kids.iter().find(|k| k.name == name)
+    }
+
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// The element as XML, DrawingML elements with prefix `a` (`a:`).
+    pub fn xml(&self, a: &str) -> String {
+        let mut s = String::new();
+        self.write(a, &mut s);
+        s
+    }
+
+    fn write(&self, a: &str, out: &mut String) {
+        let name = if self.drawing {
+            format!("{a}{}", self.name)
+        } else {
+            self.name.clone()
+        };
+        out.push('<');
+        out.push_str(&name);
+        for (k, v) in &self.attrs {
+            out.push_str(&format!(" {k}=\"{}\"", escape_attr(v)));
+        }
+        if self.kids.is_empty() {
+            out.push_str("/>");
+            return;
+        }
+        out.push('>');
+        for k in &self.kids {
+            k.write(a, out);
+        }
+        out.push_str(&format!("</{name}>"));
+    }
+
+    /// The colour element this is, when it is one.
+    pub fn clr(&self) -> Clr {
+        let mut attrs = self.attrs.clone();
+        attrs.sort();
+        Clr {
+            ty: self.name.clone(),
+            attrs,
+            mods: self
+                .kids
+                .iter()
+                .map(|m| (m.name.clone(), m.attr("val").map(str::to_string)))
+                .collect(),
+        }
+    }
+}
+
+/// An attribute value escaped for XML.
+pub fn escape_attr(v: &str) -> String {
+    let mut s = String::with_capacity(v.len());
+    for c in v.chars() {
+        match c {
+            '&' => s.push_str("&amp;"),
+            '<' => s.push_str("&lt;"),
+            '>' => s.push_str("&gt;"),
+            '"' => s.push_str("&quot;"),
+            '\n' => s.push_str("&#10;"),
+            '\t' => s.push_str("&#9;"),
+            '\r' => s.push_str("&#13;"),
+            c => s.push(c),
+        }
+    }
+    s
+}
+
+/// The theme's format scheme: what `p:style`'s `fillRef` and `lnRef` name.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Styles {
+    pub fills: Vec<XEl>,
+    pub bg_fills: Vec<XEl>,
+    pub lines: Vec<XEl>,
+    /// `effectStyleLst`: each style's `effectStyle` (its `effectLst`).
+    pub effects: Vec<XEl>,
+}
+
+impl Styles {
+    /// `fillRef@idx`: 1–999 the fill styles, 1001 and up the background
+    /// fills; 0 is no fill.
+    pub fn fill(&self, idx: u32) -> Option<&XEl> {
+        match idx {
+            0 => None,
+            1..=999 => self.fills.get(idx as usize - 1),
+            _ => self.bg_fills.get(idx as usize - 1001),
+        }
+    }
+    pub fn line(&self, idx: u32) -> Option<&XEl> {
+        idx.checked_sub(1).and_then(|i| self.lines.get(i as usize))
+    }
+    /// `effectRef@idx`: its style's effect list (0 is none).
+    pub fn effect(&self, idx: u32) -> Option<&XEl> {
+        idx.checked_sub(1)
+            .and_then(|i| self.effects.get(i as usize))
+            .and_then(|s| s.kid("effectLst"))
+    }
+}
+
+/// A style's colour placeholder (`phClr`) replaced by the reference's
+/// colour: its type and attributes, its transforms then the placeholder's.
+pub fn subst_ph(c: &Clr, by: &Clr) -> Clr {
+    if c.ty == "schemeClr" && c.attr("val") == Some("phClr") {
+        let mut out = by.clone();
+        out.mods.extend(c.mods.iter().cloned());
+        return out;
+    }
+    c.clone()
 }
 
 impl Slide {
+    /// The state after each step of its timeline, worked out the first time
+    /// it is asked for and shared after (every answer reads it several
+    /// times). Change `timeline` only before asking.
+    pub fn states(&self) -> Arc<Vec<timing::State>> {
+        self.states_cache
+            .get_or_init(|| Arc::new(timing::states(&self.timeline)))
+            .clone()
+    }
+
     /// The title placeholder's text, on one line.
     pub fn title(&self) -> Option<String> {
         self.shapes
@@ -219,9 +505,32 @@ impl Slide {
             .map(|s| s.text().split_whitespace().collect::<Vec<_>>().join(" "))
     }
 
+    /// The groups around a shape, nearest first (at most 64: a cycle in a
+    /// broken file ends there).
+    pub fn ancestors(&self, id: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut g = self.shape(id).and_then(|s| s.group);
+        while let (Some(x), true) = (g, out.len() < 64) {
+            out.push(x);
+            g = self.shape(x).and_then(|s| s.group);
+        }
+        out
+    }
+
     /// The shape with this id (the first, when a script repeated it).
     pub fn shape(&self, id: u32) -> Option<&Shape> {
         self.shapes.iter().find(|s| s.id == id)
+    }
+
+    /// The `k`-th shape (from 0) with this id, in the order the slide
+    /// lists them: a repeated id addressed by its place; the first when
+    /// there are fewer.
+    pub fn nth_shape(&self, id: u32, k: usize) -> Option<&Shape> {
+        self.shapes
+            .iter()
+            .filter(|s| s.id == id)
+            .nth(k)
+            .or_else(|| self.shape(id))
     }
 }
 
@@ -351,7 +660,9 @@ fn int(n: Node, attr: &str) -> Option<i64> {
 
 #[derive(Debug, Clone, Default)]
 struct Theme {
-    colors: HashMap<String, Rgb>,
+    /// Scheme name → hex as written (`srgbClr val`, `sysClr lastClr`).
+    hex: HashMap<String, String>,
+    styles: Arc<Styles>,
     major: String,
     minor: String,
 }
@@ -368,18 +679,42 @@ fn parse_theme(text: &str) -> Theme {
         ))
     }) {
         for c in scheme.children().filter(|c| c.is_element()) {
-            let rgb =
+            let hex =
                 c.children()
                     .filter(|x| x.is_element())
                     .find_map(|x| match x.tag_name().name() {
-                        "srgbClr" => x.attribute("val").and_then(Rgb::hex),
-                        "sysClr" => x.attribute("lastClr").and_then(Rgb::hex),
+                        "srgbClr" => x.attribute("val"),
+                        "sysClr" => x.attribute("lastClr"),
                         _ => None,
                     });
-            if let Some(rgb) = rgb {
-                t.colors.insert(c.tag_name().name().to_string(), rgb);
+            if let Some(hex) = hex {
+                t.hex
+                    .insert(c.tag_name().name().to_string(), hex.to_string());
             }
         }
+    }
+    if let Some(fmt) = doc.descendants().find(|n| {
+        n.has_tag_name((
+            "http://schemas.openxmlformats.org/drawingml/2006/main",
+            "fmtScheme",
+        ))
+    }) {
+        let list = |name: &str| -> Vec<XEl> {
+            child(fmt, name)
+                .map(|l| {
+                    l.children()
+                        .filter(|c| c.is_element())
+                        .map(XEl::of)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        t.styles = Arc::new(Styles {
+            fills: list("fillStyleLst"),
+            bg_fills: list("bgFillStyleLst"),
+            lines: list("lnStyleLst"),
+            effects: list("effectStyleLst"),
+        });
     }
     let face = |which: &str| {
         doc.descendants()
@@ -403,66 +738,6 @@ fn clr_map(n: Node) -> ClrMap {
         .collect()
 }
 
-fn hsl(c: Rgb) -> (f64, f64, f64) {
-    let (r, g, b) = (
-        f64::from(c.0) / 255.0,
-        f64::from(c.1) / 255.0,
-        f64::from(c.2) / 255.0,
-    );
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let l = (max + min) / 2.0;
-    if (max - min).abs() < 1e-9 {
-        return (0.0, 0.0, l);
-    }
-    let d = max - min;
-    let s = if l > 0.5 {
-        d / (2.0 - max - min)
-    } else {
-        d / (max + min)
-    };
-    let h = if max == r {
-        (g - b) / d + if g < b { 6.0 } else { 0.0 }
-    } else if max == g {
-        (b - r) / d + 2.0
-    } else {
-        (r - g) / d + 4.0
-    };
-    (h / 6.0, s, l)
-}
-
-fn from_hsl(h: f64, s: f64, l: f64) -> Rgb {
-    if s <= 0.0 {
-        let v = (l * 255.0).round() as u8;
-        return Rgb(v, v, v);
-    }
-    let q = if l < 0.5 {
-        l * (1.0 + s)
-    } else {
-        l + s - l * s
-    };
-    let p = 2.0 * l - q;
-    let f = |mut t: f64| {
-        if t < 0.0 {
-            t += 1.0;
-        }
-        if t > 1.0 {
-            t -= 1.0;
-        }
-        let v = if t < 1.0 / 6.0 {
-            p + (q - p) * 6.0 * t
-        } else if t < 0.5 {
-            q
-        } else if t < 2.0 / 3.0 {
-            p + (q - p) * (2.0 / 3.0 - t) * 6.0
-        } else {
-            p
-        };
-        (v.clamp(0.0, 1.0) * 255.0).round() as u8
-    };
-    Rgb(f(h + 1.0 / 3.0), f(h), f(h - 1.0 / 3.0))
-}
-
 #[derive(Clone)]
 struct Colors<'t> {
     theme: &'t Theme,
@@ -470,75 +745,24 @@ struct Colors<'t> {
 }
 
 impl Colors<'_> {
+    /// A theme colour by its scheme name (`tx1` through the colour map).
     fn scheme(&self, name: &str) -> Option<Rgb> {
-        let name = match name {
-            "phClr" => "tx1",
-            n => n,
-        };
-        let mapped = self.map.get(name).map(String::as_str).unwrap_or(name);
-        self.theme.colors.get(mapped).copied()
+        self.color_of(&Clr {
+            ty: "schemeClr".into(),
+            attrs: vec![("val".into(), name.into())],
+            mods: Vec::new(),
+        })
     }
 
-    /// A colour element (`srgbClr`, `schemeClr`, …) with its modifiers.
+    /// A colour element (`srgbClr`, `schemeClr`, …) with its modifiers,
+    /// through the colour model.
     fn color(&self, n: Node) -> Option<Rgb> {
-        let base = match n.tag_name().name() {
-            "srgbClr" => n.attribute("val").and_then(Rgb::hex),
-            "schemeClr" => self.scheme(n.attribute("val")?),
-            "sysClr" => n.attribute("lastClr").and_then(Rgb::hex),
-            "prstClr" => match n.attribute("val")? {
-                "black" => Some(Rgb(0, 0, 0)),
-                "white" => Some(Rgb(255, 255, 255)),
-                _ => None,
-            },
-            _ => None,
-        }?;
-        let (mut h, s, mut l) = hsl(base);
-        let mut s = s;
-        let mut rgb = base;
-        let mut touched = false;
-        for m in n.children().filter(|c| c.is_element()) {
-            let v = m
-                .attribute("val")
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(100_000.0)
-                / 100_000.0;
-            match m.tag_name().name() {
-                "lumMod" => {
-                    l *= v;
-                    touched = true;
-                }
-                "lumOff" => {
-                    l += v;
-                    touched = true;
-                }
-                "satMod" => {
-                    s *= v;
-                    touched = true;
-                }
-                "hueOff" => {
-                    h += v * 100_000.0 / 21_600_000.0;
-                    touched = true;
-                }
-                "tint" => {
-                    let c = from_hsl(h, s, l);
-                    let t =
-                        |x: u8| (f64::from(x) + (255.0 - f64::from(x)) * (1.0 - v)).round() as u8;
-                    rgb = Rgb(t(c.0), t(c.1), t(c.2));
-                    (h, s, l) = hsl(rgb);
-                }
-                "shade" => {
-                    let c = from_hsl(h, s, l);
-                    let t = |x: u8| (f64::from(x) * v).round() as u8;
-                    rgb = Rgb(t(c.0), t(c.1), t(c.2));
-                    (h, s, l) = hsl(rgb);
-                }
-                _ => {}
-            }
-        }
-        if touched {
-            rgb = from_hsl(h.rem_euclid(1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
-        }
-        Some(rgb)
+        self.color_of(&timing::clr_el(n))
+    }
+
+    /// A colour element read through the colour model (as the viewer does).
+    fn color_of(&self, c: &Clr) -> Option<Rgb> {
+        crate::color::resolve_in(c, &self.theme.hex, &self.map).map(Rgb::of)
     }
 
     /// The colour of a fill-carrying element (`solidFill` inside it).
@@ -558,7 +782,10 @@ struct RunStyle {
     size: Option<f32>,
     font: Option<String>,
     color: Option<Rgb>,
+    clr: Option<Clr>,
     bold: Option<bool>,
+    /// A level's paragraph spacing (list styles only).
+    sp: Spacing,
 }
 
 impl RunStyle {
@@ -572,7 +799,9 @@ impl RunStyle {
                 .and_then(|l| l.attribute("typeface"))
                 .map(str::to_string),
             color: colors.solid(n),
+            clr: solid_clr(n),
             bold: n.attribute("b").map(|b| b == "1" || b == "true"),
+            sp: Spacing::default(),
         }
     }
 
@@ -581,9 +810,160 @@ impl RunStyle {
             size: self.size.or(more.size),
             font: self.font.or_else(|| more.font.clone()),
             color: self.color.or(more.color),
+            clr: self.clr.or_else(|| more.clr.clone()),
             bold: self.bold.or(more.bold),
+            sp: self.sp.under(&more.sp),
         }
     }
+}
+
+/// The colour element of a holder's `solidFill`, as written.
+fn solid_clr(holder: Node) -> Option<Clr> {
+    let fill = child(holder, "solidFill")?;
+    fill.children().find(|c| c.is_element()).map(timing::clr_el)
+}
+
+/// A shape's own fill element in its properties (`spPr`, `grpSpPr`).
+fn own_fill<'a, 'i>(pr: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    pr.children().filter(|c| c.is_element()).find(|c| {
+        matches!(
+            c.tag_name().name(),
+            "noFill" | "solidFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill"
+        )
+    })
+}
+
+/// A style's paint with its placeholder colour (`phClr`) filled in.
+pub fn subst_paint(x: &XEl, ph: &Clr) -> XEl {
+    let mut out = x.clone();
+    out.kids = x
+        .kids
+        .iter()
+        .map(|k| {
+            if COLOR_ELS.contains(&k.name.as_str()) {
+                clr_xel(&subst_ph(&k.clr(), ph))
+            } else {
+                subst_paint(k, ph)
+            }
+        })
+        .collect();
+    out
+}
+
+/// The colour elements DrawingML has.
+pub const COLOR_ELS: &[&str] = &[
+    "srgbClr",
+    "schemeClr",
+    "sysClr",
+    "prstClr",
+    "hslClr",
+    "scrgbClr",
+];
+
+/// DrawingML's colour transforms: the only children a colour is written with.
+pub const COLOR_MODS: &[&str] = &[
+    "tint", "shade", "comp", "inv", "gray", "alpha", "alphaOff", "alphaMod", "hue", "hueOff",
+    "hueMod", "sat", "satOff", "satMod", "lum", "lumOff", "lumMod", "red", "redOff", "redMod",
+    "green", "greenOff", "greenMod", "blue", "blueOff", "blueMod", "gamma", "invGamma",
+];
+
+/// A colour as an element, as it may be written into a slide: a prefixed
+/// attribute (another namespace) or an unknown transform from the file is
+/// left out. Its type is the caller's to check (`COLOR_ELS`).
+pub fn clr_xel(c: &Clr) -> XEl {
+    XEl {
+        name: c.ty.clone(),
+        drawing: true,
+        attrs: c
+            .attrs
+            .iter()
+            .filter(|(k, _)| !k.contains(':'))
+            .cloned()
+            .collect(),
+        kids: c
+            .mods
+            .iter()
+            .filter(|(n, _)| COLOR_MODS.contains(&n.as_str()))
+            .map(|(n, v)| XEl {
+                name: n.clone(),
+                drawing: true,
+                attrs: v.iter().map(|v| ("val".to_string(), v.clone())).collect(),
+                kids: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
+/// Every colour a paint paints: a solid fill's, a gradient's stops, a
+/// pattern's two.
+pub fn paint_clrs(x: &XEl) -> Vec<Clr> {
+    let colour = |e: &XEl| {
+        e.kids
+            .iter()
+            .find(|k| COLOR_ELS.contains(&k.name.as_str()))
+            .map(XEl::clr)
+    };
+    match x.name.as_str() {
+        "solidFill" => colour(x).into_iter().collect(),
+        "gradFill" => x
+            .kid("gsLst")
+            .map(|l| {
+                l.kids
+                    .iter()
+                    .filter(|g| g.name == "gs")
+                    .filter_map(colour)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        "pattFill" => ["fgClr", "bgClr"]
+            .iter()
+            .filter_map(|k| x.kid(k).and_then(colour))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The one colour a fill stands for: a solid fill's, a gradient's first
+/// stop (what PowerPoint shifts a colour change from), a pattern's
+/// foreground; None for no fill or a picture.
+pub fn paint_clr(x: &XEl) -> Option<Clr> {
+    let colour = |e: &XEl| {
+        e.kids
+            .iter()
+            .find(|k| {
+                matches!(
+                    k.name.as_str(),
+                    "srgbClr" | "schemeClr" | "sysClr" | "prstClr" | "hslClr" | "scrgbClr"
+                )
+            })
+            .map(XEl::clr)
+    };
+    match x.name.as_str() {
+        "solidFill" => colour(x),
+        "gradFill" => x
+            .kid("gsLst")?
+            .kids
+            .iter()
+            .filter(|g| g.name == "gs")
+            .min_by_key(|g| {
+                g.attr("pos")
+                    .and_then(|p| p.parse::<i64>().ok())
+                    .unwrap_or(0)
+            })
+            .and_then(colour),
+        "pattFill" => x.kid("fgClr").and_then(colour),
+        _ => None,
+    }
+}
+
+/// A `p:style` reference's colour element (`fillRef`, `lnRef`, `fontRef`)
+/// and its index.
+pub(crate) fn style_ref(n: Node, name: &str) -> Option<(u32, Option<Clr>)> {
+    let r = path(n, &["style", name])?;
+    Some((
+        r.attribute("idx")?.parse().ok()?,
+        r.children().find(|c| c.is_element()).map(timing::clr_el),
+    ))
 }
 
 /// A list style (`lstStyle`, `titleStyle`, …): level (1–9) → its defaults.
@@ -603,14 +983,19 @@ fn list_style(n: Option<Node>, colors: &Colors) -> ListStyle {
         else {
             continue;
         };
-        if let Some(def) = child(lvl, "defRPr") {
-            out.insert(level, RunStyle::from_rpr(def, colors));
-        }
+        let mut st = child(lvl, "defRPr")
+            .map(|d| RunStyle::from_rpr(d, colors))
+            .unwrap_or_default();
+        st.sp = Spacing::of(lvl);
+        out.insert(level, st);
     }
     out
 }
 
 // ---- shapes in a part ----
+
+/// A paragraph as declared: level, own spacing, runs with their own style.
+type RawPara = (u32, Spacing, Vec<(String, RunStyle)>);
 
 /// A shape as a part declares it, before inheritance.
 #[derive(Debug, Clone)]
@@ -629,10 +1014,20 @@ struct RawShape {
     rect: Option<Rect>,
     lst: ListStyle,
     /// Paragraphs: level and runs' own properties.
-    paras: Vec<(u32, Vec<(String, RunStyle)>)>,
-    fill: Option<Rgb>,
+    paras: Vec<RawPara>,
+    /// Its fill as drawn from its own part (own fill element, else style).
+    paint: Option<XEl>,
+    line_clr: Option<Clr>,
+    /// `p:style/a:fontRef`'s colour: the text's colour unless the run or
+    /// the shape's list style says one.
+    font_ref: Option<Clr>,
     autofit: bool,
     has_body: bool,
+    anchor: Option<String>,
+    insets: [Option<i64>; 4],
+    flip: bool,
+    vert: Option<String>,
+    style_fill: Option<StyleFill>,
 }
 
 /// A group's child space mapped into its parent's.
@@ -659,6 +1054,13 @@ impl Map {
             h: (r.h as f64 * self.sy).round() as i64,
         }
     }
+}
+
+/// A transform that mirrors (`flipH` or `flipV`).
+fn flipped(x: Node) -> bool {
+    ["flipH", "flipV"]
+        .iter()
+        .any(|a| matches!(x.attribute(*a), Some("1" | "true")))
 }
 
 fn xfrm_rect(x: Node) -> Option<Rect> {
@@ -758,9 +1160,16 @@ fn raw_shapes_in(
                 rect: xfrm.and_then(xfrm_rect).map(|r| map.rect(r)),
                 lst: ListStyle::new(),
                 paras: Vec::new(),
-                fill: None,
+                paint: path(n, &["grpSpPr"]).and_then(own_fill).map(|f| XEl::of(f)),
+                line_clr: None,
+                font_ref: None,
                 autofit: false,
                 has_body: false,
+                anchor: None,
+                insets: [None; 4],
+                flip: xfrm.is_some_and(flipped),
+                vert: None,
+                style_fill: None,
             });
             let inner = xfrm
                 .and_then(|x| {
@@ -832,11 +1241,19 @@ fn raw_shapes_in(
         let mut paras = Vec::new();
         let mut lst = ListStyle::new();
         let mut autofit = false;
+        let mut anchor: Option<String> = None;
+        let mut insets: [Option<i64>; 4] = [None; 4];
+        let mut vert: Option<String> = None;
         if let Some(body) = body {
             lst = list_style(child(body, "lstStyle"), colors);
             autofit = child(body, "bodyPr")
                 .and_then(|b| child(b, "normAutofit"))
                 .is_some();
+            if let Some(bp) = child(body, "bodyPr") {
+                anchor = bp.attribute("anchor").map(str::to_string);
+                insets = ["lIns", "tIns", "rIns", "bIns"].map(|a| int(bp, a));
+                vert = bp.attribute("vert").map(str::to_string);
+            }
             for p in children(body, "p") {
                 let level = child(p, "pPr")
                     .and_then(|pp| pp.attribute("lvl"))
@@ -859,22 +1276,46 @@ fn raw_shapes_in(
                         _ => {}
                     }
                 }
-                paras.push((level, runs));
+                let sp = child(p, "pPr").map(Spacing::of).unwrap_or_default();
+                paras.push((level, sp, runs));
             }
         }
-        let fill = child(n, "spPr")
-            .and_then(|sp| colors.solid(sp))
-            .or_else(|| {
-                // A styled shape's fill comes from its style unless it says none.
-                let no_fill = path(n, &["spPr", "noFill"]).is_some();
-                let r = path(n, &["style", "fillRef"])?;
-                if no_fill || r.attribute("idx") == Some("0") {
-                    return None;
+        let sp_pr = child(n, "spPr");
+        let paint = match sp_pr.and_then(own_fill) {
+            Some(f) => Some(XEl::of(f)),
+            // The style's fill, its placeholder colour the reference's.
+            None => style_ref(n, "fillRef").and_then(|(idx, c)| {
+                if idx == 0 {
+                    return Some(XEl {
+                        name: "noFill".into(),
+                        drawing: true,
+                        ..XEl::default()
+                    });
                 }
-                r.children()
-                    .filter(|c| c.is_element())
-                    .find_map(|c| colors.color(c))
-            });
+                let x = colors.theme.styles.fill(idx)?;
+                Some(match c {
+                    Some(c) => subst_paint(x, &c),
+                    None => x.clone(),
+                })
+            }),
+        };
+        let line_clr = match sp_pr.and_then(|sp| child(sp, "ln")) {
+            Some(ln) if child(ln, "noFill").is_some() => None,
+            Some(ln) if child(ln, "solidFill").is_some() => solid_clr(ln),
+            _ => style_ref(n, "lnRef").and_then(|(idx, c)| {
+                let c = c?;
+                match colors.theme.styles.line(idx) {
+                    Some(x) => x
+                        .kids
+                        .iter()
+                        .find(|k| k.name == "solidFill")
+                        .and_then(paint_clr)
+                        .map(|p| subst_ph(&p, &c)),
+                    None if idx > 0 => Some(c),
+                    None => None,
+                }
+            }),
+        };
         out.push(RawShape {
             id,
             name,
@@ -890,9 +1331,25 @@ fn raw_shapes_in(
             rect: xfrm.and_then(xfrm_rect).map(|r| map.rect(r)),
             lst,
             paras,
-            fill,
+            paint,
+            line_clr,
+            // `fontRef@idx` names a font (`minor`), not a number.
+            font_ref: path(n, &["style", "fontRef"])
+                .and_then(|r| r.children().find(|c| c.is_element()))
+                .map(timing::clr_el),
             autofit,
             has_body: body.is_some(),
+            anchor,
+            insets,
+            flip: xfrm.is_some_and(flipped),
+            vert,
+            style_fill: if sp_pr.and_then(own_fill).is_none() {
+                style_ref(n, "fillRef")
+                    .filter(|(idx, _)| *idx > 0)
+                    .map(|(idx, clr)| StyleFill { idx, clr })
+            } else {
+                None
+            },
         });
     }
 }
@@ -1201,11 +1658,22 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 Some("title" | "ctrTitle")
             );
             let mut paras = Vec::new();
-            for (level, runs) in &s.paras {
+            for (level, own_sp, runs) in &s.paras {
                 let lvl = level + 1;
                 let mut chain = RunStyle::default();
+                if let Some(st) = s.lst.get(&lvl) {
+                    chain = chain.under(st);
+                }
+                // A shape's style colours its text unless the shape's own
+                // list style does (PowerPoint's inserted shapes: `lt1`).
+                if let Some(c) = &s.font_ref {
+                    chain = chain.under(&RunStyle {
+                        color: colors.color_of(c),
+                        clr: Some(c.clone()),
+                        ..RunStyle::default()
+                    });
+                }
                 for ls in [
-                    Some(&s.lst),
                     lay.map(|l| &l.lst),
                     mas.map(|m| &m.lst),
                     Some(txstyle),
@@ -1218,9 +1686,18 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                         chain = chain.under(st);
                     }
                 }
+                let own_lst = s
+                    .lst
+                    .get(&lvl)
+                    .is_some_and(|st| st.color.is_some() || st.clr.is_some());
                 let runs = runs
                     .iter()
                     .map(|(text, own)| {
+                        // The style's text colour, and one of the theme's.
+                        let themed = s.font_ref.as_ref().is_some_and(|c| c.ty == "schemeClr")
+                            && !own_lst
+                            && own.color.is_none()
+                            && own.clr.is_none();
                         let st = own.clone().under(&chain);
                         let font = st.font.unwrap_or_else(|| {
                             if is_title {
@@ -1239,15 +1716,38 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                             size: st.size.unwrap_or(18.0),
                             font,
                             color: st.color.or_else(|| colors.scheme("tx1")),
+                            clr: st.clr.or_else(|| {
+                                Some(Clr {
+                                    ty: "schemeClr".into(),
+                                    attrs: vec![("val".into(), "tx1".into())],
+                                    mods: Vec::new(),
+                                })
+                            }),
                             bold: st.bold.unwrap_or(false),
+                            themed,
                         }
                     })
                     .collect();
                 paras.push(Para {
                     level: *level,
                     runs,
+                    spacing: own_sp.under(&chain.sp),
                 });
             }
+            // The paint: its own, else its layout's or master's placeholder's;
+            // a group fill takes its group's.
+            let mut paint = s
+                .paint
+                .clone()
+                .or_else(|| lay.and_then(|l| l.paint.clone()))
+                .or_else(|| mas.and_then(|m| m.paint.clone()));
+            if paint.as_ref().is_some_and(|p| p.name == "grpFill") {
+                paint = s
+                    .group
+                    .and_then(|g| shapes.iter().rev().find(|x: &&Shape| x.id == g))
+                    .and_then(|g| g.paint.clone());
+            }
+            let fill_clr = paint.as_ref().and_then(paint_clr);
             let kind = if s.kind == Kind::Text && !s.has_body && s.ph.is_none() {
                 Kind::Line
             } else {
@@ -1267,8 +1767,48 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 ph: s.ph.as_ref().map(|(t, _)| t.clone()),
                 rect,
                 paras,
-                fill: s.fill,
+                fill: fill_clr.as_ref().and_then(|c| colors.color_of(c)),
+                fill_rgbs: paint
+                    .as_ref()
+                    .map(|p| {
+                        paint_clrs(p)
+                            .iter()
+                            .filter_map(|c| colors.color_of(c))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                fill_clr,
+                paint,
+                line_clr: s.line_clr.clone(),
                 autofit: s.autofit || lay.is_some_and(|l| l.autofit),
+                anchor: s
+                    .anchor
+                    .clone()
+                    .or_else(|| lay.and_then(|l| l.anchor.clone()))
+                    .or_else(|| mas.and_then(|m| m.anchor.clone()))
+                    .unwrap_or_else(|| "t".into()),
+                insets: {
+                    let pick = |i: usize, d: i64| {
+                        s.insets[i]
+                            .or(lay.and_then(|l| l.insets[i]))
+                            .or(mas.and_then(|m| m.insets[i]))
+                            .unwrap_or(d)
+                    };
+                    (
+                        pick(0, 91440),
+                        pick(1, 45720),
+                        pick(2, 91440),
+                        pick(3, 45720),
+                    )
+                },
+                flip: s.flip,
+                vert: s
+                    .vert
+                    .as_deref()
+                    .or(lay.and_then(|l| l.vert.as_deref()))
+                    .or(mas.and_then(|m| m.vert.as_deref()))
+                    .is_some_and(|v| v != "horz"),
+                style_fill: s.style_fill.clone(),
             });
         }
         deck.slides.push(Slide {
@@ -1285,6 +1825,12 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             unlisted: slide.unlisted,
             unread: None,
             creation_id: slide_cid,
+            palette: Palette {
+                scheme: theme.hex.clone(),
+                map: colors.map.clone(),
+            },
+            styles: theme.styles.clone(),
+            states_cache: std::sync::OnceLock::new(),
         });
     }
     Ok(deck)
@@ -1326,6 +1872,31 @@ fn notes_text(zip: &Zip, src: &dyn Source, part: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A line spacing's percentage goes with the level that decides it: a
+    /// paragraph with none takes its list style's 90%; one in points has
+    /// no percentage, whatever the list style says.
+    #[test]
+    fn line_spacing_percent_resolves_with_its_level() {
+        let a = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main""#;
+        let parse = |x: String| {
+            let d = Document::parse(&x).unwrap();
+            Spacing::of(d.root_element())
+        };
+        let list = parse(format!(
+            r#"<a:lvl1pPr {a}><a:lnSpc><a:spcPct val="90000"/></a:lnSpc></a:lvl1pPr>"#
+        ));
+        let bare = parse(format!(r#"<a:pPr {a}/>"#)).under(&list);
+        assert_eq!(
+            (bare.ln_spc, bare.ln_pct),
+            (Some(Spacing::PERCENT), Some(90_000))
+        );
+        let pts = parse(format!(
+            r#"<a:pPr {a}><a:lnSpc><a:spcPts val="2400"/></a:lnSpc></a:pPr>"#
+        ))
+        .under(&list);
+        assert_eq!((pts.ln_spc, pts.ln_pct), (Some(2400), None));
+    }
+
     #[test]
     fn targets_resolve_against_their_part() {
         assert_eq!(
@@ -1357,7 +1928,7 @@ mod tests {
     #[test]
     fn luminance_modifiers_darken_and_lighten() {
         let theme = Theme {
-            colors: HashMap::from([("accent1".to_string(), Rgb(0x44, 0x72, 0xC4))]),
+            hex: HashMap::from([("accent1".to_string(), "4472C4".to_string())]),
             ..Theme::default()
         };
         let colors = Colors {

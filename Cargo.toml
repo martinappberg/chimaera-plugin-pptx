@@ -1,6 +1,6 @@
 [package]
 name = "chimaera-plugin-pptx"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/martinappberg/chimaera-plugin-pptx"
@@ -19,6 +19,12 @@ hayro = "0.9.0"
 png = "0.18"
 roxmltree = "0.20"
 miniz_oxide = "0.8"
+
+[features]
+# A probe build for the colour vectors inside the WebAssembly component:
+# `deck_themes {"vector_probe": true}` answers with the check's result.
+# Never in a release build.
+vector-probe = []
 
 [profile.release]
 lto = true

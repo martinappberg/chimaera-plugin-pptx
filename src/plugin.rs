@@ -711,11 +711,11 @@ fn check(cx: &Context, path: &str) -> Result<Option<Checked>, String> {
                 "severity": f.severity,
                 "line": f.slide.max(1),
                 "message": match &f.shape {
-                    Some(s) => format!("Slide {} · {s}: {}", f.slide, f.message),
-                    None if f.slide == 0 => format!("Deck: {}", f.message),
-                    None => format!("Slide {}: {}", f.slide, f.message),
+                    Some(s) => checks::one_line(&format!("Slide {} · {}: {}", f.slide, timing::label(s), f.text())),
+                    None if f.slide == 0 => format!("Deck: {}", f.text()),
+                    None => format!("Slide {}: {}", f.slide, f.text()),
                 },
-                "context": f.fix,
+                "context": f.fix_text(),
                 "source": "pptx",
             })
         })
@@ -1050,7 +1050,7 @@ struct Kept {
 /// A chosen slide, its states and what its pictures leave out.
 struct Chosen {
     n: usize,
-    states: Vec<timing::State>,
+    states: std::sync::Arc<Vec<timing::State>>,
     notes: Vec<String>,
     /// The hash of each state's frame ("" outside the states considered).
     hashes: Vec<String>,
@@ -1179,7 +1179,7 @@ fn prepare(
                 slide.id
             ));
         }
-        let states = timing::states(&slide.timeline);
+        let states = slide.states();
         let name = format!("slide {}", slide.id);
         let ((a, b), line, applies) = builds::window(states.len(), clicks, &name);
         if let Some(l) = line {
@@ -1189,10 +1189,9 @@ fn prepare(
         let mut notes = frames::not_drawn(slide);
         let mut capped = Vec::new();
         let list: Vec<(usize, &timing::State)> = (a..=b).map(|k| (k, &states[k])).collect();
-        let media = run(slide, &list, &mut hashes, &mut notes, &mut capped)?;
-        if media {
-            notes.push("video or audio is drawn as its poster picture".into());
-        }
+        // Video and audio are drawn as their poster pictures, as PowerPoint
+        // shows them until they play: not said.
+        run(slide, &list, &mut hashes, &mut notes, &mut capped)?;
         let morph = slide
             .timeline
             .transition
@@ -1200,7 +1199,7 @@ fn prepare(
             .is_some_and(|t| t.kind == "morph");
         let pair = match (morph, deck.shown_before(slide)) {
             (true, Some(prev)) if prev.unread.is_none() => {
-                let pst = timing::states(&prev.timeline);
+                let pst = prev.states();
                 let last = pst.len() - 1;
                 let mut ph = vec![String::new(); pst.len()];
                 let (mut pn, mut pc) = (Vec::new(), Vec::new());
@@ -1694,13 +1693,13 @@ fn render_builds(
             .iter()
             .map(|n| {
                 let s = &pkg.deck.slides[n - 1];
-                (s.id, timing::states(&s.timeline).len())
+                (s.id, s.timeline.steps.len())
             })
             .map(|(id, k)| format!("slide {id}: 0-{}", k - 1))
             .collect();
         let any = picks
             .iter()
-            .any(|n| timing::states(&pkg.deck.slides[n - 1].timeline).len() > b);
+            .any(|n| pkg.deck.slides[n - 1].timeline.steps.len() > b);
         if !any {
             return ToolResult::error(format!(
                 "{carried}clicks {a}-{b} is past the last state of every slide asked for ({}); 0 is before click 1.",
@@ -1905,7 +1904,7 @@ fn builds_answer(cx: &Context, path: &str, pkg: &Pkg, chosen: &[Chosen], c: &Cac
             let who = if f.shape.is_empty() {
                 String::new()
             } else {
-                format!("\"{}\": ", f.shape)
+                format!("{}: ", checks::one_line(&timing::label(&f.shape)))
             };
             if f.every {
                 t.push_str(&format!("  At every state drawn: {who}{}\n", f.message));
@@ -1953,7 +1952,7 @@ fn builds_answer(cx: &Context, path: &str, pkg: &Pkg, chosen: &[Chosen], c: &Cac
             builds::PICTURES
         ));
     }
-    t.push_str("\nNo picture shows motion (a path is drawn where it ends), emphasis (spin, grow, colour, transparency: shapes look as before it) or a chart built by series or category (drawn whole). LOOK at every state: what appears, leaves, covers or moves at each click.\n");
+    t.push_str("\nEach state shows what emphasis holds after its click, as PowerPoint keeps it until the slide is left: a grow or shrink at its size (about the shape's centre, text with it), a spin at its turn, transparency, fill, line and font colours. On a text box built by paragraph, an effect on the whole box acts on its box alone, as PowerPoint plays it: its text keeps the paragraphs' own size, transparency and colour, and a font colour on the whole box changes nothing. No picture shows motion (a path is drawn where it ends), emphasis while it plays (a pulse or teeter that ends where it began shows nothing), or a chart built by series or category (drawn whole). LOOK at every state: what appears, leaves, grows, covers or changes colour at each click.\n");
     let roots = platform::roots(cx);
     t.push_str(&format!(
         "Each state's picture: {}/{dir}/<hash>.png (the paths above).\n",
@@ -2018,6 +2017,15 @@ impl Plugin for Pptx {
     fn call_tool(cx: Context, name: &str, args: Value) -> ToolResult {
         match name {
             "deck_guide" => ToolResult::text(GUIDE),
+            #[cfg(feature = "vector-probe")]
+            "deck_themes" if args["vector_probe"].as_bool() == Some(true) => {
+                ToolResult::text(&match crate::color::vectors::check(include_str!(
+                    "../tests/fixtures/color/vectors.json"
+                )) {
+                    Ok(n) => format!("vector-probe: {n} vectors, every component bit for bit"),
+                    Err(e) => format!("vector-probe: FAILED {e}"),
+                })
+            }
             "deck_themes" => deck_themes(&cx, &args),
             "check_deck" => {
                 let path = match deck_path(&args) {

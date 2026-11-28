@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use crate::color;
 use crate::pptx::{Deck, Shape, Slide, EMU_IN};
 use crate::timing::{self, Target, Timeline};
 
@@ -198,13 +199,471 @@ pub fn repeated(slide: &Slide) -> Vec<u32> {
 /// Timeline lines shown per slide (each at most 400 characters).
 pub const TIMELINE_LINES_MAX: usize = 60;
 
-/// The slide's timeline as text to read, shape names from the slide.
+/// Derived lines (what emphasis holds) shown per slide.
+pub const HELD_LINES_MAX: usize = 40;
+
+/// The slide's timeline as text to read, shape names from the slide, with
+/// what emphasis holds after each step as derived lines (`= after click
+/// 2: …`) under that step's lines. Derived lines are not timeline: the
+/// reader skips them.
 pub fn timeline_lines(slide: &Slide) -> Vec<String> {
-    timing::render_display(
+    let mut lines = timing::render_display(
         &slide.timeline,
         &|id| slide.shape(id).map(|s| s.name.clone()),
         TIMELINE_LINES_MAX,
-    )
+    );
+    let held = held_lines(slide);
+    let total: usize = held.iter().map(Vec::len).sum();
+    if total == 0 || lines.last().is_some_and(|l| l.starts_with("… and ")) {
+        return lines;
+    }
+    let mut budget = HELD_LINES_MAX;
+    for (k, derived) in held.iter().enumerate().rev() {
+        if derived.is_empty() {
+            continue;
+        }
+        let head = if k == 0 {
+            "on-load".to_string()
+        } else {
+            format!("{k} click")
+        };
+        let keep = format!("keep {k}.");
+        let Some(at) = lines
+            .iter()
+            .rposition(|l| l.starts_with(&head) || l.starts_with(&keep))
+        else {
+            continue;
+        };
+        let take = derived.len().min(budget);
+        budget -= take;
+        let mut add: Vec<String> = derived[..take].to_vec();
+        if take < derived.len() {
+            add.push(format!(
+                "= … and {} more held changes",
+                derived.len() - take
+            ));
+        }
+        lines.splice(at + 1..at + 1, add);
+    }
+    lines
+}
+
+fn trim_num(v: f64, places: usize) -> String {
+    let s = format!("{v:.places$}");
+    let s = if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    };
+    if s == "-0" {
+        "0".into()
+    } else {
+        s
+    }
+}
+
+/// A word from the file as it is when it is a plain word (letters,
+/// digits, `-` `_` `.` `#`, at most 40), else quoted and escaped: nothing a
+/// deck says can break a line of an answer or pose as one.
+pub fn plain_or_quoted(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.len() <= 40
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'#'));
+    if plain {
+        s.to_string()
+    } else {
+        quote(s)
+    }
+}
+
+/// A colour as written, for people: `accent2`, `#C0504D`, `accent2 lumMod 75%`.
+fn clr_name(c: &timing::Clr) -> String {
+    let base = match c.ty.as_str() {
+        "srgbClr" => format!("#{}", c.attr("val").unwrap_or("?")),
+        "schemeClr" | "prstClr" | "sysClr" => c.attr("val").unwrap_or("?").to_string(),
+        t => t.to_string(),
+    };
+    let base = plain_or_quoted(&base);
+    let mods: Vec<String> = c
+        .mods
+        .iter()
+        .map(
+            |(n, v)| match v.as_deref().and_then(|v| v.parse::<f64>().ok()) {
+                Some(v) if v.is_finite() => {
+                    format!("{} {}%", plain_or_quoted(n), trim_num(v / 1000.0, 1))
+                }
+                _ => plain_or_quoted(n),
+            },
+        )
+        .collect();
+    if mods.is_empty() {
+        base
+    } else {
+        format!("{base} {}", mods.join(" "))
+    }
+}
+
+/// An `hsl`/`rgb` offset in words: `darker 25%, less saturated 13%`.
+fn by_words(b: &timing::Clr) -> String {
+    let v = |k: &str| b.attr(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let mut w = Vec::new();
+    if b.ty == "hsl" {
+        let (h, sat, l) = (v("h") / 60000.0, v("s") / 1000.0, v("l") / 1000.0);
+        if l != 0.0 {
+            w.push(format!(
+                "{} {}%",
+                if l < 0.0 { "darker" } else { "lighter" },
+                trim_num(l.abs(), 0)
+            ));
+        }
+        if sat != 0.0 {
+            w.push(format!(
+                "{} saturated {}%",
+                if sat < 0.0 { "less" } else { "more" },
+                trim_num(sat.abs(), 0)
+            ));
+        }
+        if h != 0.0 {
+            w.push(format!(
+                "hue {}{}°",
+                if h < 0.0 { "-" } else { "+" },
+                trim_num(h.abs(), 1)
+            ));
+        }
+    } else {
+        for k in ["r", "g", "b"] {
+            if v(k) != 0.0 {
+                w.push(format!("{k} {:+}%", trim_num(v(k) / 1000.0, 0)));
+            }
+        }
+    }
+    if w.is_empty() {
+        "unchanged".into()
+    } else {
+        w.join(", ")
+    }
+}
+
+/// One part's held colour in words, with the colour it lands on when the
+/// slide's theme says: `fill → accent2 (#C0504D)`, `text #FFFFFF → #BFBFBF (darker 25%)`.
+fn held_color_words(
+    part: &str,
+    h: &timing::HeldColor,
+    drawn: Option<&timing::Clr>,
+    slide: &Slide,
+) -> String {
+    let pal = &slide.palette;
+    let hex = |c: color::Rgba| format!("#{}", color::hex(c));
+    if h.on == Some(false) && h.to.is_none() && h.by.is_empty() {
+        return format!("{part} off");
+    }
+    let mut s = String::from(part);
+    if let Some(written) = &h.to {
+        // R33: a held scheme colour is the plain scheme colour; say so when
+        // the file asks for more, since PowerPoint shows it without.
+        let to = color::held_to(written);
+        s.push_str(&format!(" → {}", clr_name(&to)));
+        if let Some(c) =
+            color::resolve(&to, pal).filter(|_| to.ty != "srgbClr" || !to.mods.is_empty())
+        {
+            s.push_str(&format!(" ({})", hex(c)));
+        }
+        if to.mods.len() != written.mods.len() {
+            s.push_str(&format!(
+                ", not {}: PowerPoint holds a theme colour without its changes",
+                clr_name(written)
+            ));
+        }
+    }
+    if !h.by.is_empty() {
+        let words: Vec<String> = h.by.iter().map(|b| by_words(b)).collect();
+        let from = match &h.to {
+            Some(_) => None,
+            None => drawn.and_then(|d| color::resolve(d, pal)),
+        };
+        match (from, color::held_color(from, h, pal)) {
+            (Some(a), Some(b)) => s.push_str(&format!(
+                " {} → {} ({})",
+                hex(a),
+                hex(b),
+                words.join("; then ")
+            )),
+            (None, Some(b)) if h.to.is_some() => {
+                s.push_str(&format!(" then {} = {}", words.join("; "), hex(b)))
+            }
+            _ => s.push_str(&format!(" {}", words.join("; then "))),
+        }
+    }
+    s
+}
+
+/// What a state holds for one key, in words (empty when nothing).
+fn held_words(st: &timing::State, key: &str, slide: &Slide) -> Vec<String> {
+    let mut w = Vec::new();
+    if let Some((x, y)) = st
+        .scale
+        .get(key)
+        .filter(|(x, y)| !(x.is_finite() && y.is_finite()))
+    {
+        let _ = (x, y);
+        w.push("holds a size that isn't a number (not drawn)".to_string());
+    } else if let Some((x, y)) = st.scale.get(key) {
+        if x == y {
+            w.push(format!("stays {}%", trim_num(x * 100.0, 1)));
+        } else {
+            w.push(format!(
+                "stays {}% wide, {}% high",
+                trim_num(x * 100.0, 1),
+                trim_num(y * 100.0, 1)
+            ));
+        }
+    }
+    if let Some(t) = st.turn.get(key) {
+        if t.is_finite() {
+            w.push(format!("turned {}°", trim_num(*t, 1)));
+        } else {
+            w.push("holds a turn that isn't a number (not drawn)".to_string());
+        }
+    }
+    if let Some(o) = st.opacity.get(key) {
+        if o.is_finite() {
+            w.push(format!("{}% transparent", trim_num((1.0 - o) * 100.0, 1)));
+        } else {
+            w.push("holds a transparency that isn't a number (not drawn)".to_string());
+        }
+    }
+    if let Some(c) = st.color.get(key) {
+        let id: Option<u32> = key.split(':').next().and_then(|i| i.parse().ok());
+        let shape = id.and_then(|i| slide.shape(i));
+        let para: Option<usize> = key
+            .split_once(":p")
+            .and_then(|(_, r)| r.split('-').next()?.parse().ok());
+        let run_clr = shape.and_then(|s| {
+            let p = match para {
+                Some(i) => s.paras.get(i),
+                None => s.paras.iter().find(|p| !p.text().trim().is_empty()),
+            }?;
+            p.runs
+                .iter()
+                .find(|r| !r.text.trim().is_empty())?
+                .clr
+                .as_ref()
+        });
+        for (part, h) in c.parts() {
+            let Some(h) = h else { continue };
+            let drawn = match part {
+                "fill" => shape.and_then(|s| s.fill_clr.as_ref()),
+                "line" => shape.and_then(|s| s.line_clr.as_ref()),
+                _ => run_clr,
+            };
+            w.push(held_color_words(part, h, drawn, slide));
+        }
+    }
+    w
+}
+
+/// `#4 "Chart"`, `#7 ¶2`, `#5 box` for a target key.
+fn key_label(slide: &Slide, key: &str) -> String {
+    let (id, rest) = key.split_once(':').unwrap_or((key, ""));
+    let name = id
+        .parse::<u32>()
+        .ok()
+        .and_then(|i| slide.shape(i))
+        .filter(|s| !s.name.is_empty())
+        .map(|s| format!(" {}", quote(&s.name)))
+        .unwrap_or_default();
+    let part = if rest == "bg" {
+        " box".to_string()
+    } else if let Some(r) = rest.strip_prefix('p') {
+        let span: Vec<u32> = r
+            .split('-')
+            .filter_map(|v| v.parse::<u32>().ok())
+            .map(|v| v + 1)
+            .collect();
+        match span.as_slice() {
+            [a, b] if a == b => format!(" ¶{a}"),
+            [a, b] => format!(" ¶{a}-{b}"),
+            _ => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    format!("#{id}{name}{part}")
+}
+
+/// Held keys in reading order: by shape id, the shape, its box, then its
+/// paragraphs by number.
+fn key_order(key: &str) -> (u64, u8, u64) {
+    let (id, rest) = key.split_once(':').unwrap_or((key, ""));
+    let id = id.parse().unwrap_or(u64::MAX);
+    match rest {
+        "" => (id, 0, 0),
+        "bg" => (id, 1, 0),
+        r => (
+            id,
+            2,
+            r.strip_prefix('p')
+                .and_then(|r| r.split('-').next()?.parse().ok())
+                .unwrap_or(u64::MAX),
+        ),
+    }
+}
+
+/// (key, words) in reading order with neighbouring paragraphs that hold
+/// the same folded into one range key (`7:p0-3`): the state keeps a change
+/// on a range per paragraph (R31), the reader wants it once.
+fn fold_paras(mut items: Vec<(String, String)>) -> Vec<(String, String)> {
+    items.sort_by_key(|(k, _)| key_order(k));
+    // (key, words, the paragraph range it stands for: id, first, last).
+    type Run = (String, String, Option<(u64, u64, u64)>);
+    let mut out: Vec<Run> = Vec::new();
+    for (k, w) in items {
+        let (id, kind, n) = key_order(&k);
+        if kind == 2 && n != u64::MAX {
+            if let Some((_, lw, Some((lid, _, b)))) = out.last_mut() {
+                if *lid == id && *b + 1 == n && *lw == w {
+                    *b = n;
+                    continue;
+                }
+            }
+            out.push((k, w, Some((id, n, n))));
+        } else {
+            out.push((k, w, None));
+        }
+    }
+    out.into_iter()
+        .map(|(k, w, r)| match r {
+            Some((id, a, b)) if a != b => (format!("{id}:p{a}-{b}"), w),
+            _ => (k, w),
+        })
+        .collect()
+}
+
+/// Per step, the derived lines saying what emphasis holds once it has
+/// played: one line per target whose held values changed in it, with all
+/// it holds then.
+pub fn held_lines(slide: &Slide) -> Vec<Vec<String>> {
+    let states = slide.states();
+    let empty = timing::State::default();
+    let mut out = Vec::new();
+    for (k, st) in states.iter().enumerate() {
+        let prev = if k == 0 { &empty } else { &states[k - 1] };
+        let mut keys: Vec<&String> = st
+            .scale
+            .keys()
+            .chain(st.turn.keys())
+            .chain(st.opacity.keys())
+            .chain(st.color.keys())
+            .chain(prev.scale.keys())
+            .chain(prev.turn.keys())
+            .chain(prev.opacity.keys())
+            .chain(prev.color.keys())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        let when = if k == 0 {
+            "on load".to_string()
+        } else {
+            format!("after click {k}")
+        };
+        let mut changed = Vec::new();
+        for key in keys {
+            let differs = st.scale.get(key) != prev.scale.get(key)
+                || st.turn.get(key) != prev.turn.get(key)
+                || st.opacity.get(key) != prev.opacity.get(key)
+                || st.color.get(key) != prev.color.get(key);
+            if !differs {
+                continue;
+            }
+            let w = held_words(st, key, slide);
+            let what = if w.is_empty() {
+                "back as drawn".to_string()
+            } else {
+                w.join(" · ")
+            };
+            changed.push((key.clone(), what));
+        }
+        let lines = fold_paras(changed)
+            .into_iter()
+            // Bounded, as every display line is.
+            .map(|(key, what)| {
+                excerpt(&format!("= {when}: {} {what}", key_label(slide, &key)), 400)
+            })
+            .collect();
+        out.push(lines);
+    }
+    out
+}
+
+/// What a shape holds at the end of its slide's builds, and since which
+/// click: `holds 225% · turned 90° from click 8`; a paragraph's colour
+/// too (`¶2 text → accent2 from click 7`).
+pub fn held_note(slide: &Slide, id: u32) -> Option<String> {
+    let states = slide.states();
+    let last = states.last()?;
+    let own = id.to_string();
+    let pre = format!("{id}:");
+    let mut keys: Vec<&String> = last
+        .scale
+        .keys()
+        .chain(last.turn.keys())
+        .chain(last.opacity.keys())
+        .chain(last.color.keys())
+        .filter(|k| **k == own || k.starts_with(&pre))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    let mut items = Vec::new();
+    for key in keys {
+        let w = held_words(last, key, slide);
+        if w.is_empty() {
+            continue;
+        }
+        let get = |s: &timing::State| {
+            (
+                s.scale.get(key).copied(),
+                s.turn.get(key).copied(),
+                s.opacity.get(key).copied(),
+                s.color.get(key).cloned(),
+            )
+        };
+        let since = (1..states.len())
+            .rev()
+            .find(|k| get(&states[*k]) != get(&states[k - 1]))
+            .unwrap_or(0);
+        let what = w
+            .iter()
+            .map(|x| x.strip_prefix("stays ").unwrap_or(x).to_string())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        items.push((
+            key.clone(),
+            format!(
+                "{what} {}",
+                if since == 0 {
+                    "from the start".to_string()
+                } else {
+                    format!("from click {since}")
+                }
+            ),
+        ));
+    }
+    let mut parts = Vec::new();
+    for (key, what) in fold_paras(items) {
+        let label = key_label(slide, &key);
+        let sub = label.split_once(' ').filter(|_| key != own).map(|(_, r)| r);
+        let sub = sub.and_then(|r| {
+            r.rsplit_once(' ')
+                .map(|(_, p)| p.to_string())
+                .or(Some(r.to_string()))
+        });
+        parts.push(format!(
+            "{}{what}",
+            sub.map(|p| format!("{p} ")).unwrap_or_default()
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("holds {}", parts.join(", ")))
 }
 
 /// `slide 257 · 2 · "Title" · layout "Title and Content" · hidden`.
@@ -279,6 +738,9 @@ pub fn events(tl: &Timeline, id: u32) -> String {
             }
         };
         let list = &mut by_verb[at].1;
+        if list.last() == Some(&(when.clone(), para, bg)) {
+            return;
+        }
         if let (Some(last), Some((a, b))) = (list.last_mut(), para) {
             if last.0 == when {
                 if let Some((la, lb)) = last.1 {
@@ -351,6 +813,55 @@ fn degrees(rot: i64) -> String {
     format!("{}°", s.trim_end_matches('0').trim_end_matches('.'))
 }
 
+/// Where a shape's paths leave it once the slide's builds have played: an
+/// offset from where it is laid out, as the path that ends last says (R18:
+/// each path starts from the layout place, so a second one replaces the
+/// first rather than adding to it). An offset that isn't a number, or is
+/// more than ten slide sizes, is said in fixed words.
+fn path_note(slide: &Slide, id: u32) -> Option<String> {
+    let states = slide.states();
+    let (x, y) = *states.last()?.moved.get(&id.to_string())?;
+    Some(path_words(x, y))
+}
+
+/// Ten slide sizes: past this a picture draws the shape no further.
+const PATH_FAR: f64 = 10.0;
+
+fn path_words(x: f64, y: f64) -> String {
+    if !(x.is_finite() && y.is_finite()) {
+        return "ends at a place that isn't a number (not drawn)".into();
+    }
+    if x.abs() > PATH_FAR || y.abs() > PATH_FAR {
+        return "ends more than ten slide sizes from where it is laid out".into();
+    }
+    let pct = |v: f64| trim_num((v.abs() * 100.0 * 10.0).round() / 10.0, 1);
+    let across = (pct(x) != "0").then(|| {
+        format!(
+            "{}% of the slide's width to the {} of",
+            pct(x),
+            if x > 0.0 { "right" } else { "left" }
+        )
+    });
+    let down = |whose: &str| {
+        (pct(y) != "0").then(|| {
+            format!(
+                "{}% of {whose} height {}",
+                pct(y),
+                if y > 0.0 { "below" } else { "above" }
+            )
+        })
+    };
+    match (across, down("its")) {
+        (Some(a), Some(d)) => format!("ends {a}, and {d}, where it is laid out"),
+        (Some(a), None) => format!("ends {a} where it is laid out"),
+        (None, Some(_)) => format!(
+            "ends {} where it is laid out",
+            down("the slide's").unwrap_or_default()
+        ),
+        (None, None) => "ends where it is laid out".into(),
+    }
+}
+
 /// Shape lines listed per slide.
 pub const SHAPES_MAX: usize = 200;
 
@@ -366,7 +877,7 @@ pub fn inventory(slide: &Slide) -> Vec<String> {
             s.what()
         );
         if let Some(ph) = &s.ph {
-            l.push_str(&format!(" ph:{}", excerpt(ph, 20)));
+            l.push_str(&format!(" ph:{}", plain_or_quoted(&excerpt(ph, 20))));
         }
         l.push(' ');
         l.push_str(&box_text(s));
@@ -377,10 +888,22 @@ pub fn inventory(slide: &Slide) -> Vec<String> {
             l.push(' ');
             l.push_str(&quote(&excerpt(&s.text(), TEXT_MAX)));
         }
-        let ev = events(&slide.timeline, s.id);
+        let mut ev = events(&slide.timeline, s.id);
+        if let Some(m) = path_note(slide, s.id) {
+            if !ev.is_empty() {
+                ev.push_str("; ");
+            }
+            ev.push_str(&m);
+        }
+        if let Some(h) = held_note(slide, s.id) {
+            if !ev.is_empty() {
+                ev.push_str("; ");
+            }
+            ev.push_str(&h);
+        }
         if !ev.is_empty() {
             l.push_str(" — ");
-            l.push_str(&excerpt(&ev, 200));
+            l.push_str(&excerpt(&ev, 300));
         }
         out.push(l);
     }
@@ -637,6 +1160,7 @@ pub fn answer(
     let mut used = 0;
     let mut shown = 0;
     let mut legend_keep = false;
+    let mut legend_held = false;
     let mut legend_trigger = false;
     let mut cut_at = None;
     for (i, pos) in list.iter().enumerate() {
@@ -659,6 +1183,7 @@ pub fn answer(
             block.truncate(block.trim_end().len());
         }
         legend_keep |= block.contains("\n  keep ");
+        legend_held |= block.contains("\n  = ");
         legend_trigger |= block.contains("\n  trigger ");
         used += block.len() + 1;
         shown += 1;
@@ -707,6 +1232,9 @@ pub fn answer(
         }
         if legend_trigger {
             t.push_str(" \"trigger #id\" lines play when that shape is clicked.");
+        }
+        if legend_held {
+            t.push_str(" Lines starting \"=\" are derived, not timeline: what emphasis holds once that click has played (PowerPoint keeps a grow, a turn, transparency and colours until the slide is left), with all the shape holds then.");
         }
         t.push('\n');
     }
@@ -977,5 +1505,175 @@ mod tests {
                 .any(|(_, c, r)| cur.shapes[*c].name == "Box" && *r == Some(Rule::SameName)),
             "{p:?}"
         );
+    }
+
+    #[test]
+    fn what_emphasis_holds_is_said_after_its_click_and_never_read_back() {
+        let d = corpus("emphasis");
+        let t = answer("e.pptx", &d, Some("1-4"), None, ANSWER_MAX).unwrap();
+        if std::env::var("SHOW").is_ok() {
+            println!("{t}");
+        }
+        for want in [
+            "  = after click 1: #2 \"GrowTwice\" stays 150%\n",
+            "  = after click 2: #2 \"GrowTwice\" stays 225%\n",
+            "  = after click 4: #3 \"GrowShrink\" stays 50%\n",
+            "  = after click 6: #5 \"Tilted\" turned 90°\n",
+            "  = after click 1: #2 \"FillSolid\" fill → accent2 (#C0504D)\n",
+            "  = after click 6: #7 \"FontParagraphs\" ¶1 text → accent2 (#C0504D)\n",
+            "  = after click 6: #7 \"Transparency\" 50% transparent\n",
+            "Lines starting \"=\" are derived",
+        ] {
+            assert!(t.contains(want), "{want}\n{t}");
+        }
+        // A pulse plays back: nothing held, no line.
+        assert!(!t.contains("#6 \"Pulse\" stays"), "{t}");
+        // A colour change on a gradient starts from its first stop (it turns solid).
+        assert!(
+            t.contains(
+                "#2 \"Darken\" fill #3F7FCE → #254367 (darker 25%, less saturated 13%) · line #"
+            ),
+            "{t}"
+        );
+        // The inventory says what each shape ends with.
+        assert!(t.contains("holds 225% from click 2"), "{t}");
+        // The derived lines are skipped when the text is read back.
+        for s in &d.slides {
+            let lines = timeline_lines(s);
+            let plain = timing::render(&s.timeline, &|id| s.shape(id).map(|x| x.name.clone()));
+            let back = timing::parse_text(&lines.join("\n")).unwrap();
+            assert_eq!(
+                timing::render(&back, &|id| s.shape(id).map(|x| x.name.clone())),
+                plain
+            );
+        }
+    }
+
+    /// R33's exception in the derived lines: a held scheme colour with
+    /// modifiers is named as the plain scheme colour PowerPoint shows; an
+    /// sRGB colour's shade is taken.
+    #[test]
+    fn a_held_theme_colour_is_named_without_its_changes() {
+        let d = corpus("colours");
+        let t = answer("c.pptx", &d, None, None, ANSWER_MAX).unwrap();
+        if std::env::var("SHOW").is_ok() {
+            println!("{t}");
+        }
+        assert!(
+            t.contains("fill → accent2 (#C0504D), not accent2 tint 40%: PowerPoint holds a theme colour without its changes"),
+            "{t}"
+        );
+        assert!(t.contains("fill → #00A000 shade 50% (#007400)"), "{t}");
+        assert!(!t.contains("→ accent2 tint 40% ("), "{t}");
+    }
+
+    /// A colour value from the file can't break a derived line or pose as
+    /// a timeline step.
+    #[test]
+    fn a_hostile_colour_name_stays_on_its_line() {
+        let mut d = corpus("emphasis");
+        let s = &mut d.slides[1];
+        s.states_cache = Default::default();
+        for b in s.timeline.steps[1][0].bhv.iter_mut() {
+            if let timing::BKind::Color { to: Some(c), .. } = &mut b.kind {
+                std::sync::Arc::make_mut(c).attrs =
+                    vec![("val".into(), "accent2\n2 click: appear #9 \"Fake\"".into())];
+            }
+        }
+        let lines = timeline_lines(s);
+        assert!(lines.iter().all(|l| !l.contains('\n')), "{lines:?}");
+        let held = lines
+            .iter()
+            .find(|l| l.starts_with("= after click 1"))
+            .unwrap();
+        assert!(held.contains(r#"fill → "accent2\n2 click"#), "{held}");
+        assert!(!lines.iter().any(|l| l.starts_with("2 click: appear #9")));
+    }
+
+    /// R31/R32 in the derived lines: a split box's whole holds on its body
+    /// (`box`), its paragraphs' changes fold into one range where they hold
+    /// the same, and a font colour on its whole holds nothing.
+    #[test]
+    fn held_lines_fold_paragraphs_and_name_a_split_boxs_body() {
+        let d = corpus("order");
+        let s2 = held_lines(&d.slides[1]);
+        let all2 = s2.concat().join("\n");
+        assert!(
+            all2.contains(r#"= after click 12: #4 "GrowParaThenBox" box stays 225%"#),
+            "{all2}"
+        );
+        assert!(!all2.contains(r#"#4 "GrowParaThenBox" stays"#), "{all2}");
+        let s1 = held_lines(&d.slides[0]);
+        // Click 3 is a font colour on the whole box: nothing changes.
+        assert!(s1[3].is_empty(), "{:?}", s1[3]);
+        assert_eq!(s1[2].len(), 1);
+        assert!(s1[2][0].contains("¶2 text →"), "{:?}", s1[2]);
+        // Two paragraphs holding the same fold into one range.
+        let items = vec![
+            ("7:p1-1".to_string(), "x".to_string()),
+            ("7:p0-0".to_string(), "x".to_string()),
+            ("7:p10-10".to_string(), "x".to_string()),
+            ("7:p2-2".to_string(), "y".to_string()),
+            ("7".to_string(), "z".to_string()),
+        ];
+        assert_eq!(
+            fold_paras(items),
+            [
+                ("7".to_string(), "z".to_string()),
+                ("7:p0-1".to_string(), "x".to_string()),
+                ("7:p2-2".to_string(), "y".to_string()),
+                ("7:p10-10".to_string(), "x".to_string()),
+            ]
+        );
+        let note = held_note(&d.slides[1], 4).unwrap();
+        assert_eq!(
+            note,
+            "holds box 225% from click 12, ¶1 150% from click 10, ¶2 150% from click 11"
+        );
+    }
+
+    /// R18 in the shape lines: where the last path leaves a shape, from
+    /// its layout place (a second path replaces the first).
+    #[test]
+    fn a_shapes_paths_end_from_its_layout_place() {
+        let d = corpus("order");
+        let inv = inventory(&d.slides[2]).join("\n");
+        assert!(
+            inv.contains(r#"#2 "Chained" text 0.5,1.2 5.75×2.2in "Chained" — moves click 1, click 2; ends 25% of the slide's width to the right of, and 25% of its height below, where it is laid out"#),
+            "{inv}"
+        );
+        assert!(
+            inv.contains(
+                "moves click 3, click 4; ends 25% of the slide's height below where it is laid out"
+            ),
+            "{inv}"
+        );
+        let inv = inventory(&corpus("paths").slides[1]).join("\n");
+        assert!(
+            inv.contains("ends 25% of the slide's height below where it is laid out"),
+            "{inv}"
+        );
+        // Nothing a path says prints as a number it isn't.
+        assert_eq!(
+            path_words(f64::INFINITY, 0.0),
+            "ends at a place that isn't a number (not drawn)"
+        );
+        assert_eq!(
+            path_words(f64::NAN, 0.25),
+            "ends at a place that isn't a number (not drawn)"
+        );
+        assert_eq!(
+            path_words(1e298, 0.0),
+            "ends more than ten slide sizes from where it is laid out"
+        );
+        assert_eq!(
+            path_words(-0.5, 0.0),
+            "ends 50% of the slide's width to the left of where it is laid out"
+        );
+        assert_eq!(
+            path_words(0.0, -0.1),
+            "ends 10% of the slide's height above where it is laid out"
+        );
+        assert_eq!(path_words(0.0001, 0.0), "ends where it is laid out");
     }
 }
