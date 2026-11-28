@@ -215,7 +215,7 @@ pub fn static_checks(deck: &Deck) -> Vec<Finding> {
 fn off_slide(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
     let slack_x = deck.w / 100;
     let slack_y = deck.h / 100;
-    for s in &slide.shapes {
+    for s in slide.shapes.iter().filter(|s| s.kind != Kind::Group) {
         let Some(r) = s.rect else { continue };
         if r.w <= 0 && r.h <= 0 {
             continue;
@@ -675,6 +675,7 @@ mod tests {
                 .collect(),
             fill: None,
             autofit: false,
+            ..Shape::default()
         }
     }
 
@@ -689,6 +690,7 @@ mod tests {
                 shapes,
                 chrome: vec![],
                 bg: Some(Rgb(255, 255, 255)),
+                ..Slide::default()
             }],
             ..Deck::default()
         }

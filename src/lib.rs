@@ -9,6 +9,7 @@ pub mod plugin;
 pub mod pptx;
 pub mod render;
 pub mod themes;
+pub mod timing;
 pub mod view;
 pub mod zip;
 
