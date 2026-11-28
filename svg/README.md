@@ -92,6 +92,10 @@ python svg/measure.py --out /tmp/svgm/before-ppt --rendered-pdf /tmp/svgm/svgm-b
 
 With `--rendered-pdf` the harness rebuilds the deck with the same converter (for its Counters and XML), checks against `--slide-order` that the files, their order and the converter are the same as in the deck that was rendered, and scores the PDF's pages instead of calling LibreOffice. It writes its own report, table and pictures, so it compares with any other run like a LibreOffice one.
 
+## The tables in docs/svg-to-shapes.md
+
+`svg/tables.py` prints them from run folders, so the document's numbers are the runs': `python svg/tables.py testset --before RUN --after RUN --powerpoint RUN...` for the before, after and PowerPoint table (the Rule column is `svg.choose.choose` on each file's converter block), and `python svg/tables.py sample --after RUN --powerpoint RUN...` for a sample of pack icons measured with `--testset`. Percentiles are nearest-rank.
+
 ## Tests
 
 ```sh

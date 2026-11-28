@@ -25,7 +25,7 @@ LibreOffice stands in for PowerPoint in this table: it cannot tell us where Powe
 
 ## Before and after the patches
 
-"Before" is the pinned upstream converter (`third_party/schematic-figure` at `09d8b6e9`), "after" the same with the eighteen patches of `third_party/schematic-figure-patches/` applied.
+"Before" is the pinned upstream converter (`third_party/schematic-figure` at `09d8b6e9`), "after" the same with the nineteen patches of `third_party/schematic-figure-patches/` applied.
 
 | File | Objects | Dropped, counted | Visible approximations | Graphics differ (%) | In PowerPoint, after (%) | Label offset in PowerPoint (px: x, y) | Rule |
 |---|---|---|---|---|---|---|---|
@@ -41,20 +41,20 @@ LibreOffice stands in for PowerPoint in this table: it cannot tell us where Powe
 | plots/heatmap | 111 → 113 | 2 → 0 | 0 → 0 | 77.58 → 2.22 | 1.47 | 0, 0 | picture → shapes |
 | plots/kaplan-meier | 72 | 0 → 0 | 0 → 0 | 3.33 → 2.82 | 2.29 | 0, 0 | shapes → shapes |
 | plots/two-panel | 128 | 0 → 0 | 10 → 0 | 32.46 → 18.64 | 16.19 | -1, 0 | picture → shapes |
-| plots/volcano | 1,547 | 0 → 0 | 2 → 3 | 13.56 → 11.69 | 11.63 | 0, 0 | picture → picture (over the cap) |
+| plots/volcano | 1,547 | 0 → 0 | 2 → 3 | 13.56 → 11.69 | 11.63 | 0, 0 | picture → picture |
 | schematics/clips | 46 → 55 | 5 → 1 | 0 → 0 | 57.93 → 23.51 | 23.5 | 0, -1 | picture → picture |
 | schematics/gradients-effects | 31 → 37 | 3 → 3 | 6 → 6 | 40.09 → 19.26 | 13.85 | 0, 0 | picture → picture |
 | schematics/illustrated-cell | 208 → 192 | 2 → 1 | 29 → 18 | 18.08 → 15.45 | 9.4 | 0, -1 | picture → picture |
-| schematics/markers | 36 → 60 | 0 → 0 | 20 → 0 | 24.82 → 0.36 | 0.03 | 0, 0 | picture → shapes |
-| schematics/pathway | 66 → 82 | 0 → 0 | 17 → 0 | 4.37 → 0.25 | 0.02 | 0, -1 | picture → shapes |
+| schematics/markers | 36 → 60 | 0 → 0 | 20 → 0 | 24.82 → 0.34 | 0.01 | 0, 0 | picture → shapes |
+| schematics/pathway | 66 → 82 | 0 → 0 | 17 → 0 | 4.37 → 0.23 | 0.02 | 0, -1 | picture → shapes |
 | upstream-engine/bio-motors-trees | 1,123 | 2 → 2 | 0 → 0 | 1.01 → 0.96 | 1.23 | 0, 0 | picture → picture |
 | upstream-engine/demo | 223 | 3 → 3 | 0 → 0 | 9.08 → 9.08 | 10.01 | 1, 0 | picture → picture |
 
-"Graphics differ" is LibreOffice's render before → after; the next column is PowerPoint's render of the same after deck. Every label is live text before and after (before, 10 of `two-panel`'s 31 labels and 2 of `volcano`'s 24 were split one glyph to a line).
+"Graphics differ" is LibreOffice's render before → after; the next column is PowerPoint's render of the same after deck. Every label is live text before and after (before, 10 of `two-panel`'s 31 labels and 2 of `volcano`'s 24 were split one glyph to a line). `volcano` stays a picture twice over: three dashed strokes cross a clip edge (the reason the rule gives, since it reads approximations before it counts objects), and it has 1,547 objects. Both tables in this document are printed by `svg/tables.py` from the run folders, so the numbers are the runs'.
 
-Notes on the harness's independent column, which is empty after the patches except for three readings of its own: for `two-panel` and `volcano` it reports "live text 26 of 31" and "22 of 24", because the patched converter writes a mathtext label in reading order ("Dose (μM)") while the harness matches the SVG's document order ("Dose (M)μ"): the labels are live and whole. For `markers` and `pathway` it reports "fills the SVG lacks", and for `kaplan-meier` "strokes", because a drawn arrowhead is a filled shape where the SVG's line has no fill, and a stroke cut exactly at a clip edge is written as its filled outline: those are the arrowhead and the cut line, not faults.
+Notes on the harness's independent column. For the 33 files the rule sends to native shapes it is empty after the patches, except for three readings of its own: `two-panel` reports "live text 26 of 31", because the patched converter writes a mathtext label in reading order ("Dose (μM)") while the harness matches the SVG's document order ("Dose (M)μ"): the labels are live and whole. `markers` and `pathway` report "fills the SVG lacks", and `kaplan-meier` "strokes", because a drawn arrowhead is a filled shape where the SVG's line has no fill, and a stroke cut exactly at a clip edge is written as its filled outline: those are the arrowhead and the cut line, not faults. For the six files that stay pictures it still lists what the converter also counts (filters, the pattern, and in `illustrated-cell` shapes hidden entirely by their clip).
 
-What the rule decides over the 39 files: before, 29 as shapes (20 of them the broken icons) and 10 as pictures; after, 33 as shapes and 6 as pictures, and every one of the 33 is within 3.5% graphics difference except `two-panel` (18.6% in LibreOffice, which lowers a whole line that holds a superscript; 16.2% in PowerPoint, where the labels sit right and the remainder was not tracked down).
+What the rule decides over the 39 files: before, 29 as shapes (20 of them the broken icons) and 10 as pictures; after, 33 as shapes and 6 as pictures, and every one of the 33 is within 3.5% graphics difference except `two-panel` (18.6% in LibreOffice, which lowers a whole line that holds a superscript; 16.2% in PowerPoint, where the labels sit about right and the remainder was not tracked down).
 
 Pictures, each row `original | before | after`:
 
@@ -67,14 +67,14 @@ Every file's picture and the full reports are rebuilt by the commands in [svg/RE
 
 ## What the patches change
 
-Eighteen patches against upstream, one topic each, in [third_party/schematic-figure-patches/](../third_party/schematic-figure-patches/README.md) with a description per patch ready for an upstream pull request. Upstream is a pinned submodule and is never edited; `apply.py` applies the patches to a copy. The maintainer decided to send them: they are upstream as one pull request of eighteen commits, [lgwrightlab/schematic-figure#1](https://github.com/lgwrightlab/schematic-figure/pull/1), opened 2026-11-28. Until it is merged the plugin must use a patched copy; when it is, the submodule moves to the merged commit and the patch files that landed are deleted.
+Nineteen patches against upstream, one topic each except the last, in [third_party/schematic-figure-patches/](../third_party/schematic-figure-patches/README.md) with a description per patch ready for an upstream pull request. Upstream is a pinned submodule and is never edited; `apply.py` applies the patches to a copy. The maintainer decided to send them: they are upstream as one pull request of nineteen commits, [lgwrightlab/schematic-figure#1](https://github.com/lgwrightlab/schematic-figure/pull/1), opened 2026-11-28. Until it is merged the plugin must use a patched copy; when it is, the submodule moves to the merged commit and the patch files that landed are deleted.
 
 | Patch | What it fixes | Graphics differ, before → after |
 |---|---|---|
 | 0001 markers | Arrowheads and other markers drawn from the marker's own geometry (start, mid, end), grouped with their line. Upstream draws every marker as one fixed triangle, so a T-bar (inhibition) reads as an arrow. | markers 24.8 → 0.36, pathway 4.4 → 0.25 |
 | 0002 clip-paths | Non-convex, compound, nested, transformed and bounding-box clips baked into the geometry by a polygon boolean in plain Python; clips with no effect detected. | clips 57.9 → 23.5 (the rest is text used as a clip, counted) |
 | 0003 fill-rule | Fills rebuilt where nonzero and evenodd differ. | |
-| 0004 gradients | `gradientTransform`, the true gradient line in the box, `href` inheritance, reflect and repeat. | gradients-effects 40.1 → 19.6 |
+| 0004 gradients | `gradientTransform`, the true gradient line in the box, `href` inheritance, reflect and repeat. | gradients-effects 40.1 → 19.3 |
 | 0005 text | `dx`, tspan styles, mathtext kept on one line, `dominant-baseline`, halos. | two-panel 32.5 → 18.6 |
 | 0006 root paint, currentColor, theme | Paint on the root `<svg>`, `currentColor`, and an optional mapping of a colour to a theme colour (`--theme-color currentColor=tx1`), so an icon follows the deck's theme. | Lucide icons 61 to 83 → 0 to 0.9 |
 | 0007 use, symbol, nested svg, images | `<use>` of a symbol, nested svg, mirrored images (matplotlib's `imshow`) kept with `flipV`. | heatmap 77.6 → 2.2 |
@@ -84,11 +84,12 @@ Eighteen patches against upstream, one topic each, in [third_party/schematic-fig
 | 0011 never fail, ranges | A zero viewBox or any exception inside a figure is counted instead of raised; objects outside the DrawingML coordinate ranges are dropped and counted. | |
 | 0012 percent-encoded ids | `url(#%E5%90%8D…)` found when the id is the decoded text (Illustrator with non-Latin layer names). | |
 | 0013 evenodd is exact | PowerPoint fills a freeform with several subpaths by even-odd alternation, as LibreOffice does (checked in PowerPoint), so an `evenodd` path is exact and no longer counted; large nonzero paths are rebuilt up to 40,000 points. | 7 of 40 sampled Bioicons no longer refused |
-| 0014 root viewport | The drawing is cut at the root viewport, as SVG does: many exported icons have ink outside their viewBox. | 11 of 40 sampled Bioicons |
+| 0014 root viewport | The drawing is cut at the root viewport, as SVG does: many exported icons have ink outside their viewBox. | 12 of 40 sampled Bioicons had ink outside their viewBox |
 | 0015 strokes cut exactly | A solid stroke crossed by a clip is written as its filled outline, so nothing shows past the edge (it loses line restyling; dashed strokes stay counted). | |
 | 0016 masks as clips | A mask made only of opaque white and black shapes is a clip in disguise and is applied as one; real fades stay `mask dropped`. | Reactome t3-t4 40.2 → 0.06 |
 | 0017 many-stop gradients | A gradient with more than 100 stops was dropped under a wrong warning. | |
-| 0018 sRGB blend | In-between stops so PowerPoint, which blends stops in linear light, draws the colours SVG defines (within 2 levels of 255; at most 32 per pair, 100 per gradient). | Reactome dcp1 in PowerPoint 25.1 → 0.0 |
+| 0018 sRGB blend | In-between stops so PowerPoint, which blends stops in linear light, draws the colours SVG defines (within 2 levels of 255, at most 100 stops per gradient; `color-interpolation` is ignored, as other renderers ignore it). | Reactome dcp1 in PowerPoint 25.1 → 0.0 |
+| 0019 review fixes | From the review of 0012 to 0018: hidden content inside a mask or clip paints nothing; the root viewport always cuts, whatever its `overflow`; a shadow reaching past the edge is counted; the polygon boolean has a point budget (20,000 an object, 100,000 a figure) and counts what it leaves uncut; an id matches exactly before it is percent-decoded. | |
 
 Not done: a per-group fallback to a picture (the smallest group that cannot be drawn kept as a picture while the rest stays native). Upstream's only rasteriser is headless Chrome driven for whole figures, and a per-group use of it could not be made solid, so text clips, masks, glow and blur stay counted in `warn` and the whole figure becomes a picture. In the plugin this is easier than upstream: it already has a rasteriser.
 
@@ -113,7 +114,7 @@ The list in (2) is an allowlist of one (`SMALL_APPROX`: a dash pattern's phase).
 
 **The rule is only as good as the converter's counting.** It reads the report and nothing else. On the unpatched upstream converter it says "shapes: nothing dropped" for all 20 Lucide icons, which are in fact drawn as black blobs, because upstream counts nothing there. The patches close every silent loss found so far: on this test set the harness's independent column is empty after them (apart from its two reading artefacts), and the review of this work found further ones (colour names drawn black, filter primitives beside a shadow, coordinates out of range, a crash on CSS custom properties) that patches 0009 to 0011 now count. That is evidence, not proof, that nothing else is dropped silently. So the rule ships with the patched converter or not at all, and a later insert tool should keep the harness's independent check as a test on the converter it bundles.
 
-**The cap: 400 objects** (shapes, text boxes and pictures; groups are not counted). On the test set, icons make 1 to 11 objects, flat schematics 37 to 82, plots 72 to 128, a shaded illustration 191 to 223, and two files are over 1,000 (a 1,500-point scatter, a dense figure from upstream's engine). PowerPoint opens and exports both, so the cap is about what stays pleasant to select, edit and animate, not about what PowerPoint can load. Nothing in the set lies between 223 and 1,123, so 400 is a choice inside that gap, taken from the plan's figure: it has not been tuned by editing figures of 300 to 800 shapes in PowerPoint.
+**The cap: 400 objects** (shapes, text boxes and pictures; groups are not counted). On the test set, icons make 1 to 11 objects, flat schematics 37 to 82, plots 72 to 128, a shaded illustration 192 to 223, and two files are over 1,000 (a 1,500-point scatter, a dense figure from upstream's engine). PowerPoint opens and exports both, so the cap is about what stays pleasant to select, edit and animate, not about what PowerPoint can load. Nothing in the set lies between 223 and 1,123, so 400 is a choice inside that gap, taken from the plan's figure: it has not been tuned by editing figures of 300 to 800 shapes in PowerPoint.
 
 ## SVG as a picture
 
@@ -147,32 +148,32 @@ A missing or web font falls back to a sans-serif, so label widths change. The ea
 
 PowerPoint for Mac 16.115.2 on macOS 27.2, scripted with AppleScript: each deck opened in the background, exported with `save as PDF` beside itself, and closed by name without saving. The PDF was scored by the same harness (`--rendered-pdf`) against the same resvg reference; the numbers are in the table above.
 
-Every deck from the patched converter opened with no repair prompt and exported: the controls, the 20 icons, the filled icons, the schematics, the plots, the 223-object and 1,123-object figures from upstream's engine, the 1,547-object scatter, all 39 files in one deck, and the 108 sampled pack icons below.
+Every deck from the final converter (all nineteen patches) opened and exported: one deck per test group, all 39 files in one deck (39 pages), the 1,123-object and 1,547-object figures each alone on a slide, one deck per pack for the 108 sampled icons below, and two gradient probes, one of them a gradient with 100 stops. "Opened" means the deck appeared in PowerPoint's list of open presentations within seconds of `open` and its export wrote the PDF; a repair prompt would have stopped the script, as the file-access prompt did once. Nobody watched the screen.
 
-PowerPoint is the closer of the two renderers on almost every file, and labels sit within 1 px of the original at 1600 px slide width (1 px is 0.6 pt on a 13.33 inch slide), including the superscript labels that LibreOffice lowers ([img/shapes-two-panel-powerpoint.jpg](img/shapes-two-panel-powerpoint.jpg): original, patched in LibreOffice, patched in PowerPoint).
+PowerPoint is the closer of the two renderers on almost every file. Labels: the median offset from the original is 0 or 1 px on every file except the five-label control (2 px high), at 1600 px slide width (1 px is 0.6 pt on a 13.33 inch slide); single labels are up to 3 px off, and one in `two-panel` 7 px. The superscript labels that LibreOffice lowers sit right ([img/shapes-two-panel-powerpoint.jpg](img/shapes-two-panel-powerpoint.jpg): original, patched in LibreOffice, patched in PowerPoint).
 
 Three things only PowerPoint could show:
 
-- **Gradient colours.** PowerPoint interpolates between gradient stops in linear light, SVG and LibreOffice in sRGB. Before patch 0018 an icon with one teal to yellow gradient scored 0.0% in LibreOffice and 25.1% in PowerPoint; after it, 0.0% in both ([img/shapes-gradient-blend-powerpoint.jpg](img/shapes-gradient-blend-powerpoint.jpg): top before, bottom after; original, LibreOffice, PowerPoint). A sheet of gradients beside strips of the expected colours matches in PowerPoint, including a `color-interpolation="linearRGB"` gradient, which gets no extra stops.
-- **Fill rule.** A freeform with several subpaths is filled by even-odd alternation in PowerPoint, as in LibreOffice, whatever the winding. So `evenodd` paths are exact, and overlapping `nonzero` subpaths are what must be rebuilt (0003, 0013).
-- **Tile rectangles do not stretch a radial gradient**, which is why the elliptical-gradient patch was dropped.
+- **Gradient colours.** PowerPoint interpolates between gradient stops in linear light, SVG and LibreOffice in sRGB. Before patch 0018 an icon with one teal to yellow gradient scored 0.0% in LibreOffice and 25.1% in PowerPoint; after it, 0.0% in both ([img/shapes-gradient-blend-powerpoint.jpg](img/shapes-gradient-blend-powerpoint.jpg): top before, bottom after; original, LibreOffice, PowerPoint). A sheet of gradients beside strips of the expected colours matches in PowerPoint by eye (it was not scored), and so does a gradient written with the full 100 stops.
+- **Fill rule.** A freeform with several subpaths is filled by even-odd alternation in PowerPoint, as in LibreOffice, whatever the winding (one probe, looked at, not scored). So `evenodd` paths are exact, and overlapping `nonzero` subpaths are what must be rebuilt (0003, 0013).
+- **Tile rectangles do not stretch a radial gradient** (one probe, looked at), which is why the elliptical-gradient patch was dropped.
 
 ## Real icons from the packs
 
-A fixed sample from the six packs built after the first measurement (every n-th icon by name; 108 files), converted with the eighteen patches. "Native" is what the rule decides. The three figures are the median, the 90th percentile and the worst "graphics differ" over the native icons.
+A fixed sample from the six packs built after the first measurement (every n-th icon by name; 108 files), converted with the nineteen patches. "Native" is what the rule decides. The three figures are the median, the 90th percentile (nearest rank) and the worst "graphics differ" over the native icons, against resvg's render of the SVG.
 
 | Pack | Sampled | Native | LibreOffice (%) | PowerPoint (%) | Kept as pictures because |
 |---|---|---|---|---|---|
-| Bioicons | 40 | 31 | 1.22 / 5.25 / 10.06 | 1.27 / 4.55 / 9.18 | 6 have 401 to 1,636 objects, 1 elliptical radial gradient, 1 group opacity, 1 gradient id the converter cannot resolve |
-| Reactome | 30 | 24 | 0.04 / 0.77 / 3.17 | 0.01 / 0.27 / 0.97 | 4 elliptical radial gradients, 2 masks that are real fades |
-| Health Icons | 12 | 12 | 0 / 0 / 0 | 0 / 0 / 0 | |
-| Tabler | 12 | 12 | 0 / 0 / 0.64 | 0 / 0 / 0 | |
-| Material Symbols | 12 | 12 | 0 / 0 / 0 | 0 / 0 / 0 | |
-| Phosphor | 2 | 2 | 0 / 0 / 0 | 0 / 0 / 0 | |
+| Bioicons | 40 | 31 | 1.22 / 5.27 / 10.06 | 1.27 / 5.22 / 9.18 | 6 have 401 to 1,636 objects, 1 has an elliptical radial gradient, 1 a gradient id the converter cannot resolve, 1 group opacity over its children |
+| Reactome | 30 | 24 | 0.04 / 0.77 / 3.17 | 0.01 / 0.29 / 0.97 | 4 have an elliptical radial gradient, 2 have a mask that is a real fade |
+| Health Icons | 12 | 12 | 0 / 0 / 0 | 0 / 0 / 0 |  |
+| Material Symbols | 12 | 12 | 0 / 0 / 0 | 0 / 0 / 0 |  |
+| Tabler | 12 | 12 | 0 / 0.35 / 0.64 | 0 / 0 / 0 |  |
+| Phosphor | 2 | 2 | 0 / 0 / 0 | 0 / 0 / 0 |  |
 
-With the first eleven patches the same sample gave 24 native Bioicons and 18 native Reactome icons; patches 0012 to 0018 came from what those icons showed. The worst native Bioicons scores are thin outlines a fraction of a pixel off, not missing parts ([img/shapes-real-icons.jpg](img/shapes-real-icons.jpg): original and converted for four of them). Only two Phosphor icons were sampled because the sampling kept one file per name across its six weights. The sample was taken from the packs as first built; the later rebuild changed which icons are excluded, not the drawings.
+With the first eleven patches the same sample gave 24 native Bioicons and 18 native Reactome icons; patches 0012 to 0018 came from what those icons showed, and 0019 from the review of them. The worst native Bioicons scores are thin outlines a fraction of a pixel off, not missing parts ([img/shapes-real-icons.jpg](img/shapes-real-icons.jpg): original and converted for four of them). Only two Phosphor icons were sampled because the sampling kept one file per name across its six weights. The sample was taken from the packs as first built; the later rebuild changed which icons are excluded, not the drawings.
 
-Bioicons is the set where the cap matters: about one sampled icon in seven is a detailed drawing of 400 to 1,600 objects. Those go onto a slide as SVG pictures.
+Bioicons is the set where the cap matters: 6 of the 40 sampled icons are detailed drawings of 401 to 1,636 objects. Those go onto a slide as SVG pictures.
 
 
 **What made PowerPoint hang.** The unpatched converter's `plots/two-panel` slide, and only that one of the 39: 58 paragraphs with a negative line spacing (`a:spcPct` down to -13780), which upstream derives from the upward step between math-text glyphs. As a single-slide deck it never appeared after `open`, and PowerPoint opened no other file afterwards (an untitled window with no presentation is left behind) until it was quit and started again. Inside a 5-slide or 39-slide deck the deck opened, `save as PDF` returned at once and wrote nothing, and the presentation closed by itself. Seen twice, the second time on purpose with one slide at a time; the other four unpatched plots opened and exported. The schema's range for that value starts at 0, and patch 0011 now refuses to write anything outside its range.
@@ -186,11 +187,14 @@ python svg/measure.py --out /tmp/svgm/after --converter /tmp/svgm/patched/tools 
 python svg/measure.py --out /tmp/svgm/after-ppt --converter /tmp/svgm/patched/tools \
   --rendered-pdf /tmp/svgm/svgm-after.pdf --renderer-name powerpoint --slide-order /tmp/svgm/svgm-after.slide-order.json \
   --compare /tmp/svgm/after
+python svg/tables.py testset --before /tmp/svgm/before --after /tmp/svgm/after --powerpoint /tmp/svgm/after-ppt
 ```
 
 ## Not verified
 
 - In PowerPoint the patched decks were checked through its PDF export and the harness's numbers, plus a look at the plots, two gradient sheets and the icons that scored worst. Text outlines and halos, flipped pictures and the radial gradient mapping were not each inspected by eye, and nothing was edited by hand in PowerPoint (ungrouping, recolouring, animating a part).
+- What resvg takes for truth where renderers differ: a fragment written with percent-encoding (`url(#my%20grad)`) is resolved by the converter, as browsers do, and not by resvg, so such an icon scores as different although it is drawn as a browser draws it.
+- Very large paths: one object of more than 20,000 points, or a figure needing more than 100,000 in cuts, is left uncut and counted, so it becomes a picture; the budget keeps the slowest measured object under 3 s and was not tuned further.
 - Whether other out-of-range values also hang PowerPoint. One was found (negative line spacing); patch 0011 keeps every value it writes inside its DrawingML range, but only that one was tried in PowerPoint.
 - PowerPoint for Windows and PowerPoint on the web, for both the SVG picture and the converted shapes. PowerPoint's editing view as distinct from the slide show. "Convert to Shape" on an SVG picture.
 - Chimaera's own viewer on any of these decks.

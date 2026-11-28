@@ -466,11 +466,14 @@ class NeverFails(unittest.TestCase):
         self.assertEqual(res.warn['conversion failed (ZeroDivisionError): figure not drawn'], 1)
 
     def test_out_of_range_shapes_are_dropped_and_counted(self):
-        res = convert(svg('<g transform="scale(1e30)"><rect width="1" height="1"/></g><rect width="5" height="5"/>',
-                          extra='overflow="visible"'))
+        # a shape is cut at the viewport first (0014), so a font size is what stays out of range
+        res = convert(svg('<text x="1" y="99" font-size="1e9">A</text><rect width="5" height="5"/>'))
         self.assertEqual(res.warn['shape outside the drawable range dropped'], 1)
         self.assertEqual(len(res.all(P + 'sp')), 1)
-        for e in res.xml.iter(A + 'ext'):
+        for e in res.xml.iter(A + 'rPr'):
+            self.assertLessEqual(int(e.get('sz')), 400000)
+        big = convert(svg('<g transform="scale(1e30)"><rect width="1" height="1"/></g>'))
+        for e in big.xml.iter(A + 'ext'):
             self.assertLessEqual(int(e.get('cx')), 2147483647)
 
     def test_every_probe_and_test_file_converts(self):
@@ -547,7 +550,12 @@ class RealIconGaps(unittest.TestCase):
         res = convert(svg('<path d="%s" fill="#06c" fill-rule="evenodd"/>' % frame))
         self.assertEqual(sum(res.approx.values()), 0)
         self.assertNotIn('fills rebuilt for their fill-rule', res.stats)          # written as it is
-        self.assertIsNone(conv.rings_may_differ([[(0, 0), (1, 0), (1, 1)]] * 2, limit=3))
+        n = conv.BOOL_OBJECT_POINTS // 2 + 500
+        ring = lambda cx: ' '.join('%s%.3f,%.3f' % ('M' if k == 0 else 'L', cx + 30 * math.cos(2 * math.pi * k / n),
+                                   50 + 30 * math.sin(2 * math.pi * k / n)) for k in range(n)) + ' Z'
+        big = convert(svg('<path d="%s %s" fill="#06c"/>' % (ring(40), ring(60))))
+        self.assertEqual(big.approx['fill-rule nonzero: path too large to check, overlaps drawn even-odd'], 1)
+        self.assertNotIn('fills rebuilt for their fill-rule', big.stats)
 
     def test_root_viewport_cuts_and_drops(self):
         res = convert(svg('<rect x="50" y="50" width="100" height="20" fill="#06c"/>'
@@ -558,8 +566,10 @@ class RealIconGaps(unittest.TestCase):
         self.assertEqual([g.get('prst') for g in res.all(A + 'prstGeom')], ['ellipse'])   # inside: untouched
         sp = [x for x in res.all(P + 'sp') if x.find('.//' + A + 'custGeom') is not None][0]
         self.assertLessEqual(max(p[0] for p in custgeom_points(sp, res)), 100.01)
-        vis = convert(svg('<rect x="50" y="50" width="100" height="20"/>', extra='overflow="visible"'))
-        self.assertNotIn('objects cut by the viewport', vis.stats)
+        for extra in ('overflow="visible"', 'style="overflow:visible"'):   # ignored: an SVG image is always cut
+            vis = convert(svg('<rect x="50" y="50" width="100" height="20"/>', extra=extra))
+            sp = [x for x in vis.all(P + 'sp') if x.find('.//' + A + 'custGeom') is not None][0]
+            self.assertLessEqual(max(p[0] for p in custgeom_points(sp, vis)), 100.01)
 
     def test_stroke_region_area(self):
         band = conv.stroke_region([([(0, 0), (10, 0)], False)], 1.0)
@@ -621,8 +631,8 @@ class GradientBlend(unittest.TestCase):
     def test_subdivision_reaches_the_tolerance(self):
         for a, b in self.PAIRS:
             with self.subTest(a + b):
-                out, added, short = conv.srgb_stops([(0.0, a, 1.0), (1.0, b, 1.0)])
-                self.assertFalse(short)
+                out, added, residual = conv.srgb_stops([(0.0, a, 1.0), (1.0, b, 1.0)])
+                self.assertLessEqual(residual, conv.BLEND_TOL)
                 self.assertGreater(added, 0)
                 for (p0, c0, _), (p1, c1, _) in zip(out, out[1:]):
                     self.assertLessEqual(conv.blend_error(c0, c1, 1), conv.BLEND_TOL + 1.0)
@@ -643,19 +653,99 @@ class GradientBlend(unittest.TestCase):
         self.assertLessEqual(len(out), conv.BLEND_TOTAL_CAP)
         self.assertEqual([(p, c) for p, c, _ in out].count((0.3, '0000FF')), 1)     # the hard stop is kept
 
-    def test_deck_has_in_between_stops_and_linear_rgb_has_none(self):
+    def test_deck_has_in_between_stops_linear_rgb_too(self):
         g = ('<defs><linearGradient id="s"><stop offset="0" stop-color="#005981"/><stop offset="1" '
              'stop-color="#EEBA23"/></linearGradient><linearGradient id="l" color-interpolation="linearRGB">'
              '<stop offset="0" stop-color="#005981"/><stop offset="1" stop-color="#EEBA23"/></linearGradient></defs>')
         res = convert(svg(g + '<rect width="100" height="40" fill="url(#s)"/>'
                           '<rect y="50" width="100" height="40" fill="url(#l)"/>'))
         counts = [len(gl.findall(A + 'gs')) for gl in res.all(A + 'gsLst')]
-        self.assertEqual(counts[1], 2)
+        self.assertEqual(counts[0], counts[1])                 # color-interpolation is ignored (0019)
         self.assertGreater(counts[0], 8)
-        self.assertEqual(res.stats['gradients given in-between stops for sRGB blending'], 1)
+        self.assertEqual(res.stats['gradients given in-between stops for sRGB blending'], 2)
         mid = res.all(A + 'gsLst')[0].findall(A + 'gs')[len(res.all(A + 'gsLst')[0]) // 2]
         self.assertEqual(int(mid.get('pos')), 50000)
         self.assertEqual(mid.find(A + 'srgbClr').get('val'), conv.mix_rgb('005981', 'EEBA23', 0.5))
+
+
+
+class ReviewFixes(unittest.TestCase):
+    """0019: the fixes from the review of 0012-0018."""
+
+    def test_hidden_mask_content_paints_nothing(self):
+        for hide in ('visibility="hidden"', 'style="visibility:hidden"', 'class="h"'):
+            with self.subTest(hide):
+                res = convert(svg('<style>.h{visibility:hidden}</style><defs><mask id="m"><rect width="100" '
+                                  'height="100" fill="white"/><rect width="50" height="100" fill="black" %s/>'
+                                  '</mask></defs><rect width="100" height="100" fill="#36c" mask="url(#m)"/>' % hide))
+                self.assertEqual(res.stats['masks applied as clips'], 1)
+                self.assertEqual([g.get('prst') for g in res.all(A + 'prstGeom')], ['rect'])     # nothing cut
+        inherited = convert(svg('<defs><mask id="m"><rect width="100" height="100" fill="white"/><g '
+                                'visibility="hidden"><rect width="50" height="100" fill="black"/></g></mask></defs>'
+                                '<rect width="100" height="100" fill="#36c" mask="url(#m)"/>'))
+        self.assertEqual([g.get('prst') for g in inherited.all(A + 'prstGeom')], ['rect'])
+
+    def test_hidden_clip_child_adds_nothing(self):
+        res = convert(svg('<defs><clipPath id="c"><rect width="50" height="100"/><rect x="50" width="50" '
+                          'height="100" visibility="hidden"/></clipPath></defs>'
+                          '<rect width="100" height="100" fill="#36c" clip-path="url(#c)"/>'))
+        sp = [x for x in res.all(P + 'sp') if x.find('.//' + A + 'custGeom') is not None][0]
+        self.assertLessEqual(max(p[0] for p in custgeom_points(sp, res)), 50.01)
+
+    def test_shadow_past_the_edge_is_counted(self):
+        res = convert(svg('<defs><filter id="f"><feDropShadow dx="20" dy="20" stdDeviation="4"/></filter></defs>'
+                          '<rect x="60" y="60" width="30" height="30" fill="#36c" filter="url(#f)"/>'))
+        self.assertEqual(res.approx['shadow reaching past the edge of the figure kept'], 1)
+
+    def test_point_budget_at_the_viewport(self):
+        n = conv.BOOL_OBJECT_POINTS + 1000
+        d = ' '.join('%s%.3f,%.3f' % ('M' if k == 0 else 'L', 60 + 50 * math.cos(2 * math.pi * k / n),
+                                       50 + 50 * math.sin(2 * math.pi * k / n)) for k in range(n)) + ' Z'
+        res = convert(svg('<path d="%s" fill="#06c"/>' % d))
+        self.assertEqual(res.warn['object too large to cut at the viewport, drawn whole'], 1)
+
+    def test_color_interpolation_is_ignored(self):
+        g = ('<defs><linearGradient id="l" color-interpolation="linearRGB"><stop offset="0" stop-color="#005981"/>'
+             '<stop offset="1" stop-color="#EEBA23"/></linearGradient></defs>')
+        res = convert(svg(g + '<rect width="100" height="40" fill="url(#l)"/>'))
+        self.assertGreater(len(res.all(A + 'gs')), 8)
+
+    def test_stop_budget_goes_where_needed_and_small_residual_is_not_counted(self):
+        stops = [(k / 11.0, '000000' if k % 2 else 'FFFFFF', 1.0) for k in range(12)]
+        out, added, residual = conv.srgb_stops(stops)
+        self.assertLessEqual(len(out), conv.BLEND_TOTAL_CAP)
+        self.assertLessEqual(residual, conv.BLEND_VISIBLE)
+        parts = [sum(1 for p_, _, _ in out if a[0] < p_ < b[0]) + 1 for a, b in zip(stops, stops[1:])]
+        self.assertLessEqual(max(parts) - min(parts), 1)                  # spread evenly, not first come
+        g = '<defs><linearGradient id="z">%s</linearGradient></defs>' % ''.join(
+            '<stop offset="%g" stop-color="#%s"/>' % (p_, c) for p_, c, _ in stops)
+        res = convert(svg(g + '<rect width="100" height="40" fill="url(#z)"/>'))
+        self.assertFalse([k for k in res.approx if k.startswith('gradient blend')])
+
+    def test_exact_id_first_and_ids_not_trimmed(self):
+        res = convert(svg('<defs><clipPath id="cA"><rect width="50" height="100"/></clipPath><clipPath id="c%41">'
+                          '<rect x="50" width="50" height="100"/></clipPath></defs>'
+                          '<circle cx="50" cy="50" r="40" fill="#36c" clip-path="url(#c%41)"/>'))
+        sp = [x for x in res.all(P + 'sp') if x.find('.//' + A + 'custGeom') is not None][0]
+        self.assertGreaterEqual(min(p[0] for p in custgeom_points(sp, res)), 49.99)
+        sp_ = convert(svg('<defs><linearGradient id=" g "><stop offset="0" stop-color="#f00"/><stop offset="1" '
+                          'stop-color="#00f"/></linearGradient></defs><rect width="10" height="10" fill="url(#g)"/>'))
+        self.assertEqual(sp_.all(A + 'gradFill'), [])
+        self.assertEqual(sp_.warn['gradient: unknown id'], 1)
+
+    def test_many_stop_gradient_is_kept(self):
+        g = '<defs><linearGradient id="s">%s</linearGradient></defs>' % ''.join(
+            '<stop offset="%g" stop-color="#%02X%02X80"/>' % (k / 191.0, k, 255 - k) for k in range(192))
+        res = convert(svg(g + '<rect width="100" height="40" fill="url(#s)"/>'))
+        self.assertEqual(sum(res.warn.values()), 0)
+        self.assertEqual(sum(res.approx.values()), 0)
+        self.assertLessEqual(len(res.all(A + 'gs')), 100)
+        self.assertGreater(len(res.all(A + 'gs')), 1)
+
+    def test_no_path_of_moves_alone(self):
+        res = convert(svg('<path d="M10 10 M20 20 M30 30" fill="#06c" stroke="#000"/>'))
+        for path in res.all(A + 'path'):
+            self.assertTrue([k for k in path if conv.local(k.tag) != 'moveTo'])
 
 
 if __name__ == '__main__':
