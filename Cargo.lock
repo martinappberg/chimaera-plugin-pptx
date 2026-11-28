@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "chimaera-plugin-pptx"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "chimaera-plugin-api",
  "hayro",

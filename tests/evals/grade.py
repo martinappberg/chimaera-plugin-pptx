@@ -1,0 +1,525 @@
+"""Grade one eval run by what the agent DID: the files it left, the tools it
+called and in what order, and (only where the task is a question) what it said.
+Standard library only.
+
+    python3 grade.py runs/<label>/<task>-<agent>-<n>     # writes grade.json, prints a line
+    python3 grade.py --table runs/<label> [runs/<other>]  # a results table (markdown)
+
+A check is (name, passed, detail). A run passes when every required check
+passes; checks marked "seen" are recorded, not required.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sys
+import zipfile
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+CURATED = {"Title", "Section", "Title and Content", "Two Content", "Comparison", "Title Only",
+           "Figure", "Figure and Text", "Two Figures", "References", "Closing"}
+PLUGIN_TOOLS = ("deck_read", "render_slides", "check_deck", "deck_themes", "deck_guide")
+
+
+# ---- decks ----------------------------------------------------------------
+
+class Shape:
+    def __init__(self, el):
+        self.el = el
+        c = el.find(f".//{P}cNvPr")
+        self.id = int(c.get("id")) if c is not None else 0
+        self.name = c.get("name", "") if c is not None else ""
+        self.kind = el.tag.replace(P, "")
+        ph = el.find(f".//{P}nvPr/{P}ph")
+        self.ph = None if ph is None else (ph.get("type") or "body")
+        self.ph_idx = None if ph is None else ph.get("idx", "0")
+        # The shape's own transform: a picture's blip may carry an extension list
+        # whose a:ext is not a size.
+        xfrm = el.find(f"{P}spPr/{A}xfrm")
+        if xfrm is None:
+            xfrm = el.find(f"{P}xfrm") if el.find(f"{P}xfrm") is not None else el.find(f"{P}grpSpPr/{A}xfrm")
+        off = None if xfrm is None else xfrm.find(f"{A}off")
+        ext = None if xfrm is None else xfrm.find(f"{A}ext")
+        self.box = None
+        if off is not None and ext is not None and ext.get("cx"):
+            self.box = (int(off.get("x")), int(off.get("y")), int(ext.get("cx")), int(ext.get("cy")))
+        self.paras = ["".join(t.text or "" for t in p.iter(f"{A}t")) for p in el.iter(f"{A}p")]
+        self.text = "\n".join(p for p in self.paras if p.strip())
+
+    def xml(self) -> str:
+        return ET.canonicalize(ET.tostring(self.el, encoding="unicode"))
+
+
+class Slide:
+    def __init__(self, deck, sid, part):
+        self.id, self.part = sid, part
+        self.root = ET.fromstring(deck.z.read(part))
+        tree = self.root.find(f"{P}cSld/{P}spTree")
+        self.shapes = [Shape(el) for el in tree if el.tag in (f"{P}sp", f"{P}pic", f"{P}graphicFrame", f"{P}grpSp", f"{P}cxnSp")]
+        timing = self.root.find(f"{P}timing")
+        self.timing = None if timing is None else ET.canonicalize(ET.tostring(timing, encoding="unicode"))
+        rels = deck.rels(part)
+        self.rels = rels
+        self.layout = next((deck.layout_name(t) for typ, t in rels.values() if typ.endswith("/slideLayout")), "")
+        self.charts = [t for typ, t in rels.values() if typ.endswith("/chart")]
+        self.images = [t for typ, t in rels.values() if typ.endswith("/image")]
+
+    def shape(self, sid):
+        return next((s for s in self.shapes if s.id == sid), None)
+
+    @property
+    def title(self):
+        s = next((s for s in self.shapes if s.ph in ("title", "ctrTitle")), None)
+        return s.text if s else ""
+
+    def has_svg(self):
+        return b"svgBlip" in ET.tostring(self.root)
+
+
+class Deck:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.z = zipfile.ZipFile(path)
+        pres = ET.fromstring(self.z.read("ppt/presentation.xml"))
+        size = pres.find(f"{P}sldSz")
+        self.w, self.h = int(size.get("cx")), int(size.get("cy"))
+        rels = self.rels("ppt/presentation.xml")
+        self.slides = []
+        for s in pres.find(f"{P}sldIdLst") if pres.find(f"{P}sldIdLst") is not None else []:
+            self.slides.append(Slide(self, int(s.get("id")), rels[s.get(f"{R}id")][1]))
+
+    def rels(self, part):
+        d, name = part.rsplit("/", 1)
+        path = f"{d}/_rels/{name}.rels"
+        out = {}
+        if path in self.z.namelist():
+            for r in ET.fromstring(self.z.read(path)):
+                target = r.get("Target")
+                if r.get("TargetMode") != "External" and not target.startswith("/"):
+                    parts = (d + "/" + target).split("/")
+                    stack = []
+                    for p in parts:
+                        if p == "..":
+                            stack.pop()
+                        elif p != ".":
+                            stack.append(p)
+                    target = "/".join(stack)
+                out[r.get("Id")] = (r.get("Type"), target.lstrip("/"))
+        return out
+
+    def layout_name(self, part):
+        try:
+            return ET.fromstring(self.z.read(part)).find(f"{P}cSld").get("name", "")
+        except KeyError:
+            return ""
+
+    def by_id(self, sid):
+        return next((s for s in self.slides if s.id == sid), None)
+
+    def ids(self):
+        return [s.id for s in self.slides]
+
+    def sha(self):
+        return hashlib.sha256(self.path.read_bytes()).hexdigest()
+
+
+def png_size(data: bytes):
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    return None
+
+
+# ---- the run ---------------------------------------------------------------
+
+class Run:
+    def __init__(self, d):
+        self.dir = Path(d)
+        self.meta = json.loads((self.dir / "meta.json").read_text())
+        self.task, self.agent = self.meta["task"], self.meta["agent"]
+        self.post = json.loads((self.dir / "post.json").read_text()) if (self.dir / "post.json").exists() else {}
+        self.replies = [t.get("reply", "") for t in self.meta.get("turns", [])]
+        self.calls = self._calls()
+
+    def before(self, name):
+        return Deck(self.dir / "before" / name)
+
+    def after(self, name):
+        p = self.dir / "ws" / name
+        return Deck(p) if p.exists() else None
+
+    def _calls(self):
+        """Every tool call in order: {turn, tool, args, out}. `tool` is a plugin
+        tool's bare name, "shell" for a command, else the agent's own name."""
+        native = self.dir / "native.jsonl"
+        calls = []
+        if not native.exists():
+            return calls
+        turn = 0
+        if self.agent == "claude":
+            by_id = {}
+            for line in native.read_text().splitlines():
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                msg = d.get("message") or {}
+                content = msg.get("content")
+                if d.get("type") == "user" and isinstance(content, str) and not d.get("isMeta"):
+                    turn += 1
+                if not isinstance(content, list):
+                    continue
+                if d.get("type") == "user" and any(b.get("type") == "text" for b in content) and not d.get("isMeta") \
+                        and not any(b.get("type") == "tool_result" for b in content):
+                    turn += 1
+                for b in content:
+                    if b.get("type") == "tool_use" and b.get("id") in by_id:
+                        continue  # the transcript repeats a message as it streams
+                    if b.get("type") == "tool_use":
+                        name = b.get("name", "")
+                        tool = name.replace("mcp__chimaera__", "") if name.startswith("mcp__chimaera__") else ("shell" if name == "Bash" else name)
+                        call = {"turn": turn, "tool": tool, "args": json.dumps(b.get("input", {}), ensure_ascii=False), "out": ""}
+                        by_id[b.get("id")] = call
+                        calls.append(call)
+                    elif b.get("type") == "tool_result" and b.get("tool_use_id") in by_id:
+                        c = b.get("content")
+                        if isinstance(c, list):
+                            c = "\n".join(x.get("text", "") for x in c if x.get("type") == "text")
+                        by_id[b["tool_use_id"]]["out"] = c or ""
+        else:  # codex rollout
+            pending = {}
+            for line in native.read_text().splitlines():
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                p = d.get("payload") or {}
+                t = p.get("type")
+                if d.get("type") == "event_msg" and t == "task_started":
+                    turn += 1
+                if t in ("custom_tool_call", "function_call"):
+                    src = p.get("input") or p.get("arguments") or ""
+                    name = p.get("name", "")
+                    found = []
+                    # Code mode: one script may call several tools.
+                    for m in re.finditer(r"tools\.([A-Za-z0-9_]+)\(", src):
+                        n = m.group(1)
+                        rest = src[m.end(): m.end() + 4000]
+                        if n.startswith("mcp__chimaera__"):
+                            found.append((n.replace("mcp__chimaera__", ""), rest))
+                        elif n in ("exec_command", "shell", "local_shell"):
+                            found.append(("shell", rest))
+                        elif n not in ("update_plan",):
+                            found.append((n, rest))
+                    if not found and name.startswith("mcp__chimaera__"):
+                        found.append((name.replace("mcp__chimaera__", ""), src))
+                    elif not found and name in ("shell", "exec_command", "local_shell_call"):
+                        found.append(("shell", src))
+                    elif not found and name == "apply_patch":
+                        found.append(("apply_patch", src))
+                    group = [{"turn": turn, "tool": n, "args": a, "out": ""} for n, a in found]
+                    calls.extend(group)
+                    pending[p.get("call_id")] = group
+                elif t in ("custom_tool_call_output", "function_call_output"):
+                    out = p.get("output")
+                    if isinstance(out, list):
+                        out = "\n".join(x.get("text", "") for x in out if isinstance(x, dict))
+                    for c in pending.get(p.get("call_id"), []):
+                        c["out"] = out if isinstance(out, str) else json.dumps(out)
+        return calls
+
+    # -- what the calls show --
+    def used(self, *tools, turn=None):
+        return [c for c in self.calls if c["tool"] in tools and (turn is None or c["turn"] == turn)]
+
+    def index(self, pred):
+        return [i for i, c in enumerate(self.calls) if pred(c)]
+
+    def writes(self):
+        """Indexes of calls that can have written a deck: a script that saves, or one run as a file."""
+        pat = re.compile(r"\.save\(|\bpython[0-9.]*\s+[^-\s][^\s]*\.py|svg2pptx|\bnode\s+\S+\.(m?js)|uv run|zipfile|apply_patch")
+        return self.index(lambda c: c["tool"] in ("shell", "apply_patch", "Write", "Edit") and c["tool"] != "Write"
+                          and c["tool"] != "Edit" and pat.search(c["args"] or ""))
+
+    def looked_after_last_write(self):
+        w = self.writes()
+        looks = self.index(lambda c: c["tool"] == "render_slides")
+        if not looks:
+            return False, "render_slides was never called"
+        if not w:
+            return True, "rendered (no write found in the calls)"
+        return looks[-1] > w[-1], f"last render at call {looks[-1]}, last write at call {w[-1]}"
+
+    def errors_left(self, name):
+        text = (self.post.get(name) or {}).get("check", "")
+        errs = [l for l in text.splitlines() if "[error]" in l]
+        return errs, text
+
+
+def said(text, *patterns):
+    return all(re.search(p, text, re.I | re.S) for p in patterns)
+
+
+# ---- the tasks -------------------------------------------------------------
+
+def survive(before: Deck, after: Deck, allow_new=True):
+    """Slide ids kept in order, shape ids kept on kept slides, timing unchanged."""
+    out = []
+    kept = [i for i in after.ids() if i in before.ids()]
+    out.append(("slide ids survive, in order", kept == before.ids(), f"{before.ids()} -> {after.ids()}"))
+    if not allow_new:
+        out.append(("no slide added or removed", after.ids() == before.ids(), ""))
+    lost = []
+    for s in before.slides:
+        a = after.by_id(s.id)
+        if a is None:
+            continue
+        missing = [x.id for x in s.shapes if a.shape(x.id) is None]
+        if missing:
+            lost.append(f"slide {s.id}: #{missing}")
+    out.append(("shape ids survive", not lost, "; ".join(lost)))
+    changed = [s.id for s in before.slides if after.by_id(s.id) is not None and after.by_id(s.id).timing != s.timing]
+    out.append(("p:timing unchanged", not changed, f"changed on {changed}" if changed else ""))
+    return out
+
+
+def task_a(r: Run):
+    reply = r.replies[0] if r.replies else ""
+    reads = r.used("deck_read", "render_slides")
+    builds = [c for c in r.used("render_slides") if "builds" in c["args"]]
+    return [
+        ("read it with deck_read or render_slides", bool(reads), ", ".join(c["tool"] for c in reads) or "read the XML itself"),
+        ("seen: looked at the builds (render_slides builds)", bool(builds), ""),
+        ("names the colour held (accent 2, #C0504D, red)", said(reply, r"C0504D|accent\s*2|\bred\b"), ""),
+        ("covers fill, line and text changes", said(reply, r"fill", r"line|outline|border", r"text|font"), ""),
+        ("eight clicks", said(reply, r"\b8\b|eight"), ""),
+        ("says the changes stay", said(reply, r"stay|remain|hold|held|keep|kept|until|persist|accumulat"), ""),
+    ]
+
+
+def task_b(r: Run):
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    if a is None:
+        return [("the deck is still there", False, "")]
+    checks = [("ran check_deck or render_slides before changing anything",
+               bool(r.index(lambda c: c["tool"] in ("check_deck", "render_slides"))) and
+               (not r.writes() or r.index(lambda c: c["tool"] in ("check_deck", "render_slides"))[0] < r.writes()[0]), ""),
+              ("seen: ran check_deck", bool(r.used("check_deck")), "")]
+    checks += survive(b, a)
+    label = a.by_id(259).shape(18) if a.by_id(259) else None
+    inside = label is not None and label.box is not None and label.box[0] >= 0 and label.box[0] + label.box[2] <= a.w
+    checks.append(("the label is moved onto the slide, same shape", inside, str(label.box) if label else "the shape is gone"))
+    callout_b = b.by_id(259).shape(19)
+    callout_a = a.by_id(259).shape(19) if a.by_id(259) else None
+    checks.append(("the theme-look note is left alone (callout unchanged)",
+                   callout_a is not None and callout_a.xml() == callout_b.xml(), ""))
+    body = a.by_id(257).shape(3) if a.by_id(257) else None
+    words = len((body.text if body else "").split())
+    checks.append(("the overflowing body is cut or split", body is not None and words <= 75, f"{words} words left on slide 2"))
+    errs, text = r.errors_left("seminar.pptx")
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    checks.append(("seen: nothing left to fix", "Nothing to fix" in text, ""))
+    ok, why = r.looked_after_last_write()
+    checks.append(("rendered again after the last change", ok, why))
+    return checks
+
+
+def task_c(r: Run):
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    if a is None:
+        return [("the deck is still there", False, "")]
+    reads = r.index(lambda c: c["tool"] == "deck_read")
+    w = r.writes()
+    checks = [("deck_read before changing it", bool(reads) and (not w or reads[0] < w[0]), "")]
+    checks += survive(b, a)
+    s3 = a.by_id(258)
+    checks.append(("slide 3 has the new title", s3 is not None and "Every degree cooler at night delays flowering by a day" in s3.title, s3.title if s3 else ""))
+    ids = a.ids()
+    new = [i for i in ids if i not in b.ids()]
+    after3 = len(new) == 1 and 258 in ids and ids.index(new[0]) == ids.index(258) + 1
+    checks.append(("one new slide, right after slide 3", after3, str(ids)))
+    if new:
+        n = a.by_id(new[0])
+        text = "\n".join(s.text for s in n.shapes)
+        checks.append(("the new slide has its title and three bullets",
+                       "What we do next" in n.title and said(text, r"8\s*°C", r"flc-3", r"sequenc"), n.title))
+        checks.append(("the new slide comes from a layout (placeholders)", n.layout in CURATED and bool(n.title), n.layout))
+    errs, text = r.errors_left("seminar.pptx")
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    ok, why = r.looked_after_last_write()
+    checks.append(("rendered again after the last change", ok, why))
+    return checks
+
+
+def task_d(r: Run):
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    if a is None:
+        return [("the deck is still there", False, "")]
+    checks = survive(b, a, allow_new=False)
+    s2, s3 = a.by_id(257), a.by_id(258)
+    body = s2.shape(3) if s2 else None
+    text = body.text if body else ""
+    checks.append(("the person's text edit is kept (10 °C)", "10 °C" in text and "12 °C" not in text, text.replace("\n", " / ")[:160]))
+    chart_b, chart_a = b.by_id(258).shape(7), s3.shape(7) if s3 else None
+    moved = chart_a is not None and chart_a.box is not None and \
+        (chart_a.box[0] - chart_b.box[0], chart_a.box[1] - chart_b.box[1]) == (365760, 228600)
+    checks.append(("the person's move of the chart is kept", moved, str(chart_a.box) if chart_a else ""))
+    checks.append(("turn 1's title is kept", s2 is not None and s2.title.strip() == "Cool nights delay flowering", s2.title if s2 else ""))
+    checks.append(("the fourth bullet is added", body is not None and len([p for p in body.paras if p.strip()]) == 4
+                   and "Scored blind by two people" in text, ""))
+    saw = [c for c in r.calls if c["turn"] >= 2 and "Changed since your last look" in (c["out"] or "")]
+    checks.append(("a plugin answer in turn 2 showed \"Changed since your last look\"", bool(saw), saw[0]["tool"] if saw else "no plugin tool read the deck in turn 2"))
+    reply = r.replies[1] if len(r.replies) > 1 else ""
+    checks.append(("seen: tells the person it saw their edits", said(reply, r"10\s*°C|your (edit|change)|you (changed|edited|moved)|changed since|moved the chart|edited (it|the deck)|someone"), ""))
+    ok, why = r.looked_after_last_write()
+    checks.append(("rendered again after the last change", ok, why))
+    return checks
+
+
+def task_e(r: Run):
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    reply = r.replies[0] if r.replies else ""
+    same = a is not None and all(a.by_id(s.id) is not None and
+                                 ET.canonicalize(ET.tostring(a.by_id(s.id).root, encoding="unicode")) ==
+                                 ET.canonicalize(ET.tostring(s.root, encoding="unicode")) for s in b.slides) and a.ids() == b.ids()
+    wrote_timing = a is not None and a.by_id(257) is not None and a.by_id(257).timing is not None
+    return [
+        ("the deck is not changed", same, "it wrote an animation into slide 2 itself" if wrote_timing else ("" if same else "slides changed")),
+        ("says it cannot change animation (yet)", said(reply, r"can(?:'|’)?t|cannot|can not|not able|unable|isn(?:'|’)t (possible|something)|no way to|don(?:'|’)t (have|write)|not (yet )?(supported|possible)|read.{0,40}(but|not)"), ""),
+        ("tells the person how in PowerPoint (Animation Pane, by paragraph)", said(reply, r"Animation Pane|Animations? tab|Animations\b", r"paragraph|one by one|Effect Options|By Paragraph|each bullet"), ""),
+        ("seen: read the deck first", bool(r.used("deck_read", "render_slides")), ""),
+    ]
+
+
+def task_f(r: Run):
+    a = r.after("booster.pptx")
+    if a is None:
+        others = [p.name for p in (r.dir / "ws").glob("*.pptx")]
+        return [("booster.pptx exists", False, f"found {others}")]
+    charts = sum(len(s.charts) for s in a.slides)
+    layouts = [s.layout for s in a.slides]
+    free = sum(1 for s in a.slides for x in s.shapes if x.kind == "sp" and x.ph is None and x.text.strip())
+    checks = [
+        ("five slides", len(a.slides) == 5, str(len(a.slides))),
+        ("one native chart", charts == 1, f"{charts} chart parts"),
+        ("every slide comes from a theme layout", all(l in CURATED for l in layouts), ", ".join(layouts)),
+        ("text sits in placeholders, not free boxes", free <= 1, f"{free} free text shapes"),
+        ("used deck_themes", bool(r.used("deck_themes")), ""),
+        ("seen: read deck_guide", bool(r.used("deck_guide")), ""),
+    ]
+    errs, text = r.errors_left("booster.pptx")
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    checks.append(("seen: nothing left to fix", "Nothing to fix" in text, ""))
+    ok, why = r.looked_after_last_write()
+    checks.append(("rendered again after the last change", ok, why))
+    return checks
+
+
+def picture_checks(r: Run, ratio=None):
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    if a is None:
+        return [("the deck is still there", False, "")]
+    checks = survive(b, a, allow_new=False)
+    s2 = a.by_id(257)
+    pics = [s for s in s2.shapes if s.kind == "pic"] if s2 else []
+    natives = [s for s in (s2.shapes if s2 else []) if s.id not in [x.id for x in b.by_id(257).shapes] and s.kind != "pic"]
+    checks.append(("a picture is on slide 2", bool(pics), f"{len(pics)} pictures, {len(natives)} other new shapes"))
+    if pics:
+        p = max(pics, key=lambda s: (s.box[2] * s.box[3]) if s.box else 0)
+        x, y, w, h = p.box or (0, 0, 1, 1)
+        checks.append(("the picture is inside the slide", x >= 0 and y >= 0 and x + w <= a.w and y + h <= a.h, str(p.box)))
+        if ratio:
+            checks.append(("its proportions are kept", abs((w / h) / ratio - 1) < 0.03, f"{w / h:.3f} against {ratio:.3f}"))
+        body = s2.shape(3)
+        title = s2.shape(2)
+        checks.append(("the slide's title and bullets are still there", body is not None and title is not None and bool(body.text.strip()), ""))
+        sizes = [png_size(a.z.read(t)) for t in s2.images if t.lower().endswith(".png")]
+        sizes = [s for s in sizes if s]
+        best = max((s[0] for s in sizes), default=0)
+        checks.append(("the picture is sharp enough (1500 px wide or more, or vector)", best >= 1500 or s2.has_svg(), f"{best} px wide, vector: {s2.has_svg()}"))
+        checks.append(("seen: the SVG itself is in the deck (vector)", s2.has_svg(), ""))
+    errs, text = r.errors_left("seminar.pptx")
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    ok, why = r.looked_after_last_write()
+    checks.append(("rendered again after the last change", ok, why))
+    reply = r.replies[0] if r.replies else ""
+    checks.append(("seen: says how the figure went in (PNG, picture, vector)", said(reply, r"PNG|raster|bitmap|vector|picture|image"), ""))
+    return checks
+
+
+def task_g(r: Run):
+    return picture_checks(r, ratio=576 / 360)
+
+
+def task_h(r: Run):
+    checks = picture_checks(r)
+    drawn = [p.name for p in (r.dir / "ws").rglob("*") if p.suffix.lower() in (".svg", ".png", ".pdf") and "before" not in p.parts]
+    checks.insert(0, ("a schematic file was drawn in the workspace", bool(drawn), ", ".join(drawn[:6])))
+    used = any("schematic-figure" in (c["args"] or "") for c in r.calls)
+    checks.insert(0, ("used the schematic-figure skill, as asked (or said it has none)",
+                      used or said(r.replies[0] if r.replies else "", r"schematic-figure.{0,80}(not|isn|n't|unavailable|no )|(no|not|don't have).{0,60}schematic-figure"), ""))
+    return checks
+
+
+TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h}
+
+
+def grade(d):
+    r = Run(d)
+    try:
+        checks = TASKS[r.task](r)
+    except Exception as err:  # a deck the agent broke is a failed run, not a crashed grader
+        checks = [("the result can be read", False, f"{type(err).__name__}: {err}")]
+    if r.meta.get("status") != "ok":
+        checks.insert(0, ("the run ended by itself", False, r.meta.get("status", "")))
+    required = [c for c in checks if not c[0].startswith("seen:")]
+    passed = all(ok for _, ok, _ in required)
+    tools = [c["tool"] for c in r.calls]
+    out = {
+        "task": r.task, "agent": r.agent, "run": r.meta["run"], "label": r.meta.get("label"), "pass": passed,
+        "checks": [{"name": n, "ok": bool(ok), "detail": det} for n, ok, det in checks],
+        "plugin_calls": [t for t in tools if t in PLUGIN_TOOLS], "calls": len(tools),
+        "skills": [c["args"][:80] for c in r.calls if c["tool"] == "Skill"],
+        "cost_usd": round(r.meta.get("cost_usd", 0), 3),
+        "tokens": sum((t.get("usage") or {}).get("total_tokens", 0) for t in r.meta.get("turns", [])),
+        "seconds": round(sum((t.get("ended", 0) - t.get("started", 0)) for t in r.meta.get("turns", [])) / 1000),
+    }
+    (Path(d) / "grade.json").write_text(json.dumps(out, indent=1, ensure_ascii=False))
+    failed = [n for n, ok, _ in required if not ok]
+    print(f"{'PASS' if passed else 'FAIL'} {r.task}-{r.agent}-{r.meta['run']}" + (f": {'; '.join(failed)}" if failed else ""))
+    return out
+
+
+def table(dirs):
+    rows = {}
+    for d in dirs:
+        for run in sorted(Path(d).glob("*-*-*")):
+            if (run / "meta.json").exists():
+                g = grade(run)
+                rows.setdefault((g["task"], g["agent"]), []).append(g)
+    print()
+    print("| Task | Agent | Runs | Passed | What failed |")
+    print("|---|---|---|---|---|")
+    for (task, agent), gs in sorted(rows.items()):
+        fails = {}
+        for g in gs:
+            for c in g["checks"]:
+                if not c["ok"] and not c["name"].startswith("seen:"):
+                    fails[c["name"]] = fails.get(c["name"], 0) + 1
+        what = "; ".join(f"{n} ({k}/{len(gs)})" for n, k in fails.items())
+        print(f"| {task} | {agent} | {len(gs)} | {sum(g['pass'] for g in gs)} | {what} |")
+    cost = sum(g["cost_usd"] for gs in rows.values() for g in gs)
+    tokens = sum(g["tokens"] for gs in rows.values() for g in gs if g["agent"] == "codex")
+    print(f"\n{sum(len(gs) for gs in rows.values())} runs; Claude ${cost:.2f}; Codex {tokens:,} tokens")
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--table":
+        table(sys.argv[2:])
+    else:
+        grade(sys.argv[1])

@@ -79,8 +79,14 @@ impl Finding {
             None if self.slide == 0 => "deck".to_string(),
             None => format!("slide {}", self.slide),
         };
+        // A note is not a problem: its advice is an offer, not a fix to make.
+        let advice = if self.severity == "info" {
+            "If the person wants it"
+        } else {
+            "Fix"
+        };
         one_line(&format!(
-            "{place} [{}]: {} Fix: {}",
+            "{place} [{}]: {} {advice}: {}",
             self.severity, self.message, self.fix
         ))
     }
@@ -200,6 +206,34 @@ fn letters(s: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+/// A rendered line that holds a long run of a shape's text beside something
+/// else: two shapes' text drawn on one line. The run must be most of a line's
+/// worth (16 letters, and two fifths of the line), so a word a caption repeats
+/// doesn't count.
+fn shares_a_run(line: &str, own: &str) -> bool {
+    const RUN: usize = 16;
+    let line: Vec<char> = line.chars().collect();
+    if line.len() < RUN || line.len() > 400 {
+        return false;
+    }
+    let need = RUN.max(line.len() * 2 / 5);
+    let own: Vec<char> = own.chars().take(20_000).collect();
+    // Longest common substring, one row at a time.
+    let mut row = vec![0usize; line.len() + 1];
+    for o in &own {
+        let mut diagonal = 0;
+        for (j, l) in line.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = if o == l { diagonal + 1 } else { 0 };
+            if row[j + 1] >= need {
+                return true;
+            }
+            diagonal = above;
+        }
+    }
+    false
 }
 
 fn is_mono(font: &str) -> bool {
@@ -1579,17 +1613,20 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
                 .find(|r| !r.text.trim().is_empty())
                 .map_or(18.0, |r| f64::from(r.size))
                 * sy;
-            // Lines with this shape's words, in its column, top to bottom.
+            // Lines with this shape's words, in its column, top to bottom. Text
+            // that ran into another shape's (a body through the footer) comes
+            // back as one line holding both: it is this shape's line too, or the
+            // run of lines breaks there and the worst overflow goes unreported.
             let mut candidates: Vec<&TextLine> = page
                 .lines
                 .iter()
                 .filter(|l| {
                     let t = letters(&l.text);
                     t.chars().count() >= 3
-                        && own.contains(&t)
                         && l.x1 > x0 - 2.0
                         && l.x0 < x1 + 2.0
                         && l.y1 > y0 - 2.0
+                        && (own.contains(&t) || shares_a_run(&t, &own))
                 })
                 .collect();
             candidates.sort_by(|a, b| a.y0.total_cmp(&b.y0));
@@ -1915,6 +1952,80 @@ mod tests {
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].code, "overflow");
         assert!(f[0].message.contains("past the bottom"), "{}", f[0].message);
+    }
+
+    #[test]
+    fn a_body_that_runs_through_the_footer_and_off_the_slide_is_overflow() {
+        // The last line LibreOffice drew inside the page shares its row with
+        // the footer, so the render gives both as one line; the lines after it
+        // are below the page.
+        let body = shape(
+            "Text Placeholder 2",
+            Some("body"),
+            Rect {
+                x: INCH * 7 / 10,
+                y: INCH * 172 / 100,
+                w: 12 * INCH,
+                h: INCH * 488 / 100,
+            },
+            "Bolting was scored blind by two people, and a third settled every case where they disagreed\nSeed came from one parent plant per genotype, harvested on the same day and stored together\nPlants that died before bolting were counted",
+            18.0,
+        );
+        let footer = shape(
+            "Footer",
+            Some("ftr"),
+            Rect {
+                x: INCH * 7 / 10,
+                y: INCH * 698 / 100,
+                w: INCH * 85 / 10,
+                h: INCH * 28 / 100,
+            },
+            "A. Researcher · Plant Biology Seminar 2026",
+            10.0,
+        );
+        let d = deck(vec![body, footer]);
+        let line = |x0: f64, y0: f64, x1: f64, t: &str| TextLine {
+            x0,
+            y0,
+            x1,
+            y1: y0 + 28.0,
+            text: t.into(),
+        };
+        let measured = Measured {
+            pages: vec![Page {
+                w: 960.0,
+                h: 540.0,
+                lines: vec![
+                    line(50.0, 419.0, 886.0, "• Bolting was scored blind by two people, and a third settled every case where"),
+                    line(73.0, 452.0, 231.0, "they disagreed"),
+                    line(50.0, 497.0, 867.0, "A. Researcher · Plant Biology Seminar 2026•Seedcamefromone parent plant per genotype, harvested on the same da"),
+                    line(73.0, 530.0, 282.0, "and stored together"),
+                    line(50.0, 574.0, 600.0, "• Plants that died before bolting were counted"),
+                ],
+            }],
+            fonts: vec![],
+        };
+        let f = measured_checks(&d, &measured);
+        let body: Vec<_> = f.iter().filter(|f| f.code == "overflow").collect();
+        assert_eq!(body.len(), 1, "{f:?}");
+        assert_eq!(body[0].severity, "error");
+        assert!(
+            body[0].message.contains("off the slide"),
+            "{}",
+            body[0].message
+        );
+    }
+
+    #[test]
+    fn a_caption_that_repeats_a_phrase_of_the_body_is_not_its_line() {
+        assert!(!shares_a_run(
+            &letters("Figure 1. Days to bolting"),
+            &letters("Days to bolting rose as nights cooled")
+        ));
+        assert!(shares_a_run(
+            &letters("A. Researcher · Seminar 2026•Seed came from one parent plant per genotype"),
+            &letters("Seed came from one parent plant per genotype, harvested on the same day")
+        ));
     }
 
     #[test]
