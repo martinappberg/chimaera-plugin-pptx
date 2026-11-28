@@ -47,6 +47,8 @@ pub struct Entry {
 
 pub struct Zip {
     pub entries: Vec<Entry>,
+    /// Lowercased name → index: part names compare without case (OPC).
+    index: std::collections::HashMap<String, usize>,
 }
 
 /// An XML part larger than this is not an XML part an agent wrote.
@@ -123,15 +125,29 @@ impl Zip {
             });
             at = name_end + extra_len + comment_len;
         }
-        Ok(Zip { entries })
+        let mut index = std::collections::HashMap::with_capacity(entries.len());
+        for (i, e) in entries.iter().enumerate() {
+            index.entry(e.name.to_lowercase()).or_insert(i);
+        }
+        Ok(Zip { entries, index })
     }
 
     pub fn has(&self, name: &str) -> bool {
-        self.entries.iter().any(|e| e.name == name)
+        self.entry(name).is_some()
     }
 
+    /// The part by name: exact first, then ignoring case.
     pub fn entry(&self, name: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.name == name)
+        self.index
+            .get(&name.to_lowercase())
+            .map(|i| &self.entries[*i])
+            .filter(|e| e.name == name)
+            .or_else(|| self.entries.iter().find(|e| e.name == name))
+            .or_else(|| {
+                self.index
+                    .get(&name.to_lowercase())
+                    .map(|i| &self.entries[*i])
+            })
     }
 
     /// A part's stored bytes as the package keeps them (compressed or not),
@@ -229,6 +245,8 @@ pub struct Writer {
     out: Vec<u8>,
     cd: Vec<u8>,
     count: usize,
+    /// Names so far, lowercased: a package never holds one twice.
+    names: std::collections::HashSet<String>,
 }
 
 impl Writer {
@@ -236,7 +254,8 @@ impl Writer {
         Writer::default()
     }
 
-    /// Bytes so far, without the directory still to come.
+    /// What the package would take if finished now: entries, their
+    /// directory records and the end record.
     pub fn len(&self) -> usize {
         self.out.len() + self.cd.len() + 22
     }
@@ -257,6 +276,12 @@ impl Writer {
         self.entry(name, 8, crc32(bytes), bytes.len() as u64, &packed)
     }
 
+    /// A new part, deflated fast (frames: large, written once, read once).
+    pub fn deflated_fast(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let packed = miniz_oxide::deflate::compress_to_vec(bytes, 1);
+        self.entry(name, 8, crc32(bytes), bytes.len() as u64, &packed)
+    }
+
     /// A new part, stored as is.
     pub fn stored(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
         self.entry(name, 0, crc32(bytes), bytes.len() as u64, bytes)
@@ -270,6 +295,9 @@ impl Writer {
         size: u64,
         data: &[u8],
     ) -> Result<(), String> {
+        if !self.names.insert(name.to_lowercase()) {
+            return Err(format!("{name} is in the package twice"));
+        }
         let offset = self.out.len() as u64;
         if self.count >= 0xffff
             || size >= 0xffff_ffff
@@ -360,5 +388,17 @@ mod tests {
             z2.raw(&second, "d.xml", 1 << 20).unwrap().data
         );
         assert!(z.raw(&first, "d.xml", 4).is_err());
+    }
+
+    #[test]
+    fn names_are_unique_and_found_without_case() {
+        let mut w = Writer::new();
+        w.stored("ppt/A.xml", b"a").unwrap();
+        assert!(w.stored("ppt/a.XML", b"b").is_err());
+        let p = w.finish();
+        let z = Zip::open(&p).unwrap();
+        assert_eq!(z.read(&p, "PPT/a.xml").unwrap(), b"a");
+        assert_eq!(z.entry("ppt/A.xml").unwrap().name, "ppt/A.xml");
+        assert!(z.entry("ppt/b.xml").is_none());
     }
 }
