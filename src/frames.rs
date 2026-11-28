@@ -1144,18 +1144,16 @@ fn ppr_edit(text: &str, p: Node, sp: pptx::Spacing, f: f64, line: f64, edits: &m
     };
     let a = prefix_of(qname(text, p));
     let pts = |v: Option<i64>| v.filter(|v| *v != pct).map(|v| sc(v).clamp(0, 158_400));
-    // The paragraph's line spacing in percent (its own, else 100%), when
-    // its own size grew and its spacing isn't in points.
+    // The paragraph's line spacing in percent (as it resolves: its own,
+    // its list style's, its master's, else 100%), when its own size grew
+    // and its spacing isn't in points (points keep the lines' pitch as
+    // they are).
     let ln_pct = (line != 1.0
         && line.is_finite()
         && line > 0.0
         && !matches!(sp.ln_spc, Some(v) if v != pct))
     .then(|| {
-        let own = kid(p, NS_A, "pPr")
-            .and_then(|x| kid(x, NS_A, "lnSpc"))
-            .and_then(|l| kid(l, NS_A, "spcPct"))
-            .and_then(|c| attr_i64(c, "val"))
-            .unwrap_or(100_000);
+        let own = sp.ln_pct.unwrap_or(100_000);
         ((own as f64) / line).round().clamp(1.0, 13_200_000.0) as i64
     });
     let spacing = [
@@ -4481,6 +4479,43 @@ mod tests {
             "{shape}"
         );
         assert!(!shape.contains(r#"<a:srgbClr val="FFFFFF"/>"#), "{shape}");
+    }
+
+    /// A grown paragraph keeps its lines' pitch from the spacing it
+    /// resolves: an inherited 90% becomes 60% at 150%, not 100%'s 66.667%;
+    /// spacing in points stays in points (scaled by the shape alone).
+    #[test]
+    fn a_grown_paragraph_divides_the_spacing_it_inherits() {
+        let xml = r#"<a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:r><a:t>x</a:t></a:r></a:p>"#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let p = doc.root_element();
+        let edit = |sp: pptx::Spacing, f: f64, line: f64| {
+            let mut e = Vec::new();
+            ppr_edit(xml, p, sp, f, line, &mut e);
+            apply(xml, e)
+        };
+        let pct = pptx::Spacing {
+            ln_spc: Some(pptx::Spacing::PERCENT),
+            ln_pct: Some(90_000),
+            ..Default::default()
+        };
+        let out = edit(pct, 1.0, 1.5);
+        assert!(
+            out.contains(r#"<a:lnSpc><a:spcPct val="60000"/></a:lnSpc>"#),
+            "{out}"
+        );
+        let none = edit(pptx::Spacing::default(), 1.0, 1.5);
+        assert!(none.contains(r#"<a:spcPct val="66667"/>"#), "{none}");
+        let pts = pptx::Spacing {
+            ln_spc: Some(2400),
+            ..Default::default()
+        };
+        let out = edit(pts, 2.0, 1.5);
+        assert!(
+            out.contains(r#"<a:lnSpc><a:spcPts val="4800"/></a:lnSpc>"#),
+            "{out}"
+        );
+        assert!(!out.contains("spcPct"), "{out}");
     }
 
     #[test]

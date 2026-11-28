@@ -125,6 +125,9 @@ pub struct Spacing {
     pub spc_bef: Option<i64>,
     pub spc_aft: Option<i64>,
     pub bu_sz: Option<i64>,
+    /// The line spacing in percent (`spcPct`, 1000ths of a percent) where
+    /// the level that decides it gives one: 90000 for 90%.
+    pub ln_pct: Option<i64>,
 }
 
 impl Spacing {
@@ -151,6 +154,9 @@ impl Spacing {
             spc_bef: pts("spcBef"),
             spc_aft: pts("spcAft"),
             bu_sz: child(n, "buSzPts").and_then(|b| int(b, "val")),
+            ln_pct: child(n, "lnSpc")
+                .and_then(|l| child(l, "spcPct"))
+                .and_then(|p| int(p, "val")),
         }
     }
 
@@ -162,6 +168,12 @@ impl Spacing {
             spc_bef: self.spc_bef.or(more.spc_bef),
             spc_aft: self.spc_aft.or(more.spc_aft),
             bu_sz: self.bu_sz.or(more.bu_sz),
+            // The percentage goes with the line spacing that decides.
+            ln_pct: if self.ln_spc.is_some() {
+                self.ln_pct
+            } else {
+                more.ln_pct
+            },
         }
     }
 }
@@ -1821,6 +1833,31 @@ fn notes_text(zip: &Zip, src: &dyn Source, part: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line spacing's percentage goes with the level that decides it: a
+    /// paragraph with none takes its list style's 90%; one in points has
+    /// no percentage, whatever the list style says.
+    #[test]
+    fn line_spacing_percent_resolves_with_its_level() {
+        let a = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main""#;
+        let parse = |x: String| {
+            let d = Document::parse(&x).unwrap();
+            Spacing::of(d.root_element())
+        };
+        let list = parse(format!(
+            r#"<a:lvl1pPr {a}><a:lnSpc><a:spcPct val="90000"/></a:lnSpc></a:lvl1pPr>"#
+        ));
+        let bare = parse(format!(r#"<a:pPr {a}/>"#)).under(&list);
+        assert_eq!(
+            (bare.ln_spc, bare.ln_pct),
+            (Some(Spacing::PERCENT), Some(90_000))
+        );
+        let pts = parse(format!(
+            r#"<a:pPr {a}><a:lnSpc><a:spcPts val="2400"/></a:lnSpc></a:pPr>"#
+        ))
+        .under(&list);
+        assert_eq!((pts.ln_spc, pts.ln_pct), (Some(2400), None));
+    }
 
     #[test]
     fn targets_resolve_against_their_part() {
