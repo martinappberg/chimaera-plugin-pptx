@@ -125,9 +125,12 @@ FILM = [("film-emphasis-3-6", "emphasis-slide3-after-click6.png", [
         ("below GrowParaThenBox (past its shadow)", 1500, 720), ("GrowParaThenBox inside its left edge", 935, 600),
         ("left of GrowParaThenBox", 905, 600), ("FadeBoxThenPara, partly covered", 800, 250)])]
 # Where white text sits, row by row (first and last row with a pixel whose
-# every channel is over 235, inside a box): within ROWS_TOLERANCE pixels of
-# the film. White text on FadeBoxThenPara stays white (R32); the grown
-# paragraphs keep their lines' spacing.
+# every channel is over WHITE, inside a box): within ROWS_TOLERANCE pixels of
+# the film. WHITE sits between the film's opaque white (252) and its white
+# faded half over a box (236), so faded text doesn't count as white. White
+# text on FadeBoxThenPara stays white (R32); the grown paragraphs keep their
+# lines' spacing.
+WHITE = 240
 ROWS_TOLERANCE = 4
 ROWS = [("film-order-2-5", "order-slide2-after-click5.png", [("FadeBoxThenPara's text (white)", 665, 280, 900, 390)]),
         # LibreOffice spaces lines in percent from its own font metrics: the
@@ -166,7 +169,7 @@ for pack, film, points in FILM:
         print(f"film {pack} · {name}: ours {a}, PowerPoint's {b}, difference {d}"
               + (f" (known, said in the answer; bound {bound})" if known else "") + (" · ok" if good else " · FAIL"))
 def white_rows(rows, x0, y0, x1, y1):
-    hit = [y for y in range(y0, y1) if any(min(rows[y][3 * x:3 * x + 3]) > 235 for x in range(x0, x1))]
+    hit = [y for y in range(y0, y1) if any(min(rows[y][3 * x:3 * x + 3]) > WHITE for x in range(x0, x1))]
     return (hit[0], hit[-1]) if hit else None
 
 
@@ -179,5 +182,28 @@ for pack, film, boxes in ROWS:
         good = a is not None and b is not None and max(abs(p - q) for p, q in zip(a, b)) <= bound
         ok &= good
         print(f"film {pack} · {name}: rows ours {a}, PowerPoint's {b}" + (f" (bound {bound})" if known else "") + (" · ok" if good else " · FAIL"))
+# How bright text is: the 99th percentile of a region's mean channel (its
+# glyphs' cores), within FILM_TOLERANCE of the film. A paragraph faded on
+# its own fades over its box (white drops to the box's colour); a box faded
+# as a whole keeps its text as drawn over it.
+TEXT = [("film-order-2-5", "order-slide2-after-click5.png", [
+    ("FadeParaThenBox's first paragraph (white, half transparent)", 90, 302, 210, 334),
+    ("FadeParaThenBox's second paragraph (white, half transparent)", 90, 346, 210, 378),
+    ("FadeBoxThenPara's first paragraph (white, box faded)", 680, 302, 800, 334)])]
+
+
+def text_level(rows, x0, y0, x1, y1):
+    v = sorted(sum(rows[y][3 * x:3 * x + 3]) / 3 for y in range(y0, y1) for x in range(x0, x1))
+    return round(v[int(0.99 * (len(v) - 1))])
+
+
+for pack, film, boxes in TEXT:
+    _, _, ours = png_rgb(os.path.join(work, pack + ".png"))
+    _, _, theirs = png_rgb(os.path.join(HERE, "fixtures", "film", film))
+    for name, x0, y0, x1, y1 in boxes:
+        a, b = text_level(ours, x0, y0, x1, y1), text_level(theirs, x0, y0, x1, y1)
+        good = abs(a - b) <= FILM_TOLERANCE
+        ok &= good
+        print(f"film {pack} · {name}: ours {a}, PowerPoint's {b}, difference {abs(a - b)}" + (" · ok" if good else " · FAIL"))
 print("pictures in", work, "->", "ok" if ok else "FAIL")
 sys.exit(0 if ok else 1)

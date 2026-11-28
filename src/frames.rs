@@ -1691,8 +1691,8 @@ fn held_edits(
                     // The colour the run shows, then how it fades: over its
                     // own fill, PowerPoint fades shape and text as one layer
                     // (its film: white text on a half-transparent box stays
-                    // white), so the text is mixed with the slide behind
-                    // and drawn opaque; with nothing under it, its alpha.
+                    // white), so the whole shape's fade mixes the text with
+                    // the slide behind; with nothing under it, its alpha.
                     let shown: Option<Clr> = match held.as_ref() {
                         Some(h) if h.to.as_deref().is_some_and(|c| !writable(c)) => {
                             ok = false;
@@ -1711,17 +1711,22 @@ fn held_edits(
                         _ if op < 1.0 => drawn.clone(),
                         _ => None,
                     };
+                    // A fade on the paragraph alone (`pop`) is the text's
+                    // own alpha over whatever the box draws under it (its
+                    // film: faded white over a half-transparent box drops
+                    // to the box's colour), so it stays an alpha; only the
+                    // whole shape's fade is folded into the colour.
                     let fill = shown.map(|c| {
                         if op >= 1.0 {
                             return solid(&c, &a);
                         }
                         match (
-                            layered.then_some(()).and(behind),
+                            (layered && look.opacity < 1.0).then_some(()).and(behind),
                             color::resolve(&c, palette),
                         ) {
                             (Some(bg), Some(rgb)) => {
-                                let m = color::mix(bg, rgb, op * rgb.a);
-                                solid(&srgb(Rgba { a: 1.0, ..m }, 1.0), &a)
+                                let m = color::mix(bg, Rgba { a: 1.0, ..rgb }, look.opacity);
+                                solid(&srgb(Rgba { a: rgb.a, ..m }, pop), &a)
                             }
                             _ => solid(&faded(&c, op), &a),
                         }
@@ -4455,6 +4460,27 @@ mod tests {
             2,
             "its lines' pitch kept"
         );
+    }
+
+    /// A paragraph faded on its own fades over its box, not the slide:
+    /// its run keeps its colour and takes the alpha (order.pptx slide 2
+    /// after click 2: white "First" at 50% over a half-transparent box,
+    /// which PowerPoint's film draws at the box's colour, 236 of 252).
+    #[test]
+    fn a_paragraph_fade_is_its_texts_alpha_over_its_box() {
+        let bytes = corpus("order");
+        let z = Zip::open(&bytes).unwrap();
+        let d = pptx::read(&z, &bytes).unwrap();
+        let s = &d.slides[1];
+        let xml = z.read_text(&bytes, &s.part).unwrap();
+        let f = frame_xml(&xml, &s.states()[2], d.w, d.h, s).unwrap();
+        let at = f.xml.find(r#"name="FadeParaThenBox""#).unwrap();
+        let shape = &f.xml[at..at + f.xml[at..].find("</p:sp>").unwrap()];
+        assert!(
+            shape.contains(r#"<a:schemeClr val="lt1"><a:alpha val="50000"/></a:schemeClr></a:solidFill></a:rPr><a:t>First"#),
+            "{shape}"
+        );
+        assert!(!shape.contains(r#"<a:srgbClr val="FFFFFF"/>"#), "{shape}");
     }
 
     #[test]
