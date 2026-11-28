@@ -13,7 +13,7 @@ When the PowerPoint plugin is on, prefer its tools:
 
 - `deck_read` reads an existing deck precisely: every slide by its id, titles, layouts, notes, transitions and animation timelines, and for chosen slides (`slides: "3"` or `"id:257"`) every shape by `#id` with its box, text and when it appears. Call it before changing an existing deck, and address slides and shapes by the ids it prints.
 - `deck_themes` says which theme or template the user set for the workspace, lists the themes, and gives each template's path and the helpers' paths. Start there for a new deck.
-- `render_slides` turns slides into pictures you can see. Use it after every change.
+- `render_slides` turns slides into pictures you can see. Use it after every change. For a slide with builds, `render_slides {path, builds: "3"}` (or `"id:257"`) shows each state click by click (before click 1, after click 1, …): after changing animation or a slide with builds, call it and look at every state.
 - `check_deck` reports overflowing text, shapes off the slide, missing fonts, low contrast, inconsistent type and crowded slides. Fix the cause of each problem.
 - `deck_guide` has this checklist and the recipe.
 

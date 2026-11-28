@@ -4,7 +4,9 @@
 //! fix what the deck checker finds (`check_deck`, and `diagnostics/1` for
 //! the Slides tab). Design: chimaera's docs/design/pptx-plugin-plan.md.
 
+pub mod builds;
 pub mod checks;
+pub mod frames;
 pub mod plugin;
 pub mod pptx;
 pub mod read;

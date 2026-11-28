@@ -1,0 +1,2117 @@
+//! A slide's builds as pictures: each state of its timeline (`timing::states`)
+//! written as a frame — the slide's own XML with that state applied — and
+//! the frames packed into a small deck LibreOffice converts like any other.
+//!
+//! A frame is the slide's XML spliced at element boundaries (found with
+//! roxmltree, never re-serialized), so everything else stays byte for byte:
+//! - a hidden shape (`"5"`) is cut out of the shape tree, with the
+//!   `mc:AlternateContent` around it when it sits in one;
+//! - a hidden paragraph (`"5:p1-2"`, or its shape's key) keeps its `a:p`, so
+//!   line layout, auto-fit and anchoring stay as PowerPoint reserves them; its
+//!   runs get a fill of alpha 0 and its bullet a colour of alpha 0, which
+//!   LibreOffice leaves out of the PDF entirely (a spike against 26.8: the
+//!   text after it keeps its place, and no glyph is drawn or measured);
+//! - a hidden `:bg` with every paragraph hidden cuts the shape; with any
+//!   paragraph showing the box is drawn and noted (R5);
+//! - a moved shape's `a:off` shifts by its summed path offset × the slide size
+//!   (in its group's child space when it sits in a group); a moved paragraph
+//!   or background is not drawn moved, and noted;
+//! - `p:timing`, `p:transition` and `show="0"` are cut, so LibreOffice draws
+//!   the frame as it stands.
+//!
+//! The deck: every frame part reuses its slide's relationships (minus notes,
+//! comments and links to other slides); `presentation.xml` lists only the
+//! frames; the parts the frames reach (layouts, masters, themes, media,
+//! charts) are copied as stored bytes, new parts deflated. At most
+//! `DECK_MAX` (one output write).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use roxmltree::{Document, Node};
+
+use crate::pptx::{self, Rect, Slide};
+use crate::timing::{self, State};
+use crate::zip::{Source, Writer, Zip};
+
+const NS_P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+const NS_A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const NS_MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+const REL_SLIDE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
+const CT_SLIDE: &str = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
+
+/// One output write: the frames deck is written whole.
+pub const DECK_MAX: u64 = 8 << 20;
+/// Bumped when a frame's XML or the deck around it changes meaning.
+pub const FRAMES_V: u32 = 1;
+const PARTS_MAX: usize = 4_000;
+
+/// Relationships a frame does not follow: what LibreOffice never draws
+/// (notes, comments) and what would pull in other slides.
+const SKIP: &[&str] = &[
+    "notesSlide",
+    "notesMaster",
+    "handoutMaster",
+    "slide",
+    "comments",
+    "commentAuthors",
+    "authors",
+];
+
+/// The alpha-0 colour hidden text and bullets take.
+fn clear(a: &str) -> String {
+    format!(r#"<{a}srgbClr val="000000"><{a}alpha val="0"/></{a}srgbClr>"#)
+}
+
+// ---- text splicing ----
+
+type Edit = (usize, usize, String);
+
+/// Applies edits; one inside an earlier, larger cut is dropped.
+fn apply(text: &str, mut edits: Vec<Edit>) -> String {
+    edits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (s, e, r) in edits {
+        if s < at {
+            continue; // inside (or overlapping) one already applied
+        }
+        out.push_str(&text[at..s]);
+        out.push_str(&r);
+        at = e;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// Where an element's start tag ends (just past its `>`).
+fn tag_end(text: &str, start: usize) -> usize {
+    let b = text.as_bytes();
+    let mut q: Option<u8> = None;
+    let mut i = start;
+    while i < b.len() {
+        match (q, b[i]) {
+            (None, b'"' | b'\'') => q = Some(b[i]),
+            (Some(c), x) if x == c => q = None,
+            (None, b'>') => return i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+/// The element's qualified name as written (`a:rPr`).
+fn qname<'t>(text: &'t str, n: Node) -> &'t str {
+    let s = &text[n.range().start + 1..];
+    let end = s
+        .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+/// `a:` for `a:rPr`, empty for an unprefixed name.
+fn prefix_of(q: &str) -> String {
+    q.split_once(':')
+        .map(|(p, _)| format!("{p}:"))
+        .unwrap_or_default()
+}
+
+/// The start tag, always open (`<a:rPr lang="en-US">` even for `.../>`).
+fn open_tag(text: &str, n: Node) -> String {
+    let start = n.range().start;
+    let tag = &text[start..tag_end(text, start)];
+    match tag.strip_suffix("/>") {
+        Some(t) => format!("{}>", t.trim_end()),
+        None => tag.to_string(),
+    }
+}
+
+fn elems<'a, 'i>(n: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
+    n.children().filter(Node::is_element)
+}
+
+fn kid<'a, 'i>(n: Node<'a, 'i>, ns: &str, name: &str) -> Option<Node<'a, 'i>> {
+    elems(n).find(|c| c.tag_name().name() == name && c.tag_name().namespace() == Some(ns))
+}
+
+fn is(n: Node, ns: &str, name: &str) -> bool {
+    n.is_element() && n.tag_name().name() == name && n.tag_name().namespace() == Some(ns)
+}
+
+// ---- the shapes a key names ----
+
+const SHAPE_TAGS: &[&str] = &["sp", "pic", "graphicFrame", "cxnSp", "grpSp", "contentPart"];
+
+fn is_shape(n: Node) -> bool {
+    n.is_element()
+        && n.tag_name().namespace() == Some(NS_P)
+        && SHAPE_TAGS.contains(&n.tag_name().name())
+}
+
+fn shape_id(n: Node) -> Option<u32> {
+    let nv = elems(n).find(|c| c.tag_name().name().starts_with("nv"))?;
+    let c = kid(nv, NS_P, "cNvPr")?;
+    c.attribute("id")?.parse().ok()
+}
+
+/// Every shape element by id, built once per slide: both copies of one in
+/// `mc:AlternateContent`, and repeated ids alike.
+fn index<'a, 'i>(tree: Node<'a, 'i>) -> HashMap<u32, Vec<Node<'a, 'i>>> {
+    let mut out: HashMap<u32, Vec<Node>> = HashMap::new();
+    for n in tree.descendants().filter(|n| is_shape(*n)) {
+        if let Some(id) = shape_id(n) {
+            out.entry(id).or_default().push(n);
+        }
+    }
+    out
+}
+
+/// What to cut for a shape: the `mc:AlternateContent` around it when its
+/// branch holds that shape alone, else the shape (its counterpart in the
+/// other branch carries the same id and is cut too).
+fn cut_of<'a, 'i>(n: Node<'a, 'i>) -> Node<'a, 'i> {
+    let Some(branch) = n
+        .parent()
+        .filter(|p| is(*p, NS_MC, "Choice") || is(*p, NS_MC, "Fallback"))
+    else {
+        return n;
+    };
+    let alone = elems(branch).filter(|c| is_shape(*c)).count() == 1;
+    match branch
+        .parent()
+        .filter(|g| is(*g, NS_MC, "AlternateContent"))
+    {
+        Some(wrap) if alone => wrap,
+        _ => n,
+    }
+}
+
+fn paragraphs<'a, 'i>(shape: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
+    kid(shape, NS_P, "txBody")
+        .map(|b| elems(b).filter(|p| is(*p, NS_A, "p")).collect())
+        .unwrap_or_default()
+}
+
+fn has_runs(p: Node) -> bool {
+    p.descendants().any(|d| {
+        (is(d, NS_A, "r") || is(d, NS_A, "fld"))
+            && d.descendants()
+                .any(|t| is(t, NS_A, "t") && t.text().is_some_and(|x| !x.is_empty()))
+    })
+}
+
+fn self_closing(text: &str, n: Node) -> bool {
+    let s = n.range().start;
+    text[s..tag_end(text, s)].ends_with("/>")
+}
+
+// ---- hiding a paragraph ----
+
+/// Run properties a hidden run drops: whatever paints it, and links (a
+/// renderer may colour a link's text itself).
+const PAINT: &[&str] = &[
+    "ln",
+    "noFill",
+    "solidFill",
+    "gradFill",
+    "blipFill",
+    "pattFill",
+    "grpFill",
+    "effectLst",
+    "effectDag",
+    "highlight",
+    "uLnTx",
+    "uLn",
+    "uFillTx",
+    "uFill",
+    "hlinkClick",
+    "hlinkMouseOver",
+];
+
+/// A hidden run's properties: every inherited paint overridden in schema
+/// order (outline none, fill alpha 0, no effects, highlight alpha 0), no
+/// underline; what does not paint (fonts, size, language) kept.
+fn hidden_rpr(text: &str, rpr: Option<Node>, a: &str) -> String {
+    let paint = format!(
+        "<{a}ln><{a}noFill/></{a}ln><{a}solidFill>{c}</{a}solidFill><{a}effectLst/><{a}highlight>{c}</{a}highlight>",
+        c = clear(a)
+    );
+    let Some(rpr) = rpr else {
+        return format!(r#"<{a}rPr u="none">{paint}</{a}rPr>"#);
+    };
+    let open = open_tag(text, rpr);
+    let open = match find_attr(&open, "u") {
+        Some((s, e)) => format!("{}{}", &open[..s], &open[e..]),
+        None => open,
+    };
+    let mut s = format!(r#"{} u="none">"#, open.trim_end_matches('>'));
+    s.push_str(&paint);
+    for c in elems(rpr) {
+        if !PAINT.contains(&c.tag_name().name()) {
+            s.push_str(&text[c.range()]);
+        }
+    }
+    s.push_str(&format!("</{}>", qname(text, rpr)));
+    s
+}
+
+fn hide_paragraph(text: &str, p: Node, edits: &mut Vec<Edit>) {
+    let a = prefix_of(qname(text, p));
+    if self_closing(text, p) {
+        return; // an empty paragraph draws nothing
+    }
+    // The bullet: its colour cleared (a picture bullet becomes none, which
+    // keeps the indent: the bullet hangs in it).
+    let bu = format!("<{a}buClr>{}</{a}buClr>", clear(&a));
+    match kid(p, NS_A, "pPr") {
+        Some(ppr) => {
+            let mut s = open_tag(text, ppr);
+            let mut placed = false;
+            for c in elems(ppr) {
+                let name = c.tag_name().name();
+                if !placed && !matches!(name, "lnSpc" | "spcBef" | "spcAft") {
+                    s.push_str(&bu);
+                    placed = true;
+                }
+                match name {
+                    "buClr" | "buClrTx" => {}
+                    "buBlip" => s.push_str(&format!("<{}buNone/>", prefix_of(qname(text, c)))),
+                    _ => s.push_str(&text[c.range()]),
+                }
+            }
+            if !placed {
+                s.push_str(&bu);
+            }
+            s.push_str(&format!("</{}>", qname(text, ppr)));
+            edits.push((ppr.range().start, ppr.range().end, s));
+        }
+        None => {
+            let at = tag_end(text, p.range().start);
+            edits.push((at, at, format!("<{a}pPr>{bu}</{a}pPr>")));
+        }
+    }
+    for r in p
+        .descendants()
+        .filter(|d| is(*d, NS_A, "r") || is(*d, NS_A, "fld"))
+    {
+        let q = qname(text, r);
+        let ra = prefix_of(q);
+        if self_closing(text, r) {
+            // `<a:fld …/>`: opened, so the properties land inside it.
+            let open = open_tag(text, r);
+            edits.push((
+                r.range().start,
+                r.range().end,
+                format!("{open}{}</{q}>", hidden_rpr(text, None, &ra)),
+            ));
+            continue;
+        }
+        match kid(r, NS_A, "rPr") {
+            Some(rpr) => edits.push((
+                rpr.range().start,
+                rpr.range().end,
+                hidden_rpr(text, Some(rpr), &prefix_of(qname(text, rpr))),
+            )),
+            None => {
+                let at = tag_end(text, r.range().start);
+                edits.push((at, at, hidden_rpr(text, None, &ra)));
+            }
+        }
+    }
+}
+
+// ---- moving a shape ----
+
+fn xfrm_of<'a, 'i>(n: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    match n.tag_name().name() {
+        "graphicFrame" => kid(n, NS_P, "xfrm"),
+        "grpSp" => kid(n, NS_P, "grpSpPr").and_then(|s| kid(s, NS_A, "xfrm")),
+        _ => kid(n, NS_P, "spPr").and_then(|s| kid(s, NS_A, "xfrm")),
+    }
+}
+
+fn attr_i64(n: Node, a: &str) -> Option<i64> {
+    n.attribute(a)?.parse().ok()
+}
+
+fn flag(n: Node, a: &str) -> bool {
+    matches!(n.attribute(a), Some("1" | "true"))
+}
+
+/// A move of (dx, dy) on the slide as a move in the child space of the
+/// groups around `n`: through each group, outermost first, undo its
+/// rotation, then its flips, then its scale (child = S⁻¹·F·R(−θ)·d).
+pub fn child_delta(groups: &[GroupXf], d: (f64, f64)) -> (f64, f64) {
+    let (mut x, mut y) = d;
+    for g in groups {
+        let t = -(g.rot as f64) / 60_000.0 * std::f64::consts::PI / 180.0;
+        let (c, s) = (t.cos(), t.sin());
+        let (rx, ry) = (x * c - y * s, x * s + y * c);
+        x = if g.flip_h { -rx } else { rx };
+        y = if g.flip_v { -ry } else { ry };
+        x /= g.sx;
+        y /= g.sy;
+    }
+    (x, y)
+}
+
+/// What a group does to its children's space.
+#[derive(Debug, Clone, Copy)]
+pub struct GroupXf {
+    pub rot: i64,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub sx: f64,
+    pub sy: f64,
+}
+
+/// The groups around `n`, outermost first.
+fn groups_of(n: Node) -> Vec<GroupXf> {
+    let mut out: Vec<GroupXf> = n
+        .ancestors()
+        .skip(1)
+        .filter(|g| is(*g, NS_P, "grpSp"))
+        .map(|g| {
+            let x = xfrm_of(g);
+            let scale = |ext: &str, ch: &str, a: &str| -> f64 {
+                let e = x
+                    .and_then(|x| kid(x, NS_A, ext))
+                    .and_then(|n| attr_i64(n, a));
+                let c = x
+                    .and_then(|x| kid(x, NS_A, ch))
+                    .and_then(|n| attr_i64(n, a));
+                match (e, c) {
+                    (Some(e), Some(c)) if e > 0 && c > 0 => e as f64 / c as f64,
+                    _ => 1.0,
+                }
+            };
+            GroupXf {
+                rot: x.and_then(|x| attr_i64(x, "rot")).unwrap_or(0),
+                flip_h: x.is_some_and(|x| flag(x, "flipH")),
+                flip_v: x.is_some_and(|x| flag(x, "flipV")),
+                sx: scale("ext", "chExt", "cx"),
+                sy: scale("ext", "chExt", "cy"),
+            }
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
+/// A position kept within ten slide sizes of the slide.
+fn clamp_pos(v: i64, span: i64) -> i64 {
+    let lim = span.saturating_mul(10).max(1);
+    v.clamp(-lim, lim)
+}
+
+/// Shifts the shape by (dx, dy) slide EMU. False when it has no position
+/// of its own to shift and none to give it.
+fn move_shape(
+    text: &str,
+    n: Node,
+    (dx, dy): (i64, i64),
+    inherited: Option<Rect>,
+    span: i64,
+    edits: &mut Vec<Edit>,
+) -> bool {
+    let groups = groups_of(n);
+    let (cdx, cdy) = child_delta(&groups, (dx as f64, dy as f64));
+    let (cdx, cdy) = (cdx.round() as i64, cdy.round() as i64);
+    let shift = |x: i64, y: i64| {
+        (
+            clamp_pos(x.saturating_add(cdx), span),
+            clamp_pos(y.saturating_add(cdy), span),
+        )
+    };
+    let xfrm = xfrm_of(n);
+    if let Some(off) = xfrm.and_then(|x| kid(x, NS_A, "off")) {
+        let (x, y) = shift(
+            attr_i64(off, "x").unwrap_or(0),
+            attr_i64(off, "y").unwrap_or(0),
+        );
+        edits.push((
+            off.range().start,
+            off.range().end,
+            format!(r#"<{} x="{x}" y="{y}"/>"#, qname(text, off)),
+        ));
+        return true;
+    }
+    let base = if groups.is_empty() { inherited } else { None };
+    if let Some(x) = xfrm {
+        // An xfrm without an offset: the offset goes inside it.
+        let a = prefix_of(qname(text, x));
+        let (bx, by) = base.map_or((0, 0), |r| (r.x, r.y));
+        let (px, py) = shift(bx, by);
+        let off = format!(r#"<{a}off x="{px}" y="{py}"/>"#);
+        if self_closing(text, x) {
+            let open = open_tag(text, x);
+            let ext = base
+                .map(|r| format!(r#"<{a}ext cx="{}" cy="{}"/>"#, r.w, r.h))
+                .unwrap_or_default();
+            edits.push((
+                x.range().start,
+                x.range().end,
+                format!("{open}{off}{ext}</{}>", qname(text, x)),
+            ));
+        } else {
+            let at = tag_end(text, x.range().start);
+            edits.push((at, at, off));
+        }
+        return true;
+    }
+    // A placeholder that takes its place from the layout: give it one.
+    let (Some(r), Some(sppr)) = (base, kid(n, NS_P, "spPr")) else {
+        return false;
+    };
+    let Some(a) = sppr.lookup_prefix(NS_A).map(|p| format!("{p}:")) else {
+        return false;
+    };
+    let (px, py) = shift(r.x, r.y);
+    let xfrm = format!(
+        r#"<{a}xfrm><{a}off x="{px}" y="{py}"/><{a}ext cx="{}" cy="{}"/></{a}xfrm>"#,
+        r.w, r.h
+    );
+    let open = open_tag(text, sppr);
+    if self_closing(text, sppr) {
+        edits.push((
+            sppr.range().start,
+            sppr.range().end,
+            format!("{open}{xfrm}</{}>", qname(text, sppr)),
+        ));
+    } else {
+        let at = tag_end(text, sppr.range().start);
+        edits.push((at, at, xfrm));
+    }
+    true
+}
+
+/// A path offset in EMU: None when it is not a finite number.
+fn offset_emu((fx, fy): (f64, f64), w: i64, h: i64) -> Option<(i64, i64)> {
+    if !fx.is_finite() || !fy.is_finite() {
+        return None;
+    }
+    let span = w.max(h) as f64 * 10.0;
+    let x = (fx * w as f64).clamp(-span, span).round() as i64;
+    let y = (fy * h as f64).clamp(-span, span).round() as i64;
+    Some((x, y))
+}
+
+// ---- a frame ----
+
+/// The keys of a state, by shape.
+#[derive(Default)]
+struct Keys {
+    shapes: BTreeSet<u32>,
+    bg: BTreeSet<u32>,
+    paras: BTreeMap<u32, Vec<(u32, u32)>>,
+}
+
+impl Keys {
+    fn of(state: &State) -> Keys {
+        let mut k = Keys::default();
+        for key in &state.hidden {
+            let (id, rest) = key.split_once(':').unwrap_or((key, ""));
+            let Ok(id) = id.parse::<u32>() else { continue };
+            if rest.is_empty() {
+                k.shapes.insert(id);
+            } else if rest == "bg" {
+                k.bg.insert(id);
+            } else if let Some((a, b)) = rest
+                .strip_prefix('p')
+                .and_then(|r| r.split_once('-'))
+                .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+            {
+                k.paras.entry(id).or_default().push((a, b));
+            }
+        }
+        k
+    }
+
+    fn para_hidden(&self, id: u32, i: u32) -> bool {
+        self.paras
+            .get(&id)
+            .is_some_and(|rs| rs.iter().any(|(a, b)| *a <= i && i <= *b))
+    }
+}
+
+pub struct Frame {
+    pub xml: String,
+    /// What the picture shows differently from the slide show.
+    pub notes: Vec<String>,
+}
+
+fn label(slide: &Slide, id: u32) -> String {
+    match slide.shape(id) {
+        Some(s) if !s.name.is_empty() => format!("#{id} {}", timing::quote(&s.name)),
+        _ => format!("#{id}"),
+    }
+}
+
+/// One slide's XML parsed once, its shapes indexed, the edits every frame
+/// shares (timing, transition, `show`) made once.
+struct Prepared<'a, 'i> {
+    xml: &'i str,
+    index: HashMap<u32, Vec<Node<'a, 'i>>>,
+    common: Vec<Edit>,
+}
+
+fn prepare<'a, 'i>(
+    doc: &'a Document<'i>,
+    xml: &'i str,
+    part: &str,
+) -> Result<Prepared<'a, 'i>, String> {
+    let root = doc.root_element();
+    let tree = kid(root, NS_P, "cSld")
+        .and_then(|c| kid(c, NS_P, "spTree"))
+        .ok_or_else(|| format!("{part}: no shape tree"))?;
+    let mut common = Vec::new();
+    for c in elems(root) {
+        let drop = if is(c, NS_P, "timing") || is(c, NS_P, "transition") {
+            true
+        } else if is(c, NS_MC, "AlternateContent") {
+            elems(c).any(|ch| elems(ch).any(|x| is(x, NS_P, "timing") || is(x, NS_P, "transition")))
+        } else {
+            false
+        };
+        if drop {
+            common.push((c.range().start, c.range().end, String::new()));
+        }
+    }
+    if root.attribute("show").is_some() {
+        let start = root.range().start;
+        let tag = &xml[start..tag_end(xml, start)];
+        if let Some(at) = find_attr(tag, "show") {
+            common.push((start + at.0, start + at.1, String::new()));
+        }
+    }
+    Ok(Prepared {
+        xml,
+        index: index(tree),
+        common,
+    })
+}
+
+fn frame_of(p: &Prepared, state: &State, w: i64, h: i64, slide: &Slide) -> Frame {
+    let xml = p.xml;
+    let none: Vec<Node> = Vec::new();
+    let with = |id: &u32| p.index.get(id).unwrap_or(&none);
+    let keys = Keys::of(state);
+    let mut edits: Vec<Edit> = p.common.clone();
+    let mut notes = Vec::new();
+    let mut cut: BTreeSet<u32> = keys.shapes.clone();
+    for id in &keys.bg {
+        if cut.contains(id) {
+            continue;
+        }
+        let all_hidden = with(id).iter().all(|n| {
+            paragraphs(*n)
+                .iter()
+                .enumerate()
+                .all(|(i, p)| !has_runs(*p) || keys.para_hidden(*id, i as u32))
+        });
+        if all_hidden {
+            cut.insert(*id);
+        } else {
+            notes.push(format!(
+                "{}: its box is drawn, though only its text is on screen yet",
+                label(slide, *id)
+            ));
+        }
+    }
+    for id in &cut {
+        for n in with(id) {
+            let c = cut_of(*n);
+            edits.push((c.range().start, c.range().end, String::new()));
+        }
+    }
+    for (id, _) in keys.paras.iter().filter(|(id, _)| !cut.contains(id)) {
+        for n in with(id) {
+            for (i, para) in paragraphs(*n).into_iter().enumerate() {
+                if keys.para_hidden(*id, i as u32) {
+                    hide_paragraph(xml, para, &mut edits);
+                }
+            }
+        }
+    }
+    let span = w.max(h);
+    for (key, f) in &state.moved {
+        let (id, rest) = key.split_once(':').unwrap_or((key, ""));
+        let Ok(id) = id.parse::<u32>() else { continue };
+        if !rest.is_empty() {
+            notes.push(format!(
+                "{} {}: its path is not drawn (only whole shapes move in the pictures)",
+                label(slide, id),
+                if rest == "bg" {
+                    "box".to_string()
+                } else {
+                    format!("¶{}", para_span(rest))
+                }
+            ));
+            continue;
+        }
+        let Some(d) = offset_emu(*f, w, h) else {
+            notes.push(format!(
+                "{}: its path ends nowhere it can be drawn",
+                label(slide, id)
+            ));
+            continue;
+        };
+        if cut.contains(&id) || d == (0, 0) {
+            continue;
+        }
+        let inherited = slide.shape(id).and_then(|s| s.rect);
+        for n in with(&id) {
+            if !move_shape(xml, *n, d, inherited, span, &mut edits) {
+                notes.push(format!(
+                    "{}: not drawn moved (it has no position of its own)",
+                    label(slide, id)
+                ));
+            }
+        }
+    }
+    Frame {
+        xml: apply(xml, edits),
+        notes,
+    }
+}
+
+/// Every state's frame of one slide, handed to `each` one at a time (the
+/// slide is parsed once; a frame's XML lives only as long as `each` keeps it).
+pub fn each_frame(
+    xml: &str,
+    states: &[(usize, &State)],
+    w: i64,
+    h: i64,
+    slide: &Slide,
+    mut each: impl FnMut(usize, Frame),
+) -> Result<(), String> {
+    let doc = Document::parse(xml).map_err(|e| format!("{}: {e}", slide.part))?;
+    let p = prepare(&doc, xml, &slide.part)?;
+    for (k, st) in states {
+        each(*k, frame_of(&p, st, w, h, slide));
+    }
+    Ok(())
+}
+
+/// The slide's XML with `state` applied (see the module comment).
+pub fn frame_xml(xml: &str, state: &State, w: i64, h: i64, slide: &Slide) -> Result<Frame, String> {
+    let mut out = None;
+    each_frame(xml, &[(0, state)], w, h, slide, |_, f| out = Some(f))?;
+    out.ok_or_else(|| "no frame".to_string())
+}
+
+/// `p1-3` → `2–4` (paragraphs as `deck_read` counts them, from 1).
+fn para_span(rest: &str) -> String {
+    rest.strip_prefix('p')
+        .and_then(|r| r.split_once('-'))
+        .and_then(|(a, b)| Some((a.parse::<u32>().ok()? + 1, b.parse::<u32>().ok()? + 1)))
+        .map(|(a, b)| {
+            if a == b {
+                a.to_string()
+            } else {
+                format!("{a}–{b}")
+            }
+        })
+        .unwrap_or_else(|| rest.to_string())
+}
+
+/// The span of ` name="…"` in a start tag (with its leading space).
+fn find_attr(tag: &str, name: &str) -> Option<(usize, usize)> {
+    let b = tag.as_bytes();
+    let mut q: Option<u8> = None;
+    let mut i = 0;
+    while i < b.len() {
+        match (q, b[i]) {
+            (None, b'"' | b'\'') => q = Some(b[i]),
+            (Some(c), x) if x == c => q = None,
+            (None, c) if c.is_ascii_whitespace() && tag[i + 1..].starts_with(name) => {
+                let rest = tag[i + 1 + name.len()..].trim_start();
+                if let Some(v) = rest.strip_prefix('=') {
+                    let v = v.trim_start();
+                    let quote = v.as_bytes().first().copied()?;
+                    let vstart = tag.len() - v.len();
+                    let close = tag[vstart + 1..].find(quote as char)? + vstart + 2;
+                    return Some((i, close));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The slide as the frame shows it, for the checks: hidden shapes (and what
+/// is in a hidden group) gone, moved shapes where their paths end.
+pub fn frame_slide(slide: &Slide, state: &State, w: i64, h: i64) -> Slide {
+    let keys = Keys::of(state);
+    let mut gone: BTreeSet<u32> = keys.shapes.clone();
+    for id in &keys.bg {
+        if let Some(s) = slide.shape(*id) {
+            let all = s
+                .paras
+                .iter()
+                .enumerate()
+                .all(|(i, p)| p.text().is_empty() || keys.para_hidden(*id, i as u32));
+            if all {
+                gone.insert(*id);
+            }
+        }
+    }
+    loop {
+        let more: Vec<u32> = slide
+            .shapes
+            .iter()
+            .filter(|s| s.group.is_some_and(|g| gone.contains(&g)) && !gone.contains(&s.id))
+            .map(|s| s.id)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        gone.extend(more);
+    }
+    let mut out = slide.clone();
+    out.shapes.retain(|s| !gone.contains(&s.id));
+    let shift =
+        |id: u32| -> Option<(i64, i64)> { offset_emu(*state.moved.get(&id.to_string())?, w, h) };
+    let span = w.max(h);
+    let ids: Vec<(u32, Option<u32>)> = out.shapes.iter().map(|s| (s.id, s.group)).collect();
+    for s in &mut out.shapes {
+        // Its own path and those of the groups around it.
+        let (mut dx, mut dy) = shift(s.id).unwrap_or((0, 0));
+        let mut g = s.group;
+        let mut guard = 0;
+        while let (Some(gid), true) = (g, guard < 64) {
+            if let Some((x, y)) = shift(gid) {
+                dx = dx.saturating_add(x);
+                dy = dy.saturating_add(y);
+            }
+            g = ids.iter().find(|(i, _)| *i == gid).and_then(|(_, p)| *p);
+            guard += 1;
+        }
+        if let Some(r) = &mut s.rect {
+            if (dx, dy) != (0, 0) {
+                r.x = clamp_pos(r.x.saturating_add(dx), span);
+                r.y = clamp_pos(r.y.saturating_add(dy), span);
+            }
+        }
+    }
+    out
+}
+
+/// What the pictures of this slide do not show, one line each.
+pub fn not_drawn(slide: &Slide) -> Vec<String> {
+    let tl = &slide.timeline;
+    let mut out = Vec::new();
+    if let Some(code) = tl.skipped {
+        out.push(format!(
+            "its animation was not read ({}): drawn as a plain slide",
+            timing::skipped_reason(code)
+        ));
+        return out;
+    }
+    let mut emph: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
+    for (_, e) in tl.effects() {
+        let Some(id) = e.target.as_ref().and_then(timing::Target::id) else {
+            continue;
+        };
+        let who = label(slide, id);
+        match e.class_str() {
+            "emph" => {
+                let x = format!("{} {who}", e.name);
+                if !emph.contains(&x) {
+                    emph.push(x);
+                }
+            }
+            "path" if !paths.contains(&who) => paths.push(who.clone()),
+            _ => {}
+        }
+        if e.part && !parts.contains(&who) {
+            parts.push(who);
+        }
+    }
+    if !emph.is_empty() {
+        out.push(format!(
+            "emphasis is not drawn (shapes look as they do before it): {}",
+            emph.join(", ")
+        ));
+    }
+    if !paths.is_empty() {
+        out.push(format!(
+            "motion is not drawn, only where each path ends: {}",
+            paths.join(", ")
+        ));
+    }
+    if !parts.is_empty() {
+        out.push(format!(
+            "built in parts (chart series or categories, diagram nodes, letters), drawn whole: {}",
+            parts.join(", ")
+        ));
+    }
+    if !tl.interactive.is_empty() {
+        out.push(format!(
+            "{} sequence{} started by clicking a shape {} not drawn: {} shapes stay hidden until the main sequence shows them",
+            tl.interactive.len(),
+            if tl.interactive.len() == 1 { "" } else { "s" },
+            if tl.interactive.len() == 1 { "is" } else { "are" },
+            if tl.interactive.len() == 1 { "its" } else { "their" },
+        ));
+    }
+    out
+}
+
+// ---- the parts a frame reaches ----
+
+struct Rel {
+    kind: String,
+    /// Resolved in the package; None when it points outside it, at the
+    /// package's own bookkeeping, or nowhere.
+    target: Option<String>,
+    raw_target: String,
+    id: String,
+    external: bool,
+    span: (usize, usize),
+}
+
+/// `%20` and friends decoded (OPC part names are percent-encoded in targets).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// A relationship target as a part name, or None when it leaves the package
+/// or names its bookkeeping (`[Content_Types].xml`, the package's `.rels`).
+fn resolve(base_part: &str, target: &str) -> Option<String> {
+    let target = percent_decode(target);
+    let mut parts: Vec<&str> = Vec::new();
+    let rel = match target.strip_prefix('/') {
+        Some(abs) => abs,
+        None => {
+            parts.extend(
+                base_part
+                    .rsplit_once('/')
+                    .map_or("", |(d, _)| d)
+                    .split('/')
+                    .filter(|s| !s.is_empty()),
+            );
+            target.as_str()
+        }
+    };
+    for seg in rel.split('/') {
+        match seg {
+            ".." => {
+                parts.pop()?;
+            }
+            "." | "" => {}
+            s => parts.push(s),
+        }
+    }
+    let name = parts.join("/");
+    let lower = name.to_lowercase();
+    if name.is_empty() || lower == "[content_types].xml" || lower == "_rels/.rels" {
+        return None;
+    }
+    Some(name)
+}
+
+fn read_rels(zip: &Zip, src: &dyn Source, part: &str) -> Option<(String, Vec<Rel>)> {
+    let text = zip.read_text(src, &pptx::rels_name(part)).ok()?;
+    let rels = {
+        let doc = Document::parse(&text).ok()?;
+        doc.descendants()
+            .filter(|n| n.has_tag_name("Relationship"))
+            .filter_map(|r| {
+                let t = r.attribute("Type")?;
+                let raw = r.attribute("Target")?;
+                Some(Rel {
+                    kind: t.rsplit('/').next().unwrap_or(t).to_string(),
+                    target: resolve(part, raw),
+                    raw_target: raw.to_string(),
+                    id: r.attribute("Id").unwrap_or("").to_string(),
+                    external: r.attribute("TargetMode") == Some("External"),
+                    span: (r.range().start, r.range().end),
+                })
+            })
+            .collect()
+    };
+    Some((text, rels))
+}
+
+/// Video and audio: a frame keeps the poster picture, never the media.
+const MEDIA: &[&str] = &["video", "audio", "media"];
+
+fn follows(r: &Rel) -> bool {
+    !r.external
+        && r.target.is_some()
+        && !SKIP.contains(&r.kind.as_str())
+        && !MEDIA.contains(&r.kind.as_str())
+}
+
+/// Every part reachable from `roots` through relationships a frame follows,
+/// with each part's `.rels`, by the names the package gives them.
+fn closure(zip: &Zip, src: &dyn Source, roots: &[String]) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut queue: VecDeque<String> = roots.iter().cloned().collect();
+    while let Some(p) = queue.pop_front() {
+        let Some(name) = zip.entry(&p).map(|e| e.name.clone()) else {
+            continue;
+        };
+        if seen.len() >= PARTS_MAX || seen.contains(&name) {
+            continue;
+        }
+        seen.insert(name.clone());
+        if let Some(e) = zip.entry(&pptx::rels_name(&name)) {
+            seen.insert(e.name.clone());
+        }
+        if let Some((_, rels)) = read_rels(zip, src, &name) {
+            queue.extend(rels.into_iter().filter(follows).filter_map(|r| r.target));
+        }
+    }
+    seen
+}
+
+const PRES: &str = "ppt/presentation.xml";
+/// Presentation-level parts every frames deck carries.
+const PRES_KINDS: &[&str] = &["theme", "presProps", "viewProps", "tableStyles", "font"];
+
+/// What one slide's frames depend on besides their own XML.
+pub struct Reach {
+    /// The parts they reach (the slide's own part excluded), with the
+    /// presentation-level ones.
+    pub parts: BTreeSet<String>,
+    /// The slide's relationships (id, kind, target) and every reached
+    /// part's name, CRC and size: a frame's picture changes only with these.
+    pub stamp: Vec<u8>,
+    /// Video or audio on the slide (drawn as their poster pictures).
+    pub media: bool,
+}
+
+pub fn reach(zip: &Zip, src: &dyn Source, slide_part: &str) -> Reach {
+    let rels = read_rels(zip, src, slide_part)
+        .map(|(_, r)| r)
+        .unwrap_or_default();
+    let mut stamp = Vec::new();
+    let mut sorted: Vec<&Rel> = rels.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    for r in &sorted {
+        for chunk in [r.id.as_bytes(), r.kind.as_bytes(), r.raw_target.as_bytes()] {
+            stamp.extend((chunk.len() as u32).to_le_bytes());
+            stamp.extend(chunk);
+        }
+        stamp.push(u8::from(r.external));
+    }
+    let media = rels.iter().any(|r| MEDIA.contains(&r.kind.as_str()));
+    let mut roots: Vec<String> = rels
+        .into_iter()
+        .filter(follows)
+        .filter_map(|r| r.target)
+        .collect();
+    if let Some((_, rels)) = read_rels(zip, src, PRES) {
+        roots.extend(
+            rels.into_iter()
+                .filter(|r| !r.external && PRES_KINDS.contains(&r.kind.as_str()))
+                .filter_map(|r| r.target),
+        );
+    }
+    roots.push(PRES.to_string());
+    let parts = closure(zip, src, &roots);
+    for p in &parts {
+        if let Some(e) = zip.entry(p) {
+            stamp.extend((p.len() as u32).to_le_bytes());
+            stamp.extend(p.as_bytes());
+            stamp.extend(e.crc.to_le_bytes());
+            stamp.extend(e.size.to_le_bytes());
+        }
+    }
+    Reach {
+        parts,
+        stamp,
+        media,
+    }
+}
+
+/// 128 bits from two passes (FNV-1a, and a multiply-xorshift), each chunk
+/// length-prefixed: a frame's cache key.
+pub fn hash(chunks: &[&[u8]]) -> String {
+    let mut a: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut b: u64 = 0x6c62_272e_07bb_0142;
+    let mut eat = |byte: u8| {
+        a = (a ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        b = (b ^ u64::from(byte)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        b ^= b >> 29;
+    };
+    for c in chunks {
+        for x in (c.len() as u64).to_le_bytes() {
+            eat(x);
+        }
+        for x in *c {
+            eat(*x);
+        }
+    }
+    format!("{a:016x}{b:016x}")
+}
+
+// ---- the frames deck ----
+
+/// A frame to pack: the slide it comes from and its XML.
+pub struct FrameIn<'a> {
+    pub part: &'a str,
+    pub xml: &'a str,
+}
+
+#[derive(Debug)]
+pub enum BuildError {
+    /// Over `DECK_MAX`: the bytes it would take (at least).
+    TooLarge(u64),
+    Other(String),
+}
+
+impl From<String> for BuildError {
+    fn from(s: String) -> Self {
+        BuildError::Other(s)
+    }
+}
+
+fn xml_head() -> &'static str {
+    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#
+}
+
+/// A name `taken` doesn't hold (ignoring case): `base`, or `base` with
+/// `-2`, `-3`… before its extension.
+fn free(base: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    if !taken(base) {
+        return base.to_string();
+    }
+    let (stem, ext) = base.rsplit_once('.').map_or((base, ""), |(s, e)| (s, e));
+    (2..)
+        .map(|n| {
+            if ext.is_empty() {
+                format!("{stem}-{n}")
+            } else {
+                format!("{stem}-{n}.{ext}")
+            }
+        })
+        .find(|c| !taken(c))
+        .unwrap_or_default()
+}
+
+/// A deck of `frames`, one slide each, in order. Copies only what they reach.
+pub fn build(zip: &Zip, src: &dyn Source, frames: &[FrameIn]) -> Result<Vec<u8>, BuildError> {
+    build_max(zip, src, frames, DECK_MAX)
+}
+
+pub fn build_max(
+    zip: &Zip,
+    src: &dyn Source,
+    frames: &[FrameIn],
+    max: u64,
+) -> Result<Vec<u8>, BuildError> {
+    let (pres_rels_text, pres_rels) = read_rels(zip, src, PRES)
+        .ok_or_else(|| "the deck has no presentation relationships".to_string())?;
+    let masters: Vec<&Rel> = pres_rels
+        .iter()
+        .filter(|r| r.kind == "slideMaster" && r.target.is_some())
+        .collect();
+    let kept_pres: Vec<&Rel> = pres_rels
+        .iter()
+        .filter(|r| !r.external && r.target.is_some() && PRES_KINDS.contains(&r.kind.as_str()))
+        .collect();
+
+    // What the frames reach.
+    let mut sources: Vec<&str> = frames.iter().map(|f| f.part).collect();
+    sources.sort_unstable();
+    sources.dedup();
+    let mut slide_rels: BTreeMap<&str, (String, Vec<Rel>)> = BTreeMap::new();
+    let mut roots: Vec<String> = kept_pres.iter().filter_map(|r| r.target.clone()).collect();
+    for p in &sources {
+        let (text, rels) =
+            read_rels(zip, src, p).ok_or_else(|| format!("{p} has no relationships"))?;
+        roots.extend(
+            rels.iter()
+                .filter(|r| follows(r))
+                .filter_map(|r| r.target.clone()),
+        );
+        slide_rels.insert(p, (text, rels));
+    }
+    let mut parts = closure(zip, src, &roots);
+    let lower = |s: &str| s.to_lowercase();
+    parts.retain(|p| {
+        let l = lower(p);
+        l != PRES && l != "ppt/_rels/presentation.xml.rels"
+    });
+    let reached: BTreeSet<String> = masters
+        .iter()
+        .filter_map(|m| m.target.as_deref())
+        .filter(|t| zip.entry(t).is_some_and(|e| parts.contains(&e.name)))
+        .map(str::to_string)
+        .collect();
+
+    // Names for the frames that nothing in the package or the copy holds.
+    let taken_part =
+        |n: &str| zip.entry(n).is_some() || parts.iter().any(|p| p.eq_ignore_ascii_case(n));
+    let mut names: Vec<String> = Vec::with_capacity(frames.len());
+    for i in 0..frames.len() {
+        let n = free(&format!("ppt/slides/chimaera-frame{}.xml", i + 1), &|c| {
+            taken_part(c) || names.iter().any(|x| x.eq_ignore_ascii_case(c))
+        });
+        names.push(n);
+    }
+    let mut rids: Vec<String> = Vec::with_capacity(frames.len());
+    for i in 0..frames.len() {
+        let r = free(&format!("rIdChimaeraFrame{}", i + 1), &|c| {
+            pres_rels.iter().any(|r| r.id == c) || rids.iter().any(|x| x == c)
+        });
+        rids.push(r);
+    }
+
+    // Before reading any media: the copies alone must fit.
+    let copied: u64 = parts
+        .iter()
+        .filter_map(|p| zip.entry(p))
+        .map(|e| e.compressed_len() + 76 + 2 * e.name.len() as u64)
+        .sum();
+    if copied > max {
+        return Err(BuildError::TooLarge(copied));
+    }
+
+    let mut w = Writer::new();
+    // [Content_Types].xml: the defaults, the overrides of copied parts, the frames.
+    let ct = zip.read_text(src, "[Content_Types].xml")?;
+    let ct_new = {
+        let doc = Document::parse(&ct).map_err(|e| format!("[Content_Types].xml: {e}"))?;
+        let root = doc.root_element();
+        let mut s = format!(
+            r#"{}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            xml_head()
+        );
+        for c in elems(root) {
+            let keep = match c.tag_name().name() {
+                "Default" => true,
+                "Override" => c.attribute("PartName").is_some_and(|p| {
+                    let p = percent_decode(p.trim_start_matches('/'));
+                    p.eq_ignore_ascii_case(PRES) || parts.iter().any(|x| x.eq_ignore_ascii_case(&p))
+                }),
+                _ => false,
+            };
+            if keep {
+                s.push_str(&ct[c.range()]);
+            }
+        }
+        for n in &names {
+            s.push_str(&format!(
+                r#"<Override PartName="/{n}" ContentType="{CT_SLIDE}"/>"#
+            ));
+        }
+        s.push_str("</Types>");
+        s
+    };
+    w.deflated("[Content_Types].xml", ct_new.as_bytes())?;
+    w.deflated(
+        "_rels/.rels",
+        format!(
+            r#"{}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+            xml_head()
+        )
+        .as_bytes(),
+    )?;
+
+    // presentation.xml: only the frames, only the masters they reach; no
+    // custom shows, sections or notes masters, which name the old slides.
+    let pres = zip.read_text(src, PRES)?;
+    let pres_new = {
+        let doc = Document::parse(&pres).map_err(|e| format!("{PRES}: {e}"))?;
+        let root = doc.root_element();
+        let p = prefix_of(qname(&pres, root));
+        let r_attr = match root.lookup_prefix(NS_R) {
+            Some(r) => format!("{r}:id"),
+            None => format!(r#"xmlns:chr="{NS_R}" chr:id"#),
+        };
+        let list: String = rids
+            .iter()
+            .enumerate()
+            .map(|(i, rid)| format!(r#"<{p}sldId id="{}" {r_attr}="{rid}"/>"#, 256 + i))
+            .collect();
+        let new_list = format!("<{p}sldIdLst>{list}</{p}sldIdLst>");
+        let mut edits: Vec<Edit> = Vec::new();
+        let mut placed = false;
+        for c in elems(root) {
+            if c.tag_name().namespace() != Some(NS_P) {
+                continue;
+            }
+            match c.tag_name().name() {
+                "sldIdLst" => {
+                    edits.push((c.range().start, c.range().end, new_list.clone()));
+                    placed = true;
+                }
+                "sldMasterIdLst" => {
+                    for m in elems(c) {
+                        let rid = m.attribute((NS_R, "id")).unwrap_or("");
+                        let keep = masters.iter().any(|r| {
+                            r.id == rid && r.target.as_ref().is_some_and(|t| reached.contains(t))
+                        });
+                        if !keep {
+                            edits.push((m.range().start, m.range().end, String::new()));
+                        }
+                    }
+                }
+                "notesMasterIdLst" | "handoutMasterIdLst" | "custShowLst" | "extLst" => {
+                    edits.push((c.range().start, c.range().end, String::new()));
+                }
+                "sldSz" if !placed => {
+                    edits.push((c.range().start, c.range().start, new_list.clone()));
+                    placed = true;
+                }
+                _ => {}
+            }
+        }
+        apply(&pres, edits)
+    };
+    w.deflated(PRES, pres_new.as_bytes())?;
+    let mut prels = format!(
+        r#"{}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        xml_head()
+    );
+    for r in pres_rels.iter().filter(|r| {
+        let Some(t) = &r.target else { return false };
+        (r.kind == "slideMaster" && reached.contains(t))
+            || (!r.external
+                && PRES_KINDS.contains(&r.kind.as_str())
+                && zip.entry(t).is_some_and(|e| parts.contains(&e.name)))
+    }) {
+        prels.push_str(&pres_rels_text[r.span.0..r.span.1]);
+    }
+    for (n, rid) in names.iter().zip(&rids) {
+        let target = n.trim_start_matches("ppt/");
+        prels.push_str(&format!(
+            r#"<Relationship Id="{rid}" Type="{REL_SLIDE}" Target="{target}"/>"#
+        ));
+    }
+    prels.push_str("</Relationships>");
+    w.deflated("ppt/_rels/presentation.xml.rels", prels.as_bytes())?;
+
+    // The frames, each with its slide's relationships (those it follows;
+    // video and audio stay out, their poster pictures stay in).
+    for (f, name) in frames.iter().zip(&names) {
+        w.deflated_fast(name, f.xml.as_bytes())?;
+        let (text, rels) = &slide_rels[f.part];
+        let edits: Vec<Edit> = rels
+            .iter()
+            .filter(|r| {
+                !r.external
+                    && (SKIP.contains(&r.kind.as_str())
+                        || MEDIA.contains(&r.kind.as_str())
+                        || r.target.is_none())
+            })
+            .map(|r| (r.span.0, r.span.1, String::new()))
+            .collect();
+        w.deflated(&pptx::rels_name(name), apply(text, edits).as_bytes())?;
+        if w.len() as u64 > max {
+            return Err(BuildError::TooLarge(w.len() as u64 + copied));
+        }
+    }
+    for p in &parts {
+        let raw = zip.raw(src, p, max)?;
+        w.raw(p, &raw)?;
+        if w.len() as u64 > max {
+            return Err(BuildError::TooLarge(w.len() as u64));
+        }
+    }
+    Ok(w.finish())
+}
+
+/// Labels: `before click 1` (state 0 of a slide with clicks; as it appears,
+/// after what starts by itself), `after click k`, `as it appears`.
+pub fn state_label(k: usize, states: usize) -> String {
+    match (k, states) {
+        (0, 1) => "as it appears".into(),
+        (0, _) => "before click 1".into(),
+        (k, _) => format!("after click {k}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pptx;
+    use crate::zip::Zip;
+    use chimaera_plugin_api::serde_json::{self, Value};
+
+    fn fixture(rel: &str) -> Vec<u8> {
+        std::fs::read(format!(
+            "{}/tests/fixtures/timing/{rel}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    fn corpus(name: &str) -> Vec<u8> {
+        fixture(&format!("decks/{name}.pptx"))
+    }
+
+    pub const DECKS: &[&str] = &[
+        "agent-written",
+        "agent-written-raw",
+        "autofit",
+        "entrances",
+        "exits-emphasis",
+        "interactive",
+        "morph",
+        "objects",
+        "paragraphs",
+        "paths",
+        "transitions",
+        "triggers",
+    ];
+
+    /// A corpus deck with parts replaced or added (and some dropped).
+    fn repack(name: &str, replace: &[(&str, String)], drop: &[&str]) -> Vec<u8> {
+        let bytes = corpus(name);
+        let z = Zip::open(&bytes).unwrap();
+        let mut w = Writer::new();
+        for e in &z.entries {
+            if drop.contains(&e.name.as_str()) || replace.iter().any(|(p, _)| *p == e.name) {
+                continue;
+            }
+            w.raw(&e.name, &z.raw(&bytes, &e.name, 1 << 30).unwrap())
+                .unwrap();
+        }
+        for (p, x) in replace {
+            w.deflated(p, x.as_bytes()).unwrap();
+        }
+        w.finish()
+    }
+
+    /// The golden states of a deck: (part, [(hidden, moved)]).
+    fn golden(name: &str) -> Vec<(String, Vec<State>)> {
+        let v: Value = serde_json::from_slice(&fixture(&format!("goldens/{name}.json"))).unwrap();
+        v["slides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let states = s["states"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|st| State {
+                        hidden: st["hidden"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|h| h.as_str().unwrap().to_string())
+                            .collect(),
+                        moved: st["moved"]
+                            .as_object()
+                            .unwrap()
+                            .iter()
+                            .map(|(k, xy)| {
+                                (
+                                    k.clone(),
+                                    (xy[0].as_f64().unwrap(), xy[1].as_f64().unwrap()),
+                                )
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                (s["part"].as_str().unwrap().to_string(), states)
+            })
+            .collect()
+    }
+
+    /// Whether a paragraph is painted clear: every run's fill and the bullet
+    /// colour at alpha 0, outline none.
+    fn clear_para(p: Node) -> bool {
+        let alpha0 = |n: Node| {
+            n.descendants()
+                .any(|d| is(d, NS_A, "alpha") && d.attribute("val") == Some("0"))
+        };
+        let runs: Vec<Node> = p
+            .descendants()
+            .filter(|d| is(*d, NS_A, "r") || is(*d, NS_A, "fld"))
+            .collect();
+        let bullet = kid(p, NS_A, "pPr")
+            .and_then(|pp| kid(pp, NS_A, "buClr"))
+            .is_some_and(alpha0);
+        bullet
+            && runs.iter().all(|r| {
+                kid(*r, NS_A, "rPr").is_some_and(|rp| {
+                    kid(rp, NS_A, "solidFill").is_some_and(alpha0)
+                        && kid(rp, NS_A, "ln").is_some_and(|l| kid(l, NS_A, "noFill").is_some())
+                        && kid(rp, NS_A, "effectLst").is_some()
+                })
+            })
+    }
+
+    fn hidden_para(hidden: &[String], id: u32, i: usize) -> bool {
+        hidden.iter().any(|key| {
+            key.strip_prefix(&format!("{id}:p"))
+                .and_then(|r| r.split_once('-'))
+                .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+                .is_some_and(|(a, b)| a <= i && i <= b)
+        })
+    }
+
+    #[test]
+    fn every_corpus_frame_shows_exactly_its_golden_state() {
+        let mut frames_seen = 0;
+        for name in DECKS {
+            let bytes = corpus(name);
+            let z = Zip::open(&bytes).unwrap();
+            let deck = pptx::read(&z, &bytes).unwrap();
+            let gold = golden(name);
+            let mut xmls: Vec<(String, String)> = Vec::new();
+            let mut which: Vec<(usize, State)> = Vec::new();
+            for (part, states) in &gold {
+                let s = deck.slides.iter().find(|s| &s.part == part).unwrap();
+                let xml = z.read_text(&bytes, part).unwrap();
+                let list: Vec<(usize, &State)> = states.iter().enumerate().collect();
+                each_frame(&xml, &list, deck.w, deck.h, s, |k, f| {
+                    xmls.push((part.clone(), f.xml));
+                    which.push((s.n, states[k].clone()));
+                })
+                .unwrap();
+            }
+            let ins: Vec<FrameIn> = xmls
+                .iter()
+                .map(|(p, x)| FrameIn { part: p, xml: x })
+                .collect();
+            let pack = build(&z, &bytes, &ins).unwrap();
+            let pz = Zip::open(&pack).unwrap();
+            let back = pptx::read(&pz, &pack).unwrap();
+            assert_eq!(back.slides.len(), which.len(), "{name}");
+            for (f, (n, st)) in back.slides.iter().zip(&which) {
+                frames_seen += 1;
+                let orig = &deck.slides[n - 1];
+                let ctx = format!("{name} slide {n} {:?}", st.hidden);
+                let xml = pz.read_text(&pack, &f.part).unwrap();
+                assert!(
+                    !xml.contains("p:timing>") && !xml.contains("<p:transition"),
+                    "{ctx}"
+                );
+                assert_eq!(f.layout, orig.layout, "{ctx}");
+                // Shapes: the golden's hidden shape keys gone, with what is in
+                // a hidden group; everything else there, where its path ends.
+                let gone = |id: u32| {
+                    let mut g = Some(id);
+                    while let Some(x) = g {
+                        if st.hidden.contains(&x.to_string()) {
+                            return true;
+                        }
+                        g = orig.shape(x).and_then(|s| s.group);
+                    }
+                    false
+                };
+                let want: Vec<u32> = orig
+                    .shapes
+                    .iter()
+                    .map(|s| s.id)
+                    .filter(|id| !gone(*id))
+                    .collect();
+                let got: Vec<u32> = f.shapes.iter().map(|s| s.id).collect();
+                assert_eq!(got, want, "{ctx}");
+                let kept: Vec<&pptx::Shape> = orig.shapes.iter().filter(|s| !gone(s.id)).collect();
+                for (g, o) in f.shapes.iter().zip(kept) {
+                    let (fx, fy) = st
+                        .moved
+                        .get(&g.id.to_string())
+                        .copied()
+                        .unwrap_or((0.0, 0.0));
+                    let r = o.rect.unwrap();
+                    assert_eq!(
+                        g.rect.map(|r| (r.x, r.y)),
+                        Some((
+                            r.x + (fx * deck.w as f64).round() as i64,
+                            r.y + (fy * deck.h as f64).round() as i64
+                        )),
+                        "{ctx} #{}",
+                        g.id
+                    );
+                    assert_eq!(g.text(), o.text(), "the text itself stays");
+                }
+                // Paragraphs, in every copy of the shape (Choice and Fallback).
+                let doc = Document::parse(&xml).unwrap();
+                let tree = doc.descendants().find(|n| is(*n, NS_P, "spTree")).unwrap();
+                for (id, nodes) in index(tree) {
+                    for node in nodes {
+                        for (i, p) in paragraphs(node).into_iter().enumerate() {
+                            if !has_runs(p) {
+                                continue;
+                            }
+                            assert_eq!(
+                                clear_para(p),
+                                hidden_para(&st.hidden, id, i),
+                                "{ctx} #{id} ¶{i}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(frames_seen > 80, "{frames_seen}");
+    }
+
+    const NS: &str = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#;
+
+    fn sld(body: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld {NS}><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{body}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"#
+        )
+    }
+
+    fn hide(keys: &[&str]) -> State {
+        State {
+            hidden: keys.iter().map(|k| k.to_string()).collect(),
+            moved: Default::default(),
+        }
+    }
+
+    fn moved(key: &str, d: (f64, f64)) -> State {
+        let mut m = BTreeMap::new();
+        m.insert(key.to_string(), d);
+        State {
+            hidden: Vec::new(),
+            moved: m,
+        }
+    }
+
+    #[test]
+    fn a_hidden_run_overrides_every_inherited_paint_in_schema_order() {
+        let xml = sld(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="4" name="B"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:pPr lvl="1"><a:lnSpc><a:spcPct val="90000"/></a:lnSpc><a:buClr><a:srgbClr val="FF0000"/></a:buClr><a:buBlip/></a:pPr><a:r><a:rPr lang="en-US" sz="2000" u="sng"><a:ln w="1"/><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill><a:highlight><a:srgbClr val="FFFF00"/></a:highlight><a:latin typeface="Arial"/><a:hlinkClick r:id="rId9"/></a:rPr><a:t>x</a:t></a:r><a:r/><a:fld id="{1}" type="slidenum"/><a:fld id="{2}" type="datetime1"><a:t>today</a:t></a:fld><a:r><a:t>y</a:t></a:r></a:p><a:p><a:r><a:t>z</a:t></a:r></a:p></p:txBody></p:sp>"#,
+        );
+        let f = frame_xml(&xml, &hide(&["4:p0-0"]), 100, 100, &Slide::default()).unwrap();
+        let c = r#"<a:srgbClr val="000000"><a:alpha val="0"/></a:srgbClr>"#;
+        let paint = format!(
+            r#"<a:ln><a:noFill/></a:ln><a:solidFill>{c}</a:solidFill><a:effectLst/><a:highlight>{c}</a:highlight>"#
+        );
+        let x = &f.xml;
+        assert!(x.contains(&format!(r#"<a:pPr lvl="1"><a:lnSpc><a:spcPct val="90000"/></a:lnSpc><a:buClr>{c}</a:buClr><a:buNone/></a:pPr>"#)), "{x}");
+        assert!(x.contains(&format!(r#"<a:rPr lang="en-US" sz="2000" u="none">{paint}<a:latin typeface="Arial"/></a:rPr><a:t>x</a:t>"#)), "{x}");
+        assert!(
+            x.contains(&format!(r#"<a:r><a:rPr u="none">{paint}</a:rPr></a:r>"#)),
+            "self-closing run opened: {x}"
+        );
+        assert!(
+            x.contains(&format!(
+                r#"<a:fld id="{{1}}" type="slidenum"><a:rPr u="none">{paint}</a:rPr></a:fld>"#
+            )),
+            "{x}"
+        );
+        assert!(x.contains(&format!(r#"<a:fld id="{{2}}" type="datetime1"><a:rPr u="none">{paint}</a:rPr><a:t>today</a:t>"#)), "{x}");
+        assert!(
+            x.contains(&format!(
+                r#"<a:r><a:rPr u="none">{paint}</a:rPr><a:t>y</a:t>"#
+            )),
+            "{x}"
+        );
+        assert!(!x.contains("hlinkClick"), "a link may colour its own text");
+        assert!(x.contains("<a:p><a:r><a:t>z</a:t></a:r></a:p>"));
+        assert!(Document::parse(x).is_ok());
+    }
+
+    #[test]
+    fn alternate_content_is_cut_whole_only_around_a_lone_shape() {
+        let sp = |id: u32, n: &str| {
+            format!(r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="{n}"/></p:nvSpPr></p:sp>"#)
+        };
+        let pic = |id: u32, n: &str| {
+            format!(r#"<p:pic><p:nvPicPr><p:cNvPr id="{id}" name="{n}"/></p:nvPicPr></p:pic>"#)
+        };
+        let xml = sld(&format!(
+            r#"<mc:AlternateContent><mc:Choice Requires="a14">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent><mc:AlternateContent><mc:Choice Requires="a14">{}{}</mc:Choice><mc:Fallback>{}{}</mc:Fallback></mc:AlternateContent>"#,
+            sp(6, "Eq"),
+            pic(6, "EqPic"),
+            sp(7, "Ink1"),
+            sp(8, "Ink2"),
+            pic(7, "Ink1Pic"),
+            pic(8, "Ink2Pic")
+        ));
+        let f = frame_xml(&xml, &hide(&["6", "7"]), 100, 100, &Slide::default()).unwrap();
+        let x = &f.xml;
+        assert!(!x.contains("\"Eq\"") && !x.contains("EqPic"), "{x}");
+        assert_eq!(x.matches("<mc:AlternateContent>").count(), 1, "{x}");
+        assert!(
+            !x.contains("Ink1") && x.contains("\"Ink2\"") && x.contains("Ink2Pic"),
+            "{x}"
+        );
+    }
+
+    #[test]
+    fn a_move_lands_in_the_xfrm_it_has_and_stays_in_range() {
+        // An xfrm without an offset gets one inside it.
+        let xml = sld(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="3" name="S"/></p:nvSpPr><p:spPr><a:xfrm><a:ext cx="10" cy="10"/></a:xfrm></p:spPr></p:sp>"#,
+        );
+        let f = frame_xml(&xml, &moved("3", (0.5, 0.25)), 1000, 400, &Slide::default()).unwrap();
+        assert!(
+            f.xml
+                .contains(r#"<a:xfrm><a:off x="500" y="100"/><a:ext cx="10" cy="10"/></a:xfrm>"#),
+            "{}",
+            f.xml
+        );
+        assert_eq!(f.xml.matches("<a:xfrm>").count(), 1);
+        // Absurd offsets: clamped to ten slide sizes; non-finite: not moved.
+        let xml = sld(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="3" name="S"/></p:nvSpPr><p:spPr><a:xfrm><a:off x="9223372036854775000" y="0"/><a:ext cx="10" cy="10"/></a:xfrm></p:spPr></p:sp>"#,
+        );
+        let f = frame_xml(
+            &xml,
+            &moved("3", (1e300, 0.0)),
+            1000,
+            400,
+            &Slide::default(),
+        )
+        .unwrap();
+        assert!(f.xml.contains(r#"<a:off x="10000" y="0"/>"#), "{}", f.xml);
+        let f = frame_xml(
+            &xml,
+            &moved("3", (f64::NAN, 0.0)),
+            1000,
+            400,
+            &Slide::default(),
+        )
+        .unwrap();
+        assert!(
+            f.xml.contains("9223372036854775000") && f.notes.len() == 1,
+            "{:?}",
+            f.notes
+        );
+    }
+
+    #[test]
+    fn a_move_inside_a_rotated_flipped_scaled_group_is_undone_through_it() {
+        let g = |rot, fh, fv, s| GroupXf {
+            rot,
+            flip_h: fh,
+            flip_v: fv,
+            sx: s,
+            sy: s,
+        };
+        let close =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+        // Expected values worked out by hand: a group turned 90° clockwise
+        // draws its local "up" (0,-1) as screen "right"; so 100 right on the
+        // slide is 100 up inside it.
+        assert!(close(
+            child_delta(&[g(5_400_000, false, false, 1.0)], (100.0, 0.0)),
+            (0.0, -100.0)
+        ));
+        // Mirrored left-right: right is left.
+        assert!(close(
+            child_delta(&[g(0, true, false, 1.0)], (100.0, 40.0)),
+            (-100.0, 40.0)
+        ));
+        // Mirrored top-bottom and drawn at twice its child size.
+        assert!(close(
+            child_delta(&[g(0, false, true, 2.0)], (100.0, 40.0)),
+            (50.0, -20.0)
+        ));
+        // Turned 90°, mirrored left-right, twice its size: up 100 → x 0, y −50.
+        assert!(close(
+            child_delta(&[g(5_400_000, true, false, 2.0)], (100.0, 0.0)),
+            (0.0, -50.0)
+        ));
+        // Turned 180°: everything reversed. Two groups: outer then inner.
+        assert!(close(
+            child_delta(&[g(10_800_000, false, false, 1.0)], (30.0, 10.0)),
+            (-30.0, -10.0)
+        ));
+        assert!(close(
+            child_delta(
+                &[g(0, false, false, 2.0), g(0, true, false, 1.0)],
+                (100.0, 0.0)
+            ),
+            (-50.0, 0.0)
+        ));
+        // Through the XML: a group at 2× turned 90°.
+        let xml = sld(
+            r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="9" name="G"/></p:nvGrpSpPr><p:grpSpPr><a:xfrm rot="5400000"><a:off x="0" y="0"/><a:ext cx="200" cy="200"/><a:chOff x="0" y="0"/><a:chExt cx="100" cy="100"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="10" name="In"/></p:nvSpPr><p:spPr><a:xfrm><a:off x="50" y="70"/><a:ext cx="1" cy="1"/></a:xfrm></p:spPr></p:sp></p:grpSp>"#,
+        );
+        let f = frame_xml(
+            &xml,
+            &moved("10", (0.1, 0.0)),
+            1000,
+            1000,
+            &Slide::default(),
+        )
+        .unwrap();
+        // 100 right on the slide = 50 up in child space: (50, 70 − 50).
+        assert!(f.xml.contains(r#"<a:off x="50" y="20"/>"#), "{}", f.xml);
+    }
+
+    fn pack_of(bytes: &[u8], part: &str) -> Vec<u8> {
+        let bytes = bytes.to_vec();
+        let z = Zip::open(&bytes).unwrap();
+        let xml = z.read_text(&bytes, part).unwrap();
+        build(&z, &bytes, &[FrameIn { part, xml: &xml }]).unwrap()
+    }
+
+    #[test]
+    fn a_frame_key_covers_the_slides_own_relationships() {
+        let rels = |layout: &str, image: Option<&str>| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/{layout}"/>{}</Relationships>"#,
+                image.map(|i| format!(r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/{i}"/>"#)).unwrap_or_default()
+            )
+        };
+        let key = |bytes: &Vec<u8>, part: &str| {
+            let z = Zip::open(bytes).unwrap();
+            let xml = z.read_text(bytes, part).unwrap();
+            hash(&[xml.as_bytes(), &reach(&z, bytes, part).stamp])
+        };
+        // The same XML on another layout of the same master: another key.
+        let a = repack(
+            "triggers",
+            &[(
+                "ppt/slides/_rels/slide1.xml.rels",
+                rels("slideLayout2.xml", None),
+            )],
+            &[],
+        );
+        let b = repack(
+            "triggers",
+            &[(
+                "ppt/slides/_rels/slide1.xml.rels",
+                rels("slideLayout3.xml", None),
+            )],
+            &[],
+        );
+        assert_ne!(
+            key(&a, "ppt/slides/slide1.xml"),
+            key(&b, "ppt/slides/slide1.xml")
+        );
+        // Two slides with the same XML, pointing at different pictures.
+        let xml = corpus_text("triggers", "ppt/slides/slide1.xml");
+        let c = repack(
+            "triggers",
+            &[
+                ("ppt/slides/slide2.xml", xml.clone()),
+                (
+                    "ppt/slides/_rels/slide1.xml.rels",
+                    rels("slideLayout2.xml", Some("one.png")),
+                ),
+                (
+                    "ppt/slides/_rels/slide2.xml.rels",
+                    rels("slideLayout2.xml", Some("two.png")),
+                ),
+                ("ppt/media/one.png", "1".into()),
+                ("ppt/media/two.png", "22".into()),
+            ],
+            &[],
+        );
+        assert_ne!(
+            key(&c, "ppt/slides/slide1.xml"),
+            key(&c, "ppt/slides/slide2.xml")
+        );
+        // And the same picture behind both: the same key.
+        let d = repack(
+            "triggers",
+            &[
+                ("ppt/slides/slide2.xml", xml),
+                (
+                    "ppt/slides/_rels/slide1.xml.rels",
+                    rels("slideLayout2.xml", Some("one.png")),
+                ),
+                (
+                    "ppt/slides/_rels/slide2.xml.rels",
+                    rels("slideLayout2.xml", Some("one.png")),
+                ),
+                ("ppt/media/one.png", "1".into()),
+            ],
+            &[],
+        );
+        assert_eq!(
+            key(&d, "ppt/slides/slide1.xml"),
+            key(&d, "ppt/slides/slide2.xml")
+        );
+        let r = reach(&Zip::open(&d).unwrap(), &d, "ppt/slides/slide1.xml");
+        assert!(r.parts.contains("ppt/media/one.png") && r.parts.contains("ppt/presentation.xml"));
+        assert!(
+            !r.parts.iter().any(|p| p.starts_with("ppt/slides/slide")),
+            "{:?}",
+            r.parts
+        );
+        assert_ne!(hash(&[b"ab", b"c"]), hash(&[b"a", b"bc"]));
+        let (x, y) = (hash(&[b"one"]), hash(&[b"two"]));
+        assert!(x[..16] != y[..16] && x[16..] != y[16..]);
+    }
+
+    fn corpus_text(name: &str, part: &str) -> String {
+        let b = corpus(name);
+        Zip::open(&b).unwrap().read_text(&b, part).unwrap()
+    }
+
+    #[test]
+    fn names_resolve_decoded_and_without_case_and_never_leave_the_package() {
+        assert_eq!(
+            resolve("ppt/slides/slide1.xml", "../media/my%20pic.png").as_deref(),
+            Some("ppt/media/my pic.png")
+        );
+        assert_eq!(
+            resolve("ppt/slides/slide1.xml", "/ppt/x.xml").as_deref(),
+            Some("ppt/x.xml")
+        );
+        assert_eq!(resolve("ppt/slides/slide1.xml", "../../../x.xml"), None);
+        assert_eq!(
+            resolve("ppt/slides/slide1.xml", "../../[Content_Types].xml"),
+            None
+        );
+        assert_eq!(resolve("ppt/slides/slide1.xml", "../../_rels/.rels"), None);
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../SlideLayouts/SLIDELAYOUT2.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/a%20b.png"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../../[Content_Types].xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/video" Target="../media/clip.mp4"/><Relationship Id="rId5" Type="http://schemas.microsoft.com/office/2007/relationships/media" Target="../media/clip.mp4"/></Relationships>"#;
+        // A part already named like a frame: the frame takes another name.
+        let b = repack(
+            "triggers",
+            &[
+                ("ppt/slides/_rels/slide1.xml.rels", rels.to_string()),
+                ("ppt/media/a b.png", "img".into()),
+                ("ppt/media/clip.mp4", "x".repeat(5000)),
+                ("ppt/slides/Chimaera-Frame1.xml", "<x/>".into()),
+            ],
+            &[],
+        );
+        let z = Zip::open(&b).unwrap();
+        let r = reach(&z, &b, "ppt/slides/slide1.xml");
+        assert!(r.media);
+        assert!(
+            r.parts.contains("ppt/slideLayouts/slideLayout2.xml"),
+            "{:?}",
+            r.parts
+        );
+        assert!(r.parts.contains("ppt/media/a b.png"));
+        assert!(!r
+            .parts
+            .iter()
+            .any(|p| p.ends_with(".mp4") || p.contains("Content_Types")));
+        let pack = pack_of(&b, "ppt/slides/slide1.xml");
+        let pz = Zip::open(&pack).unwrap();
+        let names: Vec<&str> = pz.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            names.contains(&"ppt/slides/chimaera-frame1-2.xml"),
+            "{names:?}"
+        );
+        assert!(!names.iter().any(|n| n.ends_with(".mp4")), "{names:?}");
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.eq_ignore_ascii_case("[Content_Types].xml"))
+                .count(),
+            1
+        );
+        let frels = pz
+            .read_text(&pack, "ppt/slides/_rels/chimaera-frame1-2.xml.rels")
+            .unwrap();
+        assert!(
+            frels.contains("a%20b.png")
+                && !frels.contains("Content_Types")
+                && !frels.contains("clip.mp4"),
+            "{frels}"
+        );
+        let back = pptx::read(&pz, &pack).unwrap();
+        assert_eq!(back.slides.len(), 1);
+    }
+
+    #[test]
+    fn custom_shows_sections_and_notes_masters_leave_the_frames_deck() {
+        let pres = corpus_text("triggers", "ppt/presentation.xml");
+        let pres = pres.replace(
+            "</p:presentation>",
+            r#"<p:custShowLst><p:custShow name="S" id="0"><p:sldLst><p:sld r:id="rId2"/></p:sldLst></p:custShow></p:custShowLst><p:extLst><p:ext uri="{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"><p14:sectionLst xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main"><p14:section name="A" id="{1}"><p14:sldIdLst><p14:sldId id="256"/></p14:sldIdLst></p14:section></p14:sectionLst></p:ext></p:extLst></p:presentation>"#,
+        );
+        let b = repack("triggers", &[("ppt/presentation.xml", pres)], &[]);
+        let pack = pack_of(&b, "ppt/slides/slide1.xml");
+        let pz = Zip::open(&pack).unwrap();
+        let p = pz.read_text(&pack, "ppt/presentation.xml").unwrap();
+        assert!(
+            !p.contains("custShow") && !p.contains("sectionLst") && !p.contains("extLst"),
+            "{p}"
+        );
+        assert!(
+            p.contains(r#"<p:sldIdLst><p:sldId id="256" r:id="rIdChimaeraFrame1"/></p:sldIdLst>"#),
+            "{p}"
+        );
+        let ct = pz.read_text(&pack, "[Content_Types].xml").unwrap();
+        assert!(
+            ct.contains(r#"PartName="/ppt/presentation.xml""#),
+            "the main part's type stays"
+        );
+    }
+
+    #[test]
+    fn a_deck_over_the_limit_is_refused_before_its_media_are_read() {
+        let bytes = corpus("objects");
+        let z = Zip::open(&bytes).unwrap();
+        let xml = z.read_text(&bytes, "ppt/slides/slide1.xml").unwrap();
+        let f = [FrameIn {
+            part: "ppt/slides/slide1.xml",
+            xml: &xml,
+        }];
+        match build_max(&z, &bytes, &f, 4_000) {
+            Err(BuildError::TooLarge(n)) => assert!(n > 4_000),
+            other => panic!("{:?}", other.map(|v| v.len())),
+        }
+        assert!(build(&z, &bytes, &f).is_ok());
+    }
+
+    /// Writes every corpus deck's frames pack, and the styling proof packs,
+    /// for tests/frames_check.py (by hand: zipfile.testzip, LibreOffice).
+    #[test]
+    fn write_frames_packs_for_the_hand_check() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/frames-check");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in DECKS {
+            let bytes = corpus(name);
+            let z = Zip::open(&bytes).unwrap();
+            let deck = pptx::read(&z, &bytes).unwrap();
+            let mut xmls = Vec::new();
+            for s in &deck.slides {
+                let xml = z.read_text(&bytes, &s.part).unwrap();
+                let states = timing::states(&s.timeline);
+                let list: Vec<(usize, &State)> = states.iter().enumerate().collect();
+                each_frame(&xml, &list, deck.w, deck.h, s, |_, f| {
+                    xmls.push((s.part.clone(), f.xml))
+                })
+                .unwrap();
+            }
+            let ins: Vec<FrameIn> = xmls
+                .iter()
+                .map(|(p, x)| FrameIn { part: p, xml: x })
+                .collect();
+            std::fs::write(
+                dir.join(format!("{name}.pptx")),
+                build(&z, &bytes, &ins).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(dir.join(format!("{name}.count")), ins.len().to_string()).unwrap();
+        }
+        let (packs, control) = style_proof();
+        std::fs::write(dir.join("style.pptx"), packs).unwrap();
+        std::fs::write(dir.join("style-control.pptx"), control).unwrap();
+    }
+
+    /// Hidden text whose look comes from its master (outline, shadow,
+    /// highlight, underline), from its shape's list style, a link, fields
+    /// and an empty run: per case, frames [hidden, visible], and a control
+    /// with the paragraph removed. LibreOffice must draw hidden = control.
+    fn style_proof() -> (Vec<u8>, Vec<u8>) {
+        let loud = r#"<a:ln w="38100"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln><a:solidFill><a:srgbClr val="1F3864"/></a:solidFill><a:effectLst><a:outerShdw blurRad="0" dist="76200" dir="2700000" algn="tl"><a:srgbClr val="00AA00"/></a:outerShdw></a:effectLst><a:highlight><a:srgbClr val="FFFF00"/></a:highlight>"#;
+        let master = corpus_text("paragraphs", "ppt/slideMasters/slideMaster1.xml");
+        let body = master.find("<p:bodyStyle>").unwrap();
+        let at = body + master[body..].find(r#"<a:defRPr sz="3200" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill>"#).unwrap();
+        let old = r#"<a:defRPr sz="3200" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill>"#;
+        let master = format!(
+            "{}<a:defRPr sz=\"3200\" kern=\"1200\" u=\"sng\">{loud}{}",
+            &master[..at],
+            &master[at + old.len()..]
+        );
+        let ph = |paras: &str| {
+            format!(
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{paras}</p:txBody></p:sp>"#
+            )
+        };
+        let tb = |paras: &str| {
+            format!(
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="3" name="Box"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="914400" y="1828800"/><a:ext cx="9144000" cy="3657600"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr wrap="square"/><a:lstStyle><a:lvl1pPr><a:defRPr sz="4000" u="dbl">{loud}</a:defRPr></a:lvl1pPr></a:lstStyle>{paras}</p:txBody></p:sp>"#
+            )
+        };
+        let p = |t: &str| format!(r#"<a:p><a:r><a:rPr lang="en-US"/><a:t>{t}</a:t></a:r></a:p>"#);
+        let keep = format!("{}{}", p("Visible first line"), p("Visible second line"));
+        let cases: Vec<(String, String)> = vec![
+            (
+                ph(&format!("{keep}{}", p("Hidden master styled"))),
+                ph(&keep),
+            ),
+            (tb(&format!("{keep}{}", p("Hidden list styled"))), tb(&keep)),
+            (
+                ph(&format!(
+                    r#"{keep}<a:p><a:r><a:rPr lang="en-US"><a:hlinkClick r:id="rIdLink"/></a:rPr><a:t>Hidden link text</a:t></a:r></a:p>"#
+                )),
+                ph(&keep),
+            ),
+            (
+                ph(&format!(
+                    r#"{keep}<a:p><a:r/><a:fld id="{{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}}" type="slidenum"/><a:r><a:t> · </a:t></a:r><a:fld id="{{2}}" type="datetime1"><a:rPr lang="en-US"/><a:t>11/27/2026</a:t></a:fld></a:p>"#
+                )),
+                ph(&keep),
+            ),
+        ];
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout2.xml"/><Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/" TargetMode="External"/></Relationships>"#;
+        let mut replace = vec![("ppt/slideMasters/slideMaster1.xml", master)];
+        let parts = [
+            "ppt/slides/slide1.xml",
+            "ppt/slides/slide2.xml",
+            "ppt/slides/slide3.xml",
+            "ppt/slides/slide4.xml",
+        ];
+        let rparts = [
+            "ppt/slides/_rels/slide1.xml.rels",
+            "ppt/slides/_rels/slide2.xml.rels",
+            "ppt/slides/_rels/slide3.xml.rels",
+            "ppt/slides/_rels/slide4.xml.rels",
+        ];
+        for (i, (with, _)) in cases.iter().enumerate() {
+            replace.push((parts[i], sld(with)));
+            replace.push((rparts[i], rels.to_string()));
+        }
+        let deck = repack("paragraphs", &replace, &[]);
+        let z = Zip::open(&deck).unwrap();
+        let mut frames = Vec::new();
+        for (i, (with, without)) in cases.iter().enumerate() {
+            let s = Slide {
+                part: parts[i].into(),
+                ..Slide::default()
+            };
+            frames.push((
+                parts[i],
+                frame_xml(&sld(with), &hide(&["3:p2-2"]), 1, 1, &s)
+                    .unwrap()
+                    .xml,
+            ));
+            frames.push((
+                parts[i],
+                frame_xml(&sld(with), &hide(&[]), 1, 1, &s).unwrap().xml,
+            ));
+            frames.push((parts[i], sld(without)));
+        }
+        let shown: Vec<FrameIn> = frames
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 3 != 2)
+            .map(|(_, (p, x))| FrameIn { part: p, xml: x })
+            .collect();
+        let control: Vec<FrameIn> = frames
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 3 == 2)
+            .map(|(_, (p, x))| FrameIn { part: p, xml: x })
+            .collect();
+        (
+            build(&z, &deck, &shown).unwrap(),
+            build(&z, &deck, &control).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_style_proof_packs_read_back() {
+        let (a, b) = style_proof();
+        for p in [a, b] {
+            let z = Zip::open(&p).unwrap();
+            assert!(pptx::read(&z, &p).is_ok());
+        }
+    }
+}

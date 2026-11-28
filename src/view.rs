@@ -25,6 +25,10 @@ pub struct Deck<'a> {
     pub sheets: usize,
     /// What the picture shows: `all` (the sheets) or a slide number.
     pub pick: String,
+    /// The picked slide's builds an agent saw (a frame hash per state).
+    pub builds: Vec<String>,
+    /// Which of them: `all` (the slide itself) or a state number.
+    pub build: String,
 }
 
 pub fn empty_slides() -> Value {
@@ -141,15 +145,44 @@ pub fn slides(d: &Deck) -> Value {
         json!({"type": "select", "name": "pick", "options": options, "value": pick,
                "action": "pick", "payload": {"file": d.path}, "label": "Show slide"})
     };
+    // The picked slide's builds, when an agent has seen them: the same
+    // pictures, a state at a time.
+    let build = (pick != "all" && d.builds.len() > 1)
+        .then(|| {
+            d.build
+                .parse::<usize>()
+                .ok()
+                .filter(|k| *k < d.builds.len())
+        })
+        .flatten();
+    let mut left = vec![head_left, switch];
+    if pick != "all" && d.builds.len() > 1 {
+        let mut options = vec![json!({"value": "all", "label": "All"})];
+        options.extend(
+            (0..d.builds.len()).map(|k| json!({"value": k.to_string(), "label": k.to_string()})),
+        );
+        let value = build.map_or("all".to_string(), |k| k.to_string());
+        left.push(if d.builds.len() <= 12 {
+            json!({"type": "segmented", "name": "build", "options": options, "value": value,
+                   "action": "build", "payload": {"file": d.path}, "label": "Click"})
+        } else {
+            json!({"type": "select", "name": "build", "options": options, "value": value,
+                   "action": "build", "payload": {"file": d.path}, "label": "Click"})
+        });
+    }
     children.insert(
         0,
         json!({"type": "row", "align": "between", "children": [
-            {"type": "row", "children": [head_left, switch]},
+            {"type": "row", "children": left},
             actions_row,
         ]}),
     );
     let mut pictures = Vec::new();
-    if pick == "all" {
+    if let Some(k) = build {
+        pictures.push(json!({"type": "image",
+            "src": format!("output:frames/{}/{}.png", d.key, d.builds[k]),
+            "alt": format!("Slide {pick} · {k}")}));
+    } else if pick == "all" {
         for s in 1..=d.sheets.max(1) {
             pictures.push(json!({"type": "image",
                 "src": format!("output:decks/{}/sheet-{s}.png", d.key),
@@ -212,4 +245,64 @@ pub fn gallery(pick: &str) -> Value {
     ]));
     tree["fill"] = json!(true);
     tree
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deck(pick: &str, build: &str, builds: usize) -> Value {
+        slides(&Deck {
+            path: "talk/a.pptx",
+            key: "a-1",
+            state: "done",
+            pages: 3,
+            errors: 0,
+            warnings: 0,
+            per_slide: vec![0; 3],
+            detail: None,
+            pdf: None,
+            narrow: false,
+            ago: None,
+            sheets: 1,
+            pick: pick.into(),
+            builds: (0..builds).map(|k| format!("h{k}")).collect(),
+            build: build.into(),
+        })
+    }
+
+    fn find<'a>(v: &'a Value, f: &dyn Fn(&Value) -> bool, out: &mut Vec<&'a Value>) {
+        if f(v) {
+            out.push(v);
+        }
+        match v {
+            Value::Object(m) => m.values().for_each(|x| find(x, f, out)),
+            Value::Array(a) => a.iter().for_each(|x| find(x, f, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn a_slide_with_builds_steps_through_the_pictures_the_agent_saw() {
+        let t = deck("2", "1", 3);
+        let mut c = Vec::new();
+        find(&t, &|v| v["name"] == "build", &mut c);
+        assert_eq!(c.len(), 1);
+        let labels: Vec<&str> = c[0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, ["All", "0", "1", "2"]);
+        let mut imgs = Vec::new();
+        find(&t, &|v| v["type"] == "image", &mut imgs);
+        assert_eq!(imgs[0]["src"], "output:frames/a-1/h1.png");
+        // Without builds, or on the sheet, the tab is as it was.
+        for t in [deck("2", "all", 0), deck("all", "1", 3), deck("2", "1", 1)] {
+            let mut c = Vec::new();
+            find(&t, &|v| v["name"] == "build", &mut c);
+            assert!(c.is_empty());
+        }
+    }
 }

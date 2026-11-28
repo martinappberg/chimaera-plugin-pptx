@@ -10,6 +10,8 @@ use crate::pptx::{Deck, Kind, Rect, Shape, Slide, EMU_PT};
 pub struct Finding {
     pub slide: usize,
     pub shape: Option<String>,
+    /// The shape's id on its slide.
+    pub id: Option<u32>,
     /// Where the shape sits on its slide (EMU), for a link to it.
     pub rect: Option<Rect>,
     /// `error`, `warning` or `info`.
@@ -31,6 +33,7 @@ impl Finding {
         Finding {
             slide,
             shape: shape.map(|s| s.name.clone()).filter(|n| !n.is_empty()),
+            id: shape.map(|s| s.id),
             rect: shape.and_then(|s| s.rect),
             severity,
             code,
@@ -214,7 +217,7 @@ pub fn static_checks(deck: &Deck) -> Vec<Finding> {
     out
 }
 
-fn off_slide(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
+pub fn off_slide(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
     let slack_x = deck.w / 100;
     let slack_y = deck.h / 100;
     for s in slide.shapes.iter().filter(|s| s.kind != Kind::Group) {

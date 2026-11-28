@@ -35,7 +35,10 @@ THE LOOP (a new deck)
 4. render_slides {path}: LOOK at the contact sheet. Then look closely at slides
    that seem off: render_slides {path, slides: "3,7"}. A picture shows its slide
    with everything on it; the animation lines under the pictures say what appears
-   on which click.
+   on which click. A slide with builds (or one whose animation you changed):
+   render_slides {path, builds: "3"} (or "id:257") shows it click by click, one
+   picture per state; LOOK at every state (what appears, leaves, covers or
+   moves). clicks: "3-6" picks states at full size when there are many.
 5. Fix every problem it lists, worst first, and anything that looks wrong in the
    pictures. Render again. Done = nothing to fix and every slide looks right.
 

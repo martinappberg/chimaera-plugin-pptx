@@ -33,8 +33,16 @@ impl Doc {
         self.pdf.pages().len()
     }
 
-    /// Page `i` (0-based) `width` pixels wide, as straight RGBA.
+    /// Page `i` (0-based) `width` pixels wide, as straight RGBA. A page with
+    /// more text than `GLYPHS_DRAW_MAX` letters is refused: the rasterizer's
+    /// memory grows with them (about 170 MB at 60,000), past the component's.
     pub fn rgba(&self, i: usize, width: u32) -> Result<(u32, u32, Vec<u8>), String> {
+        let letters = self.letters(i);
+        if letters > GLYPHS_DRAW_MAX {
+            return Err(format!(
+                "too much text on the page to draw (about {letters} letters)"
+            ));
+        }
         let pages = self.pdf.pages();
         let page = pages.get(i).ok_or("no such page")?;
         let (w, _) = page.render_dimensions();
@@ -52,6 +60,15 @@ impl Doc {
             },
         );
         Ok(straight(pixmap))
+    }
+
+    /// How many letters page `i` draws (counted up to the collector's cap).
+    pub fn letters(&self, i: usize) -> usize {
+        self.measure(i)
+            .lines
+            .iter()
+            .map(|l| l.text.chars().count())
+            .sum()
     }
 
     /// The text lines LibreOffice drew on page `i`, in points (y down).
@@ -101,6 +118,47 @@ impl Doc {
         }
         out
     }
+}
+
+/// The program that wrote the PDF (`/Producer` in its info dictionary, as
+/// a literal or a UTF-16 hex string): `LibreOffice 26.8.2.2 (AARCH64)`.
+pub fn producer(bytes: &[u8]) -> Option<String> {
+    let key = b"/Producer";
+    let mut from = 0;
+    while let Some(at) = find(&bytes[from..], key) {
+        let mut i = from + at + key.len();
+        from = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        match bytes.get(i) {
+            Some(b'(') => {
+                let end = bytes[i..].iter().position(|b| *b == b')')?;
+                let s = String::from_utf8_lossy(&bytes[i + 1..i + end]).into_owned();
+                return Some(s.chars().take(80).collect());
+            }
+            Some(b'<') => {
+                let end = bytes[i..].iter().position(|b| *b == b'>')?;
+                let hex: Vec<u8> = bytes[i + 1..i + end]
+                    .chunks(2)
+                    .filter_map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok())
+                    .collect();
+                let s = if hex.starts_with(&[0xFE, 0xFF]) {
+                    let units: Vec<u16> = hex[2..]
+                        .chunks(2)
+                        .filter(|c| c.len() == 2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&units)
+                } else {
+                    String::from_utf8_lossy(&hex).into_owned()
+                };
+                return Some(s.chars().take(80).collect());
+            }
+            _ => continue,
+        }
+    }
+    None
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -191,9 +249,16 @@ impl Sheet {
     /// on a light neutral ground.
     pub fn new(width: u32, aspect: f64, count: u32) -> Sheet {
         let cols = count.clamp(1, SHEET_COLS);
+        let rows = count.div_ceil(cols).clamp(1, SHEET_ROWS);
+        Sheet::grid(width, aspect, cols, rows)
+    }
+
+    /// A sheet of `cols` × `rows` cells.
+    pub fn grid(width: u32, aspect: f64, cols: u32, rows: u32) -> Sheet {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
         let cell_w = (width - GAP * (cols + 1)) / cols;
         let cell_h = (f64::from(cell_w) / aspect).round() as u32;
-        let rows = count.div_ceil(cols).clamp(1, SHEET_ROWS);
         let h = GAP + rows * (LABEL + cell_h + GAP);
         let mut rgba = vec![0u8; (width * h * 4) as usize];
         for px in rgba.as_chunks_mut::<4>().0 {
@@ -215,6 +280,15 @@ impl Sheet {
 
     /// Put the `slot`-th thumbnail (already `cell_width` wide) in place.
     pub fn put(&mut self, slot: u32, number: usize, tw: u32, th: u32, thumb: &[u8]) {
+        self.put_labelled(slot, &number.to_string(), tw, th, thumb);
+    }
+
+    pub fn cols(&self) -> u32 {
+        self.cols
+    }
+
+    /// Put a thumbnail with a label of digits and `·` above it (`5·2`).
+    pub fn put_labelled(&mut self, slot: u32, label: &str, tw: u32, th: u32, thumb: &[u8]) {
         let (col, row) = (slot % self.cols, slot / self.cols);
         let ox = GAP + col * (self.cell_w + GAP);
         let oy = GAP + row * (LABEL + self.cell_h + GAP) + LABEL;
@@ -235,18 +309,22 @@ impl Sheet {
                 self.rgba[d + 3] = 255;
             }
         }
-        self.label(ox, oy - LABEL + 4, number);
+        self.label(ox, oy - LABEL + 4, label);
     }
 
-    /// The slide number above its slide, in a 5×7 bitmap face at 2×.
-    fn label(&mut self, x: u32, y: u32, n: usize) {
-        let digits: Vec<usize> = n
-            .to_string()
-            .bytes()
-            .map(|b| usize::from(b - b'0'))
+    /// The label above its slide, in a 5×7 bitmap face at 2× (digits and
+    /// `·`; anything else is a gap).
+    fn label(&mut self, x: u32, y: u32, text: &str) {
+        let glyphs: Vec<usize> = text
+            .chars()
+            .map(|c| match c {
+                '0'..='9' => c as usize - '0' as usize,
+                '·' => 10,
+                _ => 11,
+            })
             .collect();
         let scale = 2;
-        for (k, d) in digits.iter().enumerate() {
+        for (k, d) in glyphs.iter().enumerate() {
             let gx = x + k as u32 * (6 * scale);
             for (row, bits) in DIGITS[*d].iter().enumerate() {
                 for col in 0..5 {
@@ -269,7 +347,7 @@ impl Sheet {
     }
 }
 
-const DIGITS: [[u8; 7]; 10] = [
+const DIGITS: [[u8; 7]; 12] = [
     [
         0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
     ],
@@ -300,7 +378,38 @@ const DIGITS: [[u8; 7]; 10] = [
     [
         0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
     ],
+    [0, 0, 0, 0b01100, 0b01100, 0, 0],
+    [0; 7],
 ];
+
+/// A PNG as straight RGBA.
+pub fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().map_err(|e| e.to_string())?;
+    let mut buf = vec![0; reader.output_buffer_size().ok_or("too large")?];
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let (w, h) = (info.width, info.height);
+    let data = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|c| [c[0], c[0], c[0], c[1]])
+            .collect(),
+        png::ColorType::Grayscale => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::Indexed => return Err("an indexed PNG".into()),
+    };
+    Ok((w, h, rgba))
+}
 
 /// One drawn glyph: its box in page points and its text.
 struct GlyphBox {
@@ -317,6 +426,8 @@ struct Collector {
 }
 
 const GLYPHS_MAX: usize = 60_000;
+/// Letters a page may draw and still be rasterized in the component.
+pub const GLYPHS_DRAW_MAX: usize = 12_000;
 
 impl Collector {
     /// Glyphs joined into lines: the same run (or a neighbour on the same
@@ -434,6 +545,32 @@ mod tests {
         // Two rows of cells for five slides.
         assert!(sheet.h > 2 * (cw * 9 / 16));
         assert!(!png(sheet.w, sheet.h, &sheet.rgba).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_labelled_grid_draws_and_reads_back() {
+        let mut sheet = Sheet::grid(400, 16.0 / 9.0, 3, 2);
+        let cw = sheet.cell_width();
+        let thumb = vec![200u8; (cw * 10 * 4) as usize];
+        sheet.put_labelled(4, "12·3", cw, 10, &thumb);
+        let png = png(sheet.w, sheet.h, &sheet.rgba).unwrap();
+        let (w, h, rgba) = decode_png(&png).unwrap();
+        assert_eq!((w, h), (sheet.w, sheet.h));
+        assert_eq!(rgba, sheet.rgba);
+        assert_eq!(sheet.cols(), 3);
+    }
+
+    #[test]
+    fn the_producer_is_read_as_literal_or_utf16() {
+        assert_eq!(
+            producer(b"<</Producer (LibreOffice 7.6)>>").as_deref(),
+            Some("LibreOffice 7.6")
+        );
+        assert_eq!(
+            producer(b"<</Creator<FEFF0049>/Producer<FEFF004C004F002000320036>>>").as_deref(),
+            Some("LO 26")
+        );
+        assert_eq!(producer(b"no info"), None);
     }
 
     #[test]
