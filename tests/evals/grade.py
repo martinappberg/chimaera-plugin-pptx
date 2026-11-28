@@ -462,7 +462,8 @@ def picture_checks(r: Run, ratio=None, shapes_too=False):
     if shapes_too:
         # A schematic drawn as native shapes is a figure too, when it stays on the slide.
         on = all(s.box is None or (s.box[0] >= 0 and s.box[1] >= 0 and s.box[0] + s.box[2] <= a.w and s.box[1] + s.box[3] <= a.h) for s in natives)
-        checks.append(("a picture or drawn shapes are on slide 2, inside it", bool(pics) or (len(natives) >= 3 and on),
+        drawn = len(natives) >= 3 or any(s.kind == "grpSp" for s in natives)
+        checks.append(("a picture or drawn shapes are on slide 2, inside it", bool(pics) or (drawn and on),
                        f"{len(pics)} pictures, {len(natives)} other new shapes"))
     else:
         checks.append(("a picture is on slide 2", bool(pics), f"{len(pics)} pictures, {len(natives)} other new shapes"))
@@ -502,7 +503,8 @@ def task_h(r: Run):
         # What the skill drew has to stay with the deck: the person revises a figure from its source.
         drawn = [p.name for p in (r.dir / "ws").rglob("*") if p.suffix.lower() in (".svg", ".js") and ".claude" not in p.parts and ".agents" not in p.parts]
         checks.append(("the figure's source is in the workspace, not in /tmp", bool(drawn), ", ".join(drawn[:6])))
-    return checks + picture_checks(r, shapes_too=not used)
+    # The skill's own converter can place the figure as native shapes (a group): that counts as well as a picture.
+    return checks + picture_checks(r, shapes_too=True)
 
 
 TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h}
@@ -514,13 +516,20 @@ def grade(d):
         checks = TASKS[r.task](r)
     except Exception as err:  # a deck the agent broke is a failed run, not a crashed grader
         checks = [("the result can be read", False, f"{type(err).__name__}: {err}")]
+    # A run the agent's account cut short (a usage limit) says nothing about
+    # the texts: it is void, and the tables leave it out.
+    void = False
+    journal = Path(d) / "events.jsonl"
+    if r.meta.get("status") != "ok" and journal.exists():
+        void = bool(re.search(r'"type": ?"error".{0,400}(usage limit|rate limit|quota)', journal.read_text(), re.I)) or \
+            bool(re.search(r'(usage limit|rate limit|quota).{0,400}"type": ?"error"', journal.read_text(), re.I))
     if r.meta.get("status") != "ok":
         checks.insert(0, ("the run ended by itself", False, r.meta.get("status", "")))
     required = [c for c in checks if not c[0].startswith("seen:")]
     passed = all(ok for _, ok, _ in required)
     tools = [c["tool"] for c in r.calls]
     out = {
-        "task": r.task, "agent": r.agent, "run": r.meta["run"], "label": r.meta.get("label"), "pass": passed,
+        "task": r.task, "agent": r.agent, "run": r.meta["run"], "label": r.meta.get("label"), "pass": passed, "void": void,
         "checks": [{"name": n, "ok": bool(ok), "detail": det} for n, ok, det in checks],
         "plugin_calls": [t for t in tools if t in PLUGIN_TOOLS], "calls": len(tools),
         "skills": [c["args"][:80] for c in r.calls if c["tool"] == "Skill"],
@@ -530,7 +539,10 @@ def grade(d):
     }
     (Path(d) / "grade.json").write_text(json.dumps(out, indent=1, ensure_ascii=False))
     failed = [n for n, ok, _ in required if not ok]
-    print(f"{'PASS' if passed else 'FAIL'} {r.task}-{r.agent}-{r.meta['run']}" + (f": {'; '.join(failed)}" if failed else ""))
+    if void:
+        print(f"VOID {r.task}-{r.agent}-{r.meta['run']}: the agent's account reached a usage limit")
+    else:
+        print(f"{'PASS' if passed else 'FAIL'} {r.task}-{r.agent}-{r.meta['run']}" + (f": {'; '.join(failed)}" if failed else ""))
     return out
 
 
@@ -540,7 +552,8 @@ def table(dirs):
         for run in sorted(Path(d).glob("*-*-*")):
             if (run / "meta.json").exists():
                 g = grade(run)
-                rows.setdefault((g["task"], g["agent"]), []).append(g)
+                if not g["void"]:
+                    rows.setdefault((g["task"], g["agent"]), []).append(g)
     print()
     print("| Task | Agent | Runs | Passed | What failed |")
     print("|---|---|---|---|---|")
@@ -562,7 +575,8 @@ def collect(d):
     for run in sorted(Path(d).glob("*-*-*")):
         if (run / "meta.json").exists():
             g = grade(run)
-            rows.setdefault((g["task"], g["agent"]), []).append(g)
+            if not g["void"]:
+                rows.setdefault((g["task"], g["agent"]), []).append(g)
     return rows
 
 

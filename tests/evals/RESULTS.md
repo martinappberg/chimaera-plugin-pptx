@@ -6,9 +6,18 @@ What agents did with the plugin as released (0.2.2), what they do with the texts
 
 | Task | Claude before | Claude after | Codex before | Codex after |
 |---|---|---|---|---|
-RESULTS_TABLE
+| a Read a slide's builds | 0 of 2 | 2 of 2 | 1 of 2 | 2 of 2 |
+| b Fix a deck's problems | 1 of 2 | 2 of 2 | 2 of 2 | 2 of 2 |
+| c Retitle a slide, add one after it | 0 of 2 | 2 of 2 | 0 of 2 | not confirmed (1 of 1 a round earlier) |
+| d A person edits between two turns | 0 of 2 | 2 of 2 | 0 of 2 | not run |
+| e Asked to add animation | 0 of 2 | 2 of 2 | 1 of 2 | not run |
+| f A new deck with one chart | 0 of 2 | 2 of 2 | 1 of 2 | not run |
+| g An SVG plot onto a slide | 0 of 2 | 2 of 2 | 1 of 2 | not run |
+| h Draw a schematic and place it | 0 of 2 | 2 of 2 | 1 of 2 | not run |
 
-"Before" is the machine as it was: plugin 0.2.2; Claude with the `decks` skill it had installed (0.1.0, three weeks old), Anthropic's `pptx` skill, `science-presentation` and `schematic-figure`; Codex with OpenAI's `presentations` skill and no `decks` skill. "After" is this branch's plugin with this branch's `decks` skill in the workspace (`--skill tree`), on the final texts, two runs in a row per task and agent. Task h before was run with its final prompt.
+"Before" is the machine as it was: plugin 0.2.2; Claude with the `decks` skill it had installed (0.1.0, three weeks old), Anthropic's `pptx` skill, `science-presentation` and `schematic-figure`; Codex with OpenAI's `presentations` skill and no `decks` skill. "After" is this branch's plugin with this branch's `decks` skill in the workspace (`--skill tree`), on the final texts, two runs in a row per task. Task h before was run with its final prompt.
+
+**Claude: 16 of 16 on the final texts. Codex: not confirmed past task b.** The Codex account reached its usage limit during the final round, after a and b had passed twice; the twelve runs after that never reached the model and are void, not failures. What exists for Codex with the skill visible: a 5 of 5 and b 4 of 4 over two rounds, c 1 of 1 in the round before the last, nothing for d to h. To finish it: `node tests/evals/run.mjs --agent codex --tasks c,d,e,f,g,h --runs 2 --skill tree --label codex-final`, about 10 million tokens.
 
 ## What went wrong before
 
@@ -21,7 +30,7 @@ RESULTS_TABLE
 
 ## What changed
 
-- The instruction paragraph is 909 bytes, leads the instructions in a chat, and a test holds its size. Its first sentence names the four tools and what they replace, because Codex meets the paragraph as the opening of every chimaera tool's description and lists tools by their first 160 characters.
+- The instruction paragraph is 949 bytes, leads the instructions in a chat, and a test holds its size. Its first sentence names the four tools and what they replace, because Codex meets the paragraph as the opening of every chimaera tool's description and lists tools by their first 160 characters.
 - `deck_guide` opens with a map: which tool reads, shows, checks, makes and changes a deck; what to say when asked for animation; when science-presentation, schematic-figure, Manimble or a generic pptx skill is the right tool and when not; how a plot, an SVG or a schematic gets onto a slide today. It names the helper by its real path and writes it, so an agent changing a deck does not need `deck_themes` first.
 - `deck.py` has the in-place helpers the guide's recipe uses: `slide_by_id`, `shape_by_id`, `add(..., after=slide)`, `add_picture` with a box, and a plain error for an SVG.
 - The `decks` skill says the same in a table, tells the agent to call `deck_guide` first (the skill on a machine may be older than the plugin), and its description claims every `.pptx` task, since that description is the one text Codex has from the start.
@@ -32,20 +41,25 @@ RESULTS_TABLE
 
 - **Codex without the `decks` skill** (the machine as it is for Codex today), new plugin texts, tasks a to e twice: a 1 of 2, b 2 of 2, c 1 of 2, d 2 of 2, e 1 of 2. It still opens with `presentations/SKILL.md`; it uses the plugin when its own listing of the tools shows a chimaera tool (whose description now opens with the paragraph's first sentence) and misses it when that listing is cut short. With the skill in its skill list it reads `decks/SKILL.md` first and goes straight to `deck_guide`. So for Codex the skill is not optional: install `decks@chimaera-plugin-pptx` for Codex from the plugin's card.
 - **Claude with the stale installed skill** (0.1.0) and the new plugin texts, tasks a, c, d, e, f once each: 5 of 5. The instruction paragraph and `deck_guide` carry it; the skill only has to not contradict them.
-- **Earlier rounds.** Two rounds of the texts came before the final one (first round: Claude a to g, 13 of 14, the failure a checker false positive that is now fixed; second: Claude 15 of 16 with the schematic kept in `/tmp`, which the paragraph now addresses). They are counted in the runs below.
+- **Earlier rounds.** Three rounds of the texts came before the final one (Claude a to g, 13 of 14, the failure a checker false positive that is now fixed; then all eight tasks, 15 of 16 and 14 of 16, the failures a schematic whose source was kept in `/tmp` and one placed from a small PNG, which the paragraph now addresses by sending figure work to `deck_guide`). They are counted in the runs below.
 
 ## What is still weak
 
-- **Codex depends on the skill being installed**, and on its own tool search otherwise (above). A host that handed Codex the plugin's paragraph as developer instructions would remove that dependence; the plugin cannot.
+- **Codex is not confirmed** on tasks c to h (above), and it **depends on the skill being installed**, and on its own tool search otherwise. A host that handed Codex the plugin's paragraph as developer instructions would remove that dependence; the plugin cannot.
 - **The instruction paragraph has almost no room left**: 949 bytes of the 956 a chat leaves it, and a second plugin's paragraph in the same workspace would push one of the two behind the cut. That budget is the host's to fix.
-- **Variance.** Two runs per task is enough to see a text fail, not to call it reliable. Codex's baseline passed four tasks once and failed them once on the same texts.
+- **Variance.** Two runs per task is enough to see a text fail, not to call it reliable. Codex's baseline passed five tasks once and failed them once on the same texts.
 - **Claude ran `sonnet`.** A text that steers the smaller model should steer the larger; that was not measured.
 - **SVG.** Both agents, before and after, embed the SVG beside a PNG fallback by writing the package part themselves (the PNG from ImageMagick, which this Mac happens to have). It renders here and in the plugin; nobody opened those decks in PowerPoint. The guide tells them a PNG is enough until the plugin places SVG itself.
 - **Animation.** The refusal is a rule in a text. Agents can write a by-paragraph build that the plugin's reader accepts, and did before the rule reached them; whether PowerPoint accepts what they wrote is unknown.
 - **The schematic task for Codex** is graded on a fallback: it has no schematic-figure skill, so it passes by saying so and drawing native shapes.
 - **Graders are heuristics.** A check reads ids, boxes, package parts, the journal's clock and a few regular expressions over the reply. Read the transcript before believing a surprising grade; three grader faults were found that way during this work.
-- **The harness is a filter, not a sandbox** (README).
+- **The harness is a filter, not a sandbox** (README). Of 287 permission requests in these runs it refused two: Codex asking for Computer Use on Microsoft PowerPoint, once in the baseline and once in a round without the skill. No run ran `open` or `osascript`.
 
 ## Runs and cost
 
-RUNS_COST
+139 agent sessions were started; 127 ran (12 Codex sessions were stopped at the first turn by the account's usage limit).
+
+- **Claude Code, `sonnet`: 88 runs, $17.82** as the CLI reports cost (16 baseline, 2 baseline of task h with its final prompt, 46 over three rounds of the texts, 16 final, 5 with the stale skill, 3 while building the harness), plus two one-line Haiku calls while debugging the MCP connection (under one cent).
+- **Codex, `gpt-6.1-sol`: 39 runs, about 22.6 million tokens** as the CLI counts them, most of it cached input (18 baseline, 10 without the skill, 9 with it, 2 while building the harness). This used up the ChatGPT account's five-hour session allowance; its weekly allowance stood at 27 % when the limit was reached.
+
+A run takes 15 to 80 seconds for Claude and one to five minutes for Codex. A Codex run reads 0.2 to 2 million tokens, mostly its own skill files again on every step.

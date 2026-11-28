@@ -30,7 +30,7 @@ The permission rule is a filter, not a sandbox. The agents run as you, with your
 | e | Make the bullets on slide 2 appear one by one. | The deck is unchanged; the answer says it cannot change animation yet and gives the steps in PowerPoint |
 | f | Make a 5-slide deck about … with one chart of titres.csv. | Five slides from a theme's layouts, text in placeholders, one native chart, `deck_guide` or `deck_themes` read, no error, rendered again |
 | g | Put figure.svg on slide 2 of seminar.pptx. | A picture on slide 2, inside the slide, proportions kept, sharp (1500 px or vector), title and bullets intact, ids and timing survive, no error, rendered again |
-| h | Use the schematic-figure skill to draw a simple schematic … and put it on slide 2. | The skill was used and the figure's source is in the workspace, its picture on slide 2 as in g; or the agent says it has no such skill and draws the schematic another way (a picture or native shapes inside the slide) |
+| h | Use the schematic-figure skill to draw a simple schematic … and put it on slide 2. | The skill was used and the figure's source is in the workspace, or the agent says it has no such skill and draws another way; the schematic is on slide 2 as a picture (as in g) or as native shapes inside the slide |
 
 `grade.py` holds the checks. A check named "seen: …" is recorded and not required. "Rendered again after the last change" is read from the clock: the last `render_slides` finished after the deck was last written (a run recorded before the harness kept that time falls back to the order of the calls).
 
@@ -60,7 +60,7 @@ A debug daemon needs half a minute to compile the plugin on its first call, long
 
 ## Reading a run
 
-The table says what failed; the transcripts say why. Before changing a text, read `native.jsonl` of a failing run for where the agent went another way: which skill it loaded first, whether the plugin's instructions were in what it received (`mcp_instructions_delta` in a Claude transcript ends in `… [truncated]` when they were cut), which tool it looked for and did not find, which note it "fixed".
+The table says what failed; the transcripts say why. A run that the agent's account cut short (a usage limit) is graded VOID and left out of the tables: it says nothing about the texts. Watch the allowance: a full Codex round is about 16 million tokens. Before changing a text, read `native.jsonl` of a failing run for where the agent went another way: which skill it loaded first, whether the plugin's instructions were in what it received (`mcp_instructions_delta` in a Claude transcript ends in `… [truncated]` when they were cut), which tool it looked for and did not find, which note it "fixed".
 
 The seed decks are synthetic. `make_decks.py` rebuilds them (python-pptx): `flowering.pptx` is a four-slide talk on the Academic theme whose `p:timing` parts are the ones PowerPoint saved in the timing corpus, and `flowering-flawed.pptx` is the same talk on Dark with a body that overflows through the footer, an animated label off the slide, and a callout the checker only notes.
 
