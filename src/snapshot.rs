@@ -586,7 +586,7 @@ pub fn block(old: &Snapshot, new: &Snapshot, ago: &str) -> Option<String> {
     if all.len() > LINES_MAX {
         t.push_str(&format!("- and {} more\n", all.len() - LINES_MAX));
     }
-    t.push_str("Any of these you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them and build on them.\n\n");
+    t.push_str("Any of these you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them, build on them, and tell the person in a line that you saw them. What you remember of this deck, or a copy you unpacked, is out of date: read it again before you change it.\n\n");
     Some(t)
 }
 
@@ -776,7 +776,7 @@ mod tests {
             "{b}"
         );
         eprintln!("{b}");
-        assert!(b.contains("\nAny of these you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them and build on them.\n"), "{b}");
+        assert!(b.contains("\nAny of these you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them, build on them, and tell the person in a line that you saw them. What you remember of this deck, or a copy you unpacked, is out of date: read it again before you change it.\n"), "{b}");
     }
 
     #[test]
