@@ -424,6 +424,24 @@ impl Place {
     };
 }
 
+/// A rotation (60000ths of a degree, any size the file gives) turned by
+/// `turn` degrees, within one full turn: reduced first, so nothing
+/// overflows; a turn that isn't a number changes nothing.
+pub fn turned(rot: i64, turn: f64) -> i64 {
+    const FULL: i64 = 21_600_000;
+    let base = rot.rem_euclid(FULL);
+    if !turn.is_finite() || turn == 0.0 {
+        return base;
+    }
+    let add = ((turn % 360.0) * 60_000.0).round() as i64;
+    (base + add).rem_euclid(FULL)
+}
+
+/// The largest coordinate and line width a frame writes (DrawingML's
+/// 32-bit coordinates; `a:ln@w` at most 20116800).
+const COORD_MAX: i64 = i32::MAX as i64;
+const LINE_W_MAX: i64 = 20_116_800;
+
 /// The DrawingML prefix in scope at `n` (`a:`; empty when it is the
 /// default namespace).
 fn a_prefix(n: Node) -> Option<String> {
@@ -490,11 +508,7 @@ fn placed_xfrm(
     let ny = clamp_pos(y.saturating_add(cdy).saturating_add(gy), span);
     let rot0 = xfrm.and_then(|x| attr_i64(x, "rot")).unwrap_or(0);
     let turn = if flips % 2 == 1 { -p.turn } else { p.turn };
-    let rot = if turn.is_finite() && turn != 0.0 {
-        (rot0 + (turn * 60_000.0).round() as i64).rem_euclid(21_600_000)
-    } else {
-        rot0
-    };
+    let rot = turned(rot0, turn);
     let a = a_prefix(xfrm.unwrap_or(n))?;
     let (xq, mut open) = match xfrm {
         Some(x) => {
@@ -804,7 +818,9 @@ fn blip_with(
         if is(c, NS_A, "alphaModFix") {
             let v = c
                 .attribute("amt")
-                .and_then(|v| v.parse::<f64>().ok())
+                // An integer percentage; anything else counts as 100%.
+                .and_then(|v| v.parse::<i64>().ok())
+                .map(|v| v as f64)
                 .unwrap_or(100000.0);
             amt *= v / 100000.0;
             continue;
@@ -1051,7 +1067,7 @@ fn body_edit(text: &str, body: Node, f: f64, edits: &mut Vec<Edit>) {
         open = format!(
             r#"{} {name}="{}">"#,
             open.trim_end_matches('>').trim_end(),
-            ((v as f64) * f).round() as i64
+            ((v as f64) * f).round().clamp(0.0, COORD_MAX as f64) as i64
         );
     }
     let end = tag_end(text, bp.range().start);
@@ -1112,7 +1128,18 @@ fn held_edits(
                 "{who}: drawn at its held size, its text at its own size"
             ));
         }
-    } else if elem != "grpSp" {
+    } else if elem == "grpSp" {
+        if let Some(sc) = state.scale.get(&id.to_string()) {
+            if (sc.0 - sc.1).abs() >= 1e-9 && sc.0.is_finite() && sc.1.is_finite() {
+                notes.insert(format!(
+                    "{who}: the text in it is drawn at {}% (PowerPoint stretches it {}% × {}%)",
+                    pct(text_factor(*sc)),
+                    pct(sc.0),
+                    pct(sc.1)
+                ));
+            }
+        }
+    } else {
         // Fill: as drawn (its own, its style's, its layout's or master's
         // placeholder's, its group's).
         let drawn = slide
@@ -1215,7 +1242,11 @@ fn held_edits(
         }
         if look.font != 1.0 && drawn_line {
             if let Some(w) = width {
-                new_w = Some(((w as f64) * look.font).round() as i64);
+                new_w = Some(
+                    ((w as f64) * look.font)
+                        .round()
+                        .clamp(0.0, LINE_W_MAX as f64) as i64,
+                );
             }
         }
         if new_paint.is_some() || new_w.is_some() {
@@ -1826,8 +1857,8 @@ fn hold_on_model(orig: &Slide, out: &mut Slide, state: &State, span: i64) {
                 });
             }
         }
-        if turn != 0.0 && turn.is_finite() {
-            s.rot = (s.rot + (turn * 60_000.0).round() as i64).rem_euclid(21_600_000);
+        if turn != 0.0 {
+            s.rot = turned(s.rot, turn);
         }
         let held = state.color.get(&key(s.id));
         let rgb = |c: Rgba| {
@@ -3791,5 +3822,133 @@ mod tests {
                 assert_eq!(pptx::read(&z, &p).unwrap().slides.len(), cases.len());
             }
         }
+    }
+
+    // ---- hostile timing, written into frames ----
+
+    fn hostile_bh(tag: &str, own: &str, ctn: &str, attr: &str, inner: &str) -> String {
+        let names = if attr.is_empty() {
+            String::new()
+        } else {
+            format!("<p:attrNameLst><p:attrName>{attr}</p:attrName></p:attrNameLst>")
+        };
+        format!(
+            r#"<p:{tag} {own}><p:cBhvr><p:cTn {ctn}/><p:tgtEl><p:spTgt spid="2"/></p:tgtEl>{names}</p:cBhvr>{inner}</p:{tag}>"#
+        )
+    }
+
+    fn hostile_slide(xfrm: &str, extra: &str, behaviour: &str) -> String {
+        let shape = format!(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="S2"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm{xfrm}><a:off x="1000000" y="1000000"/><a:ext cx="2000000" cy="1000000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill>{extra}</p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Hi</a:t></a:r></a:p></p:txBody></p:sp>"#
+        );
+        let timing = format!(
+            r#"<p:timing><p:tnLst><p:par><p:cTn nodeType="tmRoot"><p:childTnLst><p:seq><p:cTn nodeType="mainSeq"><p:childTnLst><p:par><p:cTn fill="hold"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:childTnLst><p:par><p:cTn presetClass="emph" presetID="6" nodeType="clickEffect" fill="hold"><p:childTnLst>{behaviour}</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"#
+        );
+        sld(&shape)
+            .replace("</p:cSld>", &format!("</p:cSld>{timing}"))
+            .replace("<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>", "")
+    }
+
+    fn hostile_frame(xml: &str) -> String {
+        let tl = timing::parse_xml(xml);
+        let st = timing::states(&tl).pop().unwrap();
+        let s = Slide {
+            part: "ppt/slides/slide1.xml".into(),
+            ..Slide::default()
+        };
+        let f = frame_xml(xml, &st, 12_192_000, 6_858_000, &s).unwrap();
+        Document::parse(&f.xml).expect("well-formed");
+        f.xml
+    }
+
+    #[test]
+    fn hostile_emphasis_writes_well_formed_frames_in_range() {
+        // A colour with a prefixed attribute of its own namespace.
+        let x = hostile_frame(&hostile_slide(
+            "",
+            "",
+            &hostile_bh(
+                "animClr",
+                r#"clrSpc="rgb""#,
+                r#"dur="500" fill="hold""#,
+                "fillcolor",
+                r#"<p:to><a:srgbClr xmlns:q="urn:q" q:z="1" val="FF0000"><a:bogus val="1"/></a:srgbClr></p:to>"#,
+            ),
+        ));
+        assert!(
+            x.contains(r#"<a:srgbClr val="FF0000"/>"#)
+                && !x.contains("q:z")
+                && !x.contains("bogus"),
+            "{x}"
+        );
+        // An element that isn't a colour is not written.
+        let x = hostile_frame(&hostile_slide(
+            "",
+            "",
+            &hostile_bh(
+                "animClr",
+                "",
+                r#"dur="500" fill="hold""#,
+                "fillcolor",
+                r#"<p:to><a:nonsense val="1"/></p:to>"#,
+            ),
+        ));
+        assert!(!x.contains("nonsense"), "{x}");
+        // A huge grow: coordinates and line widths stay in DrawingML's range.
+        let x = hostile_frame(&hostile_slide(
+            "",
+            r#"<a:ln w="12700"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln>"#,
+            &hostile_bh(
+                "animScale",
+                "",
+                r#"dur="500" fill="hold""#,
+                "",
+                r#"<p:by x="1e300" y="1e300"/>"#,
+            ),
+        ));
+        let d = Document::parse(&x).unwrap();
+        for n in d.descendants().filter(|n| n.is_element()) {
+            for a in n.attributes() {
+                if let Ok(v) = a.value().parse::<i64>() {
+                    assert!(v.abs() <= i32::MAX as i64, "{}={}", a.name(), v);
+                }
+            }
+            if is(n, NS_A, "ln") {
+                assert!(attr_i64(n, "w").unwrap() <= 20_116_800);
+            }
+        }
+        // A rotation near i64::MAX, then a spin: reduced, no overflow.
+        let x = hostile_frame(&hostile_slide(
+            r#" rot="9223372036854775000""#,
+            "",
+            &hostile_bh(
+                "animRot",
+                r#"by="5400000""#,
+                r#"dur="500" fill="hold""#,
+                "r",
+                "",
+            ),
+        ));
+        let d = Document::parse(&x).unwrap();
+        let rot = d.descendants().find(|n| is(*n, NS_A, "xfrm")).unwrap();
+        assert!((0..21_600_000).contains(&attr_i64(rot, "rot").unwrap()));
+        // A turn that isn't a number: nothing turns, nothing panics.
+        let x = hostile_frame(&hostile_slide(
+            "",
+            "",
+            &hostile_bh(
+                "anim",
+                r#"calcmode="lin" valueType="num""#,
+                r#"dur="500" fill="hold""#,
+                "style.rotation",
+                r#"<p:tavLst><p:tav tm="0"><p:val><p:fltVal val="1e308"/></p:val></p:tav><p:tav tm="100000"><p:val><p:fltVal val="-1e308"/></p:val></p:tav></p:tavLst>"#,
+            ),
+        ));
+        assert!(!x.contains("rot=\"") || !x.contains("NaN"), "{x}");
+        // An alphaModFix that isn't a number counts as 100%.
+        let blip = r#"<a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:alphaModFix amt="NaN"/></a:blip>"#;
+        let d = Document::parse(blip).unwrap();
+        let (b, _) = blip_with(blip, d.root_element(), 0.5, None, true);
+        assert!(b.contains(r#"amt="50000""#), "{b}");
     }
 }

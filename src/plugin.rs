@@ -1905,7 +1905,7 @@ fn builds_answer(cx: &Context, path: &str, pkg: &Pkg, chosen: &[Chosen], c: &Cac
             let who = if f.shape.is_empty() {
                 String::new()
             } else {
-                format!("\"{}\": ", f.shape)
+                format!("{}: ", timing::label(&f.shape))
             };
             if f.every {
                 t.push_str(&format!("  At every state drawn: {who}{}\n", f.message));

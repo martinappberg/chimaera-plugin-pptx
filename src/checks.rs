@@ -65,7 +65,7 @@ impl Finding {
     /// One line an agent reads: `slide 3 · "Title 1": … Fix: …`.
     pub fn line(&self) -> String {
         let place = match &self.shape {
-            Some(s) => format!("slide {} · \"{s}\"", self.slide),
+            Some(s) => format!("slide {} · {}", self.slide, crate::timing::label(s)),
             None if self.slide == 0 => "deck".to_string(),
             None => format!("slide {}", self.slide),
         };
@@ -218,30 +218,40 @@ pub fn static_checks(deck: &Deck) -> Vec<Finding> {
     out
 }
 
-/// The box a turned shape covers on the slide (its rotated corners'
-/// bounds).
-pub fn turned_box(r: Rect, rot: i64) -> Rect {
-    if rot.rem_euclid(21_600_000) == 0 {
-        return r;
+/// What a shape covers on the slide once turned: its box's turned
+/// corners, or for an ellipse (and a circle) its curve's own extent.
+pub fn turned_extent(s: &Shape) -> Option<Rect> {
+    let r = s.rect?;
+    let rot = s.rot.rem_euclid(21_600_000);
+    if rot == 0 {
+        return Some(r);
     }
     let a = (rot as f64 / 60_000.0).to_radians();
-    let (c, s) = (a.cos().abs(), a.sin().abs());
+    let (c, sn) = (a.cos(), a.sin());
     let (w, h) = (r.w as f64, r.h as f64);
-    let (bw, bh) = (w * c + h * s, w * s + h * c);
+    let (bw, bh) = if matches!(s.geom.as_deref(), Some("ellipse")) {
+        let (ra, rb) = (w / 2.0, h / 2.0);
+        (
+            2.0 * ((ra * c).powi(2) + (rb * sn).powi(2)).sqrt(),
+            2.0 * ((ra * sn).powi(2) + (rb * c).powi(2)).sqrt(),
+        )
+    } else {
+        (w * c.abs() + h * sn.abs(), w * sn.abs() + h * c.abs())
+    };
     let (cx, cy) = (r.x as f64 + w / 2.0, r.y as f64 + h / 2.0);
-    Rect {
+    Some(Rect {
         x: (cx - bw / 2.0).round() as i64,
         y: (cy - bh / 2.0).round() as i64,
         w: bw.round() as i64,
         h: bh.round() as i64,
-    }
+    })
 }
 
 pub fn off_slide(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
     let slack_x = deck.w / 100;
     let slack_y = deck.h / 100;
     for s in slide.shapes.iter().filter(|s| s.kind != Kind::Group) {
-        let Some(r) = s.rect.map(|r| turned_box(r, s.rot)) else {
+        let Some(r) = turned_extent(s) else {
             continue;
         };
         if r.w <= 0 && r.h <= 0 {
@@ -463,7 +473,7 @@ fn fonts(deck: &Deck, out: &mut Vec<Finding>) {
             "font-not-embedded",
             format!(
                 "The deck uses {} but doesn't embed {}: PowerPoint on another computer substitutes another font, and lines break differently.",
-                missing.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(", "),
+                missing.iter().map(|f| crate::timing::label(f)).collect::<Vec<_>>().join(", "),
                 if missing.len() == 1 { "it" } else { "them" }
             ),
             "Use the theme's fonts (fonts every PowerPoint has), or embed the font when saving from PowerPoint.",
@@ -482,7 +492,7 @@ fn fonts(deck: &Deck, out: &mut Vec<Finding>) {
             format!(
                 "{} type families in one deck ({}): it reads as unplanned.",
                 families.len(),
-                families.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(", ")
+                families.iter().map(|f| crate::timing::label(f)).collect::<Vec<_>>().join(", ")
             ),
             "Keep to the theme's two fonts: one for headings, one for text. Don't set fonts on runs.",
         ));
@@ -708,6 +718,59 @@ fn animation(slide: &Slide, out: &mut Vec<Finding>) {
     }
 }
 
+/// Whether a target is never on screen: hidden after every step, never
+/// shown by any effect (during a click it may enter and leave again; a
+/// click on another shape may show it), and not on screen as the slide
+/// appears (hidden from the start, or taken away at once on load).
+fn never_on_screen(
+    tl: &crate::timing::Timeline,
+    states: &[crate::timing::State],
+    key: &str,
+    whole: &str,
+) -> bool {
+    let hit = |t: &Option<crate::timing::Target>| {
+        t.as_ref().is_some_and(|t| {
+            let k = t.key();
+            k == key || k == whole
+        })
+    };
+    if !states
+        .iter()
+        .all(|st| st.hidden.iter().any(|h| h == key || h == whole))
+    {
+        return false;
+    }
+    let all = tl.steps.iter().flatten().chain(
+        tl.interactive
+            .iter()
+            .flat_map(|i| i.clicks.iter().flatten()),
+    );
+    for e in all {
+        if e.vis.iter().any(|v| v.visible && hit(&v.target)) {
+            return false;
+        }
+    }
+    let first = crate::timing::initially_hidden(tl);
+    if first.contains(key) || first.contains(whole) {
+        return true;
+    }
+    // On screen as the slide appears unless step 0 takes it away at once.
+    tl.steps.first().is_some_and(|s0| {
+        s0.iter().any(|e| {
+            e.vis.iter().any(|v| {
+                !v.visible
+                    && hit(&v.target)
+                    && v.end
+                        .is_some_and(|end| i128::from(e.start) * 1000 + end == 0)
+            })
+        })
+    })
+}
+
+/// What to change when a held size or turn crowds the slide: the shape
+/// itself, which the agent can do.
+const HELD_GEOMETRY_FIX: &str = "Make the shape smaller or move it so that at its held size and turn it stays clear (python-pptx: shape.left, top, width, height), or ask the person to grow it less in PowerPoint's Animation Pane.";
+
 fn held_step(k: usize) -> String {
     if k == 0 {
         "As the slide appears".into()
@@ -733,9 +796,7 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
             let Some(t) = &e.target else { continue };
             let key = t.key();
             let whole = t.spid().to_string();
-            let never = states
-                .iter()
-                .all(|st| st.hidden.contains(&key) || st.hidden.contains(&whole));
+            let never = never_on_screen(tl, &states, &key, &whole);
             if never && said.insert(key.clone()) {
                 out.push(Finding::new(
                     slide.n,
@@ -780,7 +841,11 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
         let size_words = |id: u32| {
             let key = id.to_string();
             let mut w = Vec::new();
-            if let Some((x, y)) = st.scale.get(&key) {
+            if let Some((x, y)) = st
+                .scale
+                .get(&key)
+                .filter(|(x, y)| x.is_finite() && y.is_finite())
+            {
                 w.push(if x == y {
                     format!("held at {}%", (x * 100.0).round())
                 } else {
@@ -791,7 +856,7 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
                     )
                 });
             }
-            if let Some(t) = st.turn.get(&key) {
+            if let Some(t) = st.turn.get(&key).filter(|t| t.is_finite()) {
                 w.push(format!("turned {}°", t.round()));
             }
             if w.is_empty() {
@@ -818,7 +883,10 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
                 size_words(id),
                 f.message.trim_start_matches("This shape ")
             );
-            f.fix = NO_ANIM_EDIT.to_string();
+            // Text pushed off the slide is lost; a shape's edge is a note.
+            let text = slide.shape(id).is_some_and(Shape::has_text);
+            f.severity = if text { "warning" } else { "info" };
+            f.fix = HELD_GEOMETRY_FIX.to_string();
             out.push(f);
         }
         // Covering: a grown or turned shape drawn over another's text.
@@ -840,7 +908,20 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
                 }
                 false
             };
-            let Some(r) = s.rect.map(|r| turned_box(r, s.rot)) else {
+            // Only a painted, opaque shape hides what it is drawn over.
+            let opaque = |x: &Shape| {
+                x.paint.as_ref().is_some_and(|p| p.name != "noFill")
+                    && st.opacity.get(&x.id.to_string()).is_none_or(|o| *o >= 1.0)
+            };
+            let covers = if s.kind == Kind::Group {
+                frame.shapes.iter().any(|x| inside(x) && opaque(x))
+            } else {
+                opaque(s)
+            };
+            if !covers || st.opacity.get(&own).is_some_and(|o| *o < 1.0) {
+                continue;
+            }
+            let Some(r) = turned_extent(s) else {
                 continue;
             };
             for o in frame.shapes[..i]
@@ -851,9 +932,7 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
                     continue;
                 }
                 let Some(or) = o.rect else { continue };
-                let before = slide
-                    .shape(s.id)
-                    .and_then(|b| b.rect.map(|r| turned_box(r, b.rot)));
+                let before = slide.shape(s.id).and_then(turned_extent);
                 let over = |a: Rect, b: Rect| {
                     a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
                 };
@@ -874,10 +953,10 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
                             if o.name.is_empty() {
                                 String::new()
                             } else {
-                                format!("\"{}\"", o.name)
+                                crate::timing::label(&o.name)
                             }
                         ),
-                        NO_ANIM_EDIT,
+                        HELD_GEOMETRY_FIX,
                     ));
                 }
             }
@@ -899,7 +978,7 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
             let mut f = f;
             f.code = "anim-held-contrast";
             f.message = format!("{}, with its held colours: {}", held_step(k), f.message);
-            f.fix = NO_ANIM_EDIT.to_string();
+            f.fix = "Change the text or fill colour so the text still reads once the colour change has played (python-pptx: run.font.color.rgb, shape.fill), or ask the person to pick another colour in PowerPoint's Animation Pane.".to_string();
             out.push(f);
         }
     }
@@ -941,15 +1020,16 @@ fn morph(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
                 "warning",
                 "morph-kind",
                 format!(
-                    "\"{}\" is a {} here and a {} on slide {}: Morph won't turn one into the other, it fades one out and the other in.",
-                    c.name,
+                    "{} is a {} here and a {} on slide {}: Morph won't turn one into the other, it fades one out and the other in.",
+                    crate::timing::label(&c.name),
                     c.what(),
                     p.what(),
                     prev.n
                 ),
                 &format!(
-                    "Name both shapes \"!!{}\" (python-pptx: shape.name = \"!!{}\") so Morph pairs them, or make them the same kind.",
-                    p.name, p.name
+                    "Name both shapes {} (python-pptx: shape.name = {}) so Morph pairs them, or make them the same kind.",
+                    crate::timing::label(&format!("!!{}", p.name)),
+                    crate::timing::label(&format!("!!{}", p.name))
                 ),
             ));
         }
@@ -1600,25 +1680,37 @@ mod tests {
                 .any(|f| f.code == "anim-held-contrast" && f.id == Some(6)),
             "{all:#?}"
         );
+        // Not unseen: #4 shown by a click on #2 (reachable), or entering,
+        // being emphasised and leaving within one click.
+        let spin = corpus("emphasis").slides[0].timeline.steps[5][0].clone();
         let mut d = corpus("emphasis");
-        let s = &mut d.slides[0];
-        // #4 only ever enters when #2 is clicked (an on-shape-click
-        // sequence): in the main sequence it never shows, so its spin is unseen.
-        let entr = crate::timing::parse_text("1 click: appear #4")
+        d.slides[0].timeline.interactive = crate::timing::parse_text("trigger #2: appear #4")
             .unwrap()
-            .steps[1][0]
-            .clone();
-        let mut never = entr;
-        never.vis = vec![crate::timing::Vis {
-            end: Some(0),
-            target: Some(crate::timing::Target::Shape("4".into())),
-            visible: true,
-        }];
-        never.trigger = crate::timing::Trigger::With;
-        s.timeline.interactive.push(crate::timing::Interactive {
-            trigger: Some("2".into()),
-            clicks: vec![vec![never]],
-        });
+            .interactive;
+        assert!(!static_checks(&d)
+            .iter()
+            .any(|f| f.code == "anim-emphasis-unseen"));
+        let mut d = corpus("emphasis");
+        let mut tl = crate::timing::parse_text(
+            "1 click: appear #4 ; with: spin 90° #4 1s ; after: disappear #4",
+        )
+        .unwrap();
+        tl.steps[1][1] = crate::timing::Effect {
+            trigger: crate::timing::Trigger::With,
+            ..spin.clone()
+        };
+        d.slides[0].timeline = tl;
+        let all = static_checks(&d);
+        assert!(
+            !all.iter().any(|f| f.code == "anim-emphasis-unseen"),
+            "{all:#?}"
+        );
+        // Unseen: taken away at once on load, never back, then emphasised.
+        let mut d = corpus("emphasis");
+        let mut tl =
+            crate::timing::parse_text("on-load: disappear #4\n1 click: spin 90° #4 1s").unwrap();
+        tl.steps[1][0] = spin;
+        d.slides[0].timeline = tl;
         let all = static_checks(&d);
         assert!(
             all.iter()
@@ -1703,5 +1795,29 @@ mod tests {
             !out.is_empty() && out.iter().all(|f| f.severity == "info"),
             "{out:#?}"
         );
+    }
+
+    /// A turned ellipse reaches only as far as its curve, not its box.
+    #[test]
+    fn a_turned_ellipse_reaches_as_far_as_its_curve() {
+        let mut s = shape(
+            "E",
+            None,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 2000,
+                h: 1000,
+            },
+            "",
+            18.0,
+        );
+        s.rot = 2_700_000; // 45°
+        let boxy = turned_extent(&s).unwrap();
+        s.geom = Some("ellipse".into());
+        let round = turned_extent(&s).unwrap();
+        assert!(round.w < boxy.w && round.h < boxy.h, "{round:?} {boxy:?}");
+        // sqrt((1000 cos45)^2 + (500 sin45)^2) * 2 ≈ 1581.
+        assert!((round.w - 1581).abs() <= 1, "{round:?}");
     }
 }

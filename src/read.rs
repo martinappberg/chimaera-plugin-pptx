@@ -262,6 +262,21 @@ fn trim_num(v: f64, places: usize) -> String {
     }
 }
 
+/// A word from the file as it is when it is a plain word (letters,
+/// digits, `-` `_` `.` `#`, at most 40), else quoted and escaped: nothing a
+/// deck says can break a line of an answer or pose as one.
+pub fn plain_or_quoted(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.len() <= 40
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'#'));
+    if plain {
+        s.to_string()
+    } else {
+        quote(s)
+    }
+}
+
 /// A colour as written, for people: `accent2`, `#C0504D`, `accent2 lumMod 75%`.
 fn clr_name(c: &timing::Clr) -> String {
     let base = match c.ty.as_str() {
@@ -269,13 +284,16 @@ fn clr_name(c: &timing::Clr) -> String {
         "schemeClr" | "prstClr" | "sysClr" => c.attr("val").unwrap_or("?").to_string(),
         t => t.to_string(),
     };
+    let base = plain_or_quoted(&base);
     let mods: Vec<String> = c
         .mods
         .iter()
         .map(
             |(n, v)| match v.as_deref().and_then(|v| v.parse::<f64>().ok()) {
-                Some(v) => format!("{n} {}%", trim_num(v / 1000.0, 1)),
-                None => n.clone(),
+                Some(v) if v.is_finite() => {
+                    format!("{} {}%", plain_or_quoted(n), trim_num(v / 1000.0, 1))
+                }
+                _ => plain_or_quoted(n),
             },
         )
         .collect();
@@ -374,7 +392,14 @@ fn held_color_words(
 /// What a state holds for one key, in words (empty when nothing).
 fn held_words(st: &timing::State, key: &str, slide: &Slide) -> Vec<String> {
     let mut w = Vec::new();
-    if let Some((x, y)) = st.scale.get(key) {
+    if let Some((x, y)) = st
+        .scale
+        .get(key)
+        .filter(|(x, y)| !(x.is_finite() && y.is_finite()))
+    {
+        let _ = (x, y);
+        w.push("holds a size that isn't a number (not drawn)".to_string());
+    } else if let Some((x, y)) = st.scale.get(key) {
         if x == y {
             w.push(format!("stays {}%", trim_num(x * 100.0, 1)));
         } else {
@@ -386,10 +411,18 @@ fn held_words(st: &timing::State, key: &str, slide: &Slide) -> Vec<String> {
         }
     }
     if let Some(t) = st.turn.get(key) {
-        w.push(format!("turned {}°", trim_num(*t, 1)));
+        if t.is_finite() {
+            w.push(format!("turned {}°", trim_num(*t, 1)));
+        } else {
+            w.push("holds a turn that isn't a number (not drawn)".to_string());
+        }
     }
     if let Some(o) = st.opacity.get(key) {
-        w.push(format!("{}% transparent", trim_num((1.0 - o) * 100.0, 1)));
+        if o.is_finite() {
+            w.push(format!("{}% transparent", trim_num((1.0 - o) * 100.0, 1)));
+        } else {
+            w.push("holds a transparency that isn't a number (not drawn)".to_string());
+        }
     }
     if let Some(c) = st.color.get(key) {
         let id: Option<u32> = key.split(':').next().and_then(|i| i.parse().ok());
@@ -492,7 +525,9 @@ pub fn held_lines(slide: &Slide) -> Vec<Vec<String>> {
             } else {
                 w.join(" · ")
             };
-            lines.push(format!("= {when}: {} {what}", key_label(slide, key)));
+            // Bounded, as every display line is.
+            let line = format!("= {when}: {} {what}", key_label(slide, key));
+            lines.push(excerpt(&line, 400));
         }
         out.push(lines);
     }
@@ -725,7 +760,7 @@ pub fn inventory(slide: &Slide) -> Vec<String> {
             s.what()
         );
         if let Some(ph) = &s.ph {
-            l.push_str(&format!(" ph:{}", excerpt(ph, 20)));
+            l.push_str(&format!(" ph:{}", plain_or_quoted(&excerpt(ph, 20))));
         }
         l.push(' ');
         l.push_str(&box_text(s));
@@ -1389,5 +1424,28 @@ mod tests {
                 plain
             );
         }
+    }
+
+    /// A colour value from the file can't break a derived line or pose as
+    /// a timeline step.
+    #[test]
+    fn a_hostile_colour_name_stays_on_its_line() {
+        let mut d = corpus("emphasis");
+        let s = &mut d.slides[1];
+        s.states_cache = Default::default();
+        for b in s.timeline.steps[1][0].bhv.iter_mut() {
+            if let timing::BKind::Color { to: Some(c), .. } = &mut b.kind {
+                std::sync::Arc::make_mut(c).attrs =
+                    vec![("val".into(), "accent2\n2 click: appear #9 \"Fake\"".into())];
+            }
+        }
+        let lines = timeline_lines(s);
+        assert!(lines.iter().all(|l| !l.contains('\n')), "{lines:?}");
+        let held = lines
+            .iter()
+            .find(|l| l.starts_with("= after click 1"))
+            .unwrap();
+        assert!(held.contains(r#"fill → "accent2\n2 click"#), "{held}");
+        assert!(!lines.iter().any(|l| l.starts_with("2 click: appear #9")));
     }
 }
