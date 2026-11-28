@@ -15,7 +15,7 @@ python third_party/schematic-figure-patches/apply.py /tmp/patched --upto 4   # o
 python svg/measure.py --converter /tmp/patched/tools --out /tmp/after --compare /tmp/before
 ```
 
-The series was sent upstream on 2026-11-28 as one pull request of eleven commits, [lgwrightlab/schematic-figure#1](https://github.com/lgwrightlab/schematic-figure/pull/1), from the branch `svg2pptx-native-fixes` of the fork `martinappberg/schematic-figure`; the patch files here are `git format-patch` of that branch. When upstream merges, move the submodule to the merged commit and delete the patches that landed. To send a patch on its own: clone upstream, check out the base commit, `git am 0001-markers.patch` (and the ones before the one you want), push a branch and open the pull request yourself; the commit message is the description. The tests are `svg/tests/test_converter_patches.py` (run `python -m unittest discover -s svg/tests -t .` from the repository root): they apply the patches to a temporary copy and read the slide XML that tiny SVGs produce; they skip when the submodule or python-pptx/lxml is missing.
+The series was sent upstream on 2026-11-28 as one pull request, eleven commits at first and eighteen after the icon packs were tested (0012 to 0018 were pushed to the same branch the same day), [lgwrightlab/schematic-figure#1](https://github.com/lgwrightlab/schematic-figure/pull/1), from the branch `svg2pptx-native-fixes` of the fork `martinappberg/schematic-figure`; the patch files here are `git format-patch` of that branch. When upstream merges, move the submodule to the merged commit and delete the patches that landed. To send a patch on its own: clone upstream, check out the base commit, `git am 0001-markers.patch` (and the ones before the one you want), push a branch and open the pull request yourself; the commit message is the description. The tests are `svg/tests/test_converter_patches.py` (run `python -m unittest discover -s svg/tests -t .` from the repository root): they apply the patches to a temporary copy and read the slide XML that tiny SVGs produce; they skip when the submodule or python-pptx/lxml is missing.
 
 ## The patches
 
@@ -115,11 +115,67 @@ Change: `build_slide` guards the whole figure and counts an exception in `warn` 
 
 Evidence: 133 SVGs (the test set, the probe files and edge cases: zero viewBox, a 1e30 scale, overflowing path numbers, control characters, custom properties) convert with no exception; every deck saves and reopens; the 39 test-set slides are byte-identical to those before 0009's amendment, 0010 and 0011.
 
+### After the first eleven: 0012 to 0017
+
+These seven came from a fixed sample of 118 real icons (Bioicons, Reactome, Health Icons, Tabler, Phosphor, Material Symbols) and are not in the open pull request; they apply on top of it. On that sample the plugin's rule sends 31 of 40 Bioicons (was 24) and 26 of 30 Reactome icons (was 18) to native shapes; the other packs were already all native. On the 39-file test set no file got worse: `plots/kaplan-meier.svg` 3.3 to 2.8, `schematics/gradients-effects.svg` 19.6 to 15.8, the rest unchanged.
+
+### 0012 percent-encoded-ids: find ids referenced through percent-encoded fragments
+
+Problem: Illustrator names gradients after their layer; a non-ASCII name gives `id="名称未設定グラデーション_10"` while the reference is a URL fragment, `url(#%E5%90%8D...)`. The lookup compared the encoded text with the id and dropped every such paint ("gradient: unknown id").
+
+Change: `frag()` turns every local reference (`url(#...)` and `href="#..."`) into the id it names: percent-escapes decoded as UTF-8, XML white space trimmed; ids are trimmed when indexed. With duplicate ids the first element wins, as in browsers.
+
+Evidence: a Bioicons server-room icon draws its 12 rack gradients. resvg leaves such references unresolved, so the harness's reference picture for that icon is wrong (its racks are white), and its score against resvg got worse while the drawing became right.
+
+### 0013 fill-rule-evenodd-exact: evenodd paths are exact in PowerPoint; check large nonzero paths too
+
+Problem: PowerPoint fills a freeform with several subpaths by even-odd alternation, whatever their winding (checked in PowerPoint for Mac 16.115; LibreOffice does the same). An evenodd path is therefore exact as it is, but one over 4,000 flattened points was counted as `fill-rule evenodd: PowerPoint decides holes`, and a nonzero path with overlapping subpaths above that limit was not counted at all. The point test of the boolean read every edge for each point (1.5 s for a 2,600-point path).
+
+Change: an evenodd path is written as it is, never rebuilt, never counted. A nonzero path whose subpaths may overlap is rebuilt when its two areas differ; the limit is 40,000 points, above which it is counted as `fill-rule nonzero: path too large to check, overlaps drawn even-odd`. Regions sort their edges into horizontal bands, so a point test reads only the edges at its height (the largest path of the sample: 3.5 s to 0.18 s).
+
+### 0014 root-viewport: cut the drawing at the root viewport, as SVG does
+
+Problem: SVG clips everything to the outermost viewport (`overflow` hidden on the root unless `visible`). Icon packs draw past their viewBox, and the converter drew it all, uncounted: 11 of 40 Bioicons and some Reactome icons spilled out of their box.
+
+Change: the root viewport (the viewBox, or with an absolute width and height the area they show under `preserveAspectRatio` meet or slice) is a clip. A shape whose control points, widened by its stroke, lie inside is written as before at no cost; only one reaching past the edge goes through the clip code: outside it is not written (`objects outside the viewport`), across the edge it is cut (`objects cut by the viewport`), a picture is cropped through its outline. Text is tested by its ink; text crossing the edge is kept whole and counted in `approx` (`text crossing the edge of the figure drawn whole`).
+
+### 0015 strokes-cut-exactly: cut a stroke exactly where a clip crosses or touches it
+
+Problem: a clipped stroke was cut along its centre line, so where the clip edge runs along the stroke (Figma's inside and outside strokes are exactly that) or crosses it, the whole width was kept or cut square; when only the stroke reached past the clip, it was kept and counted as the small `clip: stroke reaching past the clip edge kept`, which is half a stroke width, large for a thick line.
+
+Change: the area a solid stroke covers (a quadrilateral per segment; miter, bevel or round joins; butt, square or round caps; smooth vertices of a flattened curve share their miter edge) is cut with the clip and drawn as a filled shape in the stroke's paint (`strokes cut exactly (drawn as shapes)`), the fill under it unchanged when it lies inside. Such a stroke is no longer a line in PowerPoint (its width cannot be restyled), which is the price of drawing it right. A dashed stroke is still cut along its centre line and counted in `approx`. The boolean retries on grids of 1e-6, 1e-5 and 1e-4 of the extent (under a fifth of a pixel) when nearly coincident edges leave a ring open.
+
+### 0016 masks-as-clips: apply a mask that is a clip in disguise
+
+Problem: every mask was dropped. Figma and Illustrator write many masks that are exact clips: a luminance mask of opaque white shapes, a white rectangle with the shape painted black on it (an outside or inside stroke), an alpha mask with opaque paint, a `<use>` of a path; 9 of 30 Reactome icons were refused for them.
+
+Change: the mask's content is read in painting order; full coverage (white, or any opaque paint for `mask-type: alpha`, or a gradient whose stops all give the same) adds its area, none (black) takes it away, all cut to the mask's rectangle (`maskUnits`, `maskContentUnits`), and the result is applied as a clip (`masks applied as clips`). Region expressions gain "not". Grey levels, varying gradients or opacity, strokes, images, text and clips or filters inside the mask stay `mask dropped`.
+
+Evidence: Reactome t3-t4 40.2 to 0.06, carbovir-triphosphate 22.9 to 0.03, trastuzumab 21.0 to 0.0, bilirubin-monoglucuronide 14.0 to 0.0, uric-acid 13.0 to 0.09, dolichol 12.6 to 0.01, adipocyte 9.8 to 0.07 (`graphics_diff_pct`).
+
+### Tried and dropped: an elliptical radial gradient through `a:tileRect`
+
+DrawingML describes a path gradient inside its tile rectangle, which suggested that a tile with the ellipse's proportions would draw an axis-aligned elliptical gradient exactly. PowerPoint for Mac 16.115.2 does not do that: with the tile set, its PDF export still shows the circle (checked on a sheet of three ellipses, 2026-11-28), and LibreOffice ignores the tile too. The patch was removed, so an elliptical radial gradient is still drawn as the circle of the same area and counted in `approx`, and the rule keeps such a figure as a picture.
+
+### 0017 gradient-many-stops: keep gradients with many stops
+
+Problem: a gradient written as many samples (192 stops in a Bioicons cell) passed the 100-stop guard of the spreadMethod code and was dropped under a wrong name, "spreadMethod pad with too many repeats".
+
+Change: stops whose colour lies on the line between the stops kept on either side (within 1/255) are dropped first, which is exact to the colour's rounding; a pad gradient still over 100 stops is sampled at 100 positions and counted in `approx`.
+
+### 0018 gradient-srgb-blend: give gradients in-between stops so PowerPoint blends them as SVG does
+
+Problem: PowerPoint blends between gradient stops in linear light (scRGB); SVG blends in sRGB unless the gradient says `color-interpolation="linearRGB"`. Between strongly different colours PowerPoint's middle is much lighter: Reactome dcp1's teal (#005981) to yellow (#EEBA23) has an olive middle in SVG and LibreOffice (#799E41 at the midpoint) and a sand-coloured one in PowerPoint for Mac (about #B2B05E); dcp1 and idua scored 0.0 and 0.1 in LibreOffice but 25 in PowerPoint, with the geometry and stop positions right.
+
+Change: between neighbouring stops of different colours, stops are added at the sRGB-interpolated colours until PowerPoint's linear-light blend between consecutive written stops stays within 2 levels of 255 per channel of the sRGB ramp (the error is computed for each candidate count at a quarter, half and three quarters of every part). Caps: 32 parts per pair, 100 stops per gradient; when a cap keeps the error above 2 levels, `approx` counts `gradient blend: stop limit reached, colours between stops off by more than 2 levels`. Equal colours get none (a transparent-to-opaque ramp of one colour stays one colour); alpha is blended linearly by both, and the added stops carry SVG's alpha there. It applies to linear and radial gradients, gradient strokes, the stops written for reflect and repeat and the clamped end stops, after 0017's thinning. A gradient with `color-interpolation="linearRGB"` is blended by PowerPoint exactly as SVG asks, so nothing is added. New stats key: `gradients given in-between stops for sRGB blending`.
+
+Evidence: strongly different pairs (blue to yellow, black to white, red to green) need 12 parts (worst error 73 levels without, 1.6 with); the dcp1 pair needs 11 (69 to 2.0); dcp1's two-stop gradient is written as 13 stops. LibreOffice blends in sRGB, so its renders do not change: on the test set and the 108-icon sample no score got worse and only the new stats key appears (illustrated-cell 17.5 to 15.5, gradients-effects 19.6 to 19.3, epor 2.86 to 2.76). The probe `gradient-gamma.svg` (gradient bars over strips of 16 flat cells of SVG's colours, a linearRGB row, a radial gradient) is for PowerPoint: right when every bar matches its strip, the linearRGB row included (resvg and LibreOffice draw that row in sRGB).
+
 ## Counters after the patches
 
-No existing key was renamed. Keys that can no longer occur: `marker -> triangle line end`, `gradientTransform ignored`, `tspan dx ignored`, `multi-line text with different x: first x used`, `text halo (paint-order stroke) dropped`, `clip-path dropped (not a single convex shape)`, `text outside its clip path dropped`.
+No existing key was renamed. Keys that can no longer occur: `marker -> triangle line end`, `gradientTransform ignored`, `tspan dx ignored`, `multi-line text with different x: first x used`, `text halo (paint-order stroke) dropped`, `clip-path dropped (not a single convex shape)`, `text outside its clip path dropped`, and after 0013 and 0015 `fill-rule evenodd: PowerPoint decides holes` and `clip: stroke reaching past the clip edge kept`.
 
-New `stats`: `markers drawn`, `clips with no effect`, `objects hidden by their clip`, `pictures cut to their clip`, `fills rebuilt for their fill-rule`, `gradient transforms applied`, `text runs joined on one line`, `texts placed by dominant-baseline`, `text halos (outline copy behind)`, `paints written as theme colours`, `symbols and nested svg drawn`, `pictures mirrored (flipV)`. Baked clips keep the old key `shapes cut by a clip path`.
+New `stats`: `markers drawn`, `clips with no effect`, `objects hidden by their clip`, `pictures cut to their clip`, `fills rebuilt for their fill-rule`, `gradient transforms applied`, `text runs joined on one line`, `texts placed by dominant-baseline`, `text halos (outline copy behind)`, `paints written as theme colours`, `symbols and nested svg drawn`, `pictures mirrored (flipV)`, and from 0014 to 0017 `objects cut by the viewport`, `objects outside the viewport`, `strokes cut exactly (drawn as shapes)`, `masks applied as clips`, and from 0018 `gradients given in-between stops for sRGB blending`. Baked clips keep the old key `shapes cut by a clip path`.
 
 New `warn`: `marker: unknown id`, `marker: drawn inside itself, skipped`, `clip-path dropped (unknown id)`, `clip-path dropped (text in a clip path)`, `clip-path dropped (objectBoundingBox of an element with no area)`, `clip-path dropped (geometry could not be cut)`, `clip-path dropped (text partly clipped, drawn whole)`, `gradient spreadMethod <m> with too many repeats: drawn as pad`, `filter on text dropped`, `filter primitive dropped (<primitives>)`, `text: per-glyph rotate dropped`, `CSS @-rule dropped (<rule>)`, `CSS rule with an unsupported selector dropped`, `CSS font shorthand not understood`, `CSS var() with no value dropped (<property>)`, `mix-blend-mode <m> dropped`, `vertical writing-mode drawn horizontally`, `paint: unknown colour <value>`, `conversion failed (<type>): figure not drawn`, `object with unreadable XML dropped`, `shape outside the drawable range dropped`.
 
@@ -127,8 +183,12 @@ New `approx`, each marked small (at most about a pixel, or a dash phase) or look
 
 | key | effect |
 |---|---|
-| `clip: stroke reaching past the clip edge kept` | small: the shape is inside its clip and only the outer half of its stroke crosses the edge, so the excess is at most half the stroke width (under 1 px for strokes up to 1.5 pt on a full-slide figure; more for very thick strokes) |
 | `stroke-dashoffset ignored (dashes start at the line start)` | small: the dashes have the right lengths and gaps and only their phase along the line differs |
+| `clip: dashed stroke reaching past the clip edge kept`, `clip: dashed stroke cut along its centre line` | look: up to half the stroke width shows past the clip edge, or is missing inside it (0015 draws solid strokes exactly; these remain for dashed ones) |
+| `fill-rule nonzero: path too large to check, overlaps drawn even-odd`, `fill-rule nonzero: overlaps could not be checked, drawn even-odd` | look: overlapping parts may come out as holes |
+| `text crossing the edge of the figure drawn whole` | look: SVG cuts the glyphs at the edge |
+| `gradient with more than 100 stops: sampled at 100` | look: a smooth gradient is unchanged, but hard stops between samples are lost |
+| `gradient blend: stop limit reached, colours between stops off by more than 2 levels` | look: some of PowerPoint's linear-light lightening remains between stops |
 | `dash shorter than the line width: one width long, flat ends` | look: round dots become squares, short dashes grow |
 | `stroke under a non-uniform scale: one width used` | look: SVG's stroke is wider in the stretched direction |
 | `radial gradient: elliptical, drawn as a circle of the same area` | look (shaded art) |
@@ -142,7 +202,9 @@ New `approx`, each marked small (at most about a pixel, or a dash phase) or look
 | `text: overline dropped`, `text: dominant-baseline <v> ignored` | look |
 | `paint-order stroke on a shape: stroke drawn over the fill` | look |
 
-Of upstream's own approx keys, `pattern fill: solid fallback`, `textPath -> straight text along the chord`, `sheared or mirrored text drawn unsheared`, `group opacity pushed down to children`, `blur filter -> soft edge`, `rounded rect with elliptic corners: circular corners used` and `fill-rule evenodd: PowerPoint decides holes` all change the look. Only the first two keys of the table are small.
+Of upstream's own approx keys, `pattern fill: solid fallback`, `textPath -> straight text along the chord`, `sheared or mirrored text drawn unsheared`, `group opacity pushed down to children`, `blur filter -> soft edge`, `rounded rect with elliptic corners: circular corners used` and (before 0013) `fill-rule evenodd: PowerPoint decides holes` all change the look. After 0015 only `stroke-dashoffset ignored (dashes start at the line start)` is small: `clip: stroke reaching past the clip edge kept` no longer occurs, and its excess (half a stroke width) was not small for thick strokes.
+
+New `warn` keys from 0012 to 0018: none (those patches only remove warnings: references found, masks applied, many-stop gradients kept).
 
 ## What was checked in real PowerPoint, and what still needs it
 
@@ -150,12 +212,15 @@ PowerPoint for Mac 16.115.2, 2026-11-28 (details and the table: [docs/svg-to-sha
 
 The unpatched converter writes a negative line spacing for matplotlib math text, and PowerPoint for Mac cannot open a deck that holds one (it then opens no other file until restarted). Patches 0005 and 0011 remove it.
 
-Still not inspected one by one in PowerPoint: text outlines and halos (`a:ln` in `a:rPr`), `dominant-baseline` offsets and the `spc` used for `dx`, the radial gradient model (off-centre `fillToRect`), and hard stops in `reflect`/`repeat`. PowerPoint for Windows and the web are unchecked.
+PowerPoint for Mac 16.115 fills a freeform with several subpaths by even-odd alternation whatever the winding (a test file of nested and overlapping subpaths wound both ways); 0013 relies on that.
+
+Checked in PowerPoint since: gradient colours between stops (0018: a sheet of gradients beside strips of the expected colours matches, and Reactome dcp1 went from 25.1% to 0.0%), the fill rule of a freeform with several subpaths (even-odd, 0013), and that a tile rectangle does not stretch a radial gradient (the dropped patch). Still not inspected one by one in PowerPoint: text outlines and halos (`a:ln` in `a:rPr`), `dominant-baseline` offsets and the `spc` used for `dx`, the radial gradient model (off-centre `fillToRect`), and hard stops in `reflect`/`repeat`. PowerPoint for Windows and the web are unchecked.
 
 ## What the patches still do not handle
 
 - The per-group picture fallback (keep the smallest group that needs it as a picture: text clips, masks, glow and blur filters). Upstream's only rasteriser is headless Chrome driven by `render.mjs`/`lib/cdp.mjs` (Node 22 and a local Chrome), built to render a whole figure module; reusing it per group from the Python converter means starting a browser and a server per conversion and a new page script, which could not be made solid within this work. Those cases stay counted in `warn` (`mask dropped`, `glow filter (blur + merge) dropped`, `filter dropped (...)`, the clip keys above), so a caller can choose a picture for the whole figure.
-- Masks, glow and other filters except drop shadow and plain blur; patterns (solid colour); text on a path (straight along the chord); group opacity (pushed to children).
-- Elliptical and strongly off-centre radial gradients are approximated (counted).
+- Masks other than the clip-like ones of 0016 (grey levels, fades, images), glow and other filters except drop shadow and plain blur; patterns (solid colour); text on a path (straight along the chord); group opacity (pushed to children).
+- Rotated elliptical and strongly off-centre radial gradients are approximated (counted).
+- Dashed strokes cut by a clip are cut along their centre line (counted).
 - CSS selectors with combinators, attributes or pseudo-classes, and `@media` rules (counted).
 - matplotlib scatter plots draw one shape per point; each point is a `<use>` of one marker path inside a collection group, so grouping each collection as one PowerPoint group (instead of flattening it past the depth limit) would be cheap, but is not done here.

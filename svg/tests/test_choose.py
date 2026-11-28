@@ -59,15 +59,16 @@ class Chooses(unittest.TestCase):
         self.assertEqual(c.reason, "picture: native shapes would draw it differently (some future shortcut)")
 
     def test_a_small_approximation_keeps_shapes_and_is_counted(self):
-        self.assertEqual(len(SMALL_APPROX), 2)
-        c = choose(report({"shapes": 5}, approx=dict.fromkeys(SMALL_APPROX, 2)))
+        key = "stroke-dashoffset ignored (dashes start at the line start)"
+        self.assertEqual(SMALL_APPROX, {key})
+        c = choose(report({"shapes": 5}, approx={key: 4}))
         self.assertEqual(c.mode, "shapes")
         self.assertEqual(c.reason, "shapes: 5 shapes, nothing dropped, 4 small approximations")
-        one = choose(report({"shapes": 5}, approx={"clip: stroke reaching past the clip edge kept": 1}))
-        self.assertEqual(one.reason, "shapes: 5 shapes, nothing dropped, 1 small approximation")
+        self.assertEqual(choose(report({"shapes": 5}, approx={key: 1})).reason,
+                         "shapes: 5 shapes, nothing dropped, 1 small approximation")
 
     def test_a_visible_approximation_beside_a_small_one_names_only_the_visible(self):
-        c = choose(report({"shapes": 5}, approx={"clip: stroke reaching past the clip edge kept": 9,
+        c = choose(report({"shapes": 5}, approx={"stroke-dashoffset ignored (dashes start at the line start)": 9,
                                                  "pattern fill: solid fallback": 1}))
         self.assertEqual(c.reason, "picture: native shapes would draw it differently (pattern fill: solid fallback)")
 

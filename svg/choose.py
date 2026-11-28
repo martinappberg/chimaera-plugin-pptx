@@ -30,11 +30,10 @@ from typing import Mapping
 # select, move, animate in real PowerPoint) when the insert tool exists.
 SHAPE_CAP = 400
 
-# Approximations that do NOT change what a person sees: at most a stroke's half width past a clip edge, or the
-# phase of a dash pattern. Every other `approx` key stops native shapes, including one this file has never
-# heard of: a converter that learns a new approximation must not get it past the rule by default.
+# Approximations that do NOT change what a person sees: only the phase of a dash pattern. Every other `approx`
+# key stops native shapes, including one this file has never heard of: a converter that learns a new
+# approximation must not get it past the rule by default.
 SMALL_APPROX = frozenset({
-    "clip: stroke reaching past the clip edge kept",
     "stroke-dashoffset ignored (dashes start at the line start)",
 })
 

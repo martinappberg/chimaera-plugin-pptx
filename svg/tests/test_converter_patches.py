@@ -304,7 +304,13 @@ class Gradients(unittest.TestCase):
         self.assertEqual(res.stats['gradient transforms applied'], 1)
         self.assertAlmostEqual(self.lin(res), 90.0, places=2)
         gs = [(int(x.get('pos')), x.find(A + 'srgbClr').get('val')) for x in res.all(A + 'gs')]
-        self.assertEqual(gs, [(0, 'FF0000'), (25000, 'FF0000'), (75000, '0000FF'), (100000, '0000FF')])
+        for want in [(0, 'FF0000'), (25000, 'FF0000'), (75000, '0000FF'), (100000, '0000FF')]:
+            self.assertIn(want, gs)
+        inner = [g for g in gs if 25000 < g[0] < 75000]          # stops for sRGB blending (0018)
+        self.assertTrue(inner)
+        for p_, c in inner:                                      # positions are written to 1/100000: one level
+            want = conv.mix_rgb('FF0000', '0000FF', (p_ - 25000) / 50000.0)
+            self.assertLessEqual(max(abs(int(c[i:i + 2], 16) - int(want[i:i + 2], 16)) for i in (0, 2, 4)), 1)
 
     def test_href_inherits_coordinates_and_repeat(self):
         g = ('<defs><linearGradient id="s"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="#00f"/>'
@@ -316,7 +322,7 @@ class Gradients(unittest.TestCase):
 
     def test_elliptical_radial_is_counted(self):
         g = ('<defs><radialGradient id="e" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" '
-             'gradientTransform="translate(50 50) scale(40 10)"><stop offset="0" stop-color="#fff"/>'
+             'gradientTransform="translate(50 50) rotate(30) scale(40 10)"><stop offset="0" stop-color="#fff"/>'
              '<stop offset="1" stop-color="#000"/></radialGradient></defs>')
         res = convert(svg(g + '<rect x="0" y="0" width="100" height="100" fill="url(#e)"/>'))
         self.assertEqual(res.approx['radial gradient: elliptical, drawn as a circle of the same area'], 1)
@@ -418,7 +424,7 @@ class NamesPaintAndCounts(unittest.TestCase):
         self.assertEqual(res.warn['CSS rule with an unsupported selector dropped'], 1)
 
     def test_visible_losses_are_counted(self):
-        res = convert(svg('<defs><mask id="k"><rect width="10" height="10" fill="#fff"/></mask>'
+        res = convert(svg('<defs><mask id="k"><rect width="10" height="10" fill="#888"/></mask>'
                           '<filter id="f"><feTurbulence/></filter></defs>'
                           '<rect width="50" height="50" mask="url(#k)"/><rect x="60" width="20" height="20" '
                           'filter="url(#f)"/><circle cx="50" cy="80" r="5" style="mix-blend-mode:multiply"/>'))
@@ -460,7 +466,8 @@ class NeverFails(unittest.TestCase):
         self.assertEqual(res.warn['conversion failed (ZeroDivisionError): figure not drawn'], 1)
 
     def test_out_of_range_shapes_are_dropped_and_counted(self):
-        res = convert(svg('<g transform="scale(1e30)"><rect width="1" height="1"/></g><rect width="5" height="5"/>'))
+        res = convert(svg('<g transform="scale(1e30)"><rect width="1" height="1"/></g><rect width="5" height="5"/>',
+                          extra='overflow="visible"'))
         self.assertEqual(res.warn['shape outside the drawable range dropped'], 1)
         self.assertEqual(len(res.all(P + 'sp')), 1)
         for e in res.xml.iter(A + 'ext'):
@@ -522,6 +529,133 @@ class ColoursAndCounts(unittest.TestCase):
         res = convert(svg('<line x1="0" y1="5" x2="90" y2="5" stroke="#000" stroke-width="4" '
                           'stroke-dasharray="1 6"/>'))
         self.assertEqual(res.approx['dash shorter than the line width: one width long, flat ends'], 1)
+
+
+
+class RealIconGaps(unittest.TestCase):
+    """0012-0017: what the icon packs showed."""
+
+    def test_percent_encoded_fragment_ids(self):
+        g = ('<defs><linearGradient id="名前_1"><stop offset="0" stop-color="#f00"/><stop offset="1" '
+             'stop-color="#00f"/></linearGradient></defs>')
+        res = convert(svg(g + '<rect width="50" height="50" style="fill:url(#%E5%90%8D%E5%89%8D_1)"/>'))
+        self.assertEqual(len(res.all(A + 'gradFill')), 1)
+        self.assertEqual(sum(res.warn.values()), 0)
+
+    def test_evenodd_is_exact_and_large_nonzero_is_counted(self):
+        frame = 'M0 0 H100 V100 H0 Z M20 20 H80 V80 H20 Z'
+        res = convert(svg('<path d="%s" fill="#06c" fill-rule="evenodd"/>' % frame))
+        self.assertEqual(sum(res.approx.values()), 0)
+        self.assertNotIn('fills rebuilt for their fill-rule', res.stats)          # written as it is
+        self.assertIsNone(conv.rings_may_differ([[(0, 0), (1, 0), (1, 1)]] * 2, limit=3))
+
+    def test_root_viewport_cuts_and_drops(self):
+        res = convert(svg('<rect x="50" y="50" width="100" height="20" fill="#06c"/>'
+                          '<rect x="200" y="200" width="10" height="10" fill="#c00"/>'
+                          '<circle cx="50" cy="50" r="10" fill="#0c0"/>'))
+        self.assertEqual(res.stats['objects cut by the viewport'], 1)
+        self.assertEqual(res.stats['objects outside the viewport'], 1)
+        self.assertEqual([g.get('prst') for g in res.all(A + 'prstGeom')], ['ellipse'])   # inside: untouched
+        sp = [x for x in res.all(P + 'sp') if x.find('.//' + A + 'custGeom') is not None][0]
+        self.assertLessEqual(max(p[0] for p in custgeom_points(sp, res)), 100.01)
+        vis = convert(svg('<rect x="50" y="50" width="100" height="20"/>', extra='overflow="visible"'))
+        self.assertNotIn('objects cut by the viewport', vis.stats)
+
+    def test_stroke_region_area(self):
+        band = conv.stroke_region([([(0, 0), (10, 0)], False)], 1.0)
+        rings, ok = conv.boolean_rings(band)
+        self.assertTrue(ok)
+        self.assertAlmostEqual(abs(area(rings)), 20.0, places=6)
+        sq = conv.stroke_region([([(0, 0), (10, 0)], False)], 1.0, cap='square')
+        self.assertAlmostEqual(abs(area(conv.boolean_rings(sq)[0])), 24.0, places=6)
+
+    def test_strokes_are_cut_exactly_and_dashes_counted(self):
+        clip = '<defs><clipPath id="h"><rect x="0" y="0" width="50" height="100"/></clipPath></defs>'
+        res = convert(svg(clip + '<line x1="10" y1="50" x2="90" y2="50" stroke="#000" stroke-width="10" '
+                          'clip-path="url(#h)"/>'))
+        self.assertEqual(res.stats['strokes cut exactly (drawn as shapes)'], 1)
+        sp = res.all(P + 'sp')[0]
+        xs = [p[0] for p in custgeom_points(sp, res)]
+        self.assertAlmostEqual(max(xs), 50.0, delta=0.01)
+        self.assertAlmostEqual(min(xs), 10.0, delta=0.01)
+        dashed = convert(svg(clip + '<line x1="10" y1="50" x2="90" y2="50" stroke="#000" stroke-width="10" '
+                             'stroke-dasharray="5 5" clip-path="url(#h)"/>'))
+        self.assertEqual(dashed.approx['clip: dashed stroke cut along its centre line'], 1)
+
+    def test_masks_that_are_clips(self):
+        m = ('<defs><mask id="w" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">'
+             '<rect width="50" height="100" fill="white"/></mask>'
+             '<mask id="out" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100" fill="black">'
+             '<rect fill="white" width="100" height="100"/><path d="M20 20 H80 V80 H20 Z"/></mask>'
+             '<mask id="grey"><rect width="100" height="100" fill="#808080"/></mask></defs>')
+        res = convert(svg(m + '<rect width="100" height="100" fill="#06c" mask="url(#w)"/>'
+                          '<path d="M20 20 H80 V80 H20 Z" fill="none" stroke="#000" stroke-width="8" '
+                          'mask="url(#out)"/><circle cx="50" cy="50" r="5" mask="url(#grey)"/>'))
+        self.assertEqual(res.stats['masks applied as clips'], 2)
+        self.assertEqual(res.warn['mask dropped'], 1)
+        self.assertNotIn('clip-path dropped (geometry could not be cut)', res.warn)
+        # the outside stroke: only the outer half (16..84) is left, the inner half is cut away
+        band = [sp for sp in res.all(P + 'sp') if sp.find('.//' + A + 'custGeom') is not None][-1]
+        pts = custgeom_points(band, res)
+        self.assertAlmostEqual(min(p[0] for p in pts), 16.0, delta=0.02)
+        inner = [p for p in pts if 20.5 < p[0] < 79.5 and 20.5 < p[1] < 79.5]
+        self.assertEqual(inner, [])
+
+    def test_an_elliptical_radial_gradient_stays_counted(self):
+        # PowerPoint for Mac 16.115 does not stretch a path gradient with a:tileRect (it draws the circle), so an
+        # ellipse along the box is still an approximation and must be counted, never written as if exact.
+        g = ('<defs><radialGradient id="e" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" '
+             'gradientTransform="translate(50 50) scale(40 10)"><stop offset="0" stop-color="#fff"/>'
+             '<stop offset="1" stop-color="#000"/></radialGradient></defs>')
+        res = convert(svg(g + '<rect width="100" height="100" fill="url(#e)"/>'))
+        self.assertEqual(res.all(A + 'tileRect'), [])
+        self.assertEqual(res.approx['radial gradient: elliptical, drawn as a circle of the same area'], 1)
+
+
+
+class GradientBlend(unittest.TestCase):
+    """0018: PowerPoint blends between stops in linear light; in-between stops make it follow SVG's sRGB ramp."""
+
+    PAIRS = (('0000FF', 'FFFF00'), ('000000', 'FFFFFF'), ('FF0000', '00FF00'), ('005981', 'EEBA23'))
+
+    def test_subdivision_reaches_the_tolerance(self):
+        for a, b in self.PAIRS:
+            with self.subTest(a + b):
+                out, added, short = conv.srgb_stops([(0.0, a, 1.0), (1.0, b, 1.0)])
+                self.assertFalse(short)
+                self.assertGreater(added, 0)
+                for (p0, c0, _), (p1, c1, _) in zip(out, out[1:]):
+                    self.assertLessEqual(conv.blend_error(c0, c1, 1), conv.BLEND_TOL + 1.0)
+                n = len(out) - 1
+                self.assertLessEqual(conv.blend_error(a, b, n), conv.BLEND_TOL)
+
+    def test_equal_colours_add_nothing(self):
+        out, added, _ = conv.srgb_stops([(0.0, '336699', 0.0), (1.0, '336699', 1.0)])
+        self.assertEqual(added, 0)
+        self.assertEqual(len(out), 2)
+
+    def test_stop_order_and_range_stay_valid(self):
+        stops = [(0.0, 'FF0000', 1.0), (0.3, '0000FF', 0.5), (0.3, '00FF00', 0.5), (1.0, 'FFFFFF', 1.0)]
+        out, added, _ = conv.srgb_stops(stops)
+        pos = [p for p, _, _ in out]
+        self.assertEqual(pos, sorted(pos))
+        self.assertTrue(all(0.0 <= p <= 1.0 for p in pos))
+        self.assertLessEqual(len(out), conv.BLEND_TOTAL_CAP)
+        self.assertEqual([(p, c) for p, c, _ in out].count((0.3, '0000FF')), 1)     # the hard stop is kept
+
+    def test_deck_has_in_between_stops_and_linear_rgb_has_none(self):
+        g = ('<defs><linearGradient id="s"><stop offset="0" stop-color="#005981"/><stop offset="1" '
+             'stop-color="#EEBA23"/></linearGradient><linearGradient id="l" color-interpolation="linearRGB">'
+             '<stop offset="0" stop-color="#005981"/><stop offset="1" stop-color="#EEBA23"/></linearGradient></defs>')
+        res = convert(svg(g + '<rect width="100" height="40" fill="url(#s)"/>'
+                          '<rect y="50" width="100" height="40" fill="url(#l)"/>'))
+        counts = [len(gl.findall(A + 'gs')) for gl in res.all(A + 'gsLst')]
+        self.assertEqual(counts[1], 2)
+        self.assertGreater(counts[0], 8)
+        self.assertEqual(res.stats['gradients given in-between stops for sRGB blending'], 1)
+        mid = res.all(A + 'gsLst')[0].findall(A + 'gs')[len(res.all(A + 'gsLst')[0]) // 2]
+        self.assertEqual(int(mid.get('pos')), 50000)
+        self.assertEqual(mid.find(A + 'srgbClr').get('val'), conv.mix_rgb('005981', 'EEBA23', 0.5))
 
 
 if __name__ == '__main__':
