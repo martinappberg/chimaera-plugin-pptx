@@ -107,10 +107,16 @@ async function startDaemon() {
   log(`daemon pid ${daemon.pid} on ${m.port}, plugin from ${DIST}`);
 }
 
-function stopDaemon() {
-  if (daemon) daemon.kill('SIGTERM'); // by pid, never by name
+async function stopDaemon() {
+  if (daemon && daemon.exitCode === null) {
+    // By pid, never by name; and wait for it, or its last writes outlive the
+    // folder's removal and the throwaway home stays behind.
+    const gone = new Promise((r) => daemon.once('exit', r));
+    daemon.kill('SIGTERM');
+    await Promise.race([gone, sleep(8000)]);
+  }
   if (KEEP) log(`kept ${HOME}`);
-  else rmSync(HOME, { recursive: true, force: true });
+  else rmSync(HOME, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
 }
 
 // ---- the inspector: the plugin's own tools, for the graders -------------
@@ -427,7 +433,7 @@ function saveNative(id, dir) {
 
 // ---- main ----------------------------------------------------------------
 
-process.on('SIGINT', () => { stopDaemon(); process.exit(130); });
+process.on('SIGINT', async () => { await stopDaemon(); process.exit(130); });
 try {
   mkdirSync(OUT, { recursive: true });
   await startDaemon();
@@ -440,5 +446,5 @@ try {
     }
   }
 } finally {
-  stopDaemon();
+  await stopDaemon();
 }

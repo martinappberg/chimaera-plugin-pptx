@@ -30,11 +30,21 @@ RESULTS_TABLE
 
 ## Other conditions
 
-OTHER_CONDITIONS
+- **Codex without the `decks` skill** (the machine as it is for Codex today), new plugin texts, tasks a to e twice: a 1 of 2, b 2 of 2, c 1 of 2, d 2 of 2, e 1 of 2. It still opens with `presentations/SKILL.md`; it uses the plugin when its own listing of the tools shows a chimaera tool (whose description now opens with the paragraph's first sentence) and misses it when that listing is cut short. With the skill in its skill list it reads `decks/SKILL.md` first and goes straight to `deck_guide`. So for Codex the skill is not optional: install `decks@chimaera-plugin-pptx` for Codex from the plugin's card.
+- **Claude with the stale installed skill** (0.1.0) and the new plugin texts, tasks a, c, d, e, f once each: 5 of 5. The instruction paragraph and `deck_guide` carry it; the skill only has to not contradict them.
+- **Earlier rounds.** Two rounds of the texts came before the final one (first round: Claude a to g, 13 of 14, the failure a checker false positive that is now fixed; second: Claude 15 of 16 with the schematic kept in `/tmp`, which the paragraph now addresses). They are counted in the runs below.
 
 ## What is still weak
 
-STILL_WEAK
+- **Codex depends on the skill being installed**, and on its own tool search otherwise (above). A host that handed Codex the plugin's paragraph as developer instructions would remove that dependence; the plugin cannot.
+- **The instruction paragraph has almost no room left**: 949 bytes of the 956 a chat leaves it, and a second plugin's paragraph in the same workspace would push one of the two behind the cut. That budget is the host's to fix.
+- **Variance.** Two runs per task is enough to see a text fail, not to call it reliable. Codex's baseline passed four tasks once and failed them once on the same texts.
+- **Claude ran `sonnet`.** A text that steers the smaller model should steer the larger; that was not measured.
+- **SVG.** Both agents, before and after, embed the SVG beside a PNG fallback by writing the package part themselves (the PNG from ImageMagick, which this Mac happens to have). It renders here and in the plugin; nobody opened those decks in PowerPoint. The guide tells them a PNG is enough until the plugin places SVG itself.
+- **Animation.** The refusal is a rule in a text. Agents can write a by-paragraph build that the plugin's reader accepts, and did before the rule reached them; whether PowerPoint accepts what they wrote is unknown.
+- **The schematic task for Codex** is graded on a fallback: it has no schematic-figure skill, so it passes by saying so and drawing native shapes.
+- **Graders are heuristics.** A check reads ids, boxes, package parts, the journal's clock and a few regular expressions over the reply. Read the transcript before believing a surprising grade; three grader faults were found that way during this work.
+- **The harness is a filter, not a sandbox** (README).
 
 ## Runs and cost
 
