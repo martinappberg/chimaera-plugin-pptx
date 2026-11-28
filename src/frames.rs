@@ -1647,7 +1647,7 @@ fn held_edits(
                     "{who}: its box's held size is not drawn (the box has no size of its own)"
                 ));
             }
-            let mut off_centre: Vec<String> = Vec::new();
+            let mut off_centre = false;
             for (i, p) in paragraphs(n).into_iter().enumerate() {
                 if keys.para_hidden(id, i as u32) {
                     continue;
@@ -1661,7 +1661,7 @@ fn held_edits(
                     && has_runs(p)
                     && kid(p, NS_A, "pPr").and_then(|x| x.attribute("algn")) != Some("ctr")
                 {
-                    off_centre.push(format!("¶{}", i + 1));
+                    off_centre = true;
                 }
                 let held = ptext.or_else(|| look.text.clone());
                 let op = look.opacity * pop;
@@ -1738,10 +1738,9 @@ fn held_edits(
                     end_edit(text, p, sz, edits);
                 }
             }
-            if !off_centre.is_empty() {
+            if off_centre {
                 notes.insert(format!(
-                    "{who} {}: its held size is drawn from where its lines start (PowerPoint grows each line about its own centre, so there it spreads both ways)",
-                    off_centre.join(" ")
+                    "{who}: a paragraph's held size is drawn from where its lines start (PowerPoint grows each line about its own centre, so there it spreads both ways)"
                 ));
             }
             if let Some(s) = state.scale.get(&id.to_string()) {

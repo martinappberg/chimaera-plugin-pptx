@@ -804,6 +804,36 @@ fn degrees(rot: i64) -> String {
     format!("{}°", s.trim_end_matches('0').trim_end_matches('.'))
 }
 
+/// Where a shape's paths leave it once the slide's builds have played: an
+/// offset from where it is laid out, as the path that ends last says (R18:
+/// each path starts from the layout place, so a second one replaces the
+/// first rather than adding to it).
+fn path_note(slide: &Slide, id: u32) -> Option<String> {
+    let states = slide.states();
+    let (x, y) = *states.last()?.moved.get(&id.to_string())?;
+    let pct = |v: f64| trim_num((v.abs() * 100.0 * 10.0).round() / 10.0, 1);
+    let mut w = Vec::new();
+    if x != 0.0 {
+        w.push(format!(
+            "{}% of the slide's width {}",
+            pct(x),
+            if x > 0.0 { "right" } else { "left" }
+        ));
+    }
+    if y != 0.0 {
+        w.push(format!(
+            "{}% of its height {}",
+            pct(y),
+            if y > 0.0 { "down" } else { "up" }
+        ));
+    }
+    Some(if w.is_empty() {
+        "ends where it is laid out".to_string()
+    } else {
+        format!("ends {} of where it is laid out", w.join(" and "))
+    })
+}
+
 /// Shape lines listed per slide.
 pub const SHAPES_MAX: usize = 200;
 
@@ -831,6 +861,12 @@ pub fn inventory(slide: &Slide) -> Vec<String> {
             l.push_str(&quote(&excerpt(&s.text(), TEXT_MAX)));
         }
         let mut ev = events(&slide.timeline, s.id);
+        if let Some(m) = path_note(slide, s.id) {
+            if !ev.is_empty() {
+                ev.push_str("; ");
+            }
+            ev.push_str(&m);
+        }
         if let Some(h) = held_note(slide, s.id) {
             if !ev.is_empty() {
                 ev.push_str("; ");
@@ -1547,6 +1583,29 @@ mod tests {
         assert_eq!(
             note,
             "holds box 225% from click 12, ¶1 150% from click 10, ¶2 150% from click 11"
+        );
+    }
+
+    /// R18 in the shape lines: where the last path leaves a shape, from
+    /// its layout place (a second path replaces the first).
+    #[test]
+    fn a_shapes_paths_end_from_its_layout_place() {
+        let d = corpus("order");
+        let inv = inventory(&d.slides[2]).join("\n");
+        assert!(
+            inv.contains(r#"#2 "Chained" text 0.5,1.2 5.75×2.2in "Chained" — moves click 1, click 2; ends 25% of the slide's width right and 25% of its height down of where it is laid out"#),
+            "{inv}"
+        );
+        assert!(
+            inv.contains(
+                "moves click 3, click 4; ends 25% of its height down of where it is laid out"
+            ),
+            "{inv}"
+        );
+        let inv = inventory(&corpus("paths").slides[1]).join("\n");
+        assert!(
+            inv.contains("ends 25% of its height down of where it is laid out"),
+            "{inv}"
         );
     }
 }
