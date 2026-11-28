@@ -401,14 +401,17 @@ pub fn picture_shift(held: &HeldColor) -> Option<(f64, f64, f64)> {
     Some((h, s, l))
 }
 
-#[cfg(test)]
-mod tests {
+/// The colour model held to the vectors the viewer's TypeScript wrote
+/// (`tests/fixtures/color/vectors.json`), every component compared as the
+/// same IEEE double. Built into the tests, and into a probe build of the
+/// component (`--features vector-probe`) so the check also runs inside the
+/// WebAssembly build, whose `powf` is wasi-libc's.
+#[cfg(any(test, feature = "vector-probe"))]
+pub mod vectors {
     use super::*;
     use chimaera_plugin_api::serde_json::{self, Value};
 
-    const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/color");
-
-    fn clr(v: &Value) -> Clr {
+    pub fn clr(v: &Value) -> Clr {
         Clr {
             ty: v["type"].as_str().unwrap().to_string(),
             attrs: v["attrs"]
@@ -431,7 +434,7 @@ mod tests {
         }
     }
 
-    fn palette(v: &Value) -> Palette {
+    pub fn palette(v: &Value) -> Palette {
         let map = |o: &Value| {
             o.as_object()
                 .unwrap()
@@ -462,6 +465,91 @@ mod tests {
     fn bits(c: Option<Rgba>) -> Option<[u64; 4]> {
         c.map(|c| [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()])
     }
+
+    /// Every vector compared; the count, or the first that differs.
+    pub fn check(json: &str) -> Result<usize, String> {
+        let v: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let same = |what: &str, got: Option<[u64; 4]>, want: Option<[u64; 4]>, c: &Value| {
+            if got == want {
+                Ok(())
+            } else {
+                Err(format!("{what} {c}: got {got:x?}, want {want:x?}"))
+            }
+        };
+        let palettes: Vec<Palette> = v["palettes"]
+            .as_array()
+            .ok_or("no palettes")?
+            .iter()
+            .map(palette)
+            .collect();
+        let pal = |c: &Value| &palettes[c["palette"].as_u64().unwrap_or(0) as usize];
+        let mut n = 0;
+        for c in v["resolve"].as_array().ok_or("no resolve")? {
+            same(
+                "resolve",
+                bits(resolve(&clr(&c["color"]), pal(c))),
+                bits(rgba(&c["out"])),
+                c,
+            )?;
+            n += 1;
+        }
+        for c in v["by"].as_array().ok_or("no by")? {
+            let got = rgba(&c["in"]).and_then(|i| apply_by(i, &clr(&c["by"])));
+            same("by", bits(got), bits(rgba(&c["out"])), c)?;
+            n += 1;
+        }
+        for c in v["held"].as_array().ok_or("no held")? {
+            let held = HeldColor {
+                to: c["to"]
+                    .as_object()
+                    .map(|_| std::sync::Arc::new(clr(&c["to"]))),
+                by: c["by"].as_array().map_or(Vec::new(), |a| {
+                    a.iter().map(|x| std::sync::Arc::new(clr(x))).collect()
+                }),
+                ..HeldColor::default()
+            };
+            same(
+                "held",
+                bits(held_color(rgba(&c["drawn"]), &held, pal(c))),
+                bits(rgba(&c["out"])),
+                c,
+            )?;
+            n += 1;
+        }
+        for c in v["hsl"].as_array().ok_or("no hsl")? {
+            let i = rgba(&c["in"]).ok_or("hsl in")?;
+            let (h, s, l) = to_hsl(i);
+            let want: Vec<u64> = c["hsl"]
+                .as_array()
+                .ok_or("hsl")?
+                .iter()
+                .map(|x| u64::from_str_radix(x.as_str().unwrap_or(""), 16).unwrap_or(0))
+                .collect();
+            if [h.to_bits(), s.to_bits(), l.to_bits()][..] != want[..] {
+                return Err(format!("hsl {c}"));
+            }
+            same(
+                "from_hsl",
+                bits(Some(from_hsl(h, s, l, i.a))),
+                bits(rgba(&c["back"])),
+                c,
+            )?;
+            n += 1;
+        }
+        if Some(n as u64) != v["count"].as_u64() || v.get("css").is_some() {
+            return Err(format!("{n} vectors, the file says {}", v["count"]));
+        }
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vectors::clr;
+    use super::*;
+    use chimaera_plugin_api::serde_json::{self, Value};
+
+    const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/color");
 
     /// R33: the contract's colour-modifier vectors (`colors.json`):
     /// accent1 with each transform, the model's sRGB to 3 decimals and
@@ -507,63 +595,9 @@ mod tests {
 
     #[test]
     fn every_vector_the_typescript_wrote_comes_out_bit_for_bit() {
-        let v: Value =
-            serde_json::from_slice(&std::fs::read(format!("{DIR}/vectors.json")).unwrap()).unwrap();
-        let palettes: Vec<Palette> = v["palettes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(palette)
-            .collect();
-        let mut n = 0;
-        for c in v["resolve"].as_array().unwrap() {
-            let got = resolve(
-                &clr(&c["color"]),
-                &palettes[c["palette"].as_u64().unwrap() as usize],
-            );
-            assert_eq!(bits(got), bits(rgba(&c["out"])), "resolve {c}");
-            n += 1;
-        }
-        for c in v["by"].as_array().unwrap() {
-            let got = apply_by(rgba(&c["in"]).unwrap(), &clr(&c["by"]));
-            assert_eq!(bits(got), bits(rgba(&c["out"])), "by {c}");
-            n += 1;
-        }
-        for c in v["held"].as_array().unwrap() {
-            let held = HeldColor {
-                to: c["to"]
-                    .as_object()
-                    .map(|_| std::sync::Arc::new(clr(&c["to"]))),
-                by: c["by"].as_array().map_or(Vec::new(), |a| {
-                    a.iter().map(|x| std::sync::Arc::new(clr(x))).collect()
-                }),
-                ..HeldColor::default()
-            };
-            let got = held_color(
-                rgba(&c["drawn"]),
-                &held,
-                &palettes[c["palette"].as_u64().unwrap() as usize],
-            );
-            assert_eq!(bits(got), bits(rgba(&c["out"])), "held {c}");
-            n += 1;
-        }
-        for c in v["hsl"].as_array().unwrap() {
-            let i = rgba(&c["in"]).unwrap();
-            let (h, s, l) = to_hsl(i);
-            let want: Vec<u64> = c["hsl"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|x| u64::from_str_radix(x.as_str().unwrap(), 16).unwrap())
-                .collect();
-            assert_eq!([h.to_bits(), s.to_bits(), l.to_bits()], want[..], "hsl {c}");
-            let back = from_hsl(h, s, l, i.a);
-            assert_eq!(bits(Some(back)), bits(rgba(&c["back"])), "from_hsl {c}");
-            n += 1;
-        }
-        assert_eq!(n, v["count"].as_u64().unwrap() as usize);
+        let n = vectors::check(&std::fs::read_to_string(format!("{DIR}/vectors.json")).unwrap())
+            .unwrap_or_else(|e| panic!("{e}"));
         assert!(n > 3000, "{n}");
-        assert!(v.get("css").is_none());
     }
 
     #[test]

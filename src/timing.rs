@@ -21,6 +21,10 @@ use roxmltree::Node;
 pub const TIMING_MAX: usize = 512 << 10;
 pub const EFFECTS_MAX: usize = 2_000;
 pub const CLICKS_MAX: usize = 300;
+/// What the states may hold in all (R21): each main-sequence behaviour's
+/// target keys (a paragraph range one per paragraph, at most
+/// `HELD_PARAGRAPHS`) times the states from its step on.
+pub const VALUES_MAX: u64 = 250_000;
 pub const NEST_MAX: usize = 32;
 /// A slide part over this many bytes isn't read for timing (R21).
 pub const PART_MAX: usize = 4 << 20;
@@ -351,7 +355,7 @@ pub fn skipped_reason(code: &str) -> &'static str {
         "colour-too-large" => {
             "a colour change in it has more than 8 attributes or transforms, or one shape's colour changes more than 16 times"
         }
-        "unexpected" => "what its emphasis holds would take more memory than a slide may",
+        "too-many-values" => "what its emphasis would hold over its clicks is more than 250,000 values",
         _ => "it couldn't be read",
     }
 }
@@ -1203,18 +1207,42 @@ fn timing(tm: Node) -> Result<Steps, &'static str> {
             clicks: read_groups(groups_of(*c))?,
         });
     }
-    // R21: a `by` chain on one target key and first attribute is bounded
-    // over the main sequence.
-    let mut chains: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for b in steps.iter().flatten().flat_map(|e| &e.bhv) {
-        let (BKind::Color { by: Some(_), .. }, Some(t)) = (&b.kind, &b.target) else {
-            continue;
-        };
-        let first = b.attrs.first().map_or(String::new(), |a| a.to_lowercase());
-        let n = chains.entry((t.key(), first)).or_insert(0);
-        *n += 1;
-        if *n > BY_MAX {
-            return Err("colour-too-large");
+    // R21: a `by` chain on one target key and first attribute is bounded,
+    // each sequence on its own (the main one and every interactive one).
+    for seq in std::iter::once(&steps).chain(interactive.iter().map(|i| &i.clicks)) {
+        let mut chains: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for b in seq.iter().flatten().flat_map(|e| &e.bhv) {
+            let (BKind::Color { by: Some(_), .. }, Some(t)) = (&b.kind, &b.target) else {
+                continue;
+            };
+            let first = b.attrs.first().map_or(String::new(), |a| a.to_lowercase());
+            let n = chains.entry((t.key(), first)).or_insert(0);
+            *n += 1;
+            if *n > BY_MAX {
+                return Err("colour-too-large");
+            }
+        }
+    }
+    // R21: what the states would hold, bounded before any is built: each
+    // main-sequence behaviour's keys (its effect's target when it has
+    // none) times the states from its step on.
+    let mut values: u64 = 0;
+    for (k, step) in steps.iter().enumerate() {
+        let left = (steps.len() - k) as u64;
+        for e in step {
+            for b in &e.bhv {
+                let keys = match b.target.as_ref().or(e.target.as_ref()) {
+                    None => continue,
+                    Some(Target::Paras(_, st, end)) => u64::from(
+                        (end.saturating_sub(*st) + 1).min(HELD_PARAGRAPHS) * u32::from(end >= st),
+                    ),
+                    Some(_) => 1,
+                };
+                values = values.saturating_add(keys * left);
+                if values > VALUES_MAX {
+                    return Err("too-many-values");
+                }
+            }
         }
     }
     Ok((steps, interactive))
@@ -1242,11 +1270,6 @@ pub fn parse_sized(sld: Node, part_bytes: usize) -> Timeline {
             }
             Err(code) => tl.skipped = Some(code),
         }
-    }
-    if held_total(&tl) > HELD_MAX {
-        tl.steps = vec![Vec::new()];
-        tl.interactive = Vec::new();
-        tl.skipped = Some("unexpected");
     }
     tl
 }
@@ -1486,23 +1509,6 @@ struct Held {
     turn: BTreeMap<String, f64>,
     opacity: BTreeMap<String, f64>,
     color: BTreeMap<String, HeldColors>,
-}
-
-impl Held {
-    /// How many values a state built from this holds (each `by` change
-    /// counted): what `HELD_MAX` bounds.
-    fn size(&self) -> usize {
-        self.scale.len()
-            + self.turn.len()
-            + self.opacity.len()
-            + self
-                .color
-                .values()
-                .flat_map(|c| [&c.fill, &c.line, &c.text])
-                .flatten()
-                .map(|p| 1 + p.by.len())
-                .sum::<usize>()
-    }
 }
 
 enum Change<'a> {
@@ -1995,30 +2001,6 @@ pub fn step_paths(step: &[Effect]) -> Vec<(String, (f64, f64))> {
     ps.into_iter().map(|(_, _, k, end)| (k, end)).collect()
 }
 
-/// Most held values a slide's states may carry in all (`Held::size` summed
-/// over its states). R31 keeps a change on a paragraph range per
-/// paragraph, up to 256 of them, so a small hostile part could otherwise
-/// hold hundreds of thousands of values in every one of 301 states. Real
-/// decks hold a few hundred; past this the slide plays plain, `unexpected`
-/// (R22: the implementation's own limit, never reached by the corpus).
-pub const HELD_MAX: usize = 250_000;
-
-/// What the slide's states would hold in all, counted without building
-/// them; stops counting once past `HELD_MAX`.
-fn held_total(tl: &Timeline) -> usize {
-    let split = split_shapes(tl);
-    let mut held = Held::default();
-    let mut total = 0usize;
-    for step in &tl.steps {
-        apply_held(step, &mut held, &split);
-        total = total.saturating_add(held.size());
-        if total > HELD_MAX {
-            break;
-        }
-    }
-    total
-}
-
 pub fn states(tl: &Timeline) -> Vec<State> {
     let mut hidden = initially_hidden(tl);
     let mut moved: BTreeMap<String, (f64, f64)> = BTreeMap::new();
@@ -2201,7 +2183,7 @@ mod tests {
                 "{name}: bytes"
             );
         }
-        assert_eq!((decks.len(), cases.len()), (15, 15));
+        assert_eq!((decks.len(), cases.len()), (15, 23));
     }
 
     /// R9: PowerPoint wrote every `after` to start when all before it ended.
@@ -3301,9 +3283,9 @@ mod tests {
         assert_eq!(tl.steps, vec![Vec::new()]);
     }
 
-    /// R31 keeps a change on a range per paragraph: a part whose ranges
-    /// overlap could hold 256 values per behaviour in each of 301 states.
-    /// Past `HELD_MAX` the slide plays plain instead of taking the memory.
+    /// R21's values cap: each main-sequence behaviour's keys (a range one
+    /// per paragraph, at most 256) times the states from its step on; past
+    /// 250,000 the slide plays plain before any state is built.
     #[test]
     fn what_a_slide_holds_is_bounded() {
         let para = |spid: &str| {
@@ -3319,9 +3301,10 @@ mod tests {
         for _ in 0..299 {
             groups.push(vec![fx("", &grow(r#"dur="1" fill="hold""#, "99", 150000))]);
         }
+        // 10 × 256 keys × 300 states from click 1 on, past the cap.
         let t0 = std::time::Instant::now();
         let tl = clicks(&groups);
-        assert_eq!(tl.skipped, Some("unexpected"));
+        assert_eq!(tl.skipped, Some("too-many-values"));
         assert_eq!(states(&tl).len(), 1);
         assert!(t0.elapsed().as_secs() < 5, "{:?}", t0.elapsed());
     }

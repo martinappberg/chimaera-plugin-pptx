@@ -2018,6 +2018,15 @@ impl Plugin for Pptx {
     fn call_tool(cx: Context, name: &str, args: Value) -> ToolResult {
         match name {
             "deck_guide" => ToolResult::text(GUIDE),
+            #[cfg(feature = "vector-probe")]
+            "deck_themes" if args["vector_probe"].as_bool() == Some(true) => {
+                ToolResult::text(&match crate::color::vectors::check(include_str!(
+                    "../tests/fixtures/color/vectors.json"
+                )) {
+                    Ok(n) => format!("vector-probe: {n} vectors, every component bit for bit"),
+                    Err(e) => format!("vector-probe: FAILED {e}"),
+                })
+            }
             "deck_themes" => deck_themes(&cx, &args),
             "check_deck" => {
                 let path = match deck_path(&args) {

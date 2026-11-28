@@ -856,7 +856,12 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
         });
     }
     if let Some(p) = &e.path {
-        // The text carries no behaviour times: a path ends with its effect.
+        // R18 orders paths by their behaviour's own end. The text has no
+        // behaviour times (one line per effect, its duration only), so a
+        // path read back ends with its effect: for the one `p:animMotion`
+        // starting at 0 that a path effect is, as PowerPoint and the text
+        // writer write it, the two are the same. An effect with several
+        // timed behaviours is a `keep` line, kept as its XML.
         let end = e.dur.map(|d| i128::from(d) * 1000);
         e.motions.push((e.target.clone(), p.clone(), end));
     }

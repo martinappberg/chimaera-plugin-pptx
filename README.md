@@ -28,6 +28,8 @@ mkdir -p dist && cp target/wasm32-wasip2/release/chimaera_plugin_pptx.wasm dist/
 chimaera plugin add --path "$PWD/dist"
 ```
 
+The colour vectors also run inside the component: build with `--features vector-probe`, install that build on a test daemon and call `deck_themes {"vector_probe": true}` (never ship that build).
+
 Themes: `.venv/bin/python themes/build.py --preview` (see [themes/README.md](themes/README.md)). Test decks: `tests/make_decks.py`. By hand, after `cargo test frames`: `tests/frames_check.py` (every frames pack opens and converts to one page per frame) and `tests/style_check.py` (hidden text leaves no pixel; held emphasis draws as a hand-written or independent control, pixel for pixel; and as PowerPoint's own film, within 8 levels at named points and 4 px where white text sits).
 
 ## Layout

@@ -20,6 +20,12 @@ png = "0.18"
 roxmltree = "0.20"
 miniz_oxide = "0.8"
 
+[features]
+# A probe build for the colour vectors inside the WebAssembly component:
+# `deck_themes {"vector_probe": true}` answers with the check's result.
+# Never in a release build.
+vector-probe = []
+
 [profile.release]
 lto = true
 strip = true
