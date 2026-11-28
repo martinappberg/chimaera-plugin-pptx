@@ -340,7 +340,7 @@ def is_convex(pts):
 
 def classify_clip(cp):
     """'convex' (one rect, circle, ellipse, or a single convex polygon or path), 'non-convex', 'compound' (several
-    shapes), 'text' (a text or a use inside), or 'empty'."""
+    shapes), 'text' (a text or a use inside), 'empty', or 'unread' (path data this reader cannot follow)."""
     kids = [c for c in cp if isinstance(c.tag, str) and local(c.tag) not in ("title", "desc")]
     if not kids:
         return "empty"
@@ -356,7 +356,12 @@ def classify_clip(cp):
         v = [float(t) for t in _NUM.findall(k.get("points") or "")]
         subs = [list(zip(v[0::2], v[1::2]))]
     elif tag == "path":
-        subs = path_points(k.get("d"))
+        try:
+            subs = path_points(k.get("d"))
+        except (ValueError, IndexError):
+            # Path data this small reader cannot follow (arc flags written without a separator, as real icon
+            # sets do): the clip is counted, its shape just is not classified.
+            return "unread"
     else:
         return "non-convex"
     if len(subs) != 1:
@@ -377,7 +382,10 @@ def marker_kind(mk):
         return "bar"
     if tag in ("path", "polygon", "polyline"):
         if tag == "path":
-            subs = path_points(k.get("d"), steps=1)
+            try:
+                subs = path_points(k.get("d"), steps=1)
+            except (ValueError, IndexError):
+                return "other"
             closed = "z" in (k.get("d") or "").lower()
         else:
             v = [float(t) for t in _NUM.findall(k.get("points") or "")]

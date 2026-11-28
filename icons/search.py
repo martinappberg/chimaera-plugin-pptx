@@ -17,10 +17,11 @@ Ranking, best first:
            0 exact name, 1 name word or prefix, 2 tag, 3 synonym (the set's
            aliases, or the shared table icons/synonyms.json), 4 fuzzy
   partial  words matched only by a prefix (or fuzzily): whole words first
+  style    an icon in the set's default style before one without it (sets with styles)
   coverage how much of the name the query covers (larger first)
   length   shorter id first
   id       byte order
-Fuzzy (edit distance) runs only when the full matches do not fill the list.
+Fuzzy (edit distance, same first letter) runs only when the full matches do not fill the list.
 """
 
 from __future__ import annotations
@@ -56,6 +57,38 @@ IRREGULAR = {
     "indices": "index",
     "matrices": "matrix",
     "vertices": "vertex",
+    # Latin and Greek plurals a biologist types. Each pair folds to the form
+    # whose prefix the adjective shares (bacteria/bacterial, mitochondria/mitochondrial).
+    "bacterium": "bacteria",
+    "mitochondrion": "mitochondria",
+    "nuclei": "nucleus",
+    "fungi": "fungus",
+    "larvae": "larva",
+    "vertebrae": "vertebra",
+    "algae": "alga",
+    "antennae": "antenna",
+    "formulae": "formula",
+    "criteria": "criterion",
+    "phenomena": "phenomenon",
+    "stimuli": "stimulus",
+    "loci": "locus",
+    "foci": "focus",
+    "genera": "genus",
+    "cacti": "cactus",
+    # -uses plurals of -us words; the general rule would leave "viruse".
+    "viruses": "virus",
+    "sinuses": "sinus",
+    "fetuses": "fetus",
+    "foetuses": "fetus",
+    "bonuses": "bonus",
+    "campuses": "campus",
+    "censuses": "census",
+    "statuses": "status",
+    "octopuses": "octopus",
+    "buses": "bus",
+    # Already singular though they end like plurals.
+    "species": "species",
+    "series": "series",
 }
 
 # A name prefix needs 2 letters, a tag or alias prefix 3: "ar" may mean
@@ -97,8 +130,31 @@ def singular(word: str) -> str:
     return word
 
 
+def spelling(word: str) -> str:
+    """British and American spellings folded to one form (both sides go through it).
+
+    oe/ae inside a word to e (oedema, haemoglobin, foetus, anaemia; not at the
+    end: canoe); a final -our to -or (tumour, colour); -ise, -ised, -ising,
+    -isation and -yse to their -z- forms; a final -tre or -bre to -ter or -ber
+    (centre, fibre). Short words stay (four, hour, noise, raise).
+    """
+    w = word
+    if len(w) >= 5:
+        w = w[:-2].replace("ae", "e").replace("oe", "e") + w[-2:]
+    if len(w) >= 5 and w.endswith("our"):
+        w = w[:-3] + "or"
+    if len(w) >= 6:
+        for a, b in (("isation", "ization"), ("ising", "izing"), ("ised", "ized"), ("ise", "ize"), ("yse", "yze")):
+            if w.endswith(a):
+                w = w[: -len(a)] + b
+                break
+    if len(w) >= 5 and w.endswith(("tre", "bre")):
+        w = w[:-2] + "er"
+    return w
+
+
 def words(text: str) -> list[str]:
-    return [singular(t) for t in tokens(text)]
+    return [spelling(singular(t)) for t in tokens(text)]
 
 
 def fuzzy_budget(word: str) -> int:
@@ -135,17 +191,25 @@ def distance(a: str, b: str, cap: int) -> int:
 
 
 class Icon:
-    __slots__ = ("id", "name", "licence", "spdx", "name_words", "name_chars", "tags", "aliases")
+    __slots__ = ("id", "name", "licence", "spdx", "name_words", "name_chars", "tags", "aliases", "styles", "default_style")
 
-    def __init__(self, entry: dict, default_licence: str, spdx: dict[str, str]):
+    def __init__(self, entry: dict, default_licence: str, spdx: dict[str, str], st=None, vd=0):
         self.id: str = entry["i"]
         self.name: str = entry.get("n") or self.id.replace("-", " ")
         self.licence: str = entry.get("l", default_licence)
         self.spdx: str = spdx.get(self.licence, "")
+        # Styles (index "st", mask "v" or the index's "vd"): listed default first,
+        # and an icon that has the set's default style ranks before one that lacks it.
+        mask = entry.get("v", vd)
+        self.styles: list[str] = [s for k, s in enumerate(st) if mask >> k & 1] if st else []
+        self.default_style: int = 0 if not st or mask & 1 else 1
         self.name_words: list[str] = words(self.name)
         self.name_chars: int = sum(len(w) for w in self.name_words) or 1
         self.tags: list[str] = sorted({w for t in entry.get("t", ()) for w in words(t)})
-        self.aliases: list[str] = sorted({w for s in entry.get("s", ()) for w in words(s)})
+        # With a display name ("n"), the id's words still find the icon, as aliases:
+        # Health Icons' "war" is titled "Tank".
+        alias_text = list(entry.get("s", ())) + ([self.id] if "n" in entry else [])
+        self.aliases: list[str] = sorted({w for s in alias_text for w in words(s)})
 
 
 class Prepared:
@@ -154,7 +218,7 @@ class Prepared:
     def __init__(self, index: dict, synonyms: dict[str, list[str]] | None = None):
         spdx = index.get("lic", {})
         default = index.get("l", "")
-        self.icons = [Icon(e, default, spdx) for e in index["icons"]]
+        self.icons = [Icon(e, default, spdx, index.get("st"), index.get("vd", 0)) for e in index["icons"]]
         vocab: set[str] = set()
         for icon in self.icons:
             vocab.update(icon.name_words, icon.tags, icon.aliases)
@@ -257,6 +321,8 @@ def compare(a: tuple, b: tuple) -> int:
         return -1 if sa["tier"] < sb["tier"] else 1
     if sa["partial"] != sb["partial"]:
         return -1 if sa["partial"] < sb["partial"] else 1
+    if ia.default_style != ib.default_style:
+        return -1 if ia.default_style < ib.default_style else 1
     left = sa["cover"] * ib.name_chars
     right = sb["cover"] * ia.name_chars
     if left != right:
@@ -313,7 +379,9 @@ def search(index, query: str, limit: int = 20, licences=None) -> list[dict]:
             near = set()
             if cap > 0:
                 for v in prepared.vocab:
-                    if v != w and distance(w, v, cap) <= cap:
+                    # Same first letter: typos rarely hit it, and without this
+                    # rule "mouse" finds every "house".
+                    if v != w and v[:1] == w[:1] and distance(w, v, cap) <= cap:
                         near.add(v)
             fuzzy.append(near)
         if any(fuzzy):
@@ -328,6 +396,7 @@ def search(index, query: str, limit: int = 20, licences=None) -> list[dict]:
             "reason": "; ".join(s["reasons"]),
             "licence": icon.licence,
             "missed": s["missed"],
+            "styles": icon.styles,
         }
         for icon, s in found[:limit]
     ]

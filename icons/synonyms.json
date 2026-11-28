@@ -61,6 +61,7 @@
     "nematode": ["worm"],
     "delete": ["trash"],
     "magnify": ["search", "zoom"],
-    "funding": ["coins", "banknote"]
+    "funding": ["coins", "banknote"],
+    "cytometry": ["cytometer"]
   }
 }

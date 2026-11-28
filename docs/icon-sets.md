@@ -161,6 +161,15 @@ Each pack zip carries:
 4. A "modified" note wherever the licence asks for one: every CC BY icon (3.0 and 4.0) and every Apache-2.0 file the build changes. The plugin's credit line says "recoloured and converted to shapes", and any SVG the build optimises carries a comment saying it was modified from the upstream file.
 5. An exclusion list applied at build time, as rules rather than a hand list where possible: Tabler names starting with `brand-` plus the 29 named mark icons; Phosphor names containing `-logo` plus `airplay`; Health Icons names containing `logo` plus the ICD and LOINC names; Bioicons file names containing `logo` plus the 7 named product logos, and the whole Bioicons cc-by-sa-3.0, cc-by-sa-4.0 and bsd groups.
 
+Marks added at the build of 2026-11-28 after a review of the built packs, each excluded by a recipe rule and listed in the pack's `pack.json` (a person decides later whether any comes back):
+
+- Bioicons, "contains a logo" (an element whose id or class contains `logo`): 37 files, of which 21 would otherwise ship. PacBio: `cc-0/Genetics/PacBio/img_sequencer_long_read04`, `img_sequencer_long_read05`, `img_sequencer_shor_read06`, `img_sequencer_short_read04`, `img_sequencers01`. SwissBioPics (the SIB logo), all in `cc-by-4.0/Microbiology/SwissBioPics/`: `Animal_cells`, `Apicomplexa_cells`, `Archaea_cells`, `Bacteria1M_clubrod`, `Bacteria1M_coccus`, `Bacteria1M_diplococci`, `Bacteria1M_filamentous`, `Bacteria1M_rod`, `Bacteria1M_tetrad`, `Bacteria1Mplus_rod`, `Bacteria2M_Nostoc`, `Bacteria2M_coccus`, `Bacteria2M_comma`, `Bacteria2M_rod`, `Bacteria2M_rodtococcus`, `Bacteria2M_spiral`, `Bacteria2M_trichormus`, `Chlamydomona_cells`, `Cnidocyte_cell`, `Egg_cell`, `Epithelial_cells`, `Eukaryota_cells`, `Fungal_cells`, `Mollicutes_cells`, `Muscle_cells`, `Neuron_cells`, `Photoreceptor_cell`, `Plant_cells`, `Pombe_cells`, `Spermatozoa_cell`, `Trypanosoma`, `Yeast_cells` (16 of the SwissBioPics files were refused anyway, as rasters or over the size cap).
+- Bioicons, "licence in the file disagrees with its folder": `cc-0/General_items/OpenClipart/smartphone.svg` declares the Free Art License (`http://artlibre.org/licence/lal`, share-alike) inside the file, by Cristian Pozzessere, though it sits in `cc-0`.
+- Tabler: `mickey` (Disney's Mickey Mouse). Kept as this document says: `steam`.
+- Phosphor: `lego`, `lego-smiley`.
+- Material Symbols (39 names): `gitlab`, `ios`, `android`, every `android_*` (26: the `android_cell_*` and `android_wifi_*` status icons), `google_home_devices`, `google_plus_reshare`, `google_tv_remote`, `google_wifi`, `youtube_activity`, `youtube_activity_2`, `youtube_searched_for`, `youtube_video`, and two whose drawing is a specific mark: `logo_dev` (the DEV Community lettering "DEV" in a box) and `home_app_logo` (the Google Home app logo). Kept, because neither name nor path shows a specific company's mark: `reg_logo_ift`, `ios_share` (a generic share arrow).
+- Kept in every set as technology symbols: `bluetooth*`, `usb`, `nfc`, `wifi*`, `*bitcoin*`.
+
 When the plugin inserts an icon it writes a credit line into the slide's speaker notes or a credits slide. CC BY icons (Bioicons, Reactome) get one line per icon, with author, licence and the modification note. Bioicons MIT icons get one line per author, with that author's copyright notice. Lucide, Tabler and Phosphor get one line per set per deck, carrying the set's copyright notice verbatim (MIT and ISC ask for the notice "in all copies"; whether a slide is such a copy is not settled here, so the plugin credits by default). Material Symbols and CC0 sets get one courtesy line per set.
 
 ## Not verified
@@ -173,3 +182,17 @@ When the plugin inserts an icon it writes a credit line into the slide's speaker
 - Bioicons: the logo exclusion list was built from file and author names, not a review of every icon; `icons.json` lists 2,804 icons against 2,830 in the tree. Whether each third-party contributor had the right to licence what they submitted was not checked.
 - Material Symbols: Google Fonts API terms were not read, because the plan is to use the repository.
 - Whether a slide that contains a recoloured CC BY-SA icon is itself an adaptation is a legal question this document does not settle; that is why BY-SA icons stay out.
+
+## Downloaded for the packs
+
+Downloaded on 2026-11-28 for the packs in [icon-packs.md](icon-packs.md), each into its own new folder in the session scratch area, none committed. GitHub archives are pinned by the bytes received that day.
+
+| Set | Source | sha256 | Bytes |
+|---|---|---|---|
+| Lucide | https://github.com/lucide-icons/lucide/releases/download/1.83.0/lucide-icons-1.83.0.zip | `784fecf81ce8876ef7fe5045c3f4465b9cb9144eb79c0302056f876ed5e91aa6` | 1,628,829 |
+| Bioicons | https://github.com/duerrsimon/bioicons/archive/30f1dd71314bf99d22668318769e5f91834660ee.tar.gz | `76d5e4a63d85e8cc5c4f725df05304f6c27f22b57b59e5682440f8f59aac811c` | 229,801,128 |
+| Health Icons | https://github.com/resolvetosavelives/healthicons/archive/refs/tags/v3.1.0.tar.gz | `78cf52be781c6c97253a1011d84806970e51ca29a4bd8ebf0008d61329c23657` | 21,133,581 |
+| Reactome icon library | https://github.com/reactome/reactome_illustrations/archive/1515550198fb4001936dc3e69d50cb796d2af46b.tar.gz | `fdb06ad50af10223ee107801e509ad52262663a431ec73d72fff8defcf950637` | 51,208,007 |
+| Tabler Icons | https://registry.npmjs.org/@tabler/icons/-/icons-3.53.0.tgz (the project's npm package, sha512 integrity checked) | `207d929bb9337c22019073df4b997e20735a4a91fede8861af96d05ceed7b396` | 1,304,176 |
+| Phosphor Icons | https://github.com/phosphor-icons/core/archive/2b75f3ad12b420c9504ef05df8d2564a28f8500e.tar.gz | `0af5d95aa1a57d8f47ef4dbe93623bf18743e233a5fe428519fc0ab3d097696b` | 2,413,775 |
+| Material Symbols | https://github.com/google/material-design-icons.git at 10ecc14: trees only, then 24,943 blobs by id (LICENSE and the 24 px default-weight SVGs, fill 0 and 1, three styles); the folder's manifest sha256 | `1bf355dcb8f5a761182182119a16956c3231c3ec86907c166174cfd7f2478019` | 12,578,172 |

@@ -39,6 +39,17 @@ class Words(unittest.TestCase):
         ]:
             self.assertEqual(s.singular(plural), one, plural)
 
+    def test_biology_plurals_and_spelling(self):
+        for word, folded in [
+            ("viruses", "virus"), ("species", "species"), ("series", "series"), ("bacterium", "bacteria"),
+            ("mitochondrion", "mitochondria"), ("nuclei", "nucleus"), ("fungi", "fungus"), ("larvae", "larva"),
+            ("vertebrae", "vertebra"), ("data", "data"), ("oedema", "edema"), ("haemoglobin", "hemoglobin"),
+            ("foetuses", "fetus"), ("anaemia", "anemia"), ("tumours", "tumor"), ("colour", "color"),
+            ("organisation", "organization"), ("analyse", "analyze"), ("centres", "center"), ("fibre", "fiber"),
+            ("canoe", "canoe"), ("four", "four"), ("noise", "noise"), ("houses", "house"),
+        ]:
+            self.assertEqual(s.words(word), [folded], word)
+
     def test_distance(self):
         self.assertEqual(s.distance("microscpe", "microscope", 2), 1)
         self.assertEqual(s.distance("chemestry", "chemistry", 2), 1)
@@ -85,6 +96,13 @@ class Ranking(unittest.TestCase):
         self.assertEqual(ids(hits), ["activity", "heart"])
         self.assertEqual([h["missed"] for h in hits], [[], ["pulse"]])
 
+    def test_default_style_first(self):
+        idx = index(entry("cat-a", v=2), entry("cat-b"))
+        idx.update(svg="svg/{style}/{id}.svg", st=["regular", "bold"], vd=3)
+        hits = s.search(s.Prepared(idx, {}), "cat")
+        self.assertEqual(ids(hits), ["cat-b", "cat-a"])
+        self.assertEqual(hits[1]["styles"], ["bold"])
+
     def test_licence_filter(self):
         idx = s.Prepared(index(entry("one"), entry("one-more", l="b")), {})
         self.assertEqual(ids(s.search(idx, "one", licences=["MIT"])), ["one-more"])
@@ -112,7 +130,7 @@ class Vectors(unittest.TestCase):
 
         doc = json.loads((HERE / "search_vectors.json").read_text())
         idx = s.Prepared(helpers.fixture_index())
-        self.assertGreaterEqual(len(doc["cases"]), 35)
+        self.assertGreaterEqual(len(doc["cases"]), 50)
         for case in doc["cases"]:
             hits = s.search(idx, case["query"], case.get("limit", 20), case.get("licences"))
             got = [{"id": h["id"], "tier": h["tier"], "missed": h["missed"]} for h in hits]
@@ -128,6 +146,13 @@ class Vectors(unittest.TestCase):
         self.assertEqual(s.distance("mikroskope", "microscope", 2), 2)
         self.assertEqual(by_query["mikroskoppe"], [])
         self.assertEqual(by_query["dna microscope"][0]["missed"], ["microscope"])
+        # each rule a port could skip is pinned by a case that fails without it
+        self.assertEqual([h["id"] for h in by_query["petri"]], ["petri-dish", "petri-cap"])  # default style first
+        self.assertEqual(by_query["rx"], [{"id": "rx", "tier": 3, "missed": []}])  # id words as aliases
+        for q in ("house", "nouse", "kicroscope"):  # same first letter for fuzzy
+            self.assertEqual(by_query[q], [])
+        self.assertEqual(by_query["edema"][0]["id"], "oedema")  # spelling folding
+        self.assertEqual(by_query["viruses"][0], {"id": "virus", "tier": 0, "missed": []})  # -uses plurals
 
 
 if __name__ == "__main__":

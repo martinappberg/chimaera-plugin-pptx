@@ -8,12 +8,15 @@
   "upstream": {
     "version": "1.0.0",
     "url": "https://example.invalid/fixture-icons/releases/1.0.0/fixture-icons-1.0.0.zip",
-    "sha256": "fceceb2fe6f1fee5a4da083317529fee9cb435b8141e838791f34c7d110e2080",
-    "size": 9888,
+    "sha256": "480d36248ca33393ff7ae36842b35ecb8a35f8156af6c945a99e2221ff9c0d9a",
+    "size": 15231,
     "format": "zip"
   },
   "layout": {
-    "svg": "icons/{name}.svg",
+    "svg_styles": {
+      "regular": "icons/{name}.svg",
+      "bold": "icons/bold/{name}.svg"
+    },
     "meta": "icons/{name}.json",
     "meta_required": true
   },
@@ -65,5 +68,9 @@
         "before": "End of list."
       }
     }
+  ],
+  "styles": [
+    "regular",
+    "bold"
   ]
 }

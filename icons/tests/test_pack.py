@@ -66,7 +66,7 @@ class Fixture(Temp):
     def test_pack_validates_and_index_round_trips(self):
         rep_path = H.fixture_pack()
         pack = P.load_pack(rep_path)
-        self.assertEqual(pack.meta["counts"]["icons"], 16)
+        self.assertEqual(pack.meta["counts"]["icons"], 24)
         self.assertEqual(pack.meta["counts"]["skipped_deprecated"], 1)
         ids = [e["i"] for e in pack.index["icons"]]
         self.assertNotIn("flask-round", ids)  # deprecated upstream
@@ -102,59 +102,30 @@ class Fixture(Temp):
         with self.assertRaisesRegex(P.PackError, "no-such-icon"):
             B.build(r, src, self.tmp / "out")
 
-    def test_reader_flag(self):
-        src = H.make_fixture_source(self.tmp)
-        rep = B.build(H.fixture_recipe(), src, self.tmp / "out", reader=True)
-        with zipfile.ZipFile(rep["path"]) as zf:
-            info = zf.getinfo("bin/deck-icons-fixture")
-            script = zf.read(info).decode()
-        self.assertEqual(info.external_attr >> 16, 0o100755)
-        self.assertNotIn("eval", script)
-        for net in ("curl", "wget", "http"):
-            self.assertNotIn(net, script)
-        self.assertIn("*[!abcdefghijklmnopqrstuvwxyz0123456789-]*", script)
-        self.assertIn("LC_ALL=C", script)
-        self.assertEqual(P.load_pack(rep["path"]).meta["reader"], "bin/deck-icons-fixture")
+    def test_toml_block_is_the_proposed_data_tool(self):
+        rep = B.build(H.fixture_recipe(), H.make_fixture_source(self.tmp), self.tmp / "out")
         block = B.toml_block(rep)
-        self.assertEqual(block.count("[[tools.artifacts]]"), 4)
-        self.assertIn('programs = ["deck-icons-fixture"]', block)
+        self.assertIn("today's host does not accept it", block)
+        self.assertEqual(block.count("[[tools.artifacts]]"), 1)
+        self.assertIn('platform = "any"', block)
+        self.assertNotIn("programs", block.split("\n", 1)[1])
         self.assertIn("icons-fixture-1.0.0/pptx-icons-fixture-1.0.0.zip", block)
 
-
-    @unittest.skipUnless(shutil.which("sh"), "needs a POSIX sh")
-    def test_reader_runs_and_refuses_links(self):
-        import subprocess
-
+    def test_validator_refuses_programs_and_stray_files(self):
         src = H.make_fixture_source(self.tmp)
-        rep = B.build(H.fixture_recipe(), src, self.tmp / "out", reader=True)
-        tree = self.tmp / "tree"
+        rep = B.build(H.fixture_recipe(), src, self.tmp / "out")
         with zipfile.ZipFile(rep["path"]) as zf:
-            zf.extractall(tree)  # our own pack, just validated
-        reader = tree / "bin" / "deck-icons-fixture"
-        reader.chmod(0o755)
-        job = self.tmp / "job"
-        job.mkdir()
-
-        def run(*args):
-            return subprocess.run(["sh", str(reader), *args], cwd=job, capture_output=True, text=True)
-
-        self.assertEqual(run("index").returncode, 0)
-        self.assertEqual((job / "index.json").read_bytes(), (tree / "index.json").read_bytes())
-        self.assertEqual(run("svg", "dna", "pill").returncode, 0)
-        self.assertTrue((job / "pill.svg").is_file())
-        self.assertEqual(run("svg", "../x").returncode, 2)
-        self.assertEqual(run("svg", "DNA").returncode, 2)
-        self.assertEqual(run("svg", "nope").returncode, 1)
-        target = self.tmp / "outside.txt"
-        target.write_text("keep")
-        (job / "heart.svg").symlink_to(target)
-        r = run("svg", "heart")
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertEqual(target.read_text(), "keep")
-        (job / "index.json").unlink()
-        (job / "index.json").symlink_to(target)
-        self.assertEqual(run("index").returncode, 1)
-        self.assertEqual(target.read_text(), "keep")
+            files = {i.filename: (zf.read(i), i.external_attr >> 16) for i in zf.infolist()}
+        exe = dict(files)
+        exe["svg/regular/dna.svg"] = (files["svg/regular/dna.svg"][0], 0o100755)
+        B.write_zip(self.tmp / "exe.zip", exe)
+        with self.assertRaisesRegex(P.PackError, "execute bit"):
+            P.load_pack(self.tmp / "exe.zip")
+        stray = dict(files)
+        stray["bin/deck-icons-fixture"] = (b"#!/bin/sh\n", 0o100644)
+        B.write_zip(self.tmp / "stray.zip", stray)
+        with self.assertRaisesRegex(P.PackError, "outside pack.json"):
+            P.load_pack(self.tmp / "stray.zip")
 
     def test_shared_alias_override_reaches_every_icon(self):
         files = H.fixture_files()
@@ -222,10 +193,10 @@ class Refusals(Temp):
         files = H.fixture_files()
         files["icons/evil.svg"] = SVG.replace(b"</svg>", b"<script>alert(1)</script></svg>")
         files["icons/evil.json"] = META
-        with self.assertRaisesRegex(P.PackError, r"1 icons rejected.*<script> element: 1 \(evil\)"):
+        with self.assertRaisesRegex(P.PackError, r"1 icons rejected.*<script> element: 1 \(icons/evil\.svg\)"):
             self.build(files)
         rep = self.build(files, max_rejected=1)
-        self.assertEqual(rep["rejected"], {"<script> element": ["evil"]})
+        self.assertEqual(rep["rejected"], {"<script> element": ["icons/evil.svg"]})
         self.assertNotIn("svg/evil.svg", zipfile.ZipFile(rep["path"]).namelist())
 
     def test_entity_bomb(self):
@@ -256,16 +227,37 @@ class Refusals(Temp):
         with self.assertRaisesRegex(P.PackError, "larger than"):
             P.load_pack(folder)
 
+    def test_duplicate_names(self):
+        import warnings
+
+        dup = self.tmp / "dup.zip"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with zipfile.ZipFile(dup, "w") as zf:
+                zf.writestr("icons/a.svg", SVG.replace(b"<path", b"<script>1</script><path"))
+                zf.writestr("icons/a.svg", SVG)
+        with self.assertRaisesRegex(P.PackError, "twice"):
+            P.read_archive(dup, "zip", lambda n: True)
+        pack = self.tmp / "duppack.zip"
+        with zipfile.ZipFile(H.fixture_pack()) as src, warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with zipfile.ZipFile(pack, "w") as zf:
+                for info in src.infolist():
+                    zf.writestr(info, src.read(info))
+                zf.writestr("svg/regular/dna.svg", SVG)
+        with self.assertRaisesRegex(P.PackError, "appears twice"):
+            P.load_pack(pack)
+
     def test_tampered_pack(self):
         folder = self.tmp / "pack"
         with zipfile.ZipFile(H.fixture_pack()) as zf:
             zf.extractall(folder)
-        (folder / "svg" / "extra.svg").write_bytes(SVG)
-        (folder / "svg" / "dna.svg").write_bytes(SVG.replace(b"<path", b'<path onclick="x()"'))
+        (folder / "svg" / "regular" / "extra.svg").write_bytes(SVG)
+        (folder / "svg" / "regular" / "dna.svg").write_bytes(SVG.replace(b"<path", b'<path onclick="x()"'))
         with self.assertRaises(P.PackError) as cm:
             P.load_pack(folder)
-        self.assertIn("unexpected files: ['svg/extra.svg']", str(cm.exception))
-        (folder / "svg" / "extra.svg").unlink()
+        self.assertIn("unexpected files: ['svg/regular/extra.svg']", str(cm.exception))
+        (folder / "svg" / "regular" / "extra.svg").unlink()
         with self.assertRaisesRegex(P.PackError, "event handler"):
             P.load_pack(folder)
 
@@ -354,8 +346,61 @@ class SvgCheck(unittest.TestCase):
         self.ok(ok.replace(b"<path", b'<path inkscape:label="line"'))
         self.ok(SVG.replace(b"<path", b'<metadata><title>t</title></metadata><path'))
 
+    def test_style_holds_text_only(self):
+        tail = SVG.replace(b"<path", b"<style><g/>@import url(https://e.example/x.css);</style><path")
+        self.bad(tail, "element inside <style>")
+        with self.assertRaisesRegex(P.SvgRejected, "element inside <style>"):
+            P.clean_svg(tail)
+        self.bad(SVG.replace(b"<path", b"<style>rect{}<![CDATA[@im]]><![CDATA[port url(https://e);]]></style><path"), "@import")
+
+    def test_stripping_never_changes_the_drawing(self):
+        ink = b'xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" inkscape:version="1" '
+        base = SVG.replace(b"<svg ", b"<svg " + ink)
+
+        def refused(svg: bytes, reason: str):
+            with self.assertRaisesRegex(P.SvgRejected, reason):
+                P.clean_svg(svg)
+
+        refused(base.replace(b"<svg ", b'<svg xmlns:s="http://www.w3.org/2000/svg" ').replace(b"<path", b'<path s:fill="red"'), "prefixed SVG-namespace attribute")
+        refused(base.replace(b"<path", b"<text>a<inkscape:x/>b</text><path"), "text after an element")
+        refused(base.replace(b"<path", b"<metadata><style>rect{fill:red}</style></metadata><path"), "SVG elements inside metadata")
+        refused(
+            base.replace(b"<path", b'<switch><foreignObject requiredExtensions="http://ns.adobe.com/AdobeIllustrator/10.0/"/></switch><path'),
+            "foreignobject",
+        )
+        refused(b'<!DOCTYPE svg [<!ENTITY lt "Q">]>' + SVG, "redefines the predefined entity lt")
+        big = b'<!DOCTYPE svg [<!ENTITY a "' + b"x" * 500 + b'">]>' + SVG.replace(b"<path", b"<text>" + b"&a;" * 100 + b"</text><path")
+        refused(big, "entity expansion too large")
+        deep = base.replace(b"<path", b"<g>" * 3000 + b"</g>" * 3000 + b"<path")
+        refused(deep, "nested deeper")
+        # entities expand as XML does: not inside comments
+        body, _, changes = P.clean_svg(b'<!DOCTYPE svg [<!ENTITY a "b">]>' + SVG.replace(b"<path", b"<!-- &a; --><text>&a;</text><path"))
+        self.assertIn(b"<text>b</text>", body)
+        self.assertIn("1 DTD text entities expanded", changes)
+
+    def test_latin1_is_transcoded(self):
+        data = ('<?xml version="1.0" encoding="ISO-8859-1"?>' + SVG.decode().replace("<path", "<title>caf\xe9</title><path")).encode("latin-1")
+        body, _, changes = P.clean_svg(data)
+        self.assertIn("café".encode(), body)
+        self.assertIn("transcoded from iso-8859-1 to UTF-8", changes)
+
+    def test_embedded_rights(self):
+        data = (
+            b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" '
+            b'xmlns:cc="http://creativecommons.org/ns#" xmlns:dc="http://purl.org/dc/elements/1.1/" viewBox="0 0 1 1">'
+            b'<metadata><rdf:RDF><cc:Work><dc:creator><cc:Agent><dc:title>Jan</dc:title></cc:Agent></dc:creator>'
+            b'<dc:creator>Matplotlib v3.7.1, https://matplotlib.org/</dc:creator>'
+            b'<cc:license rdf:resource="http://artlibre.org/licence/lal"/></cc:Work></rdf:RDF></metadata>'
+            b'<a rel="license" href="https://creativecommons.org/licenses/by/4.0/deed.en"/></svg>'
+        )
+        info = P.embedded_rights(data)
+        self.assertEqual(info["creators"], ["Jan"])
+        self.assertEqual([P.licence_family(u) for u in info["licences"]], ["LAL-1.3", "CC-BY-4.0"])
+        self.assertEqual(P.licence_family("http://creativecommons.org/licenses/publicdomain/"), "public-domain")
+        self.assertIsNone(P.licence_family("https://example.org/my-licence"))
+
     def test_member_names(self):
-        for bad in ("/etc/passwd", "a/../b", "..", "a//b", "C:/x", "a\\b", "./a"):
+        for bad in ("/etc/passwd", "a/../b", "..", "a//b", "C:/x", "a\\b", "./a", "a\nb", "a\x01b", "a\x7fb"):
             with self.subTest(bad=bad), self.assertRaises(P.PackError):
                 P.check_member_name(bad)
         self.assertEqual(P.check_member_name("icons/a.svg"), "icons/a.svg")

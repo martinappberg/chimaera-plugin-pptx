@@ -26,7 +26,8 @@ from typing import Mapping
 # 1 to 11 objects, flat schematics 37 to 82, plots 72 to 128, a shaded illustration about 200, and two files are
 # over 1,000. PowerPoint opens and exports those too, so the cap is about what stays pleasant to select, edit
 # and animate, and about an agent's shape list staying readable. Nothing lies between 223 and 1,123, so 400 is
-# a choice inside that gap, not a measured limit.
+# the plan's figure, a choice inside that gap and not a measured limit: measure it (300, 500 and 800 shapes:
+# select, move, animate in real PowerPoint) when the insert tool exists.
 SHAPE_CAP = 400
 
 # Approximations that do NOT change what a person sees: at most a stroke's half width past a clip edge, or the

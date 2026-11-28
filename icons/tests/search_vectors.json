@@ -25,7 +25,7 @@
     {"query": "lab", "why": "tag ties: shorter id, then id", "expect": [{"id": "flask", "tier": 2, "missed": []}, {"id": "mouse", "tier": 2, "missed": []}, {"id": "microscope", "tier": 2, "missed": []}]},
     {"query": "lab", "why": "limit", "limit": 2, "expect": [{"id": "flask", "tier": 2, "missed": []}, {"id": "mouse", "tier": 2, "missed": []}]},
     {"query": "ar", "why": "name prefix of 2 letters; coverage then length", "expect": [{"id": "arrow-left", "tier": 1, "missed": []}, {"id": "arrow-right", "tier": 1, "missed": []}, {"id": "circle-arrow-right", "tier": 1, "missed": []}]},
-    {"query": "cells", "why": "plural to a name word in a display name", "expect": [{"id": "cell", "tier": 1, "missed": []}]},
+    {"query": "cells", "why": "plural to a name word in a display name", "expect": [{"id": "cell", "tier": 1, "missed": []}, {"id": "flow-cytometer", "tier": 2, "missed": []}]},
     {"query": "lab mouse", "why": "full match first; partial ranked by tier", "expect": [{"id": "mouse", "tier": 2, "missed": []}, {"id": "mouse-pointer", "tier": 1, "missed": ["lab"]}, {"id": "flask", "tier": 2, "missed": ["mouse"]}, {"id": "microscope", "tier": 2, "missed": ["mouse"]}]},
     {"query": "the dna icon", "why": "stopwords dropped when other words remain", "expect": [{"id": "dna", "tier": 0, "missed": []}]},
     {"query": "icon", "why": "a query of stopwords only is searched as is", "expect": []},
@@ -39,6 +39,21 @@
     {"query": "heal", "why": "tag prefix of 3 or more letters (health)", "expect": [{"id": "heart-pulse", "tier": 2, "missed": []}]},
     {"query": "he", "why": "2 letters: a name prefix counts, a tag prefix does not", "expect": [{"id": "heart", "tier": 1, "missed": []}, {"id": "heart-pulse", "tier": 1, "missed": []}]},
     {"query": "chem", "why": "tag prefix (chemistry)", "expect": [{"id": "flask", "tier": 2, "missed": []}]},
-    {"query": "dna microscope", "why": "multi-word with one word missed by each icon", "expect": [{"id": "dna", "tier": 1, "missed": ["microscope"]}, {"id": "microscope", "tier": 1, "missed": ["dna"]}]}
+    {"query": "dna microscope", "why": "multi-word with one word missed by each icon", "expect": [{"id": "dna", "tier": 1, "missed": ["microscope"]}, {"id": "microscope", "tier": 1, "missed": ["dna"]}]},
+    {"query": "house", "why": "fuzzy needs the same first letter: house is one edit from mouse, no hit", "expect": []},
+    {"query": "nouse", "why": "first-letter rule again: one edit from mouse, other first letter", "expect": []},
+    {"query": "kicroscope", "why": "first-letter rule on a long word: one edit from microscope, no hit", "expect": []},
+    {"query": "mous", "why": "a prefix, not fuzzy: name prefix of mouse", "expect": [{"id": "mouse", "tier": 1, "missed": []}, {"id": "mouse-pointer", "tier": 1, "missed": []}]},
+    {"query": "petri", "why": "default style first: petri-dish has the default style, petri-cap (higher coverage) only bold", "expect": [{"id": "petri-dish", "tier": 1, "missed": []}, {"id": "petri-cap", "tier": 1, "missed": []}]},
+    {"query": "cap", "why": "an icon without the default style still matches", "expect": [{"id": "petri-cap", "tier": 1, "missed": []}, {"id": "pill", "tier": 2, "missed": []}]},
+    {"query": "rx", "why": "id words as aliases: rx is titled Prescription", "expect": [{"id": "rx", "tier": 3, "missed": []}]},
+    {"query": "prescription", "why": "the display name is the name", "expect": [{"id": "rx", "tier": 0, "missed": []}]},
+    {"query": "edema", "why": "spelling folded: oedema and edema are one word", "expect": [{"id": "oedema", "tier": 0, "missed": []}]},
+    {"query": "oedemas", "why": "plural then spelling", "expect": [{"id": "oedema", "tier": 0, "missed": []}]},
+    {"query": "tumor", "why": "spelling folded: -our to -or", "expect": [{"id": "tumour", "tier": 0, "missed": []}]},
+    {"query": "viruses", "why": "-uses plural: viruses to virus at the name tier", "expect": [{"id": "virus", "tier": 0, "missed": []}]},
+    {"query": "mitochondrion", "why": "Latin singular folds to the plural form: exact name", "expect": [{"id": "mitochondria", "tier": 0, "missed": []}]},
+    {"query": "species", "why": "species stays species (not specy)", "expect": [{"id": "bug", "tier": 2, "missed": []}]},
+    {"query": "flow cytometry", "why": "shared synonym cytometry to cytometer", "expect": [{"id": "flow-cytometer", "tier": 3, "missed": []}]}
   ]
 }
