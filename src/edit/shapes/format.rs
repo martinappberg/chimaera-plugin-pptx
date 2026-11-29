@@ -870,8 +870,26 @@ fn edited(xml: &str, r: Range<usize>, splices: Vec<Splice>) -> Result<String, St
 fn run_splices(xml: &str, r: Node, a: &str, f: &Fmt) -> Vec<Splice> {
     let f = &at_run(f, r);
     match kid(r, NS_A, "rPr") {
-        Some(rpr) => rpr_edit(xml, rpr, a, f),
+        Some(rpr) => rpr_tidy(xml, rpr, a, f),
         None => vec![Splice::insert(start_tag(xml, r).end, rpr_new(a, "rPr", f))],
+    }
+}
+
+/// `rpr_edit` as one splice, an element left with nothing in it written
+/// self-closing as PowerPoint writes one (`<a:rPr sz="2800"/>`, not
+/// `<a:rPr sz="2800"></a:rPr>`, after its only link is taken off).
+fn rpr_tidy(xml: &str, rpr: Node, a: &str, f: &Fmt) -> Vec<Splice> {
+    let sp = rpr_edit(xml, rpr, a, f);
+    if sp.is_empty() {
+        return sp;
+    }
+    let Ok(t) = edited(xml, rpr.range(), sp.clone()) else {
+        return sp;
+    };
+    let close = format!("></{a}rPr>");
+    match t.strip_suffix(&close) {
+        Some(head) if !head.contains('>') => vec![Splice::new(rpr.range(), format!("{head}/>"))],
+        _ => vec![Splice::new(rpr.range(), t)],
     }
 }
 
@@ -887,7 +905,7 @@ fn br_splices(xml: &str, br: Node, a: &str, f: &Fmt) -> Vec<Splice> {
         br,
     );
     match kid(br, NS_A, "rPr") {
-        Some(rpr) => rpr_edit(xml, rpr, a, &lf),
+        Some(rpr) => rpr_tidy(xml, rpr, a, &lf),
         // Nothing to take off; a link needs run properties to sit in.
         None if lf.link.as_ref().is_some_and(|l| l.el.is_some()) => {
             let tag = start_tag(xml, br);

@@ -495,6 +495,10 @@ fn a_link_over_a_soft_break_is_one_link_and_goes_whole() {
     assert!(!xml(&pkg, 256).contains("hlinkClick"));
     assert!(links(&pkg, 256).is_empty());
     assert!(shape(&pkg, 256, 3).links.is_empty());
+    // Written back as PowerPoint writes run properties with nothing in them.
+    assert!(xml(&pkg, 256).contains(
+        "<a:r><a:rPr sz=\"2800\"/><a:t>Second</a:t></a:r><a:br><a:rPr sz=\"2800\"/></a:br><a:r><a:rPr sz=\"2800\"/><a:t>point</a:t></a:r>"
+    ), "{}", xml(&pkg, 256));
 }
 
 /// Finding 4: the link element is written with the DrawingML prefix in
@@ -810,4 +814,108 @@ fn accept_links_kept() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
     assert!(!names.is_empty(), "no pairs in {dir}");
+}
+
+/// Writes the review fixes' decks, `a3l-r-<case>.pptx`, into `$A3_OUT`: a
+/// link set over soft breaks and one taken off again, links on a slide
+/// that declares DrawingML below its root, on one with no relationships
+/// prefix, and a link added beside a dangling relationship id.
+#[test]
+#[ignore]
+fn accept_link_review_decks() {
+    let Ok(out) = std::env::var("A3_OUT") else {
+        eprintln!("A3_OUT is not set: nothing written");
+        return;
+    };
+    std::fs::create_dir_all(&out).unwrap();
+    let a = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"";
+    let r = " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
+    type Setup = fn(&mut Pkg, &str);
+    let cases: Vec<(&str, Setup, Value)> = vec![
+        (
+            "br",
+            |pkg, part| {
+                edit_part(pkg, part, "<a:r><a:rPr sz=\"2800\"/><a:t>Second point</a:t></a:r>",
+                    "<a:r><a:rPr sz=\"2800\"/><a:t>Second</a:t></a:r><a:br><a:rPr sz=\"2800\"/></a:br><a:r><a:rPr sz=\"2800\"/><a:t>point</a:t></a:r>");
+                edit_part(pkg, part, "<a:r><a:rPr sz=\"2800\"/><a:t>Third point</a:t></a:r>",
+                    "<a:r><a:rPr sz=\"2800\"/><a:t>Third</a:t></a:r><a:br/><a:r><a:rPr sz=\"2800\"/><a:t>point</a:t></a:r>");
+            },
+            json!([
+                {"op": "format_text", "shape": "256/3", "paras": "2-3", "link": "https://example.org/br"},
+                {"op": "format_text", "shape": "256/3", "paras": 3, "link": "none"}]),
+        ),
+        (
+            "ns-below-root",
+            |pkg, part| {
+                let a = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"";
+                let t = pkg.text(part).unwrap().to_string();
+                let t = t
+                    .replacen(&format!("<p:sld {a} "), "<p:sld ", 1)
+                    .replacen("<p:cSld>", &format!("<p:cSld {a}>"), 1)
+                    .replace("<p:clrMapOvr>", &format!("<p:clrMapOvr {a}>"));
+                pkg.set(part, t.into_bytes()).unwrap();
+            },
+            json!([
+                {"op": "format_text", "shape": "256/3", "paras": 2, "link": "https://example.org/ns"},
+                {"op": "set_link", "shape": "256/2", "link": {"mail": "ada@example.org", "subject": "Below the root"}}]),
+        ),
+        (
+            "no-r-prefix",
+            |pkg, part| {
+                let r = " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
+                let t = pkg.text(part).unwrap().replacen(r, "", 1);
+                pkg.set(part, t.into_bytes()).unwrap();
+            },
+            json!([
+                {"op": "format_text", "shape": "256/3", "paras": 1, "link": "https://example.org/r"},
+                {"op": "set_link", "shape": "256/2", "link": "https://example.org/title"}]),
+        ),
+        (
+            "dangling-id",
+            |pkg, part| {
+                edit_part(
+                    pkg,
+                    part,
+                    "<a:rPr sz=\"2800\"/><a:t>Third point",
+                    "<a:rPr sz=\"2800\"><a:hlinkClick r:id=\"rId2\"/></a:rPr><a:t>Third point",
+                );
+            },
+            json!([
+                {"op": "format_text", "shape": "256/3", "paras": 1, "link": "https://example.org/dangling"}]),
+        ),
+    ];
+    let _ = (a, r);
+    let bytes = corpus("paragraphs");
+    let mut list = Vec::new();
+    for (case, setup, ops) in cases {
+        let mut pkg = pkg_of(&bytes);
+        let part = part_of(&pkg, 256);
+        setup(&mut pkg, &part);
+        let lines: Vec<String> = {
+            let mut cx = Cx::new(&mut pkg, &NoFiles, 7);
+            let done = crate::edit::apply(&mut cx, ops.as_array().unwrap(), None)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(done.left(), 0, "{case}");
+            done.ends
+                .iter()
+                .map(|(_, e)| match e {
+                    crate::edit::End::Done(d) => d.line.clone(),
+                    crate::edit::End::Left(w) => w.clone(),
+                })
+                .collect()
+        };
+        pkg.deck().unwrap();
+        let deck = format!("a3l-r-{case}.pptx");
+        std::fs::write(
+            format!("{out}/{deck}"),
+            crate::edit::testkit::written(&bytes, &pkg, &|_| Vec::new()),
+        )
+        .unwrap();
+        list.push(json!({"deck": deck, "ops": ops, "lines": lines, "slide": xml(&pkg, 256)}));
+    }
+    std::fs::write(
+        format!("{out}/a3l-r.json"),
+        chimaera_plugin_api::serde_json::to_string_pretty(&Value::Array(list)).unwrap(),
+    )
+    .unwrap();
 }
