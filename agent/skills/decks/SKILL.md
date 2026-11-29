@@ -48,8 +48,8 @@ Read the deck first (`deck_read`; `deck_edit` refuses a deck you have not read),
 ```
 
 - A slide is its id; a shape is `"<slide id>/<shape id>"`; `"@2"` is what operation 2 of the same call made. Boxes are inches. The tool's description lists every operation.
-- Animation is written in the timeline text `deck_read` prints (one effect per paragraph, `¶1`, `¶2`, for bullets one per click). A `keep` line is an effect this tool does not write: leave it and it stays as PowerPoint made it. `morph_from` copies a slide with a Morph transition; then move or reword shapes on the copy.
-- A plot drawn again: `replace_picture`, so it keeps its place, size, animation and Morph pairing. An SVG goes in as a real vector picture (`add_picture`).
+- Animation is written in the timeline text `deck_read` prints (one effect per paragraph, `¶1`, `¶2`, for bullets one per click). A `keep` line is an effect this tool does not write: leave it and it stays as PowerPoint made it. `morph_from` copies a slide with a Morph transition; then move and resize shapes on the copy freely; to reword a shape or change its picture across the Morph, list it in `pair` (or give both the same `!!` name with `rename`).
+- A plot drawn again: `replace_picture`, so it keeps its place, size and animation; across a Morph the new image pairs only by a `!!` name on both slides (`rename`). An SVG goes in as a real vector picture (`add_picture`).
 - The person's edits stand: an operation whose target they changed since your last look is left out and named; look at what is there now and decide with them. While PowerPoint has the deck open your changes are queued and apply when it closes: say so, don't send them again, and don't reach around the queue with python-pptx.
 - `dry_run: true` shows what would change; `undo: true` takes your last `deck_edit` back.
 - The one job left for python-pptx on such a deck is a native chart: open the file itself, add the chart, save under the same name, nothing else in that script, and not while PowerPoint has the deck open.

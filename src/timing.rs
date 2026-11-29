@@ -32,6 +32,7 @@ pub const PART_MAX: usize = 4 << 20;
 const NS_P14: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
 const NS_P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
 const NS_P159: &str = "http://schemas.microsoft.com/office/powerpoint/2015/09/main";
+const NS_MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
@@ -285,12 +286,16 @@ impl Effect {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Transition {
-    /// `none`, `fade`, `fade-black`, `push`, `wipe`, `cut`, `morph`, `other`.
+    /// R14: `none`, `fade`, `fade-black`, `cut`, `cut-black`, a name of
+    /// `TRANSITION_KINDS` (`push`, `wipe`, `checker`, `split`, …), `morph`,
+    /// `other`.
     pub kind: String,
-    /// For `other`: the element PowerPoint wrote (`checker`, `ripple`, …).
+    /// For `other`: the element PowerPoint wrote (`reveal`, `ripple`, …).
     pub element: Option<String>,
     /// The transition element's `dir` as written (`l`, `r`, `u`, `d`, …).
     pub dir: Option<String>,
+    /// The transition element's `orient` as written (`p:split`: `vert`).
+    pub orient: Option<String>,
     pub dur: i64,
     pub advance_after: Option<i64>,
     pub advance_on_click: bool,
@@ -508,23 +513,28 @@ fn is_container(n: Node) -> bool {
 }
 
 /// `mc:AlternateContent`: the first `mc:Choice` whose every `Requires`
-/// prefix resolves to p14 or p159, else the `mc:Fallback` (R13).
+/// prefix (split at XML whitespace only, R23a) resolves to p14 or p159,
+/// else the `mc:Fallback` (R13).
 fn alternate<'a, 'i>(n: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
-    for c in els(n, "Choice") {
-        let req: Vec<&str> = c
+    let mc = |c: &Node, name: &str| {
+        c.is_element() && c.tag_name().name() == name && c.tag_name().namespace() == Some(NS_MC)
+    };
+    for c in n.children().filter(|c| mc(c, "Choice")) {
+        let mut req = c
             .attribute("Requires")
             .unwrap_or("")
-            .split_whitespace()
-            .collect();
-        if !req.is_empty()
-            && req.iter().all(|p| {
+            .split([' ', '\t', '\n', '\r'])
+            .filter(|p| !p.is_empty())
+            .peekable();
+        if req.peek().is_some()
+            && req.all(|p| {
                 matches!(c.lookup_namespace_uri(Some(p)), Some(ns) if ns == NS_P14 || ns == NS_P159)
             })
         {
             return Some(c);
         }
     }
-    el(n, "Fallback")
+    n.children().find(|c| mc(c, "Fallback"))
 }
 
 /// A child of the slide by name, directly or inside `mc:AlternateContent`.
@@ -591,6 +601,30 @@ fn auto_rev(ctn: Option<Node>) -> i128 {
     }
 }
 
+/// ECMA-376's slide transitions whose kind is their element's local name
+/// (R14); `fade` and `cut` are read apart, for `thruBlk`.
+pub const TRANSITION_KINDS: &[&str] = &[
+    "blinds",
+    "checker",
+    "circle",
+    "comb",
+    "cover",
+    "diamond",
+    "dissolve",
+    "newsflash",
+    "plus",
+    "pull",
+    "push",
+    "random",
+    "randomBar",
+    "split",
+    "strips",
+    "wedge",
+    "wheel",
+    "wipe",
+    "zoom",
+];
+
 /// The transition, from `p:transition` (R14, R15).
 fn transition(t: Node) -> Transition {
     let dur = nonneg(t.attribute((NS_P14, "dur"))).unwrap_or(match t.attribute("spd") {
@@ -598,23 +632,33 @@ fn transition(t: Node) -> Transition {
         Some("med") => 750,
         _ => 500,
     });
+    let pml = |n: Node| {
+        n.tag_name()
+            .namespace()
+            .is_some_and(|ns| NS_PML.contains(&ns))
+    };
     let kid = t
         .children()
         .filter(|c| c.is_element())
-        .find(|c| !matches!(c.tag_name().name(), "sndAc" | "extLst"));
+        .find(|c| !(pml(*c) && matches!(c.tag_name().name(), "sndAc" | "extLst")));
     let (kind, morph) = match kid {
         None => ("none".to_string(), None),
-        Some(k) => match (k.tag_name().name(), k.tag_name().namespace()) {
-            ("morph", Some(NS_P159)) => (
-                "morph".to_string(),
-                Some(k.attribute("option").unwrap_or("byObject").to_string()),
-            ),
-            ("fade", Some(NS_P)) if matches!(k.attribute("thruBlk"), Some("1" | "true")) => {
-                ("fade-black".into(), None)
+        Some(k) if k.tag_name().name() == "morph" && k.tag_name().namespace() == Some(NS_P159) => (
+            "morph".to_string(),
+            Some(k.attribute("option").unwrap_or("byObject").to_string()),
+        ),
+        Some(k) if pml(k) => {
+            let black = matches!(k.attribute("thruBlk"), Some("1" | "true"));
+            match k.tag_name().name() {
+                "fade" if black => ("fade-black".to_string(), None),
+                "cut" if black => ("cut-black".to_string(), None),
+                n if n == "fade" || n == "cut" || TRANSITION_KINDS.contains(&n) => {
+                    (n.to_string(), None)
+                }
+                _ => ("other".to_string(), None),
             }
-            (n @ ("fade" | "push" | "wipe" | "cut"), Some(NS_P)) => (n.to_string(), None),
-            _ => ("other".into(), None),
-        },
+        }
+        Some(_) => ("other".to_string(), None),
     };
     Transition {
         element: (kind == "other")
@@ -622,6 +666,7 @@ fn transition(t: Node) -> Transition {
             .flatten(),
         kind,
         dir: kid.and_then(|k| k.attribute("dir")).map(str::to_string),
+        orient: kid.and_then(|k| k.attribute("orient")).map(str::to_string),
         dur,
         advance_after: nonneg(t.attribute("advTm")),
         advance_on_click: !matches!(t.attribute("advClick"), Some("0" | "false")),
@@ -766,13 +811,17 @@ fn behaviours<'a, 'i>(list: Option<Node<'a, 'i>>, base: i64, out: &mut Vec<Behav
 /// written, references are decoded, then trimmed of XML's whitespace
 /// (space, tab, CR, LF).
 fn element_text(n: Node) -> String {
-    let t: String = n
-        .descendants()
+    element_text_untrimmed(n)
+        .trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+        .to_string()
+}
+
+/// `element_text` before its trim (R34's words keep their spaces).
+fn element_text_untrimmed(n: Node) -> String {
+    n.descendants()
         .filter(|d| d.is_text())
         .filter_map(|d| d.text())
-        .collect();
-    t.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
-        .to_string()
+        .collect()
 }
 
 /// R2a: a plain decimal (an optional sign, digits with an optional
@@ -2020,6 +2069,7 @@ mod golden;
 #[cfg(test)]
 pub use golden::*;
 
+pub mod morph;
 mod text;
 pub use text::*;
 #[cfg(test)]
@@ -2038,23 +2088,20 @@ mod tests {
         pptx::read(&z, &bytes).unwrap()
     }
 
-    const DECKS: &[&str] = &[
-        "agent-written-raw",
-        "agent-written",
-        "colours",
-        "emphasis",
-        "entrances",
-        "exits-emphasis",
-        "filters",
-        "interactive",
-        "morph",
-        "objects",
-        "order",
-        "paragraphs",
-        "paths",
-        "transitions",
-        "triggers",
-    ];
+    /// Every corpus deck in the contract's folder, sorted: what the golden
+    /// test reads, so a test over the corpus misses none.
+    fn decks() -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(format!("{DIR}/decks"))
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                (p.extension()? == "pptx").then(|| p.file_stem()?.to_str().map(str::to_string))?
+            })
+            .collect();
+        v.sort();
+        assert_eq!(v.len(), 21, "{v:?}");
+        v
+    }
 
     /// JSON values equal as the contract means it: numbers by value
     /// (`0` and `0.0` alike), objects whatever their key order.
@@ -2071,10 +2118,29 @@ mod tests {
         }
     }
 
+    /// R34's two slides for a Morph slide: the slide shown before it.
+    pub(crate) fn morph_of<'a>(deck: &'a pptx::Deck, s: &'a pptx::Slide) -> Option<MorphOf<'a>> {
+        let morph = s
+            .timeline
+            .transition
+            .as_ref()
+            .is_some_and(|t| t.kind == "morph");
+        let prev = deck.shown_before(s).filter(|_| morph)?;
+        Some(MorphOf {
+            from: &prev.part,
+            prev: &prev.morph,
+            cur: &s.morph,
+        })
+    }
+
     pub(crate) fn golden_deck(name: &str, deck: &pptx::Deck) -> Value {
         json!({
             "deck": format!("{name}.pptx"),
-            "slides": deck.slides.iter().map(|s| golden_slide(&s.part, s.id, &s.timeline)).collect::<Vec<_>>(),
+            "slides": deck
+                .slides
+                .iter()
+                .map(|s| golden_slide(&s.part, s.id, &s.timeline, morph_of(deck, s).as_ref()))
+                .collect::<Vec<_>>(),
         })
     }
 
@@ -2132,10 +2198,10 @@ mod tests {
             let deck = corpus(name);
             check(name, &golden_deck(name, &deck), &want);
             // Byte for byte, as the TypeScript parser wrote it.
-            let slides: Vec<(String, u32, &Timeline)> = deck
+            let slides: Vec<(String, u32, &Timeline, Option<MorphOf>)> = deck
                 .slides
                 .iter()
-                .map(|s| (s.part.clone(), s.id, &s.timeline))
+                .map(|s| (s.part.clone(), s.id, &s.timeline, morph_of(&deck, s)))
                 .collect();
             let text = golden_deck_text(&format!("{name}.pptx"), &slides);
             assert_eq!(
@@ -2154,23 +2220,40 @@ mod tests {
         for name in &cases {
             let xml = std::fs::read_to_string(format!("{DIR}/cases/{name}.xml")).unwrap();
             let tl = parse_xml(&xml);
-            let got = golden_slide(&format!("{name}.xml"), 0, &tl);
+            // R34: `cases/before/<case>.xml` is the slide shown before it
+            // (no relationships), not a case of its own.
+            let before = std::fs::read_to_string(format!("{DIR}/cases/before/{name}.xml")).ok();
+            let none = std::collections::HashMap::new();
+            let shapes = |x: &str| morph::Shapes::of_text(x, &none);
+            let (prev, cur) = (before.as_deref().map(shapes), shapes(&xml));
+            let from = format!("before/{name}.xml");
+            let morph = prev
+                .as_ref()
+                .filter(|_| tl.transition.as_ref().is_some_and(|t| t.kind == "morph"))
+                .map(|prev| MorphOf {
+                    from: &from,
+                    prev,
+                    cur: &cur,
+                });
+            let got = golden_slide(&format!("{name}.xml"), 0, &tl, morph.as_ref());
             let path = format!("{DIR}/goldens/cases/{name}.json");
             let want = load(path.clone());
             check(name, &got, &want);
             assert_eq!(
-                golden_slide_j(&format!("{name}.xml"), 0, &tl).pretty(),
+                golden_slide_j(&format!("{name}.xml"), 0, &tl, morph.as_ref()).pretty(),
                 std::fs::read_to_string(&path).unwrap(),
                 "{name}: bytes"
             );
         }
-        assert_eq!((decks.len(), cases.len()), (18, 27));
+        // Every golden with `morphPairs` was compared above; the two decks
+        // and the cases R34 added are among them.
+        assert_eq!((decks.len(), cases.len()), (21, 35));
     }
 
     /// R9: PowerPoint wrote every `after` to start when all before it ended.
     #[test]
     fn every_after_starts_when_the_step_has_ended() {
-        for name in DECKS {
+        for name in &decks() {
             for slide in &corpus(name).slides {
                 for step in &slide.timeline.steps {
                     let mut ended = 0;
@@ -2309,7 +2392,7 @@ mod tests {
     #[test]
     fn the_timeline_text_reads_back_what_it_carries_on_every_slide_and_case() {
         let mut lines = 0;
-        for name in DECKS {
+        for name in &decks() {
             for slide in &corpus(name).slides {
                 let tl = &slide.timeline;
                 let text = render(tl, &names(slide)).join("\n");
@@ -2329,13 +2412,25 @@ mod tests {
                 }
                 assert_eq!(tl.transition, back.transition, "{name} {}", slide.n);
                 // Visibility and paths come back; what emphasis holds is
-                // derived from behaviours the text doesn't carry (R24).
+                // derived from behaviours the text doesn't carry (R24), and
+                // a keep line's path stays in the slide's XML, not the text
+                // (`paths-more` slide 2: a loop too long to print).
+                let kept: BTreeSet<String> = tl
+                    .effects()
+                    .map(|(_, e)| e)
+                    .filter(|e| e.as_keep() && e.path.is_some())
+                    .filter_map(|e| e.target.as_ref().map(Target::key))
+                    .collect();
                 let seen = |t: &Timeline| -> Vec<State> {
                     states(t)
                         .into_iter()
                         .map(|s| State {
                             hidden: s.hidden,
-                            moved: s.moved,
+                            moved: s
+                                .moved
+                                .into_iter()
+                                .filter(|(k, _)| !kept.contains(k))
+                                .collect(),
                             ..State::default()
                         })
                         .collect()
@@ -2347,6 +2442,10 @@ mod tests {
         assert!(lines > 40, "{lines}");
         for e in std::fs::read_dir(format!("{DIR}/cases")).unwrap() {
             let p = e.unwrap().path();
+            // `cases/before/` holds R34's slides shown before, not cases.
+            if p.is_dir() {
+                continue;
+            }
             let tl = parse_xml(&std::fs::read_to_string(&p).unwrap());
             let text = render(&tl, &|_| None).join("\n");
             let back = parse_text(&text).unwrap_or_else(|e| panic!("{p:?}: {e}\n{text}"));
@@ -2417,14 +2516,37 @@ mod tests {
             texts.contains(&"transition: push dir=u 2s".to_string()),
             "{texts:#?}"
         );
+        // R14 names checkerboard by its element (it was `other:checker`);
+        // the old text still reads back as the kind.
         assert!(
-            texts.contains(&"transition: other:checker 2s".to_string()),
+            texts.contains(&"transition: checker 2s".to_string()),
             "{texts:#?}"
+        );
+        assert_eq!(
+            parse_text("transition: other:checker 2s")
+                .unwrap()
+                .transition
+                .map(|t| transition_text(&t)),
+            Some("transition: checker 2s".to_string())
         );
         assert!(
             texts.contains(&"transition: fade 2s after 2s".to_string()),
             "{texts:#?}"
         );
+        // Kinds R14 added, `orient` included.
+        let kinds: Vec<String> = corpus("transition-kinds")
+            .slides
+            .iter()
+            .filter_map(|s| s.timeline.transition.as_ref().map(transition_text))
+            .collect();
+        for want in [
+            "transition: split dir=in orient=vert 1s",
+            "transition: cut-black 1s",
+            "transition: pull dir=lu 1s",
+            "transition: other:reveal dir=r 1s",
+        ] {
+            assert!(kinds.contains(&want.to_string()), "{want}: {kinds:#?}");
+        }
     }
 
     #[test]
@@ -2452,7 +2574,7 @@ mod tests {
         let tl = parse_xml(&xml);
         assert_eq!(tl.interactive.len(), 1);
         assert_eq!(tl.interactive[0].trigger.as_deref(), Some("2"));
-        assert_eq!(golden_slide("x", 1, &tl)["interactive"], 1);
+        assert_eq!(golden_slide("x", 1, &tl, None)["interactive"], 1);
         assert!(states(&tl)[0].hidden.contains(&"3".to_string()));
         let text = render(&tl, &|id| Some(format!("S{id}")));
         assert!(
@@ -2482,7 +2604,7 @@ mod tests {
         let tl = parse_xml(&xml);
         assert_eq!(tl.skipped, Some("too-deep"));
         assert_eq!(tl.steps, vec![Vec::<Effect>::new()]);
-        assert!(golden_slide("x", 1, &tl).get("approximate").is_some());
+        assert!(golden_slide("x", 1, &tl, None).get("approximate").is_some());
 
         for odd in [
             "<p:timing/>",
@@ -2491,7 +2613,7 @@ mod tests {
         ] {
             let xml = slide_with(odd);
             let tl = parse_xml(&xml);
-            let _ = golden_slide("x", 1, &tl);
+            let _ = golden_slide("x", 1, &tl, None);
             let _ = render(&tl, &|_| None);
         }
         let xml = slide_with("<p:transition/>");
@@ -2542,7 +2664,10 @@ mod tests {
             (e.target.as_ref().map(Target::key), e.part),
             (Some("4".into()), true)
         );
-        assert_eq!(golden_slide("x", 0, &tl)["steps"][1][0]["target"], "4");
+        assert_eq!(
+            golden_slide("x", 0, &tl, None)["steps"][1][0]["target"],
+            "4"
+        );
         let text = render(&tl, &|_| None);
         assert_eq!(text, ["1 click: fade-in #4 part"]);
         assert!(parse_text(&text[0]).unwrap().steps[1][0].part);
@@ -2683,7 +2808,7 @@ mod tests {
         let text = render(&tl, &|_| None).join("\n");
         assert!(text.starts_with("keep 1.1 click: emph 8/0 #2"), "{text}");
         assert!(parse_text(&text).is_ok(), "{text}");
-        let _ = golden_slide("x", 0, &tl);
+        let _ = golden_slide("x", 0, &tl, None);
         let _ = states(&tl);
     }
     // ---- what emphasis holds: one test per rule, R24–R31 ----

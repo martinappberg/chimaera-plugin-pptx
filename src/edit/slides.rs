@@ -1144,7 +1144,7 @@ pub fn morph_from(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
         position(cx.pkg, id)?
     );
     if pairs.is_empty() {
-        line.push_str(": shapes pair by their names");
+        line.push_str(": shapes pair while their words and pictures stay the same; a shape you will reword or give another picture needs to be in pair (a !! name)");
     } else {
         line.push_str(&format!(
             ": renamed on both slides to pair {}",
