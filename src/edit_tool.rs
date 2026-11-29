@@ -560,7 +560,9 @@ struct Body {
     left: Vec<String>,
 }
 
-fn body(applied: &Applied, after: &Deck) -> Body {
+/// `queued`: the edit is not written yet; timelines are as it will leave
+/// them once applied.
+fn body(applied: &Applied, after: &Deck, queued: bool) -> Body {
     let mut b = Body {
         text: String::new(),
         done: Vec::new(),
@@ -597,7 +599,8 @@ fn body(applied: &Applied, after: &Deck) -> Body {
         let Some(s) = after.slides.iter().find(|s| s.id == *id) else {
             continue;
         };
-        b.text.push_str(&format!("Slide {id}'s timeline now:\n"));
+        let when = if queued { "once applied" } else { "now" };
+        b.text.push_str(&format!("Slide {id}'s timeline {when}:\n"));
         let lines = read::timeline_lines(s);
         if lines.is_empty() {
             b.text.push_str("  (no animation)\n");
@@ -661,14 +664,6 @@ fn package_edit(c: Changes, note: &str) -> PackageEdit {
     e.note(queue::clean(note, queue::NOTE_MAX, false))
 }
 
-fn done_count(applied: &Applied) -> usize {
-    applied
-        .ends
-        .iter()
-        .filter(|(n, e)| matches!(e, End::Done(_)) && n != "create")
-        .count()
-}
-
 // ---- looks ----
 
 fn record_look(h: &dyn Host, path: &str, snap: &Snapshot, sha: Option<&str>) -> bool {
@@ -705,10 +700,15 @@ pub fn deck_edit(h: &dyn Host, args: &Value, apply: ApplyFn) -> Answer {
         Ok(p) => p,
         Err(e) => return Answer::Error(e),
     };
-    settle(h, apply);
+    settle(h, apply, Some(&path));
     let answer = if args["undo"].as_bool() == Some(true) {
         if args["ops"].as_array().is_some_and(|l| !l.is_empty()) {
             Answer::Error("undo takes no ops: send {path, undo: true} alone".into())
+        } else if args["dry_run"].as_bool() == Some(true) {
+            Answer::Error(
+                "undo has no dry run: it restores the parts the last edit replaced. Send {path, undo: true} alone."
+                    .into(),
+            )
         } else {
             undo(h, &path)
         }
@@ -750,6 +750,20 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         Ok(Prep::Wait { job, text }) => return Answer::Wait { job, text },
         Err(e) => return Answer::Error(format!("Nothing was written. {e}")),
     };
+    // What `settle` left queued for this deck (a replay that waits for a
+    // picture, or a file that kept changing): this edit goes behind it.
+    let (waiting, waiting_why) = if queue::waiting_decks(&h.state_get(QUEUES))
+        .iter()
+        .any(|d| d == path)
+    {
+        let q = load_queue(h, &crate::plugin::key(path), path);
+        (
+            q.waiting(),
+            q.wait.unwrap_or_else(|| WAIT_UNKNOWN.to_string()),
+        )
+    } else {
+        (0, String::new())
+    };
     let mut block = String::new();
     for attempt in 0..2 {
         let loaded = match load(h, path) {
@@ -778,6 +792,12 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                 record_look(h, path, &now, Some(&loaded.sha));
             }
         };
+        // Another deck under the same path: nothing the agent read of it
+        // addresses what is there now.
+        if changed && replaced(&seen.snap, &now) {
+            record_look(h, path, &now, Some(&loaded.sha));
+            return Answer::Error(format!("{block}Nothing was written: {}.", no_longer(path)));
+        }
         let files = HostFiles {
             h,
             prepared: &prepared,
@@ -806,12 +826,21 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                 ));
             }
         };
-        let b = body(&applied, &after);
-        let n = done_count(&applied);
+        let b = body(&applied, &after, false);
+        let n = b.done.len();
         if dry {
             told(h);
+            let behind = if waiting > 0 {
+                format!(
+                    "(Sent for real, {} would queue behind the {} still waiting to be applied, and apply after them.)\n",
+                    if n == 1 { "it" } else { "they" },
+                    queue::changes(waiting)
+                )
+            } else {
+                String::new()
+            };
             return Answer::Text(format!(
-                "{block}Would change (dry run, nothing written): {path}, {}.\n{}",
+                "{block}Would change (dry run, nothing written): {path}, {}.\n{}{behind}",
                 queue::changes(n),
                 b.text
             ));
@@ -825,6 +854,30 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                 b.text
             ));
         }
+        // Earlier queued edits still wait: this one goes behind them, never
+        // before (a direct write would land first and theirs on top of it).
+        if waiting > 0 {
+            let why = match h.held(path) {
+                Ok(Some(by)) => Why::Held(by),
+                _ => Why::Behind {
+                    n: waiting,
+                    why: waiting_why.clone(),
+                },
+            };
+            return queue_held(
+                h,
+                Held {
+                    path,
+                    ops: &ops,
+                    applied: &applied,
+                    base: &now,
+                    sha: &loaded.sha,
+                    why,
+                },
+                &block,
+                &body(&applied, &after, true),
+            );
+        }
         let key = crate::plugin::key(path);
         let kept = keep_for_undo(h, path, &key, &pkg, &changes, &loaded.sha);
         let edit = package_edit(changes, &note_of(&applied, "deck_edit: "));
@@ -834,7 +887,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                 let undo_line = match kept {
                     Ok(k) => finish_undo(h, path, &key, k, &new, loaded.list),
                     Err(why) => {
-                        clear_undo(h, &key);
+                        clear_undo(h, &key, path);
                         format!("(No undo for this edit: {why}.)\n")
                     }
                 };
@@ -866,10 +919,10 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                                 applied: &applied,
                                 base: &now,
                                 sha: &loaded.sha,
-                                by,
+                                why: Why::Held(by),
                             },
                             &block,
-                            &b,
+                            &body(&applied, &after, true),
                         );
                     }
                     Err(e) => {
@@ -1034,11 +1087,12 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
             ))
         }
     };
-    let b = body(&applied, &after);
-    let n = done_count(&applied);
+    let b = body(&applied, &after, false);
+    // What is listed is what is counted (`create` is one of the lines).
+    let n = b.done.len();
     if dry {
         return Answer::Text(format!(
-            "Would make (dry run, nothing written): {path} from {label}, then {}.\n{}",
+            "Would make (dry run, nothing written): {path} from {label}, {}.\n{}",
             queue::changes(n),
             b.text
         ));
@@ -1075,15 +1129,39 @@ fn undo_file(key: &str) -> String {
     format!("{}/undo.json", queue::dir(key))
 }
 
-fn read_undo(h: &dyn Host, key: &str) -> Option<Undo> {
-    h.output_read(&undo_file(key), 0, 4 << 20)
+/// The undo record in `path`'s folder: None when there is none (or it does
+/// not read), Some(None) when it is another deck's whose path hashes alike.
+fn undo_on_disk(h: &dyn Host, key: &str, path: &str) -> Option<Option<Undo>> {
+    let u = h
+        .output_read(&undo_file(key), 0, 4 << 20)
         .ok()
-        .and_then(|b| Undo::from_bytes(&b))
+        .and_then(|b| Undo::from_bytes(&b))?;
+    Some((u.path == path).then_some(u))
 }
 
-fn clear_undo(h: &dyn Host, key: &str) {
-    if let Some(u) = read_undo(h, key) {
-        let _ = h.output_remove(&u.dir);
+/// `path`'s undo record; another deck's under the same key is treated as
+/// absent.
+fn read_undo(h: &dyn Host, key: &str, path: &str) -> Option<Undo> {
+    match undo_on_disk(h, key, path)? {
+        Some(u) => Some(u),
+        None => {
+            h.log(&format!(
+                "pptx: {} holds another deck's undo record; {path} has none",
+                undo_file(key)
+            ));
+            None
+        }
+    }
+}
+
+/// `path`'s undo record removed (never another deck's).
+fn clear_undo(h: &dyn Host, key: &str, path: &str) {
+    match undo_on_disk(h, key, path) {
+        Some(None) => return,
+        Some(Some(u)) => {
+            let _ = h.output_remove(&u.dir);
+        }
+        None => {}
     }
     let _ = h.output_remove(&undo_file(key));
 }
@@ -1178,7 +1256,16 @@ fn finish_undo(
     new: &str,
     list: Vec<(String, u64, u32)>,
 ) -> String {
-    let old = read_undo(h, key);
+    let old = match undo_on_disk(h, key, path) {
+        Some(None) => {
+            let _ = h.output_remove(&u.dir);
+            return "(No undo for this edit: another deck's undo record is kept in its place.)\n"
+                .into();
+        }
+        Some(Some(o)) => Some(o),
+        None => None,
+    };
+    u.path = path.to_string();
     u.sha = new.to_string();
     u.list = list;
     u.at = h.now_ms();
@@ -1201,11 +1288,30 @@ fn finish_undo(
 
 fn undo(h: &dyn Host, path: &str) -> Answer {
     let key = crate::plugin::key(path);
-    let Some(u) = read_undo(h, &key) else {
+    let Some(u) = read_undo(h, &key, path) else {
         return Answer::Error(format!(
             "There is no deck_edit of {path} to undo: only the last one is kept, while the file stays as it left it."
         ));
     };
+    // Only a session that has seen what that edit made takes it back: its
+    // own edit's answer, or a read since.
+    let seen = snapshot::seen(&Looks(h), h.session().as_deref(), path).and_then(|s| s.sha);
+    if seen.as_deref() != Some(u.sha.as_str()) {
+        return Answer::Error(format!(
+            "Not undone: the last deck_edit of {path} is not one you have seen the result of. Read the deck first (deck_read {{\"path\": {}}}), then undo if it is still what you want to take back.",
+            json!(path)
+        ));
+    }
+    // Queued edits came after that edit: taking it back under them would
+    // reorder what was asked.
+    let waiting = load_queue(h, &key, path).waiting();
+    if waiting > 0 {
+        return Answer::Error(format!(
+            "Not undone: {} queued after that edit {} still waiting to be applied to {path}. Undo once they are applied (or the person discards them with the line above the deck), or change it back with deck_edit instead.",
+            queue::changes(waiting),
+            if waiting == 1 { "is" } else { "are" }
+        ));
+    }
     let mut edit = PackageEdit::new();
     let (mut mem, mut streamed) = (0u64, 0usize);
     let small = |k: &Kept| {
@@ -1256,7 +1362,7 @@ fn undo(h: &dyn Host, path: &str) -> Answer {
     let edit = edit.note("deck_edit: undo of the last edit");
     match h.package_write(path, None, Some(&u.sha), &edit) {
         Ok(WriteOutcome::Written(new)) => {
-            clear_undo(h, &key);
+            clear_undo(h, &key, path);
             let mut t = match h.package_read(path, &[], 0, 0) {
                 Ok(v) => {
                     let now: Vec<(String, u64, u32)> = v
@@ -1309,21 +1415,55 @@ fn base_file(key: &str, n: u64) -> String {
     format!("{}/base-{n}.json", queue::dir(key))
 }
 
-fn load_queue(h: &dyn Host, key: &str) -> Queue {
-    h.output_read(&queue_file(key), 0, QUEUE_FILE_MAX)
-        .map(|b| Queue::from_bytes(&b))
-        .unwrap_or_default()
+/// The queue file in `path`'s folder: None when there is none, Some(None)
+/// when it belongs to another deck whose path hashes alike.
+fn queue_on_disk(h: &dyn Host, key: &str, path: &str) -> Option<Option<Queue>> {
+    let b = h.output_read(&queue_file(key), 0, QUEUE_FILE_MAX).ok()?;
+    let q = Queue::from_bytes(&b);
+    if q.path.as_deref().is_some_and(|p| p != path) {
+        return Some(None);
+    }
+    Some(Some(q))
 }
 
-/// The queue file and the index, as the queue now is.
+/// `path`'s queue (results older than a week dropped). A file another deck
+/// keeps under the same key is treated as absent.
+fn load_queue(h: &dyn Host, key: &str, path: &str) -> Queue {
+    let mut q = match queue_on_disk(h, key, path) {
+        Some(Some(q)) => q,
+        Some(None) => {
+            h.log(&format!(
+                "pptx: {} holds another deck's queue; {path} has none",
+                queue_file(key)
+            ));
+            Queue::default()
+        }
+        None => Queue::default(),
+    };
+    q.path = Some(path.to_string());
+    q.expire(h.now_ms());
+    q
+}
+
+/// The queue file and the index, as the queue now is. Never over another
+/// deck's queue file.
 fn store_queue(h: &dyn Host, path: &str, key: &str, q: &Queue) -> bool {
+    if matches!(queue_on_disk(h, key, path), Some(None)) {
+        h.log(&format!(
+            "pptx: {} holds another deck's queue: {path}'s is not stored",
+            queue_file(key)
+        ));
+        return false;
+    }
     let ok = if q.entries.is_empty() && q.results.is_empty() && q.unfit.is_empty() {
         let _ = h.output_remove(&queue_file(key));
         true
     } else {
+        let mut q = q.clone();
+        q.path = Some(path.to_string());
         h.output_write(&queue_file(key), &q.to_bytes()).is_ok()
     };
-    let index = queue::index_with(&h.state_get(QUEUES), path, q);
+    let index = queue::index_with(&h.state_get(QUEUES), path, q, h.now_ms());
     let kept = h.state_keep(QUEUES, &index).is_ok();
     ok && kept
 }
@@ -1341,20 +1481,49 @@ fn chip(h: &dyn Host, path: &str, q: &Queue) {
     }
 }
 
+/// Why an edit queues instead of being written.
+enum Why {
+    /// PowerPoint has the deck open.
+    Held(HoldBy),
+    /// Earlier queued edits still wait (`n` operations; `why` they wait):
+    /// writing now would put this edit before them.
+    Behind { n: usize, why: String },
+}
+
+/// Why queued entries wait, when it is not PowerPoint holding the deck.
+const WAIT_PICTURE: &str = "a PNG of an SVG they add is still being made";
+const WAIT_CHANGING: &str = "the file kept changing while they were applied";
+const WAIT_STORE: &str = "the plugin could not store its queue";
+const WAIT_TIME: &str = "they are applied at the next deck tool call";
+const WAIT_UNKNOWN: &str = "whether PowerPoint has it open could not be checked";
+
 struct Held<'a> {
     path: &'a str,
     ops: &'a [Value],
     applied: &'a Applied,
     base: &'a Snapshot,
     sha: &'a str,
-    by: HoldBy,
+    why: Why,
 }
+
+/// The line a queued answer adds when it made slides or shapes.
+const IDS_UNSETTLED: &str = "Ids of new slides and shapes may differ once applied (the person may add some first): read the deck again before you address them.\n";
 
 fn queue_held(h: &dyn Host, w: Held, block: &str, b: &Body) -> Answer {
     let path = w.path;
-    let who = match w.by {
-        HoldBy::Office => "PowerPoint has",
-        HoldBy::App => "PowerPoint on the person's own computer has",
+    let lead = match &w.why {
+        Why::Held(HoldBy::Office) => format!("PowerPoint has {path} open"),
+        Why::Held(HoldBy::App) => {
+            format!("PowerPoint on the person's own computer has {path} open")
+        }
+        Why::Behind { n, .. } => format!(
+            "{path} has {} waiting to be applied",
+            if *n == 1 {
+                "1 earlier change".to_string()
+            } else {
+                format!("{n} earlier changes")
+            }
+        ),
     };
     let keep: Vec<bool> = w
         .applied
@@ -1365,13 +1534,22 @@ fn queue_held(h: &dyn Host, w: Held, block: &str, b: &Body) -> Answer {
     let ops = queue::renumber(w.ops, &keep);
     let refuse = |why: String| {
         record_look(h, path, w.base, Some(w.sha));
-        Answer::Error(format!("{block}{who} {path} open, and {why}"))
+        Answer::Error(format!("{block}{lead}, and {why}"))
     };
     if Value::Array(ops.clone()).to_string().len() > edit::OPS_BYTES_MAX {
         return refuse("these changes are too large to queue: nothing was written.".into());
     }
     let key = crate::plugin::key(path);
-    let mut q = load_queue(h, &key);
+    // Another deck's queue under the same key: its base files are not
+    // written over.
+    if matches!(queue_on_disk(h, &key, path), Some(None)) {
+        h.log(&format!(
+            "pptx: {} holds another deck's queue: {path}'s edit is not queued",
+            queue_file(&key)
+        ));
+        return refuse("its changes could not be queued: nothing was written.".into());
+    }
+    let mut q = load_queue(h, &key, path);
     if q.entries.len() >= queue::ENTRIES_MAX {
         return refuse(format!(
             "{} edits are already waiting for it to close: nothing was written. Wait until the person closes it, or ask them to apply or discard what waits (the line above the deck in Chimaera).",
@@ -1403,28 +1581,48 @@ fn queue_held(h: &dyn Host, w: Held, block: &str, b: &Body) -> Answer {
             .map(|l| l.split_once(' ').map_or(l.as_str(), |(_, r)| r).to_string())
             .collect(),
         applying: None,
+        tries: 0,
     });
+    if matches!(w.why, Why::Held(_)) {
+        q.wait = None;
+    }
     if !store_queue(h, path, &key, &q) {
         q.entries.pop();
         let _ = h.output_remove(&base_file(&key, n));
         store_queue(h, path, &key, &q);
         return refuse("its changes could not be queued: nothing was written.".into());
     }
-    if let Err(e) = h.watch_hold(path) {
-        h.log(&format!("pptx: no watch on {path}: {e}"));
+    if matches!(w.why, Why::Held(_)) {
+        if let Err(e) = h.watch_hold(path) {
+            h.log(&format!("pptx: no watch on {path}: {e}"));
+        }
     }
     chip(h, path, &q);
     record_look(h, path, w.base, Some(w.sha));
     let n = b.done.len();
+    let these = if n == 1 {
+        "1 change is".to_string()
+    } else {
+        format!("{n} changes are")
+    };
+    let it = if n == 1 { "it" } else { "them" };
+    let made = w
+        .applied
+        .ends
+        .iter()
+        .any(|(_, e)| matches!(e, End::Done(d) if d.made.is_some()));
+    let what = match &w.why {
+        Why::Held(_) => format!(
+            "{lead}: {these} queued and will be applied when it closes, on top of what is saved then. Do not send {it} again."
+        ),
+        Why::Behind { why, .. } => format!(
+            "{lead} ({why}): {these} queued behind them and will be applied in order, on top of the file as it is then. Do not send {it} again."
+        ),
+    };
     Answer::Text(format!(
-        "{block}{who} {path} open: {} queued and will be applied when it closes, on top of what is saved then. Do not send {} again.\n{}",
-        if n == 1 {
-            "1 change is".to_string()
-        } else {
-            format!("{n} changes are")
-        },
-        if n == 1 { "it" } else { "them" },
-        b.text
+        "{block}{what}\n{}{}",
+        b.text,
+        if made { IDS_UNSETTLED } else { "" }
     ))
 }
 
@@ -1438,8 +1636,9 @@ enum One {
         after: Box<Snapshot>,
     },
     Held,
-    /// The file kept changing, or the queue could not be stored: try later.
-    Later,
+    /// A picture is being made, the file kept changing, or the queue could
+    /// not be stored: try later (why, for the chip and the next edit).
+    Later(&'static str),
     Failed(String),
 }
 
@@ -1453,7 +1652,7 @@ fn replay_one(
     over_hold: bool,
 ) -> One {
     let Some(entry) = q.entries.first().cloned() else {
-        return One::Later;
+        return One::Later(WAIT_TIME);
     };
     // No agent waits on a replay: a fallback being made leaves the entry
     // queued, and the job's end (or the next settle) replays it.
@@ -1461,7 +1660,7 @@ fn replay_one(
         Ok(Prep::Ready(m)) => m,
         Ok(Prep::Wait { job, .. }) => {
             h.remember_job(&job, path);
-            return One::Later;
+            return One::Later(WAIT_PICTURE);
         }
         Err(e) => return One::Failed(e),
     };
@@ -1476,6 +1675,9 @@ fn replay_one(
             Err(e) => return One::Failed(format!("{path} does not read as a deck ({e})")),
         };
         let now = Snapshot::of(&before, &loaded.stamp);
+        if replaced(base, &now) {
+            return One::Failed(no_longer(path));
+        }
         let files = HostFiles {
             h,
             prepared: &prepared,
@@ -1496,7 +1698,7 @@ fn replay_one(
             Ok(d) => d,
             Err(e) => return One::Failed(format!("the result did not read back: {e}")),
         };
-        let b = body(&applied, &after);
+        let b = body(&applied, &after, false);
         let changes = pkg.changes();
         let after_snap = Box::new(Snapshot::of(&after, &loaded.stamp));
         if changes.is_empty() {
@@ -1513,7 +1715,7 @@ fn replay_one(
             e.applying = Some(loaded.sha.clone());
         }
         if !store_queue(h, path, key, q) {
-            return One::Later;
+            return One::Later(WAIT_STORE);
         }
         let edit =
             package_edit(changes, &note_of(&applied, "deck_edit, queued: ")).over_hold(over_hold);
@@ -1536,11 +1738,34 @@ fn replay_one(
             }
             Ok(WriteOutcome::Held(_)) => return One::Held,
             Ok(WriteOutcome::Changed(_)) if attempt == 0 => continue,
-            Ok(WriteOutcome::Changed(_)) => return One::Later,
+            Ok(WriteOutcome::Changed(_)) => return One::Later(WAIT_CHANGING),
             Err(e) => return One::Failed(e),
         }
     }
-    One::Later
+    One::Later(WAIT_CHANGING)
+}
+
+/// Whether `now` is another deck than `seen` under the same path: it looks
+/// regenerated (few of the creation ids left), or fewer than half of the
+/// slide ids `seen` had are still there. A person who deleted some slides
+/// and added others still has the deck they had.
+pub fn replaced(seen: &Snapshot, now: &Snapshot) -> bool {
+    if snapshot::regenerated(seen, now).is_some() {
+        return true;
+    }
+    if seen.slides.is_empty() {
+        return false;
+    }
+    let ids: std::collections::HashSet<u32> = now.slides.iter().map(|s| s.id).collect();
+    let kept = seen.slides.iter().filter(|s| ids.contains(&s.id)).count();
+    kept * 2 < seen.slides.len()
+}
+
+fn no_longer(path: &str) -> String {
+    format!(
+        "this is no longer the deck you read (most of its slides were replaced): deck_read {{\"path\": {}}} first",
+        json!(path)
+    )
 }
 
 /// `base` with the changes from `before` to `after` (a replayed entry's own
@@ -1613,8 +1838,20 @@ pub struct Replayed {
 /// is now (what the person changed while PowerPoint had it stands).
 /// `over_hold`: the person chose Apply now.
 pub fn replay(h: &dyn Host, path: &str, apply: ApplyFn, over_hold: bool) -> Replayed {
+    replay_until(h, path, apply, over_hold, None)
+}
+
+/// `replay`, starting no entry after the first once the host clock reaches
+/// `until`.
+fn replay_until(
+    h: &dyn Host,
+    path: &str,
+    apply: ApplyFn,
+    over_hold: bool,
+    until: Option<u64>,
+) -> Replayed {
     let key = crate::plugin::key(path);
-    let mut q = load_queue(h, &key);
+    let mut q = load_queue(h, &key, path);
     let mut r = Replayed::default();
     if q.entries.is_empty() {
         return r;
@@ -1627,12 +1864,23 @@ pub fn replay(h: &dyn Host, path: &str, apply: ApplyFn, over_hold: bool) -> Repl
     let mut unfit: Vec<String> = Vec::new();
     let drop_first = |q: &mut Queue, why: &str, unfit: &mut Vec<String>| {
         let e = q.entries.remove(0);
-        q.tell(e.session.clone(), &queue::dropped_text(path, why, &e.lines));
+        let now = h.now_ms();
+        q.tell(
+            e.session.clone(),
+            &queue::dropped_text(path, why, &e.lines),
+            now,
+        );
         unfit.extend(e.lines.iter().cloned());
         let _ = h.output_remove(&base_file(&key, e.n));
         store_queue(h, path, &key, q);
     };
+    let mut first = true;
     while let Some(e) = q.entries.first().cloned() {
+        if !first && until.is_some_and(|u| h.now_ms() >= u) {
+            q.wait = Some(WAIT_TIME.into());
+            break;
+        }
+        first = false;
         if let Some(was) = &e.applying {
             let now = h.package_read(path, &[], 0, 0).map(|v| v.sha256);
             if now.as_ref() != Ok(was) {
@@ -1658,7 +1906,30 @@ pub fn replay(h: &dyn Host, path: &str, apply: ApplyFn, over_hold: bool) -> Repl
             r.unfit += e.ops.len();
             continue;
         };
-        match replay_one(h, path, &key, &mut q, &base, apply, over_hold) {
+        // Each attempt is counted before it starts: an entry whose replays
+        // were cut off (the call ran out of time) is not tried forever.
+        if e.tries >= queue::TRIES_MAX {
+            drop_first(
+                &mut q,
+                "could not be applied (replaying them ran out of time three times): send them again in smaller pieces",
+                &mut unfit,
+            );
+            r.unfit += e.ops.len();
+            continue;
+        }
+        if let Some(first) = q.entries.first_mut() {
+            first.tries = e.tries + 1;
+        }
+        if !store_queue(h, path, &key, &q) {
+            q.wait = Some(WAIT_STORE.into());
+            break;
+        }
+        let end = replay_one(h, path, &key, &mut q, &base, apply, over_hold);
+        // Any end but a cut-off is orderly: the count starts again.
+        if let Some(first) = q.entries.first_mut() {
+            first.tries = 0;
+        }
+        match end {
             One::Written {
                 done,
                 left,
@@ -1685,6 +1956,7 @@ pub fn replay(h: &dyn Host, path: &str, apply: ApplyFn, over_hold: bool) -> Repl
                 q.tell(
                     gone.session.clone(),
                     &queue::result_text(path, when, &done, &left),
+                    h.now_ms(),
                 );
                 r.applied += done.len();
                 r.unfit += left.len();
@@ -1694,12 +1966,16 @@ pub fn replay(h: &dyn Host, path: &str, apply: ApplyFn, over_hold: bool) -> Repl
                 let _ = h.output_remove(&base_file(&key, gone.n));
             }
             One::Held => {
+                q.wait = None;
                 if let Err(e) = h.watch_hold(path) {
                     h.log(&format!("pptx: no watch on {path}: {e}"));
                 }
                 break;
             }
-            One::Later => break,
+            One::Later(why) => {
+                q.wait = Some(why.into());
+                break;
+            }
             One::Failed(why) => {
                 drop_first(
                     &mut q,
@@ -1709,6 +1985,9 @@ pub fn replay(h: &dyn Host, path: &str, apply: ApplyFn, over_hold: bool) -> Repl
                 r.unfit += e.ops.len();
             }
         }
+    }
+    if q.entries.is_empty() {
+        q.wait = None;
     }
     if !unfit.is_empty() {
         unfit.truncate(queue::LINES_MAX);
@@ -1720,20 +1999,47 @@ pub fn replay(h: &dyn Host, path: &str, apply: ApplyFn, over_hold: bool) -> Repl
     r
 }
 
+/// Host time one call spends replaying the queues of decks it does not
+/// name (checked between entries).
+pub const SETTLE_BUDGET_MS: u64 = 1500;
+
 /// Replay what waits for decks PowerPoint no longer holds; watch again the
-/// ones it still does (watches do not survive a daemon restart). One state
-/// read when nothing waits.
-pub fn settle(h: &dyn Host, apply: ApplyFn) {
-    for path in queue::waiting_decks(&h.state_get(QUEUES)) {
-        match h.held(&path) {
-            Ok(None) => {
-                replay(h, &path, apply, false);
+/// ones it still does (watches do not survive a daemon restart). The deck
+/// the call names (`first`) is settled first and whole; the others while
+/// `SETTLE_BUDGET_MS` lasts, and past it only their watches are armed
+/// again. One state read when nothing waits.
+pub fn settle(h: &dyn Host, apply: ApplyFn, first: Option<&str>) {
+    let decks = queue::waiting_decks(&h.state_get(QUEUES));
+    if decks.is_empty() {
+        return;
+    }
+    let until = h.now_ms().saturating_add(SETTLE_BUDGET_MS);
+    if let Some(p) = first.filter(|p| decks.iter().any(|d| d == p)) {
+        settle_one(h, p, apply, None);
+    }
+    for path in decks.iter().filter(|d| Some(d.as_str()) != first) {
+        if h.now_ms() >= until {
+            if let Ok(Some(_)) = h.held(path) {
+                let _ = h.watch_hold(path);
             }
-            Ok(Some(_)) => {
-                let _ = h.watch_hold(&path);
-            }
-            Err(_) => {}
+            continue;
         }
+        settle_one(h, path, apply, Some(until));
+    }
+}
+
+/// One deck's queue: replayed when PowerPoint no longer holds it (starting
+/// no entry after the first past `until`), its watch armed again when it
+/// does.
+pub fn settle_one(h: &dyn Host, path: &str, apply: ApplyFn, until: Option<u64>) {
+    match h.held(path) {
+        Ok(None) => {
+            replay_until(h, path, apply, false, until);
+        }
+        Ok(Some(_)) => {
+            let _ = h.watch_hold(path);
+        }
+        Err(e) => h.log(&format!("pptx: whether {path} is held is unknown: {e}")),
     }
 }
 
@@ -1745,7 +2051,7 @@ pub fn take_results(h: &dyn Host, path: &str) -> String {
         return String::new();
     }
     let key = crate::plugin::key(path);
-    let mut q = load_queue(h, &key);
+    let mut q = load_queue(h, &key, path);
     let texts = q.take(session.as_deref());
     store_queue(h, path, &key, &q);
     texts.concat()
@@ -1787,7 +2093,7 @@ pub fn status_action(
             message(t)
         }
         "discard" => {
-            let mut q = load_queue(h, &key);
+            let mut q = load_queue(h, &key, path);
             let n = q.waiting();
             for e in std::mem::take(&mut q.entries) {
                 q.tell(
@@ -1797,17 +2103,19 @@ pub fn status_action(
                         "were discarded by the person in Chimaera",
                         &e.lines,
                     ),
+                    h.now_ms(),
                 );
                 let _ = h.output_remove(&base_file(&key, e.n));
             }
             q.unfit.clear();
+            q.wait = None;
             store_queue(h, path, &key, &q);
             chip(h, path, &q);
             message(format!("Discarded {}.", queue::changes(n)))
         }
-        "show" => message(queue::show_text(path, &load_queue(h, &key))),
+        "show" => message(queue::show_text(path, &load_queue(h, &key, path))),
         "dismiss" => {
-            let mut q = load_queue(h, &key);
+            let mut q = load_queue(h, &key, path);
             q.unfit.clear();
             store_queue(h, path, &key, &q);
             chip(h, path, &q);
@@ -1915,6 +2223,8 @@ mod tests {
         jobs: RefCell<Vec<String>>,
         /// Jobs a queued replay waits for, with their deck.
         remembered: RefCell<Vec<(String, String)>>,
+        /// Host time one package write takes (ms on the clock).
+        write_ms: Cell<u64>,
     }
 
     fn unzip(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
@@ -2142,6 +2452,7 @@ mod tests {
                 self.notes.borrow_mut().push(n.clone());
             }
             self.writes.set(self.writes.get() + 1);
+            self.clock.set(self.clock.get() + self.write_ms.get());
             if edit.over_hold {
                 self.over_hold.set(self.over_hold.get() + 1);
             }
@@ -2594,7 +2905,7 @@ mod tests {
         f.person(SLIDE, "name=\"Title\"", "name=\"Person\"");
         // A deck tool while it is still held: nothing applies, the watch is
         // asked for again (watches do not survive a restart).
-        settle(&f, &fake_apply);
+        settle(&f, &fake_apply, None);
         assert_eq!((f.writes.get(), f.watched.borrow().len()), (0, 2));
         // PowerPoint closes it.
         f.held.borrow_mut().clear();
@@ -2612,7 +2923,7 @@ mod tests {
         assert_eq!(take_results(&f, PATH), "");
         // Never twice: a second hold-ended or settle does nothing.
         assert_eq!(replay(&f, PATH, &fake_apply, false), Replayed::default());
-        settle(&f, &fake_apply);
+        settle(&f, &fake_apply, None);
         assert_eq!(f.writes.get(), 1);
         assert!(queue::waiting_decks(&f.state_get(QUEUES)).is_empty());
         assert!(f.output.borrow().keys().all(|k| !k.contains("/base-")));
@@ -2656,7 +2967,7 @@ mod tests {
     fn an_entry_caught_mid_write_is_never_applied_twice() {
         let set_applying = |f: &Fake, sha: String| {
             let key = crate::plugin::key(PATH);
-            let mut q = load_queue(f, &key);
+            let mut q = load_queue(f, &key, PATH);
             q.entries[0].applying = Some(sha);
             assert!(store_queue(f, PATH, &key, &q));
         };
@@ -2667,7 +2978,7 @@ mod tests {
         queued(&f, "256/3", "Q");
         set_applying(&f, "f".repeat(64));
         f.held.borrow_mut().clear();
-        settle(&f, &fake_apply);
+        settle(&f, &fake_apply, None);
         assert_eq!(f.writes.get(), 0);
         let res = take_results(&f, PATH);
         assert!(res.contains("may or may not have been applied (the plugin was interrupted while writing): read the deck and check"), "{res}");
@@ -2679,7 +2990,7 @@ mod tests {
         queued(&f, "256/3", "Q");
         set_applying(&f, f.sha(PATH));
         f.held.borrow_mut().clear();
-        settle(&f, &fake_apply);
+        settle(&f, &fake_apply, None);
         assert_eq!(f.writes.get(), 1);
         assert!(f.part(SLIDE).contains("name=\"Q\""));
     }
@@ -2695,7 +3006,7 @@ mod tests {
             .unwrap();
         let m = m["message"].as_str().unwrap();
         assert!(
-            m.starts_with("Waiting until PowerPoint closes talk.pptx:\nrename: slide 256 #3"),
+            m.starts_with("Waiting until PowerPoint closes talk.pptx: rename: slide 256 #3"),
             "{m}"
         );
         // Apply now writes over the hold.
@@ -2719,7 +3030,7 @@ mod tests {
         assert_eq!(f.writes.get(), 1);
         assert!(f.last_chip().is_null());
         f.held.borrow_mut().clear();
-        settle(&f, &fake_apply);
+        settle(&f, &fake_apply, None);
         assert_eq!(f.writes.get(), 1);
         let t = take_results(&f, PATH);
         assert!(
@@ -2935,8 +3246,23 @@ mod tests {
             &f,
             json!({"path": "new.pptx", "ops": [{"op": "create", "theme": "academic"}]}),
         ));
+        // What is listed is what is counted: `create` is the one line.
         assert!(
-            t.starts_with("new.pptx: a new deck from the Academic theme, 0 changes written."),
+            t.starts_with(
+                "new.pptx: a new deck from the Academic theme, 1 change written.\n  1 create: a new deck\n"
+            ),
+            "{t}"
+        );
+        assert_eq!(t.lines().filter(|l| l.starts_with("  ")).count(), 1, "{t}");
+        let t = ok(run(
+            &f,
+            json!({"path": "two.pptx", "ops": [
+                {"op": "create", "theme": "academic"},
+                {"op": "add_text", "name": "ppt/extra.xml", "text": "<a/>"},
+            ]}),
+        ));
+        assert!(
+            t.starts_with("two.pptx: a new deck from the Academic theme, 2 changes written.\n  1 create: a new deck\n  2 add_text:"),
             "{t}"
         );
         assert_eq!(
@@ -3103,7 +3429,7 @@ mod tests {
         );
         assert_eq!(queue::waiting_decks(&f.state_get(QUEUES)), [PATH]);
         // The job's end replays what waits.
-        settle(&f, &edit::apply);
+        settle(&f, &edit::apply, None);
         assert_eq!(f.writes.get(), 1);
         assert_eq!(media_with(&f, ".svg", newer.as_bytes()).len(), 1);
         assert!(queue::waiting_decks(&f.state_get(QUEUES)).is_empty());
@@ -3295,5 +3621,413 @@ mod tests {
         let deck = file_deck(&f);
         assert_eq!(deck.slides.len(), 5);
         assert_eq!(deck.slides[4].title().as_deref(), Some("New"));
+    }
+
+    // ---- the review's findings ----
+
+    /// A deck at `path` (made once), read, held, and one rename queued.
+    fn queue_on(f: &Fake, path: &str, to: &str) {
+        if !f.files.borrow().contains_key(path) {
+            f.put(path, unzip(&corpus("paragraphs")));
+        }
+        read_deck(f, path);
+        f.held.borrow_mut().insert(path.into());
+        let t = ok(run(f, json!({"path": path, "ops": [rename("256/3", to)]})));
+        assert!(t.contains("queued"), "{t}");
+    }
+
+    fn named(f: &Fake, path: &str, name: &str) -> bool {
+        String::from_utf8(f.parts(path)[SLIDE].clone())
+            .unwrap()
+            .contains(&format!("name=\"{name}\""))
+    }
+
+    /// T4: the deck a call names settles first and whole; the others only
+    /// while the budget lasts, checked between entries; held ones are
+    /// watched again either way.
+    #[test]
+    fn settling_names_its_own_deck_first_and_spends_a_budget_on_the_rest() {
+        let f = Fake::new();
+        queue_on(&f, "a.pptx", "Q1");
+        queue_on(&f, "a.pptx", "Q2");
+        for p in ["b.pptx", "c.pptx", "d.pptx"] {
+            queue_on(&f, p, "Q1");
+        }
+        f.held.borrow_mut().clear();
+        f.held.borrow_mut().insert("d.pptx".into());
+        let watched = f.watched.borrow().len();
+        // Each write takes a second of the host's time.
+        f.write_ms.set(1000);
+        settle(&f, &fake_apply, Some("c.pptx"));
+        // c first; then a's first entry (1 s spent); its second, and b, are
+        // past the 1.5 s.
+        assert_eq!(f.writes.get(), 2);
+        assert!(named(&f, "c.pptx", "Q1") && named(&f, "a.pptx", "Q1"));
+        assert!(!named(&f, "b.pptx", "Q1") && !named(&f, "a.pptx", "Q2"));
+        assert_eq!(f.watched.borrow().len(), watched + 1);
+        assert_eq!(f.watched.borrow().last().unwrap(), "d.pptx");
+        assert_eq!(
+            queue::waiting_decks(&f.state_get(QUEUES)),
+            ["a.pptx", "b.pptx", "d.pptx"]
+        );
+        // What is left waits for the next call, and goes then.
+        f.write_ms.set(0);
+        settle(&f, &fake_apply, Some("b.pptx"));
+        assert!(named(&f, "b.pptx", "Q1") && named(&f, "a.pptx", "Q2"));
+        assert_eq!(queue::waiting_decks(&f.state_get(QUEUES)), ["d.pptx"]);
+    }
+
+    fn cut_off(
+        _: &mut edit::Cx<'_>,
+        _: &[Value],
+        _: Option<(&Snapshot, &Snapshot)>,
+    ) -> Result<Applied, String> {
+        panic!("the call ran out of time here (expected in this test)")
+    }
+
+    /// T4: an attempt is counted before it starts; three cut off, and the
+    /// entry is dropped with a result, not tried forever. Held again and
+    /// a picture or a changing file are orderly ends: never counted.
+    #[test]
+    fn a_replay_cut_off_three_times_is_dropped_and_said() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        queued(&f, "256/3", "Q");
+        let key = crate::plugin::key(PATH);
+        let tries = |f: &Fake| load_queue(f, &key, PATH).entries[0].tries;
+        // Still held, or the file keeps changing: the count starts again.
+        for _ in 0..5 {
+            replay(&f, PATH, &fake_apply, false);
+            assert_eq!(tries(&f), 0);
+        }
+        f.held.borrow_mut().clear();
+        for _ in 0..5 {
+            f.tamper.set(2);
+            settle(&f, &fake_apply, Some(PATH));
+            assert_eq!(tries(&f), 0);
+        }
+        assert_eq!(f.writes.get(), 0);
+        // Three calls cut off while replaying it.
+        for k in 1..=3 {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                settle(&f, &cut_off, Some(PATH))
+            }));
+            assert!(r.is_err());
+            assert_eq!(tries(&f), k);
+        }
+        settle(&f, &fake_apply, Some(PATH));
+        assert_eq!(f.writes.get(), 0);
+        let res = take_results(&f, PATH);
+        assert!(res.contains("your queued changes could not be applied (replaying them ran out of time three times): send them again in smaller pieces:\n  rename: slide 256 #3"), "{res}");
+        assert!(queue::waiting_decks(&f.state_get(QUEUES)).is_empty());
+        // One cut off, then an orderly end: applied, never dropped.
+        queued(&f, "256/3", "R");
+        f.held.borrow_mut().clear();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            settle(&f, &cut_off, Some(PATH))
+        }));
+        assert!(r.is_err() && tries(&f) == 1);
+        settle(&f, &fake_apply, Some(PATH));
+        assert!(named(&f, PATH, "R"));
+    }
+
+    /// T5: what settle leaves queued is never overtaken by a direct write.
+    #[test]
+    fn an_edit_queues_behind_what_still_waits() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        queued(&f, "256/3", "Q");
+        f.held.borrow_mut().clear();
+        // The next call's settle finds the file changing: Q waits on.
+        f.tamper.set(2);
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/3", "R")]}),
+        ));
+        assert_eq!(f.writes.get(), 0, "{t}");
+        assert!(t.contains("talk.pptx has 1 earlier change waiting to be applied (the file kept changing while they were applied): 1 change is queued behind them and will be applied in order, on top of the file as it is then. Do not send it again.\n  1 rename: slide 256 #3"), "{t}");
+        assert_eq!(f.last_chip()["text"], "2 changes waiting to be applied");
+        // A dry run says what it would change, and that it would wait too.
+        f.tamper.set(2);
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "dry_run": true, "ops": [rename("256/2", "D")]}),
+        ));
+        assert!(t.contains("(Sent for real, it would queue behind the 2 changes still waiting to be applied, and apply after them.)"), "{t}");
+        assert_eq!(f.writes.get(), 0);
+        // Once the file holds still, both apply in their order: R stands.
+        settle(&f, &fake_apply, Some(PATH));
+        assert_eq!(f.writes.get(), 2);
+        assert!(named(&f, PATH, "R"));
+        let res = take_results(&f, PATH);
+        assert_eq!(
+            res.matches("were applied when it closed").count(),
+            2,
+            "{res}"
+        );
+    }
+
+    /// T5: an undo is not taken under edits queued after it.
+    #[test]
+    fn undo_waits_for_what_is_queued_after_the_edit() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "X")]}),
+        ));
+        queued(&f, "256/3", "Q");
+        let e = err(run(&f, json!({"path": PATH, "undo": true})));
+        assert!(e.contains("Not undone: 1 change queued after that edit is still waiting to be applied to talk.pptx."), "{e}");
+        assert_eq!(f.writes.get(), 1);
+    }
+
+    /// A deck at `path` with these slide ids (by `<p:sldId id=…>`), saved.
+    fn ids(f: &Fake, from: &[u32], to: &[u32]) {
+        for (a, b) in from.iter().zip(to) {
+            f.person(
+                "ppt/presentation.xml",
+                &format!("<p:sldId id=\"{a}\""),
+                &format!("<p:sldId id=\"{b}\""),
+            );
+        }
+    }
+
+    /// T6: another file under the deck's path is refused whole and said; a
+    /// deck a person reworked is still the deck.
+    #[test]
+    fn another_deck_under_the_same_path_is_refused_whole() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        // One slide of four replaced: the same deck.
+        ids(&f, &[259], &[903]);
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/3", "B")]}),
+        ));
+        assert!(t.contains("1 change written"), "{t}");
+        // Three of four: another deck.
+        ids(&f, &[256, 257, 258], &[900, 901, 902]);
+        let e = err(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("900/3", "C")]}),
+        ));
+        assert!(e.contains("Nothing was written: this is no longer the deck you read (most of its slides were replaced): deck_read {\"path\": \"talk.pptx\"} first."), "{e}");
+        assert_eq!(f.writes.get(), 1);
+        // The agent has been told (with the change block): that is its look.
+        assert!(e.starts_with("Changed since your last look"), "{e}");
+        assert_eq!(seen_sha(&f, PATH), Some(f.sha(PATH)));
+        // In a replay: the entry is dropped, and its session told.
+        queued(&f, "900/3", "Q");
+        ids(&f, &[900, 901, 902], &[950, 951, 952]);
+        f.held.borrow_mut().clear();
+        settle(&f, &fake_apply, Some(PATH));
+        assert_eq!(f.writes.get(), 1);
+        let res = take_results(&f, PATH);
+        assert!(
+            res.contains("could not be applied: this is no longer the deck you read"),
+            "{res}"
+        );
+    }
+
+    /// T6: where the line falls, on snapshots of ten slides.
+    #[test]
+    fn a_reworked_deck_is_the_deck_and_a_replaced_one_is_not() {
+        let one = Snapshot::of(
+            &load(
+                &{
+                    let f = Fake::new();
+                    f.deck();
+                    f
+                },
+                PATH,
+            )
+            .unwrap()
+            .pkg
+            .deck()
+            .unwrap(),
+            "s",
+        );
+        let slide = |id: u32| {
+            let mut s = one.slides[0].clone();
+            s.id = id;
+            s.cid = Some(format!("cid-{id}"));
+            for sh in &mut s.shapes {
+                sh.cid = None;
+            }
+            s
+        };
+        let deck = |ids: &[u32]| Snapshot {
+            slides: ids.iter().map(|i| slide(*i)).collect(),
+            ..one.clone()
+        };
+        let ten: Vec<u32> = (256..266).collect();
+        let seen = deck(&ten);
+        // Two deleted, three added: the person's deck still.
+        let mut kept: Vec<u32> = ten[2..].to_vec();
+        kept.extend([300, 301, 302]);
+        assert!(!replaced(&seen, &deck(&kept)));
+        // Half kept: still the deck; fewer: another.
+        assert!(!replaced(
+            &seen,
+            &deck(&[256, 257, 258, 259, 260, 400, 401])
+        ));
+        assert!(replaced(&seen, &deck(&[256, 257, 258, 259, 400, 401, 402])));
+        // The same slide ids with none of their creation ids: regenerated.
+        let mut regen = deck(&ten);
+        for s in &mut regen.slides {
+            s.cid = Some(format!("new-{}", s.id));
+        }
+        assert!(replaced(&seen, &regen));
+        assert!(!replaced(&seen, &seen));
+    }
+
+    /// T8: no dry run of an undo; only a session that has seen the edit's
+    /// result takes it back.
+    #[test]
+    fn undo_needs_a_look_at_what_it_takes_back() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "A1")]}),
+        ));
+        let e = err(run(
+            &f,
+            json!({"path": PATH, "undo": true, "dry_run": true}),
+        ));
+        assert!(
+            e.starts_with("undo has no dry run: it restores the parts the last edit replaced"),
+            "{e}"
+        );
+        // Another session that never read the deck.
+        *f.session.borrow_mut() = Some("B".into());
+        let e = err(run(&f, json!({"path": PATH, "undo": true})));
+        assert!(e.contains("Read the deck first"), "{e}");
+        // B reads and edits: the last edit is B's now.
+        read_deck(&f, PATH);
+        ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/3", "B1")]}),
+        ));
+        // A's look is older than that edit.
+        *f.session.borrow_mut() = Some("A".into());
+        let e = err(run(&f, json!({"path": PATH, "undo": true})));
+        assert!(e.contains("not one you have seen the result of"), "{e}");
+        assert_eq!(f.writes.get(), 2);
+        assert!(named(&f, PATH, "B1"));
+        // Once A has read it, A may take it back.
+        read_deck(&f, PATH);
+        let t = ok(run(&f, json!({"path": PATH, "undo": true})));
+        assert!(t.starts_with("Undone: all "), "{t}");
+        assert!(!named(&f, PATH, "B1") && named(&f, PATH, "A1"));
+    }
+
+    /// T13: a queue or undo record of another deck whose path hashes alike
+    /// is neither used nor written over.
+    #[test]
+    fn another_decks_records_under_the_same_key_are_left_alone() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let key = crate::plugin::key(PATH);
+        let mut other = Queue {
+            path: Some("other.pptx".into()),
+            next: 1,
+            ..Queue::default()
+        };
+        other.entries.push(Entry {
+            n: 1,
+            session: Some("A".into()),
+            at: 0,
+            ops: vec![rename("256/3", "Other")],
+            lines: vec!["rename: other".into()],
+            applying: None,
+            tries: 0,
+        });
+        let theirs = other.to_bytes();
+        f.output_write(&queue_file(&key), &theirs).unwrap();
+        let undo_theirs = Undo {
+            path: "other.pptx".into(),
+            sha: "e".repeat(64),
+            dir: format!("{}/undo-1", queue::dir(&key)),
+            ..Undo::default()
+        }
+        .to_bytes();
+        f.output_write(&undo_file(&key), &undo_theirs).unwrap();
+        // Even an index that names this deck replays nothing of the other's.
+        f.state_keep(QUEUES, &json!({PATH: {"n": 1, "for": []}}))
+            .unwrap();
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "Mine")]}),
+        ));
+        assert!(t.contains("1 change written"), "{t}");
+        assert!(
+            t.contains("(No undo for this edit: another deck's undo record is kept in its place.)"),
+            "{t}"
+        );
+        assert!(!named(&f, PATH, "Other") && named(&f, PATH, "Mine"));
+        let e = err(run(&f, json!({"path": PATH, "undo": true})));
+        assert!(
+            e.starts_with("There is no deck_edit of talk.pptx to undo"),
+            "{e}"
+        );
+        // Held: its edit cannot queue without writing over the other's.
+        f.held.borrow_mut().insert(PATH.into());
+        let e = err(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/3", "Q")]}),
+        ));
+        assert!(
+            e.contains("its changes could not be queued: nothing was written."),
+            "{e}"
+        );
+        assert_eq!(f.output.borrow()[&queue_file(&key)], theirs);
+        assert_eq!(f.output.borrow()[&undo_file(&key)], undo_theirs);
+        // And a stored queue names its deck.
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        queued(&f, "256/3", "Q");
+        let q = Queue::from_bytes(&f.output.borrow()[&queue_file(&key)]);
+        assert_eq!(q.path.as_deref(), Some(PATH));
+    }
+
+    /// T-a: a queued answer speaks of the future: timelines once applied,
+    /// and new ids not settled yet.
+    #[test]
+    fn a_queued_answer_says_what_is_not_settled_yet() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let t = queued(&f, "256/3", "Q");
+        assert!(
+            t.contains("Slide 256's timeline once applied:") && !t.contains("timeline now"),
+            "{t}"
+        );
+        assert!(!t.contains("Ids of new"), "{t}");
+        let t = ok(real(
+            &f,
+            &json!({"path": PATH, "ops": [{"op": "add_slide", "layout": "Title Only", "title": "New"}]}),
+        ));
+        assert!(
+            t.contains("2 changes waiting") || t.contains("queued"),
+            "{t}"
+        );
+        assert!(t.ends_with(IDS_UNSETTLED), "{t}");
+        // A written answer's timeline is as it is now.
+        f.held.borrow_mut().clear();
+        read_deck(&f, PATH);
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "W")]}),
+        ));
+        assert!(t.contains("Slide 256's timeline now:"), "{t}");
     }
 }

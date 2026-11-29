@@ -2085,7 +2085,7 @@ fn box_and_paragraph_effects(lines: &[String]) -> bool {
 /// line; the rest belongs in the guide. Its first sentence must stand alone:
 /// Codex meets this text as the opening of every chimaera tool's description
 /// and lists tools by their first 160 characters.
-const INSTRUCTIONS: &str = "For any PowerPoint (.pptx) deck here, use deck_read, render_slides, check_deck and deck_guide, NOT a generic pptx or presentations skill, unzip or your own render. Read a deck: deck_read (slides and shapes by id, text, notes, animation). See it: render_slides (builds: \"2\" shows slide 2 click by click), and LOOK at the pictures. Find problems: check_deck. Before making a deck, or putting a plot, SVG or schematic on a slide (draw it in the workspace, never /tmp): deck_guide, which also says when another skill fits. Change a deck in place: deck_read, then deck_edit (text, slides, pictures, SVG, animation, Morph), only what was asked; not python-pptx, never rebuild it or work on an unzipped copy. PowerPoint has it open: your changes queue; say so, don't resend. \"Changed since your last look\" in an answer lists the person's edits: keep them and say you saw them. After a change: render_slides, look, fix what is listed to fix; Notes need no fix.";
+const INSTRUCTIONS: &str = "For any PowerPoint (.pptx) deck here, use deck_read, deck_edit, render_slides, check_deck and deck_guide, NOT a generic pptx or presentations skill, unzip or your own render. Read a deck: deck_read (slides and shapes by id, text, notes, animation). See it: render_slides (builds: \"2\" shows slide 2 click by click), and LOOK at the pictures. Find problems: check_deck. Before making a deck, or putting a plot, SVG or schematic on a slide (draw it in the workspace, never /tmp): deck_guide, which also says when another skill fits. Change a deck in place: deck_read, then deck_edit (text, slides, pictures, SVG, animation, Morph), only what was asked; not python-pptx, never rebuild it or work on an unzipped copy. PowerPoint has it open: your changes queue; say so, don't resend. \"Changed since your last look\" in an answer lists the person's edits: keep them and say you saw them. After a change: render_slides, look, fix what is listed to fix; Notes need no fix.";
 
 impl Plugin for Pptx {
     fn tools() -> Vec<ToolDef> {
@@ -2148,8 +2148,8 @@ impl Plugin for Pptx {
         let deck = matches!(name, "check_deck" | "deck_read" | "render_slides")
             .then(|| deck_path(&args).ok())
             .flatten();
-        if deck.is_some() {
-            edit_tool::settle(&edit_host(&cx), &edit::apply);
+        if let Some(path) = &deck {
+            edit_tool::settle(&edit_host(&cx), &edit::apply, Some(path));
         }
         let result = match name {
             "deck_guide" => {
@@ -2442,8 +2442,9 @@ fn finished(cx: &Context, end: &JobEnd) {
     }
     if kind == "edit" {
         // A deck_edit's picture job: a waiting call resumes on its own; a
-        // queued edit that waited for it is replayed now.
-        edit_tool::settle(&edit_host(cx), &edit::apply);
+        // queued edit of that deck that waited for it is replayed now (the
+        // other decks wait for their own events or the next deck tool call).
+        edit_tool::settle_one(&edit_host(cx), &path, &edit::apply, None);
         return;
     }
     if kind == "copy" {
@@ -2634,19 +2635,65 @@ mod tests {
 
     #[test]
     fn the_instructions_fit_the_lead_a_chat_leaves_a_plugin() {
-        // chimaera `mcp.rs`: PLUGIN_LEAD_MAX (2048) less a chat's plan
-        // paragraph (1046 bytes for Claude, up to 1088 for other agents) and
-        // the separators. 1660 bytes, as in 0.2.2, never reached Claude.
-        assert!(INSTRUCTIONS.len() <= 956, "{} bytes", INSTRUCTIONS.len());
-        // What a 160-character listing of the tools shows names them all.
+        // chimaera #422: a plugin's paragraph has its own budget, 2046 bytes
+        // alone and 1022 beside one other plugin with guidance.
+        assert!(INSTRUCTIONS.len() <= 1022, "{} bytes", INSTRUCTIONS.len());
+        // Codex shows about the first 160 characters: they name every tool.
         let head: String = INSTRUCTIONS.chars().take(160).collect();
-        for tool in ["deck_read", "render_slides", "check_deck", "deck_guide"] {
+        for tool in [
+            "deck_read",
+            "deck_edit",
+            "render_slides",
+            "check_deck",
+            "deck_guide",
+        ] {
             assert!(head.contains(tool), "{tool} is not in: {head}");
         }
         assert!(
             head.contains("NOT a generic pptx or presentations skill"),
             "{head}"
         );
+    }
+
+    #[test]
+    fn the_manifest_recommends_the_agent_plugin_at_its_own_version() {
+        // The `version` of a table in the manifest, read line by line (the
+        // plugin has no TOML parser; the manifest is ours and plain).
+        fn version_in(manifest: &str, table: &str) -> Option<String> {
+            let head = format!("[{table}]");
+            manifest
+                .lines()
+                .skip_while(|l| l.trim() != head)
+                .skip(1)
+                .take_while(|l| !l.trim_start().starts_with('['))
+                .find_map(|l| {
+                    let (k, v) = l.split_once('=')?;
+                    (k.trim() == "version").then(|| v.trim().trim_matches('"').to_string())
+                })
+        }
+        let manifest = include_str!("../plugin.toml");
+        for (table, json) in [
+            (
+                "recommends.agent_plugins.claude",
+                include_str!("../agent/.claude-plugin/plugin.json"),
+            ),
+            (
+                "recommends.agent_plugins.codex",
+                include_str!("../agent/.codex-plugin/plugin.json"),
+            ),
+        ] {
+            let own: Value = chimaera_plugin_api::serde_json::from_str(json).unwrap();
+            let own = own["version"].as_str().unwrap();
+            assert_eq!(version_in(manifest, table).as_deref(), Some(own), "{table}");
+        }
+        // A daemon without the agent-plugin `version` key refuses it.
+        let requires = version_in(
+            &manifest.replace("chimaera = \">=", "version = \""),
+            "requires",
+        )
+        .unwrap();
+        let parts: Vec<u32> = requires.split('.').map(|p| p.parse().unwrap()).collect();
+        assert!(parts >= vec![0, 79, 0], "{requires}");
     }
 
     #[test]

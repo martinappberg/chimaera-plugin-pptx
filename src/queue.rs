@@ -6,7 +6,7 @@
 //! Every list and text here is bounded; deck strings are cleaned before
 //! they reach the chip or the activity note.
 
-use chimaera_plugin_api::serde_json::{json, Map, Value};
+use chimaera_plugin_api::serde_json::{json, Value};
 
 /// Edits waiting per deck.
 pub const ENTRIES_MAX: usize = 8;
@@ -14,6 +14,14 @@ pub const ENTRIES_MAX: usize = 8;
 pub const DECKS_MAX: usize = 16;
 /// Results kept per deck until their session's next call.
 pub const RESULTS_MAX: usize = 8;
+/// A result nobody collected is dropped after this long (ms).
+pub const RESULT_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
+/// Decks the index keeps for their results alone (nothing waiting): past
+/// this, the oldest are forgotten.
+pub const RESULT_DECKS_MAX: usize = 32;
+/// Replay attempts an entry may start: one found with this many started
+/// (each cut off before it ended) is dropped.
+pub const TRIES_MAX: u32 = 3;
 /// One result's text.
 pub const RESULT_BYTES: usize = 4 << 10;
 /// Lines kept per entry (one per operation that ran).
@@ -161,6 +169,9 @@ pub struct Entry {
     /// The file's sha256 a replay was about to write over: set before the
     /// write, cleared with the entry after it.
     pub applying: Option<String>,
+    /// Replay attempts started and not ended (stored before each attempt,
+    /// cleared when one ends in any orderly way).
+    pub tries: u32,
 }
 
 /// What a replay left for one session.
@@ -168,11 +179,18 @@ pub struct Entry {
 pub struct Outcome {
     pub session: Option<String>,
     pub text: String,
+    /// When it was left (ms); 0 in a record from before it was kept.
+    pub at: u64,
 }
 
 /// One deck's queue file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Queue {
+    /// The deck this queue belongs to (files are keyed by a hash of it).
+    pub path: Option<String>,
+    /// Why the entries still wait, as the last replay found (None: PowerPoint
+    /// has the deck open, or nothing was tried yet).
+    pub wait: Option<String>,
     pub next: u64,
     pub entries: Vec<Entry>,
     pub results: Vec<Outcome>,
@@ -193,6 +211,8 @@ impl Queue {
     pub fn to_json(&self) -> Value {
         json!({
             "v": 1,
+            "path": self.path,
+            "wait": self.wait,
             "next": self.next,
             "entries": self.entries.iter().map(|e| json!({
                 "n": e.n,
@@ -201,10 +221,12 @@ impl Queue {
                 "ops": e.ops,
                 "lines": e.lines,
                 "applying": e.applying,
+                "tries": e.tries,
             })).collect::<Vec<_>>(),
             "results": self.results.iter().map(|r| json!({
                 "session": r.session,
                 "text": r.text,
+                "at": r.at,
             })).collect::<Vec<_>>(),
             "unfit": self.unfit,
         })
@@ -215,6 +237,8 @@ impl Queue {
             return Queue::default();
         }
         Queue {
+            path: v["path"].as_str().map(str::to_string),
+            wait: v["wait"].as_str().map(|w| clean(w, LINE_CHARS, false)),
             next: v["next"].as_u64().unwrap_or(0),
             entries: v["entries"]
                 .as_array()
@@ -234,6 +258,9 @@ impl Queue {
                         .collect(),
                     lines: strs(&e["lines"], LINES_MAX),
                     applying: e["applying"].as_str().map(str::to_string),
+                    tries: e["tries"]
+                        .as_u64()
+                        .map_or(0, |t| u32::try_from(t).unwrap_or(u32::MAX)),
                 })
                 .collect(),
             results: v["results"]
@@ -244,6 +271,7 @@ impl Queue {
                 .map(|r| Outcome {
                     session: r["session"].as_str().map(str::to_string),
                     text: cap_bytes(r["text"].as_str().unwrap_or(""), RESULT_BYTES),
+                    at: r["at"].as_u64().unwrap_or(0),
                 })
                 .collect(),
             unfit: strs(&v["unfit"], LINES_MAX),
@@ -265,15 +293,34 @@ impl Queue {
         self.entries.iter().map(|e| e.ops.len()).sum()
     }
 
-    /// A result for a session, the oldest dropped past `RESULTS_MAX`.
-    pub fn tell(&mut self, session: Option<String>, text: &str) {
+    /// A result for a session, left at `now`, the oldest dropped past
+    /// `RESULTS_MAX`.
+    pub fn tell(&mut self, session: Option<String>, text: &str, now: u64) {
         self.results.push(Outcome {
             session,
             text: cap_bytes(text, RESULT_BYTES),
+            at: now,
         });
         while self.results.len() > RESULTS_MAX {
             self.results.remove(0);
         }
+    }
+
+    /// Results older than `RESULT_TTL_MS` dropped; one from a record that
+    /// did not keep its time counts from `now`.
+    pub fn expire(&mut self, now: u64) {
+        for r in &mut self.results {
+            if r.at == 0 {
+                r.at = now;
+            }
+        }
+        self.results
+            .retain(|r| now.saturating_sub(r.at) <= RESULT_TTL_MS);
+    }
+
+    /// The newest result's time (0: none).
+    pub fn newest(&self) -> u64 {
+        self.results.iter().map(|r| r.at).max().unwrap_or(0)
     }
 
     /// The results for `session`, taken out of the queue.
@@ -320,24 +367,46 @@ pub fn has_results(index: &Value, path: &str, session: Option<&str>) -> bool {
         .is_some_and(|l| l.iter().any(|s| s.as_str() == session))
 }
 
-/// Whether a deck may start a queue: it has one, or fewer than `DECKS_MAX`
-/// decks do.
+fn waits(v: &Value) -> bool {
+    v["n"].as_u64().unwrap_or(0) > 0
+}
+
+/// Whether a deck may start a queue: it has edits waiting already, or
+/// fewer than `DECKS_MAX` decks do (decks holding only results do not
+/// count).
 pub fn room_for(index: &Value, path: &str) -> bool {
     let m = index.as_object();
-    m.is_some_and(|m| m.contains_key(path)) || m.map_or(0, Map::len) < DECKS_MAX
+    m.is_some_and(|m| m.get(path).is_some_and(waits))
+        || m.map_or(0, |m| m.values().filter(|v| waits(v)).count()) < DECKS_MAX
 }
 
 /// The index with `path`'s entry as the queue now is (gone when the queue
-/// has neither entries nor results).
-pub fn index_with(index: &Value, path: &str, q: &Queue) -> Value {
+/// has neither entries nor results). Decks holding only results are
+/// forgotten once those are older than `RESULT_TTL_MS`, and past
+/// `RESULT_DECKS_MAX` the oldest of them.
+pub fn index_with(index: &Value, path: &str, q: &Queue, now: u64) -> Value {
     let mut m = index.as_object().cloned().unwrap_or_default();
     if q.entries.is_empty() && q.results.is_empty() {
         m.remove(path);
     } else {
         m.insert(
             path.to_string(),
-            json!({"n": q.entries.len(), "for": q.sessions()}),
+            json!({"n": q.entries.len(), "for": q.sessions(), "at": q.newest()}),
         );
+    }
+    let at = |v: &Value| v["at"].as_u64().unwrap_or(0);
+    m.retain(|k, v| k == path || waits(v) || now.saturating_sub(at(v)) <= RESULT_TTL_MS);
+    let mut only: Vec<(u64, String)> = m
+        .iter()
+        .filter(|(_, v)| !waits(v))
+        .map(|(k, v)| (at(v), k.clone()))
+        .collect();
+    if only.len() > RESULT_DECKS_MAX {
+        only.sort();
+        let over = only.len() - RESULT_DECKS_MAX;
+        for (_, k) in only.iter().filter(|(_, k)| k != path).take(over) {
+            m.remove(k);
+        }
     }
     Value::Object(m)
 }
@@ -348,8 +417,12 @@ pub fn index_with(index: &Value, path: &str, q: &Queue) -> Value {
 pub fn waiting_chip(q: &Queue) -> Value {
     let n = q.waiting();
     let lines: Vec<String> = q.entries.iter().flat_map(|e| e.lines.clone()).collect();
+    let text = match q.wait {
+        Some(_) => format!("{} waiting to be applied", changes(n)),
+        None => format!("{} waiting until PowerPoint closes", changes(n)),
+    };
     json!({
-        "text": clean(&format!("{} waiting until PowerPoint closes", changes(n)), CHIP_TEXT_MAX, false),
+        "text": clean(&text, CHIP_TEXT_MAX, false),
         "tone": "warn",
         "detail": clean(&lines.join("\n"), CHIP_DETAIL_MAX, true),
         "actions": [
@@ -379,29 +452,33 @@ pub fn unfit_chip(unfit: &[String]) -> Value {
     })
 }
 
-/// What the chip's Show says.
+/// What the chip's Show says: one line (the host shows a message as one),
+/// its parts separated by ` · `.
 pub fn show_text(path: &str, q: &Queue) -> String {
-    let mut t = String::new();
+    let mut parts: Vec<String> = Vec::new();
     if !q.entries.is_empty() {
-        t.push_str(&format!(
-            "Waiting until PowerPoint closes {path}:\n{}",
-            q.entries
-                .iter()
-                .flat_map(|e| e.lines.iter())
-                .map(|l| format!("{l}\n"))
-                .collect::<String>()
-        ));
+        let head = match &q.wait {
+            Some(w) => format!("Waiting for {path} ({w}):"),
+            None => format!("Waiting until PowerPoint closes {path}:"),
+        };
+        let lines: Vec<&str> = q
+            .entries
+            .iter()
+            .flat_map(|e| e.lines.iter())
+            .map(String::as_str)
+            .collect();
+        parts.push(format!("{head} {}", lines.join(" · ")));
     }
     if !q.unfit.is_empty() {
-        t.push_str(&format!(
-            "No longer fit (what the person changed stands):\n{}",
-            q.unfit.iter().map(|l| format!("{l}\n")).collect::<String>()
+        parts.push(format!(
+            "No longer fit (what the person changed stands): {}",
+            q.unfit.join(" · ")
         ));
     }
-    if t.is_empty() {
-        t = format!("Nothing is waiting for {path}.");
+    if parts.is_empty() {
+        parts.push(format!("Nothing is waiting for {path}."));
     }
-    clean(&t, SHOW_MAX, true)
+    clean(&parts.join(" · "), SHOW_MAX, false)
 }
 
 /// A replay's result for the session that queued the entry.
@@ -443,6 +520,8 @@ pub fn dropped_text(path: &str, why: &str, lines: &[String]) -> String {
 /// output files, and the package's part list before the edit.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Undo {
+    /// The deck it belongs to (files are keyed by a hash of it).
+    pub path: String,
     /// The file's sha256 the edit produced: undo runs only while it is so.
     pub sha: String,
     /// The output folder holding the kept parts.
@@ -476,6 +555,7 @@ impl Undo {
         };
         json!({
             "v": 1,
+            "path": self.path,
             "sha": self.sha,
             "dir": self.dir,
             "replaced": kept(&self.replaced),
@@ -508,6 +588,7 @@ impl Undo {
                 .collect()
         };
         Some(Undo {
+            path: v["path"].as_str().unwrap_or("").to_string(),
             sha: v["sha"].as_str()?.to_string(),
             dir: v["dir"].as_str()?.to_string(),
             replaced: kept(&v["replaced"]),
@@ -566,6 +647,7 @@ mod tests {
             ops: vec![json!({}), json!({})],
             lines: vec!["1 rename: slide 256 #2 \"\u{202e}evil\"".into(); 40],
             applying: None,
+            tries: 0,
         });
         let chip = waiting_chip(&q);
         assert_eq!(chip["text"], "2 changes waiting until PowerPoint closes");
@@ -576,6 +658,95 @@ mod tests {
             "1 queued change no longer fits"
         );
         assert!(show_text("d.pptx", &q).chars().count() <= SHOW_MAX);
+    }
+
+    #[test]
+    fn show_is_one_line_its_parts_apart() {
+        let mut q = Queue::default();
+        q.entries.push(Entry {
+            n: 1,
+            session: None,
+            at: 0,
+            ops: vec![json!({}), json!({})],
+            lines: vec![
+                "set_text: slide 256 #3: text set, 1 paragraph".into(),
+                "add_effect: slide 256: click 2".into(),
+            ],
+            applying: None,
+            tries: 0,
+        });
+        q.unfit = vec!["rename: slide 257 #2".into()];
+        let t = show_text("d.pptx", &q);
+        assert_eq!(
+            t,
+            "Waiting until PowerPoint closes d.pptx: set_text: slide 256 #3: text set, 1 paragraph · add_effect: slide 256: click 2 · No longer fit (what the person changed stands): rename: slide 257 #2"
+        );
+        q.wait = Some("a PNG of an SVG is still being made".into());
+        assert!(show_text("d.pptx", &q)
+            .starts_with("Waiting for d.pptx (a PNG of an SVG is still being made): set_text"));
+        assert_eq!(waiting_chip(&q)["text"], "2 changes waiting to be applied");
+    }
+
+    #[test]
+    fn decks_with_only_results_neither_block_queues_nor_stay_forever() {
+        let day = 24 * 3600 * 1000;
+        let now = 100 * day;
+        let mut only = Queue::default();
+        only.tell(Some("A".into()), "done", now);
+        // Sixteen decks whose results nobody collected: a new deck still
+        // finds room to queue.
+        let mut idx = json!({});
+        for i in 0..DECKS_MAX {
+            idx = index_with(&idx, &format!("{i}.pptx"), &only, now);
+        }
+        assert!(room_for(&idx, "new.pptx"));
+        assert!(waiting_decks(&idx).is_empty());
+        // Sixteen with edits waiting: no room.
+        let mut waiting = only.clone();
+        waiting.entries.push(Entry {
+            n: 1,
+            session: None,
+            at: 0,
+            ops: vec![json!({})],
+            lines: vec![],
+            applying: None,
+            tries: 0,
+        });
+        for i in 0..DECKS_MAX {
+            idx = index_with(&idx, &format!("w{i}.pptx"), &waiting, now);
+        }
+        assert!(!room_for(&idx, "new.pptx") && room_for(&idx, "w3.pptx"));
+        // A week later the results-only decks leave the index, at the next
+        // store of any deck.
+        let later = now + 8 * day;
+        let idx2 = index_with(&idx, "w0.pptx", &waiting, later);
+        let m = idx2.as_object().unwrap();
+        assert_eq!(m.len(), DECKS_MAX, "{idx2}");
+        assert!(m.keys().all(|k| k.starts_with('w')));
+        // And past RESULT_DECKS_MAX, the oldest go.
+        let mut idx = json!({});
+        for i in 0..RESULT_DECKS_MAX + 5 {
+            let mut q = Queue::default();
+            q.tell(None, "x", now + i as u64);
+            idx = index_with(&idx, &format!("r{i}.pptx"), &q, now + i as u64);
+        }
+        let m = idx.as_object().unwrap();
+        assert_eq!(m.len(), RESULT_DECKS_MAX);
+        assert!(!m.contains_key("r0.pptx") && m.contains_key("r36.pptx"));
+        // The queue file drops results older than a week; one from a record
+        // that kept no time counts from now.
+        let mut q = Queue::default();
+        q.tell(Some("A".into()), "old", now);
+        q.tell(Some("B".into()), "new", now + 6 * day);
+        q.results.push(Outcome {
+            session: None,
+            text: "untimed".into(),
+            at: 0,
+        });
+        q.expire(now + 8 * day);
+        let texts: Vec<&str> = q.results.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["new", "untimed"]);
+        assert_eq!(q.results[1].at, now + 8 * day);
     }
 
     #[test]
@@ -599,6 +770,8 @@ mod tests {
     #[test]
     fn a_queue_survives_its_file_and_results_go_to_their_session() {
         let mut q = Queue {
+            path: Some("d.pptx".into()),
+            wait: Some("the file kept changing".into()),
             next: 3,
             ..Queue::default()
         };
@@ -609,11 +782,13 @@ mod tests {
             ops: vec![json!({"op": "rename"})],
             lines: vec!["1 rename: x".into()],
             applying: Some("f".repeat(64)),
+            tries: 2,
         });
         for i in 0..10 {
             q.tell(
                 Some(if i % 2 == 0 { "A" } else { "B" }.into()),
                 &"y".repeat(9000),
+                7 + i,
             );
         }
         assert_eq!(q.results.len(), RESULTS_MAX);
@@ -624,14 +799,14 @@ mod tests {
         assert_eq!(back.take(Some("A")).len(), 4);
         assert_eq!(back.take(Some("A")).len(), 0);
         assert_eq!(back.sessions(), vec![Some("B".to_string())]);
-        let idx = index_with(&json!({}), "d.pptx", &back);
+        let idx = index_with(&json!({}), "d.pptx", &back, 20);
         assert_eq!(waiting_decks(&idx), vec!["d.pptx".to_string()]);
         assert!(has_results(&idx, "d.pptx", Some("B")) && !has_results(&idx, "d.pptx", Some("A")));
-        let empty = index_with(&idx, "d.pptx", &Queue::default());
+        let empty = index_with(&idx, "d.pptx", &Queue::default(), 20);
         assert!(empty.as_object().unwrap().is_empty());
         let mut full = json!({});
         for i in 0..DECKS_MAX {
-            full = index_with(&full, &format!("{i}.pptx"), &back);
+            full = index_with(&full, &format!("{i}.pptx"), &back, 20);
         }
         assert!(!room_for(&full, "new.pptx") && room_for(&full, "3.pptx"));
     }
@@ -644,6 +819,7 @@ mod tests {
             size,
         };
         let u = Undo {
+            path: "talk.pptx".into(),
             sha: "a".repeat(64),
             dir: "edits/k/undo-1".into(),
             replaced: vec![k("ppt/slides/slide1.xml", "edits/k/undo-1/0.bin", 10)],

@@ -7,7 +7,11 @@ homepage = "https://github.com/martinappberg/chimaera-plugin-pptx"
 api = "0.5"
 
 [requires]
-chimaera = ">=0.78.0"
+# The first release with both plugin API 0.5 (v0.78.0) and the agent-plugin
+# `version` key below (chimaera #422, unreleased when this was written and
+# expected as v0.79.0: confirm the number on the releases page before this
+# plugin is released). A daemon without #422 refuses that key.
+chimaera = ">=0.79.0"
 
 [access]
 files = "read"
@@ -82,10 +86,12 @@ summary = "The decks skill gives claude and codex the same themes and guide outs
 [recommends.agent_plugins.claude]
 id = "decks@chimaera-plugin-pptx"
 marketplace = "martinappberg/chimaera-plugin-pptx"
+version = "0.3.0"
 
 [recommends.agent_plugins.codex]
 id = "decks@chimaera-plugin-pptx"
 marketplace = "martinappberg/chimaera-plugin-pptx"
+version = "0.3.0"
 
 [release]
 github = "martinappberg/chimaera-plugin-pptx"
