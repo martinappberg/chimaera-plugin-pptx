@@ -98,6 +98,33 @@ pub fn pick(spec: &str, deck: &Deck) -> Result<Vec<usize>, String> {
 }
 
 /// Cut a text to `max` bytes at a line, saying what was cut.
+/// How the two closing lines that ask for a render begin (`deck_edit` after
+/// a write, `check_deck` of a file changed since the session's render).
+pub const RENDER_LINES: [&str; 2] = [
+    "Not rendered since this change: ",
+    "The file changed since you last rendered it: ",
+];
+
+/// `bound`, but an answer whose last line asks for a render keeps that line:
+/// it is the one an agent must not lose to a long answer.
+pub fn bound_end(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    if let Some((rest, last)) = text.trim_end_matches('\n').rsplit_once('\n') {
+        if RENDER_LINES.iter().any(|m| last.starts_with(m)) {
+            let mut t = bound(rest, max.saturating_sub(last.len() + 2));
+            if !t.ends_with('\n') {
+                t.push('\n');
+            }
+            t.push_str(last);
+            t.push('\n');
+            return t;
+        }
+    }
+    bound(text, max)
+}
+
 pub fn bound(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -1612,6 +1639,28 @@ pub fn answer_of(
 
 #[cfg(test)]
 mod tests {
+    /// A long answer is cut in its middle, never at the line that asks for
+    /// a render; an answer without one is cut as before.
+    #[test]
+    fn a_cut_answer_keeps_its_closing_render_line() {
+        let body = "a line of the answer\n".repeat(200);
+        for last in super::RENDER_LINES {
+            let t = format!(
+                "{body}{last}render_slides {{\"path\": \"d.pptx\"}} and look before you answer.\n"
+            );
+            let cut = super::bound_end(&t, 1000);
+            assert!(cut.len() <= 1000, "{}", cut.len());
+            assert!(cut.contains("… cut here: "), "{cut}");
+            assert!(
+                cut.ends_with("and look before you answer.\n")
+                    && cut.lines().last().unwrap().starts_with(last),
+                "{cut}"
+            );
+            assert_eq!(super::bound_end(&t, t.len()), t);
+        }
+        assert_eq!(super::bound_end(&body, 1000), super::bound(&body, 1000));
+    }
+
     use super::*;
     use crate::{pptx, zip};
 

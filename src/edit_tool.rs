@@ -248,7 +248,7 @@ pub enum Answer {
 
 impl Answer {
     fn led(self, head: &str) -> Answer {
-        let b = |t: String| read::bound(&format!("{head}{t}"), read::ANSWER_MAX);
+        let b = |t: String| read::bound_end(&format!("{head}{t}"), read::ANSWER_MAX);
         match self {
             Answer::Text(t) => Answer::Text(b(t)),
             Answer::Error(t) => Answer::Error(b(t)),
@@ -652,15 +652,17 @@ fn changed_parts(c: &Changes) -> Vec<String> {
 /// The last line of an answer that wrote the file: no picture the agent has
 /// seen is of this file, and the moment to say so is now (in agent runs the
 /// last small change of a turn went unlooked at, though the description asks
-/// for a look). It names the slides whose own part or relationships the
-/// edit changed, by position as `render_slides` takes them, when they are
-/// few enough to be shown at full size; else the whole deck.
+/// for a look). It gives the call: the slides whose own part or
+/// relationships the edit changed, by position as `slides` takes them, and
+/// those of them that have clicks by id with `builds` (click by click), when
+/// they are few enough for one answer each; else the whole deck. An edit
+/// of speaker notes alone changes no picture and gets no line (`visible`).
 fn look_line(path: &str, parts: &[String], after: Option<&Deck>) -> String {
     let rels = |part: &str| match part.rsplit_once('/') {
         Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
         None => format!("_rels/{part}.rels"),
     };
-    let slides: Vec<String> = after
+    let changed: Vec<&crate::pptx::Slide> = after
         .map(|d| {
             d.slides
                 .iter()
@@ -668,19 +670,59 @@ fn look_line(path: &str, parts: &[String], after: Option<&Deck>) -> String {
                     let r = rels(&s.part);
                     parts.iter().any(|n| *n == s.part || *n == r)
                 })
-                .map(|s| s.n.to_string())
                 .collect()
         })
         .unwrap_or_default();
-    let which = if slides.is_empty() || slides.len() > LOOK_MAX {
-        String::new()
+    let p = json!(path);
+    let list = |v: &[String]| v.join(",");
+    // A position is a page of the render only while no hidden slide comes
+    // before it: an older LibreOffice leaves hidden slides out of the PDF.
+    let last = changed.iter().map(|s| s.n).max().unwrap_or(0);
+    let hidden_before = after.is_some_and(|d| d.slides.iter().any(|s| s.hidden && s.n < last));
+    let call = if changed.is_empty() || changed.len() > LOOK_MAX || hidden_before {
+        format!("render_slides {{\"path\": {p}}}")
     } else {
-        format!(", \"slides\": \"{}\"", slides.join(","))
+        let built: Vec<String> = changed
+            .iter()
+            .filter(|s| s.timeline.clicks() > 0)
+            .map(|s| format!("id:{}", s.id))
+            .collect();
+        let plain: Vec<String> = changed
+            .iter()
+            .filter(|s| s.timeline.clicks() == 0)
+            .map(|s| s.n.to_string())
+            .collect();
+        if built.is_empty() || built.len() > crate::builds::SLIDES_MAX {
+            let all: Vec<String> = changed.iter().map(|s| s.n.to_string()).collect();
+            format!(
+                "render_slides {{\"path\": {p}, \"slides\": \"{}\"}}",
+                list(&all)
+            )
+        } else {
+            let clicks = format!(
+                "render_slides {{\"path\": {p}, \"builds\": \"{}\"}} (click by click)",
+                list(&built)
+            );
+            if plain.is_empty() {
+                clicks
+            } else {
+                format!(
+                    "render_slides {{\"path\": {p}, \"slides\": \"{}\"}}, {clicks}",
+                    list(&plain)
+                )
+            }
+        }
     };
-    format!(
-        "Not rendered since this change: render_slides {{\"path\": {}{which}}} and look before you answer.\n",
-        json!(path)
-    )
+    format!("Not rendered since this change: {call} and look before you answer.\n")
+}
+
+/// Whether an edit changed anything a render shows: every operation that
+/// ran but `set_notes`.
+fn visible(applied: &Applied) -> bool {
+    applied
+        .ends
+        .iter()
+        .any(|(name, end)| matches!(end, End::Done(_)) && name != "set_notes")
 }
 
 /// What an answer says of the operations.
@@ -743,10 +785,10 @@ fn body(applied: &Applied, after: &Deck, queued: bool, path: &str) -> Body {
         let clicks = s.timeline.clicks();
         if clicks > 0 {
             // The last click's reference: the slide fully built; the others
-            // differ only in the number.
+            // differ only in the number. The call that renders the clicks is
+            // the answer's last line, once, after a write (`look_line`).
             b.text.push_str(&format!(
-                "  See each click: render_slides {{\"path\": {}, \"builds\": \"id:{id}\"}}; show the person: {} (click=0 to {clicks}, one per line)\n",
-                crate::timing::quote(path),
+                "  Show the person each click: {} (click=0 to {clicks}, one per line)\n",
                 crate::builds::show_embed(
                     path,
                     &format!("slide {id} after click {clicks}"),
@@ -1030,7 +1072,11 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         }
         let key = crate::plugin::key(path);
         let kept = keep_for_undo(h, path, &key, &pkg, &changes, &loaded.sha);
-        let look = look_line(path, &changed_parts(&changes), Some(&after));
+        let look = if visible(&applied) {
+            look_line(path, &changed_parts(&changes), Some(&after))
+        } else {
+            String::new()
+        };
         let edit = package_edit(changes, &note_of(&applied, "deck_edit: "));
         drop(pkg);
         match h.package_write(path, None, Some(&loaded.sha), &edit) {
@@ -1258,10 +1304,10 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
     if matches!(source, Source::Theme(_)) {
         h.ensure_themes();
     }
-    let changes = pkg.changes();
-    let look = look_line(path, &changed_parts(&changes), Some(&after));
+    // Every slide of a new deck is unseen, the template's own too.
+    let look = look_line(path, &[], None);
     let edit = package_edit(
-        changes,
+        pkg.changes(),
         &note_of(&applied, &format!("deck_edit: a new deck from {label}; ")),
     );
     match h.package_write(path, Some(&from), None, &edit) {
@@ -2929,7 +2975,7 @@ mod tests {
         );
         assert!(t.contains("Slide 256's timeline now:"), "{t}");
         assert!(
-            t.ends_with("Undo: deck_edit {\"path\": \"talk.pptx\", \"undo\": true}, while the file stays as it is now.\nNot rendered since this change: render_slides {\"path\": \"talk.pptx\", \"slides\": \"1\"} and look before you answer.\n"),
+            t.ends_with("Undo: deck_edit {\"path\": \"talk.pptx\", \"undo\": true}, while the file stays as it is now.\nNot rendered since this change: render_slides {\"path\": \"talk.pptx\", \"builds\": \"id:256\"} (click by click) and look before you answer.\n"),
             "{t}"
         );
         assert!(f.part(SLIDE).contains("name=\"Heading\""));
@@ -3126,7 +3172,7 @@ mod tests {
         assert_eq!(t.matches("Not rendered").count(), 1, "{t}");
         assert!(
             t.ends_with(&format!(
-                "{LINE}, \"slides\": \"1\"}} and look before you answer.\n"
+                "{LINE}, \"builds\": \"id:256\"}} (click by click) and look before you answer.\n"
             )),
             "{t}"
         );
@@ -3139,26 +3185,92 @@ mod tests {
         assert!(!q.contains("Not rendered"), "{q}");
     }
 
-    /// The line names the slides whose part or relationships changed, by
-    /// position; none (an order change) or more than a full-size answer
-    /// shows, and it asks for the deck.
+    /// The line names the slides whose part or relationships changed: by
+    /// position with `slides`, those with clicks by id with `builds`; none
+    /// (an order change) or more than one answer shows, and it asks for the
+    /// deck.
     #[test]
-    fn the_render_line_names_the_changed_slides_by_position() {
-        let deck = edit::testkit::pkg_of(&edit::testkit::corpus("emphasis"))
+    fn the_render_line_names_the_changed_slides_and_their_clicks() {
+        const END: &str = " and look before you answer.\n";
+        let mut deck = edit::testkit::pkg_of(&edit::testkit::corpus("emphasis"))
             .deck()
             .unwrap();
-        let (a, b) = (&deck.slides[0], &deck.slides[1]);
-        let rels = "ppt/slides/_rels/".to_string() + b.part.rsplit('/').next().unwrap() + ".rels";
-        let t = look_line("a \"b\".pptx", &[a.part.clone(), rels], Some(&deck));
+        assert!(deck.slides.len() == 4 && deck.slides.iter().all(|s| s.timeline.clicks() > 0));
+        // More slides with clicks than one builds answer shows: by position.
+        let four: Vec<String> = deck.slides.iter().map(|s| s.part.clone()).collect();
+        assert!(four.len() > crate::builds::SLIDES_MAX);
         assert_eq!(
-            t,
-            "Not rendered since this change: render_slides {\"path\": \"a \\\"b\\\".pptx\", \"slides\": \"1,2\"} and look before you answer.\n"
+            look_line("d.pptx", &four, Some(&deck)),
+            format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\", \"slides\": \"1,2,3,4\"}}{END}")
         );
-        let order = look_line("d.pptx", &["ppt/presentation.xml".into()], Some(&deck));
-        assert!(order.contains("{\"path\": \"d.pptx\"} and look"), "{order}");
-        let all: Vec<String> = deck.slides.iter().map(|s| s.part.clone()).collect();
-        let many = look_line("d.pptx", &all, Some(&deck));
-        assert_eq!(many.contains("\"slides\""), all.len() <= LOOK_MAX, "{many}");
+        // Slide 1 without clicks, slides 2 to 4 with.
+        deck.slides[0].timeline.steps.clear();
+        let part = |n: usize| deck.slides[n].part.clone();
+        let rels = |n: usize| {
+            "ppt/slides/_rels/".to_string() + part(n).rsplit('/').next().unwrap() + ".rels"
+        };
+        let id = |n: usize| deck.slides[n].id;
+        // A plain slide, found by its relationships part: by position.
+        assert_eq!(
+            look_line("a \"b\".pptx", &[rels(0)], Some(&deck)),
+            format!("Not rendered since this change: render_slides {{\"path\": \"a \\\"b\\\".pptx\", \"slides\": \"1\"}}{END}")
+        );
+        // A slide with clicks: click by click, by id.
+        assert_eq!(
+            look_line("d.pptx", &[part(1)], Some(&deck)),
+            format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\", \"builds\": \"id:{}\"}} (click by click){END}", id(1))
+        );
+        // Both kinds: both calls, one line.
+        let both = look_line("d.pptx", &[part(0), part(2)], Some(&deck));
+        assert_eq!(
+            both,
+            format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\", \"slides\": \"1\"}}, render_slides {{\"path\": \"d.pptx\", \"builds\": \"id:{}\"}} (click by click){END}", id(2))
+        );
+        assert_eq!(both.lines().count(), 1);
+        // No slide's own part (an order change), or no deck (an undo): the deck.
+        for t in [
+            look_line("d.pptx", &["ppt/presentation.xml".into()], Some(&deck)),
+            look_line("d.pptx", &[], None),
+        ] {
+            assert_eq!(
+                t,
+                format!(
+                    "Not rendered since this change: render_slides {{\"path\": \"d.pptx\"}}{END}"
+                )
+            );
+        }
+        // A hidden slide before a named one: a position may not be the
+        // render's page, so the deck. A changed slide that is itself the
+        // hidden one keeps its position.
+        let (p1, p2) = (part(0), part(2));
+        deck.slides[1].hidden = true;
+        assert_eq!(
+            look_line("d.pptx", &[p2], Some(&deck)),
+            format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\"}}{END}")
+        );
+        assert!(look_line("d.pptx", &[p1], Some(&deck)).contains("\"slides\": \"1\""));
+        // Speaker notes change no picture; anything else does.
+        let ran = |names: &[&str]| Applied {
+            ends: names
+                .iter()
+                .map(|n| (n.to_string(), End::Done(edit::Done::line("x"))))
+                .collect(),
+        };
+        assert!(!visible(&ran(&["set_notes", "set_notes"])));
+        assert!(visible(&ran(&["set_notes", "set_text"])));
+        assert!(!visible(&Applied {
+            ends: vec![("set_text".into(), End::Left("changed".into()))]
+        }));
+        // More changed slides than one answer shows at full size: the deck.
+        let wide = edit::testkit::pkg_of(&edit::testkit::corpus("transitions"))
+            .deck()
+            .unwrap();
+        let every: Vec<String> = wide.slides.iter().map(|s| s.part.clone()).collect();
+        assert!(every.len() > LOOK_MAX);
+        assert_eq!(
+            look_line("d.pptx", &every, Some(&wide)),
+            format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\"}}{END}")
+        );
     }
 
     #[test]
@@ -3880,7 +3992,7 @@ mod tests {
             .skip(1)
             .take_while(|l| l.starts_with("  "))
             .map(|l| l.trim().to_string())
-            .filter(|l| !l.starts_with("See each click: "))
+            .filter(|l| !l.starts_with("Show the person each click: "))
             .collect()
     }
 
@@ -3936,7 +4048,7 @@ mod tests {
         assert_eq!(on(copy, "5"), 0);
         assert_eq!(timeline_in(&t, 258), read::timeline_lines(copy));
         assert!(
-            t.contains("  See each click: render_slides {\"path\": \"talk.pptx\", \"builds\": \"id:258\"}; show the person: ![slide 258 after click 5](talk.pptx#slide=id:258&click=5) (click=0 to 5, one per line)\n"),
+            t.contains("  Show the person each click: ![slide 258 after click 5](talk.pptx#slide=id:258&click=5) (click=0 to 5, one per line)\n"),
             "{t}"
         );
         // The picture's bytes, in place.
