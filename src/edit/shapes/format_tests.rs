@@ -774,9 +774,10 @@ fn the_formatting_digest_guards_paragraph_properties() {
     let (sa, sb) = (&a.slides[0].shapes[1], &b.slides[0].shapes[1]);
     assert_eq!(sa.format, sb.format, "the runs did not change");
     assert!(crate::snapshot::ShapeSnap::format_changed(sa, sb));
-    // A stored snapshot without the field: no change.
+    // A stored snapshot without the fields: no change.
     let mut old = sa.clone();
     old.paras = None;
+    old.spacing = None;
     assert!(!crate::snapshot::ShapeSnap::format_changed(&old, sb));
     for (op, p) in [
         (
@@ -790,6 +791,18 @@ fn the_formatting_digest_guards_paragraph_properties() {
         (
             json!({"op": "format_text", "shape": "256/3", "paras": 2, "underline": true}),
             1,
+        ),
+        (
+            json!({"op": "format_text", "shape": "256/3", "paras": 2, "line_spacing": 1.5}),
+            0,
+        ),
+        (
+            json!({"op": "format_text", "shape": "256/3", "paras": 2, "space_before": 6}),
+            0,
+        ),
+        (
+            json!({"op": "format_text", "shape": "256/3", "paras": 2, "space_after": 6}),
+            0,
         ),
     ] {
         let mut q = pkg_of(&corpus("paragraphs"));

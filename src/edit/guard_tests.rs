@@ -454,8 +454,14 @@ fn a_word_the_person_made_bold_is_kept() {
         "<a:t>one two</a:t></a:r>",
         &format!("<a:t>one </a:t></a:r><a:r>{bold}<a:t>two</a:t></a:r>"),
     );
-    // Not a line of the change block: only a reason to keep the text.
-    assert!(snapshot::changes(&seen, &snap(&pkg)).is_empty());
+    // One line of the change block, and a reason to keep the text.
+    let all = snapshot::changes(&seen, &snap(&pkg));
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(
+        all[0].starts_with(&format!("slide {id} #{shape} "))
+            && all[0].ends_with(" text formatting changed (bullets, level, alignment, spacing or the look of its runs): deck_read shows it"),
+        "{all:?}"
+    );
     let a = agent(
         &mut pkg,
         json!([{"op": "set_text", "shape": format!("{id}/{shape}"), "text": "mine"}]),
@@ -1260,6 +1266,152 @@ fn the_change_report_names_the_paragraph_and_quotes_it_whole() {
         lines[0].starts_with("slide 259 #3 \"Text Placeholder 2\" text \""),
         "{}",
         lines[0]
+    );
+}
+
+#[test]
+fn one_inserted_or_removed_paragraph_is_one_line() {
+    let before = snap(&pkg_of(&theme_sample("academic")));
+    let mut pkg = pkg_of(&theme_sample("academic"));
+    plain(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "259/3", "para": 2, "insert": true, "text": "A new second point"}]),
+    );
+    let after = snap(&pkg);
+    let who = "slide 259 #3 \"Text Placeholder 2\"";
+    assert_eq!(
+        snapshot::changes(&before, &after),
+        [format!("{who} ¶2 added: \"A new second point\"")]
+    );
+    assert_eq!(
+        snapshot::changes(&after, &before),
+        [format!("{who} ¶2 removed")]
+    );
+    // ¶2 reworded and a paragraph inserted after it: the middle only.
+    let mut q = pkg_of(&theme_sample("academic"));
+    plain(
+        &mut q,
+        json!([{"op": "set_text", "shape": "259/3", "para": 2, "text": "Reworded"},
+               {"op": "set_text", "shape": "259/3", "para": 3, "insert": true, "text": "Inserted"}]),
+    );
+    assert_eq!(
+        snapshot::changes(&before, &snap(&q)),
+        [
+            format!("{who} ¶2 changed: now \"Reworded\""),
+            format!("{who} ¶3 added: \"Inserted\"")
+        ]
+    );
+}
+
+#[test]
+fn a_formatting_change_is_one_line_naming_the_shape() {
+    let before = snap(&pkg_of(&theme_sample("academic")));
+    let line = "slide 259 #3 \"Text Placeholder 2\" text formatting changed (bullets, level, alignment, spacing or the look of its runs): deck_read shows it";
+    for op in [
+        json!({"op": "format_text", "shape": "259/3", "paras": 2, "bold": true}),
+        json!({"op": "format_text", "shape": "259/3", "paras": 2, "align": "center"}),
+        json!({"op": "format_text", "shape": "259/3", "paras": 2, "line_spacing": 1.5}),
+        json!({"op": "format_text", "shape": "259/3", "paras": 2, "space_before": 12}),
+    ] {
+        let mut pkg = pkg_of(&theme_sample("academic"));
+        plain(&mut pkg, json!([op.clone()]));
+        assert_eq!(snapshot::changes(&before, &snap(&pkg)), [line], "{op}");
+    }
+    // A text change says the text, not the formatting too.
+    let mut pkg = pkg_of(&theme_sample("academic"));
+    plain(
+        &mut pkg,
+        json!([{"op": "format_text", "shape": "259/3", "paras": 2, "bold": true},
+               {"op": "set_text", "shape": "259/3", "para": 3, "text": "Other"}]),
+    );
+    let all = snapshot::changes(&before, &snap(&pkg));
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].contains("¶3 changed"), "{all:?}");
+}
+
+#[test]
+fn a_persons_spacing_and_indents_are_guarded() {
+    let part = |pkg: &Pkg| part_of(pkg, 256);
+    // Line spacing on ¶3: the agent's line spacing stands down.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    let p = part(&pkg);
+    edit_part(
+        &mut pkg,
+        &p,
+        "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Third",
+        "<a:p><a:pPr><a:lnSpc><a:spcPct val=\"150000\"/></a:lnSpc></a:pPr><a:r><a:rPr sz=\"2800\"/><a:t>Third",
+    );
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "format_text", "shape": "256/3", "paras": 3, "line_spacing": 1.2}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(
+        left(&a, 0).contains("its text formatting changed"),
+        "{}",
+        left(&a, 0)
+    );
+    // A look stored before the field: no change, no conflict.
+    let mut old = seen.clone();
+    let now = snap(&pkg);
+    for s in old.slides.iter_mut() {
+        for x in s.shapes.iter_mut() {
+            assert!(x.spacing.is_some());
+            x.spacing = None;
+        }
+    }
+    assert!(snapshot::changes(&old, &now).is_empty());
+    for t in every_touch(&old) {
+        assert_eq!(conflict(&old, &now, &t), None, "{t:?}");
+    }
+    // A custom hang on ¶3: the agent's "no bullets" stands down.
+    for to in [" marL=\"457200\" indent=\"-228600\"", " indent=\"0\""] {
+        let mut pkg = pkg_of(&corpus("paragraphs"));
+        let seen = snap(&pkg);
+        let p = part(&pkg);
+        edit_part(
+            &mut pkg,
+            &p,
+            "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Third",
+            &format!("<a:p><a:pPr{to}/><a:r><a:rPr sz=\"2800\"/><a:t>Third"),
+        );
+        let a = agent(
+            &mut pkg,
+            json!([{"op": "format_text", "shape": "256/3", "bullets": "none"}]),
+            &seen,
+        )
+        .unwrap();
+        assert!(
+            left(&a, 0).contains("its text formatting changed"),
+            "{to}: {}",
+            left(&a, 0)
+        );
+    }
+    // Space before and after as PowerPoint writes them, and the agent's
+    // own equal spacing: one digest.
+    let mut a = pkg_of(&corpus("paragraphs"));
+    let p = part(&a);
+    edit_part(
+        &mut a,
+        &p,
+        "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Third",
+        "<a:p><a:pPr><a:spcBef><a:spcPts val=\"1200\"/></a:spcBef><a:spcAft><a:spcPts val=\"600\"/></a:spcAft></a:pPr><a:r><a:rPr sz=\"2800\"/><a:t>Third",
+    );
+    let mut b = pkg_of(&corpus("paragraphs"));
+    plain(
+        &mut b,
+        json!([{"op": "format_text", "shape": "256/3", "paras": 3, "space_before": 12, "space_after": 6}]),
+    );
+    let (sa, sb) = (snap(&a), snap(&b));
+    assert_eq!(
+        sa.slides[0].shapes[1].spacing,
+        sb.slides[0].shapes[1].spacing
+    );
+    assert_ne!(
+        sa.slides[0].shapes[1].spacing,
+        snap(&pkg_of(&corpus("paragraphs"))).slides[0].shapes[1].spacing
     );
 }
 

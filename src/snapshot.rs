@@ -51,6 +51,9 @@ pub struct ShapeSnap {
     /// Each paragraph's text hashed (`PARA_HASHES_MAX` at most; the last
     /// one holds the rest): which paragraph a person changed.
     pub para_hashes: Option<Vec<u64>>,
+    /// Its paragraphs' own line spacing, space before and after, left
+    /// margin and indent, hashed.
+    pub spacing: Option<u64>,
     /// Each paragraph's text as the deck in hand has it (cut at
     /// `PARA_TEXT_MAX`, `PARA_HASHES_MAX` at most): what a change report
     /// quotes. Never stored, and no part of a comparison.
@@ -108,9 +111,12 @@ impl ShapeSnap {
     pub fn cells_changed(a: &ShapeSnap, b: &ShapeSnap) -> bool {
         !both_same(&a.cells, &b.cells)
     }
-    /// Its run formatting changed.
+    /// Its text's formatting changed: its runs' look, its paragraphs'
+    /// level, alignment and bullets, or their spacing and indents.
     pub fn format_changed(a: &ShapeSnap, b: &ShapeSnap) -> bool {
-        !both_same(&a.format, &b.format) || !both_same(&a.paras, &b.paras)
+        !both_same(&a.format, &b.format)
+            || !both_same(&a.paras, &b.paras)
+            || !both_same(&a.spacing, &b.spacing)
     }
     /// A picture's image or crop changed.
     pub fn picture_changed(a: &ShapeSnap, b: &ShapeSnap) -> bool {
@@ -229,6 +235,7 @@ impl Snapshot {
                             para_hashes: Some(para_hashes(
                                 &sh.paras.iter().map(|p| p.text()).collect::<Vec<_>>(),
                             )),
+                            spacing: sh.guard.spacing,
                             para_texts: Now(sh
                                 .paras
                                 .iter()
@@ -248,7 +255,9 @@ impl Snapshot {
         }
     }
 
-    fn json(&self, with_text: bool) -> Value {
+    /// The stored form: `with_text` keeps the shapes' text excerpts,
+    /// `with_paras` the per-paragraph hashes (null in their place without).
+    fn json(&self, with_text: bool, with_paras: bool) -> Value {
         json!({
             "v": 2,
             "stamp": self.stamp,
@@ -270,17 +279,26 @@ impl Snapshot {
                     sh.rot, sh.cells.map(|h| h.to_string()), sh.format.map(|h| h.to_string()),
                     sh.image.map(|(size, crc)| json!([size, crc])), sh.crop,
                     sh.paras.map(|h| h.to_string()),
-                    sh.para_hashes.as_ref().map(|v| v.iter().map(u64::to_string).collect::<Vec<_>>()),
+                    sh.para_hashes.as_ref().filter(|_| with_paras)
+                        .map(|v| v.iter().map(u64::to_string).collect::<Vec<_>>()),
+                    sh.spacing.map(|h| h.to_string()),
                 ])).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         })
     }
 
-    /// The snapshot as stored: ≤ 2 MiB (text excerpts go first), or None.
+    /// The snapshot as stored: ≤ 2 MiB (text excerpts go first, then the
+    /// per-paragraph hashes), or None.
     pub fn to_bytes(&self) -> Option<Vec<u8>> {
-        for with_text in [true, false] {
-            let b = self.json(with_text).to_string().into_bytes();
-            if b.len() <= BYTES_MAX {
+        self.to_bytes_within(BYTES_MAX)
+    }
+
+    /// The first of the stored forms, fullest first, that fits in `max`
+    /// bytes.
+    fn to_bytes_within(&self, max: usize) -> Option<Vec<u8>> {
+        for (with_text, with_paras) in [(true, true), (false, true), (false, false)] {
+            let b = self.json(with_text, with_paras).to_string().into_bytes();
+            if b.len() <= max {
                 return Some(b);
             }
         }
@@ -350,6 +368,7 @@ impl Snapshot {
                                 })
                                 .collect()
                         }),
+                        spacing: opt(&sh[14]),
                         para_texts: Now::default(),
                     })
                     .collect(),
@@ -485,20 +504,35 @@ fn text_changes(who: &str, texts: bool, a: &ShapeSnap, b: &ShapeSnap, out: &mut 
     }
     if let (Some(ha), Some(hb)) = (&a.para_hashes, &b.para_hashes) {
         let now = |i: usize| b.para_texts.0.get(i).map(|t| timing::quote(t));
+        // Paragraphs the same at the start and at the end are no change:
+        // one inserted paragraph is one line, not every one after it.
+        let pre = ha.iter().zip(hb).take_while(|(x, y)| x == y).count();
+        let room = ha.len().min(hb.len()) - pre;
+        let post = ha
+            .iter()
+            .rev()
+            .zip(hb.iter().rev())
+            .take(room)
+            .take_while(|(x, y)| x == y)
+            .count();
+        let (old_mid, new_mid) = (ha.len() - pre - post, hb.len() - pre - post);
         let mut said = Vec::new();
         let mut more = 0usize;
-        for i in 0..ha.len().max(hb.len()) {
-            let line = match (ha.get(i), hb.get(i)) {
-                (Some(x), Some(y)) if x == y => continue,
-                (Some(_), Some(_)) => match now(i) {
+        for k in 0..old_mid.max(new_mid) {
+            // Numbered as the deck in hand has them; a removed one as it was.
+            let i = pre + k;
+            let line = if k < old_mid.min(new_mid) {
+                match now(i) {
                     Some(t) => format!("¶{} changed: now {t}", i + 1),
                     None => format!("¶{} changed", i + 1),
-                },
-                (None, Some(_)) => match now(i) {
+                }
+            } else if k < new_mid {
+                match now(i) {
                     Some(t) => format!("¶{} added: {t}", i + 1),
                     None => format!("¶{} added", i + 1),
-                },
-                _ => format!("¶{} removed", i + 1),
+                }
+            } else {
+                format!("¶{} removed", i + 1)
             };
             if said.len() < PARAS_SAID_MAX {
                 said.push(line);
@@ -549,6 +583,11 @@ fn shape_changes(slide: &str, texts: bool, a: &ShapeSnap, b: &ShapeSnap, out: &m
     }
     if a.text_hash != b.text_hash {
         text_changes(&who, texts, a, b, out);
+    } else if !ShapeSnap::cells_changed(a, b) && ShapeSnap::format_changed(a, b) {
+        // The digests are per shape: which paragraph is not known.
+        out.push(format!(
+            "{who} text formatting changed (bullets, level, alignment, spacing or the look of its runs): deck_read shows it"
+        ));
     }
     if let (Some(r), Some(s)) = (a.rect, b.rect) {
         let (r, s) = (rect_of(r), rect_of(s));
@@ -1040,6 +1079,34 @@ mod tests {
         assert_eq!(s, back);
         assert!(changes(&s, &back).is_empty());
         assert!(block(&s, &back, "now").is_none());
+    }
+
+    #[test]
+    fn each_stored_form_is_taken_exactly_when_the_fuller_one_does_not_fit() {
+        let s = Snapshot::of(&corpus("paragraphs"), "1:2");
+        let len = |t, p| s.json(t, p).to_string().len();
+        let (full, no_text, bare) = (len(true, true), len(false, true), len(false, false));
+        assert!(full > no_text && no_text > bare, "{full} {no_text} {bare}");
+        let read = |max| Snapshot::from_bytes(&s.to_bytes_within(max)?);
+        let tier = |max| {
+            read(max).map(|b| {
+                let hashes = b
+                    .slides
+                    .iter()
+                    .any(|x| x.shapes.iter().any(|sh| sh.para_hashes.is_some()));
+                (b.texts, hashes)
+            })
+        };
+        assert_eq!(tier(full), Some((true, true)));
+        assert_eq!(tier(full - 1), Some((false, true)));
+        assert_eq!(tier(no_text), Some((false, true)));
+        assert_eq!(tier(no_text - 1), Some((false, false)));
+        assert_eq!(tier(bare), Some((false, false)));
+        assert_eq!(tier(bare - 1), None);
+        // The barest form still guards the rest, and compares as the same.
+        let b = read(bare).unwrap();
+        assert!(b.slides[0].shapes.iter().all(|x| x.spacing.is_some()));
+        assert!(changes(&s, &b).is_empty() && changes(&b, &s).is_empty());
     }
 
     #[test]

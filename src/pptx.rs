@@ -318,7 +318,8 @@ pub struct Shape {
 }
 
 /// A shape's parts that `deck_edit`'s snapshot guards: a table's cell
-/// texts, its text's run formatting, a picture's image and crop.
+/// texts, its text's run formatting, its paragraphs' properties, spacing
+/// and indents, a picture's image and crop.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Guard {
     /// A table's cell texts, hashed (a graphic frame holding `a:tbl`).
@@ -328,6 +329,9 @@ pub struct Guard {
     /// Its paragraphs' own level, alignment and bullet, hashed
     /// (`para_digest`).
     pub paras: Option<u64>,
+    /// Its paragraphs' own line spacing, space before and after, left
+    /// margin and indent, hashed (`spacing_digest`).
+    pub spacing: Option<u64>,
     /// A picture's image part (`a:blip@r:embed`, resolved).
     pub image: Option<String>,
     /// That part's size and CRC-32 as the package lists them.
@@ -1541,10 +1545,12 @@ fn guard_of(n: Node, elem: &str, frame: Option<&str>, body: Option<Node>) -> Gua
             g.cells = Some(h.0);
             g.format = Some(format_digest(bodies().flat_map(|b| children(b, "p"))));
             g.paras = Some(para_digest(bodies().flat_map(|b| children(b, "p"))));
+            g.spacing = Some(spacing_digest(bodies().flat_map(|b| children(b, "p"))));
         }
     } else if let Some(b) = body {
         g.format = Some(format_digest(children(b, "p")));
         g.paras = Some(para_digest(children(b, "p")));
+        g.spacing = Some(spacing_digest(children(b, "p")));
     }
     if elem == "pic" {
         g.image = path(n, &["blipFill", "blip"])
@@ -1676,8 +1682,8 @@ fn format_digest<'a, 'i: 'a>(paras: impl Iterator<Item = Node<'a, 'i>>) -> u64 {
 /// The paragraphs' own properties `deck_edit` sets, as one number: level,
 /// alignment and bullet as each paragraph's `a:pPr` writes them; a level 0,
 /// a left alignment or an empty `a:pPr` written out is the same as none
-/// (PowerPoint's save drops an empty one), and indents are left out
-/// (PowerPoint writes them with bullets).
+/// (PowerPoint's save drops an empty one). Spacing and indents are
+/// `spacing_digest`'s.
 fn para_digest<'a, 'i: 'a>(paras: impl Iterator<Item = Node<'a, 'i>>) -> u64 {
     let mut h = Fnv::new();
     for p in paras {
@@ -1707,6 +1713,46 @@ fn para_digest<'a, 'i: 'a>(paras: impl Iterator<Item = Node<'a, 'i>>) -> u64 {
                 h.str(&t);
             }
             Some(Bullet::Picture) => h.str("buBlip"),
+        }
+    }
+    h.0
+}
+
+/// The paragraphs' own spacing and indents, as one number: `lnSpc`,
+/// `spcBef` and `spcAft` as unit and value (`spcPct` or `spcPts`), `marL`
+/// and `indent` as each paragraph's `a:pPr` writes them. A value is kept as
+/// written (an explicit 0 can override an inherited indent), and a spacing
+/// element without a readable value is none. Kept apart from `para_digest`
+/// so a snapshot stored before it lacks the field rather than differing.
+fn spacing_digest<'a, 'i: 'a>(paras: impl Iterator<Item = Node<'a, 'i>>) -> u64 {
+    let mut h = Fnv::new();
+    for p in paras {
+        h.byte(b'\n');
+        let Some(ppr) = child(p, "pPr") else {
+            continue;
+        };
+        for k in ["marL", "indent"] {
+            if let Some(v) = ppr.attribute(k) {
+                h.str(k);
+                h.byte(b'=');
+                h.str(v.trim());
+                h.byte(0);
+            }
+        }
+        for k in ["lnSpc", "spcBef", "spcAft"] {
+            let Some(s) = child(ppr, k) else {
+                continue;
+            };
+            for unit in ["spcPct", "spcPts"] {
+                if let Some(v) = child(s, unit).and_then(|u| u.attribute("val")) {
+                    h.str(k);
+                    h.byte(b'=');
+                    h.str(unit);
+                    h.byte(b':');
+                    h.str(v.trim());
+                    h.byte(0);
+                }
+            }
         }
     }
     h.0
