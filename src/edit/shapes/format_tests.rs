@@ -332,7 +332,170 @@ fn text_picks_words_and_splits_runs_at_their_ends() {
         &mut pkg,
         json!({"op": "format_text", "shape": "256/3", "text": "warm", "bold": true}),
     );
-    assert!(g.contains("\"First point\", which has no \"warm\""), "{g}");
+    assert_eq!(
+        g,
+        "slide 256 #3 \"Body\": no paragraph holds \"warm\": deck_read shows its text now"
+    );
+}
+
+/// R5: `text` without `paras` formats the paragraphs that hold it, and
+/// says which; with `paras`, every one named must hold it.
+#[test]
+fn text_without_paras_formats_the_paragraphs_that_hold_it() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let before = xml(&pkg, 256);
+    let d = ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "text": "Second", "bold": true}),
+    );
+    assert!(
+        d.line.starts_with(
+            "slide 256 #3 \"Body\": \"Second\" in ¶2 formatted (bold)"
+        ),
+        "{}",
+        d.line
+    );
+    let x = xml(&pkg, 256);
+    assert!(
+        x.contains("<a:rPr sz=\"2800\" b=\"1\"/><a:t>Second</a:t>"),
+        "{x}"
+    );
+    assert_eq!(x.matches("b=\"1\"").count(), 1, "{x}");
+    assert_eq!(
+        before.replace("<a:t>Second point</a:t>", ""),
+        x.replace(
+            "<a:t>Second</a:t></a:r><a:r><a:rPr sz=\"2800\"/><a:t> point</a:t>",
+            ""
+        )
+        .replace("<a:rPr sz=\"2800\" b=\"1\"/>", "<a:rPr sz=\"2800\"/>")
+    );
+    let d = ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "text": "point", "italic": true}),
+    );
+    assert!(
+        d.line.contains("\"point\" in ¶1-3 formatted (italic)"),
+        "{}",
+        d.line
+    );
+    let d = ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "text": "ir", "underline": true}),
+    );
+    assert!(d.line.contains("\"ir\" in ¶1, ¶3 formatted"), "{}", d.line);
+    // With `paras`, a named paragraph without it is refused as before.
+    let g = gone(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "paras": [1, 2], "text": "ir", "bold": true}),
+    );
+    assert!(
+        g.contains("¶2 holds \"Second point\", which has no \"ir\""),
+        "{g}"
+    );
+    // A table cell the same.
+    let mut pkg = pkg_of(&corpus("objects"));
+    let d = ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "cell": [1, 2], "text": "c2", "bold": true}),
+    );
+    assert_eq!(
+        d.line,
+        "slide 256 #3 \"Table\": \"c2\" in cell 1,2 ¶1 formatted: bold"
+    );
+    let g = gone(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "cell": [1, 2], "text": "zz", "bold": true}),
+    );
+    assert_eq!(
+        g,
+        "slide 256 #3 \"Table\" cell 1,2: no paragraph holds \"zz\": deck_read shows its text now"
+    );
+}
+
+/// R10: a paragraph-property edit whose splices collide is refused, not
+/// dropped while the line says "formatted". (Two spaces before an
+/// attribute, which PowerPoint never writes: the new `lvl` lands inside
+/// the dropped `indent`'s span.)
+#[test]
+fn a_paragraph_property_edit_that_cannot_splice_is_refused() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let part = part_of(&pkg, 256);
+    let x = xml(&pkg, 256);
+    let at = x.find("<a:p><a:r><a:rPr sz=\"2800\"/><a:t>First").unwrap() + "<a:p>".len();
+    let mut y = x.clone();
+    y.insert_str(at, "<a:pPr marL=\"0\"  indent=\"0\"/>");
+    pkg.set(&part, y.into_bytes()).unwrap();
+    pkg.deck().unwrap();
+    let b = bad(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "paras": 1, "bullets": "layout", "level": 2}),
+    );
+    assert!(
+        b.starts_with("a paragraph's properties could not be changed (edits overlap"),
+        "{b}"
+    );
+}
+
+/// R11: a bullet is never a character XML 1.0 forbids or a Unicode
+/// noncharacter.
+#[test]
+fn a_bullet_is_never_a_character_xml_forbids_or_a_noncharacter() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    for c in [
+        // Controls XML 1.0 forbids (and tab, LF, CR, which are white space).
+        "\u{0}",
+        "\u{1}",
+        "\u{8}",
+        "\u{B}",
+        "\u{C}",
+        "\u{1F}",
+        "\t",
+        "\n",
+        "\r",
+        // Other controls.
+        "\u{7F}",
+        "\u{85}",
+        "\u{9F}",
+        // U+FFFE and U+FFFF, which XML 1.0 forbids.
+        "\u{FFFE}",
+        "\u{FFFF}",
+        // The noncharacter block.
+        "\u{FDD0}",
+        "\u{FDE7}",
+        "\u{FDEF}",
+        // Every plane's last two.
+        "\u{1FFFE}",
+        "\u{1FFFF}",
+        "\u{AFFFE}",
+        "\u{10FFFE}",
+        "\u{10FFFF}",
+    ] {
+        let b = bad(
+            &mut pkg,
+            json!({"op": "format_text", "shape": "256/3", "bullets": c}),
+        );
+        assert!(b.contains("one character"), "{c:?}: {b}");
+        let b = bad(
+            &mut pkg,
+            json!({"op": "set_text", "shape": "256/3", "text": [{"text": "x", "bullets": c}]}),
+        );
+        assert!(b.contains("one character"), "{c:?}: {b}");
+    }
+    // Their neighbours are bullets.
+    for c in [
+        "\u{FDCF}",
+        "\u{FDF0}",
+        "\u{FFFD}",
+        "\u{1FFFD}",
+        "\u{10FFFD}",
+    ] {
+        let mut p = pkg.clone();
+        ok(
+            &mut p,
+            json!({"op": "format_text", "shape": "256/3", "bullets": c}),
+        );
+        assert!(xml(&p, 256).contains(&format!("<a:buChar char=\"{c}\"/>")));
+    }
 }
 
 #[test]

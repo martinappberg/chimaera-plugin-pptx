@@ -16,6 +16,14 @@
 //! the same. The hanging indent's left margin (`marL`, which the object
 //! model left out, so the bullet hung outside the box) and the bullet's
 //! `a:buFont` are the Bullets button's, as the masters write them.
+//!
+//! `bullets: "none"`: PowerPoint, through scripting, wrote `a:buNone` alone
+//! in a body placeholder. This code writes that, and also `marL="0"
+//! indent="0"` when the paragraph would otherwise keep a hanging indent
+//! (its own, or one it inherits), which is what PowerPoint's own Bullets
+//! button leaves and what looks right: the text starts at the margin
+//! instead of hanging from a bullet that is no longer there. That part is
+//! mirrored from the Bullets button, not recorded.
 
 use std::ops::Range;
 
@@ -398,9 +406,20 @@ fn bullets_arg(s: &str) -> Option<Bullets> {
     }
     let mut it = s.chars();
     match (it.next(), it.next()) {
-        (Some(c), None) if !c.is_control() && !c.is_whitespace() => Some(Bullets::Char(c)),
+        (Some(c), None) if bullet_char_ok(c) => Some(Bullets::Char(c)),
         _ => None,
     }
+}
+
+/// A character a bullet may be: not white space, not a control character
+/// (which covers every character XML 1.0 forbids below U+0020; a lone
+/// surrogate cannot be a Rust `char`), and not a Unicode noncharacter
+/// (U+FDD0 to U+FDEF and every code point ending in FFFE or FFFF, U+FFFE
+/// and U+FFFF among them, which XML 1.0 forbids too).
+fn bullet_char_ok(c: char) -> bool {
+    let u = u32::from(c);
+    let nonchar = (0xFDD0..=0xFDEF).contains(&u) || u & 0xFFFE == 0xFFFE;
+    !c.is_control() && !c.is_whitespace() && !nonchar
 }
 
 pub(crate) fn colour_arg(c: &str) -> Option<Colour> {
@@ -579,7 +598,7 @@ fn num_attr(n: Node, k: &str) -> Option<i64> {
 }
 
 /// The splices that set `f`'s paragraph properties on paragraph `p`.
-fn ppr_splices(xml: &str, p: Node, a: &str, f: &Fmt, res: Resolved) -> Vec<Splice> {
+fn ppr_splices(xml: &str, p: Node, a: &str, f: &Fmt, res: Resolved) -> Result<Vec<Splice>, Fail> {
     let ppr = kid(p, NS_A, "pPr");
     let level = f
         .level
@@ -702,17 +721,22 @@ fn ppr_splices(xml: &str, p: Node, a: &str, f: &Fmt, res: Resolved) -> Vec<Splic
             // One splice for the element: one left with nothing in it is
             // written as PowerPoint writes an empty one.
             let sp = edit_el(xml, n, PPR_ATTRS, &attrs, PPR_KIDS, &drop, add);
-            match edited(xml, n.range(), sp) {
-                Ok(t) if t == format!("<{a}pPr></{a}pPr>") => {
-                    vec![Splice::new(n.range(), format!("<{a}pPr/>"))]
-                }
-                Ok(t) => vec![Splice::new(n.range(), t)],
-                Err(_) => Vec::new(),
-            }
+            // A failed splice is never dropped: the line would say
+            // "formatted" for a paragraph left as it was.
+            let t = edited(xml, n.range(), sp).map_err(|e| {
+                Fail::Bad(format!(
+                    "a paragraph's properties could not be changed ({e}): format it in PowerPoint"
+                ))
+            })?;
+            Ok(if t == format!("<{a}pPr></{a}pPr>") {
+                vec![Splice::new(n.range(), format!("<{a}pPr/>"))]
+            } else {
+                vec![Splice::new(n.range(), t)]
+            })
         }
         None => {
             if attrs.iter().all(|(_, v)| v.is_none()) && add.is_empty() {
-                return Vec::new();
+                return Ok(Vec::new());
             }
             let mut s = format!("<{a}pPr");
             for (k, v) in &attrs {
@@ -730,7 +754,7 @@ fn ppr_splices(xml: &str, p: Node, a: &str, f: &Fmt, res: Resolved) -> Vec<Splic
                 }
                 s.push_str(&format!("</{a}pPr>"));
             }
-            vec![Splice::insert(start_tag(xml, p).end, s)]
+            Ok(vec![Splice::insert(start_tag(xml, p).end, s)])
         }
     }
 }
@@ -955,7 +979,7 @@ fn para_splices(
             };
             let doc = Document::parse(&open).map_err(|e| Fail::Bad(e.to_string()))?;
             let np = doc.root_element();
-            let sp = ppr_splices(&open, np, &a, f, res);
+            let sp = ppr_splices(&open, np, &a, f, res)?;
             let made = splice(&open, sp)?;
             let inner_from = made.find('>').map_or(0, |i| i + 1);
             let inner_to = made.rfind("</").unwrap_or(made.len());
@@ -969,7 +993,7 @@ fn para_splices(
     }
     let mut out = Vec::new();
     if f.has_para() {
-        out.extend(ppr_splices(xml, p, &a, f, res));
+        out.extend(ppr_splices(xml, p, &a, f, res)?);
     }
     if f.has_char() {
         let cf = f.chars_only();
@@ -1236,25 +1260,52 @@ pub fn format_text(cx: &mut Cx, a: &Value) -> Result<crate::edit::Done, Fail> {
         ));
     }
     let r = cx.shape_arg(a, "shape")?;
-    let (count, me) = {
+    // The paragraphs, and which hold `text`.
+    let (count, holds, me) = {
         let (at, xml) = cx.slide_xml(r.slide)?;
         let s = shape_at(&at.part, &xml, &r)?;
         let me = super::who(r.slide, &s);
         let doc = parse(&at.part, &xml)?;
         let node = node_at(&doc, &s.range).ok_or_else(|| Fail::Bad("the shape moved".into()))?;
         let body = body_of(&doc, node, &s, cell, &me)?;
-        (kids(body, NS_A, "p").count(), me)
+        let holds: Vec<bool> = match text {
+            Some(w) => kids(body, NS_A, "p")
+                .map(|p| para_text(p).contains(w))
+                .collect(),
+            None => Vec::new(),
+        };
+        (kids(body, NS_A, "p").count(), holds, me)
     };
     if count == 0 {
         return Err(Fail::Bad(format!(
             "{me}: it has no text yet: set_text first"
         )));
     }
-    let picked = paras_pick(a, count, &me)?;
+    let mut picked = paras_pick(a, count, &me)?;
+    // `text` without `paras`: the paragraphs that hold it. With `paras`,
+    // every one named must (`para_splices` says which does not).
+    if let (Some(w), Value::Null) = (text, &a["paras"]) {
+        picked.retain(|i| holds.get(*i).copied().unwrap_or(false));
+        if picked.is_empty() {
+            let place = match cell {
+                Some((rr, cc)) => format!("{me} cell {rr},{cc}"),
+                None => me.clone(),
+            };
+            return Err(Fail::Gone(format!(
+                "{place}: no paragraph holds {}: deck_read shows its text now",
+                timing::label(w)
+            )));
+        }
+    }
     let which: Vec<(usize, Fmt)> = picked.iter().map(|i| (*i, f.clone())).collect();
     apply(cx, &r, cell, &which, text)?;
     let whose = match (cell, text) {
-        (Some((rr, cc)), _) => format!("cell {rr},{cc} {}", picked_words(&picked)),
+        (Some((rr, cc)), Some(w)) => format!(
+            "{} in cell {rr},{cc} {}",
+            timing::label(w),
+            picked_words(&picked)
+        ),
+        (Some((rr, cc)), None) => format!("cell {rr},{cc} {}", picked_words(&picked)),
         (None, Some(w)) => format!("{} in {}", timing::label(w), picked_words(&picked)),
         (None, None) => picked_words(&picked),
     };
