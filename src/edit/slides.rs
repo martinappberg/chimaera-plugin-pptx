@@ -725,13 +725,14 @@ fn duplicate(
             ))
         })?;
     }
+    let data = chart_data(cx, src, &plan)?;
     let list = slide_list(cx.pkg)?;
     let after = follows(&list, w);
     let cid = new_cid(cx);
     let text = set_creation_id(&at.part, xml.as_deref().unwrap_or(&sxml), cid)?;
     let part = cx.pkg.free_name("ppt/slides/slide", ".xml");
     let remap = BTreeMap::from([(at.part.clone(), part.clone())]);
-    copy::copy_part(cx.pkg, &at.part, &part, &plan, Some(text), &remap)?;
+    copy::copy_part(cx.pkg, &at.part, &part, &plan, Some(text), &remap, &data)?;
     if copy_ct_missing(cx.pkg, &part)? {
         super::ensure_override(cx.pkg, &part, CT_SLIDE)?;
     }
@@ -750,12 +751,14 @@ fn duplicate(
         .iter()
         .filter(|(_, p)| matches!(p, copy::Plan::Copy(t, _) if t.contains("/charts/")))
         .count();
+    let books = copy::data(&plan).len();
     if charts > 0 {
-        said.push(format!(
-            "{charts} chart{} copied (the data workbook{} shared)",
-            if charts == 1 { "" } else { "s" },
-            if charts == 1 { " is" } else { "s are" }
-        ));
+        said.push(match (charts, books) {
+            (1, 0) => "1 chart copied".into(),
+            (1, _) => "1 chart copied with its own data workbook".into(),
+            (n, 0) => format!("{n} charts copied"),
+            (n, _) => format!("{n} charts copied with their own data workbooks"),
+        });
     }
     if plan
         .iter()
@@ -767,6 +770,93 @@ fn duplicate(
         said.push("comments are not copied".into());
     }
     Ok((id, said))
+}
+
+/// One chart workbook a duplicate copies (the host reads it whole).
+const WORKBOOK_MAX: u64 = 4 << 20;
+/// Chart workbooks one call holds in memory: the host takes 16 MiB of
+/// in-memory bytes per write, the XML beside them included.
+const WORKBOOKS_MAX: u64 = 12 << 20;
+
+fn mib(n: u64) -> String {
+    format!("{:.1} MiB", n as f64 / f64::from(1u32 << 20))
+}
+
+/// The bytes of every workbook the copy's charts get their own of, read
+/// before anything changes; refused when they are too large to send again
+/// or cannot be read.
+fn chart_data(
+    cx: &Cx,
+    src: u32,
+    plan: &[(String, copy::Plan)],
+) -> Result<BTreeMap<String, Vec<u8>>, Fail> {
+    let names = copy::data(plan);
+    let mut out: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    if names.is_empty() {
+        return Ok(out);
+    }
+    let too_large = |n: u64| {
+        Fail::Bad(format!(
+            "slide {src}'s chart data is {}: duplicate it in PowerPoint",
+            mib(n)
+        ))
+    };
+    let mut sizes: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut total = 0u64;
+    for name in &names {
+        let size = match cx.pkg.bytes(name) {
+            Some(b) => b.len() as u64,
+            None if cx.pkg.has(name) => cx.pkg.listed.get(*name).map_or(0, |l| l.size),
+            None => return Err(Fail::Bad(format!(
+                "slide {src}: a chart's data workbook {} is missing: duplicate it in PowerPoint",
+                timing::label(name)
+            ))),
+        };
+        if size > WORKBOOK_MAX {
+            return Err(too_large(size));
+        }
+        sizes.insert(name, size);
+        total += size;
+    }
+    if total > WORKBOOKS_MAX {
+        return Err(too_large(total));
+    }
+    let held = cx.pkg.added_binary();
+    if held + total > WORKBOOKS_MAX {
+        return Err(Fail::Bad(format!(
+            "slide {src}'s chart data is {} and this call already copies {} of chart data: duplicate it in another deck_edit call",
+            mib(total),
+            mib(held)
+        )));
+    }
+    for (name, size) in sizes {
+        let bytes = match cx.pkg.bytes(name) {
+            Some(b) => b.to_vec(),
+            None => cx.files.part(name, WORKBOOK_MAX).map_err(|e| {
+                Fail::Bad(format!(
+                    "slide {src}'s chart data could not be read ({}): try again, or duplicate it in PowerPoint",
+                    timing::label(&e)
+                ))
+            })?,
+        };
+        if bytes.len() as u64 != size {
+            return Err(Fail::Bad(format!(
+                "slide {src}'s chart data could not be read whole: try again, or duplicate it in PowerPoint"
+            )));
+        }
+        match content_type_of(cx.pkg, name)? {
+            Some(_) => {}
+            None if copy::has_default(cx.pkg, name)? => {}
+            None => {
+                return Err(Fail::Bad(format!(
+                    "slide {src}: a chart's data workbook {} has no content type: duplicate it in PowerPoint",
+                    timing::label(name)
+                )))
+            }
+        }
+        out.insert(name.to_string(), bytes);
+    }
+    Ok(out)
 }
 
 fn copy_ct_missing(pkg: &Pkg, part: &str) -> Result<bool, String> {

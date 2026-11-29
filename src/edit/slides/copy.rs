@@ -1,17 +1,22 @@
 //! A slide's parts copied for `duplicate_slide`: what the copy shares
-//! (pictures, media, the layout, links, a chart's workbook), what it gets
-//! its own of (notes, charts with their style, colours and theme override,
+//! (pictures, media, the layout, links), what it gets its own of (notes,
+//! charts with their embedded workbook, style, colours and theme override,
 //! tags), and what is refused (SmartArt, embedded objects and files,
-//! ActiveX, ink, chart drawings, anything unknown).
+//! ActiveX, ink, chart drawings, anything unknown). PowerPoint's own
+//! Duplicate gives every chart its own workbook: two charts on one
+//! workbook ask for a repair.
 
 use std::collections::BTreeMap;
 
 use super::super::{
     ensure_override, parse, rel_target, relative, rels, set_attr, splice, Bytes, Pkg, Rel, Splice,
-    NS_REL,
+    CT_NAME, NS_CT, NS_REL,
 };
 use super::content_type_of;
 use crate::pptx::rels_name;
+
+/// Where a package keeps embedded files (a chart's workbook).
+const EMBEDDINGS: &str = "ppt/embeddings/";
 
 /// Relationships one part may have before the copy refuses it.
 const RELS_MAX: usize = 4_000;
@@ -23,6 +28,9 @@ pub enum Plan {
     Keep,
     /// The target is copied too (its own plan for its relationships).
     Copy(String, Vec<(String, Plan)>),
+    /// A part that is not loaded (a chart's embedded workbook), copied by
+    /// its bytes, which the caller reads first (`data`).
+    Data(String),
     /// The copy has no such relationship.
     Drop,
 }
@@ -74,6 +82,9 @@ pub fn plan_slide(pkg: &Pkg, slide: &str) -> Result<Vec<(String, Plan)>, Result<
                     let sub = plan_rels(pkg, &target, &|c| {
                         Ok(match c.short() {
                             _ if c.external => Plan::Keep,
+                            "package" if rel_target(&target, c).starts_with(EMBEDDINGS) => {
+                                Plan::Data(rel_target(&target, c))
+                            }
                             "package" | "image" | "oleObject" => Plan::Keep,
                             "chartStyle" | "chartColorStyle" | "themeOverride" => {
                                 let t = rel_target(&target, c);
@@ -132,7 +143,8 @@ pub fn free_like(pkg: &Pkg, part: &str) -> String {
 /// Copy `src` to `to` (XML, loaded), its content type with it, and its
 /// relationships by `plan`; `remap` points a target elsewhere in this
 /// part and the parts it copies (the notes slide's slide: the new one).
-/// `xml`: the copy's text when it differs from the original's.
+/// `xml`: the copy's text when it differs from the original's; `data`: the
+/// bytes of every `Plan::Data` part, by its name.
 pub fn copy_part(
     pkg: &mut Pkg,
     src: &str,
@@ -140,6 +152,7 @@ pub fn copy_part(
     plan: &[(String, Plan)],
     xml: Option<String>,
     remap: &BTreeMap<String, String>,
+    data: &BTreeMap<String, Vec<u8>>,
 ) -> Result<(), String> {
     let text = match xml {
         Some(x) => x,
@@ -148,10 +161,27 @@ pub fn copy_part(
     // Copies made first, so this part's relationships can point at them.
     let mut made: BTreeMap<String, String> = remap.clone();
     for (_, p) in plan {
-        if let Plan::Copy(sub, subplan) = p {
-            let name = free_like(pkg, sub);
-            copy_part(pkg, sub, &name, subplan, None, remap)?;
-            made.insert(sub.clone(), name);
+        match p {
+            Plan::Copy(sub, subplan) => {
+                let name = free_like(pkg, sub);
+                copy_part(pkg, sub, &name, subplan, None, remap, data)?;
+                made.insert(sub.clone(), name);
+            }
+            Plan::Data(sub) => {
+                let bytes = data
+                    .get(sub)
+                    .ok_or_else(|| format!("{sub} was not read"))?
+                    .clone();
+                let name = free_like(pkg, sub);
+                pkg.add(&name, Bytes::Mem(bytes))?;
+                match content_type_of(pkg, sub)? {
+                    Some(ct) => ensure_override(pkg, &name, &ct)?,
+                    None if has_default(pkg, &name)? => {}
+                    None => return Err(format!("{sub} has no content type")),
+                }
+                made.insert(sub.clone(), name);
+            }
+            _ => {}
         }
     }
     pkg.add(to, Bytes::Mem(text.into_bytes()))?;
@@ -191,6 +221,34 @@ pub fn copy_part(
         pkg.add(&rels_name(to), Bytes::Mem(new.into_bytes()))?;
     }
     Ok(())
+}
+
+/// The content types give `part`'s extension a default.
+pub fn has_default(pkg: &Pkg, part: &str) -> Result<bool, String> {
+    let Some((_, ext)) = part.rsplit_once('.').filter(|(_, e)| !e.contains('/')) else {
+        return Ok(false);
+    };
+    let text = pkg.text(CT_NAME)?;
+    let doc = parse(CT_NAME, text)?;
+    Ok(doc.root_element().children().any(|n| {
+        n.has_tag_name((NS_CT, "Default"))
+            && n.attribute("Extension")
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+    }))
+}
+
+/// Every part a plan copies by its bytes (a chart's workbook), in order;
+/// a workbook two copied charts share is listed for each.
+pub fn data(plan: &[(String, Plan)]) -> Vec<&str> {
+    let mut out = Vec::new();
+    for (_, p) in plan {
+        match p {
+            Plan::Data(s) => out.push(s.as_str()),
+            Plan::Copy(_, sub) => out.extend(data(sub)),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Every part a plan copies (for the answer and the tests).

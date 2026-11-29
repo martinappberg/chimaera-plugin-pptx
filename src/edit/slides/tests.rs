@@ -26,12 +26,17 @@ fn want(list: &[&str]) -> Vec<String> {
 }
 
 fn run(pkg: &mut Pkg, op: Value) -> Result<Done, Fail> {
+    run_with(pkg, &NoFiles, op)
+}
+
+/// `run`, with the package's own parts readable (a chart's workbook).
+fn run_with(pkg: &mut Pkg, files: &dyn Files, op: Value) -> Result<Done, Fail> {
     let name = op["op"].as_str().unwrap().to_string();
     let f = op_fn(&name).unwrap();
     // A seed per run, as the tool's clock gives one per call.
     static SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(7);
     let seed = SEED.fetch_add(0x9e37_79b9, std::sync::atomic::Ordering::Relaxed);
-    let mut cx = Cx::new(pkg, &NoFiles, seed);
+    let mut cx = Cx::new(pkg, files, seed);
     let keep = cx.pkg.clone();
     let r = f(&mut cx, &op);
     if r.is_err() {
@@ -483,12 +488,18 @@ fn notes_are_replaced_cleared_and_kept() {
 
 #[test]
 fn a_slide_with_a_picture_table_chart_and_animation_is_duplicated() {
-    let mut pkg = pkg_of(&corpus("objects"));
+    let bytes = corpus("objects");
+    let mut pkg = pkg_of(&bytes);
     let src = pkg.text("ppt/slides/slide1.xml").unwrap().to_string();
-    let d = run(&mut pkg, json!({"op": "duplicate_slide", "slide": 256})).unwrap();
+    let d = run_with(
+        &mut pkg,
+        &ZipFiles(bytes.clone()),
+        json!({"op": "duplicate_slide", "slide": 256}),
+    )
+    .unwrap();
     assert_eq!(
         d.line,
-        "slide 257 added at position 2, a copy of slide 256 (1 chart copied (the data workbook is shared))"
+        "slide 257 added at position 2, a copy of slide 256 (1 chart copied with its own data workbook)"
     );
     assert_eq!(ids(&pkg), vec![256, 257]);
     assert_eq!(
@@ -501,6 +512,7 @@ fn a_slide_with_a_picture_table_chart_and_animation_is_duplicated() {
             "+ppt/slides/_rels/slide2.xml.rels",
             "+ppt/charts/chart2.xml",
             "+ppt/charts/_rels/chart2.xml.rels",
+            "+ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx",
         ])
     );
     let copy = pkg.text("ppt/slides/slide2.xml").unwrap();
@@ -513,10 +525,25 @@ fn a_slide_with_a_picture_table_chart_and_animation_is_duplicated() {
         r.contains("Target=\"../media/image1.png\"")
             && r.contains("Target=\"../slideLayouts/slideLayout7.xml\"")
     );
+    // The copy's chart points at its own workbook, the same bytes; the
+    // content types' xlsx default covers it, as in PowerPoint's own saves.
     assert_eq!(
         pkg.text("ppt/charts/_rels/chart2.xml.rels").unwrap(),
-        pkg.text("ppt/charts/_rels/chart1.xml.rels").unwrap()
+        pkg.text("ppt/charts/_rels/chart1.xml.rels")
+            .unwrap()
+            .replace(
+                "Microsoft_Excel_Worksheet.xlsx",
+                "Microsoft_Excel_Worksheet1.xlsx"
+            )
     );
+    assert_eq!(
+        pkg.bytes("ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx")
+            .unwrap(),
+        ZipFiles(bytes.clone())
+            .part("ppt/embeddings/Microsoft_Excel_Worksheet.xlsx", u64::MAX)
+            .unwrap()
+    );
+    assert!(!pkg.text(CT_NAME).unwrap().contains("Worksheet1"));
     assert_eq!(
         pkg.bytes("ppt/charts/chart2.xml").unwrap(),
         pkg.bytes("ppt/charts/chart1.xml").unwrap()
@@ -589,28 +616,176 @@ fn duplicate_goes_where_it_is_told_and_copies_notes() {
 
 #[test]
 fn a_theme_chart_slide_is_duplicated_with_its_own_chart() {
-    let mut pkg = pkg_of(&theme_deck("business-sample"));
-    // slide10.xml holds two charts.
-    let id = slide_list(&pkg)
+    let bytes = theme_deck("business-sample");
+    let files = ZipFiles(bytes.clone());
+    let mut pkg = pkg_of(&bytes);
+    // slide10.xml holds two charts, on Sheet4 and Sheet5.
+    let id = chart_slide(&pkg);
+    let d = run_with(
+        &mut pkg,
+        &files,
+        json!({"op": "duplicate_slide", "slide": id}),
+    )
+    .unwrap();
+    assert!(
+        d.line
+            .ends_with("(2 charts copied with their own data workbooks)"),
+        "{}",
+        d.line
+    );
+    assert_eq!(
+        changed(&pkg),
+        want(&[
+            "~[Content_Types].xml",
+            "~ppt/presentation.xml",
+            "~ppt/_rels/presentation.xml.rels",
+            "+ppt/slides/slide22.xml",
+            "+ppt/slides/_rels/slide22.xml.rels",
+            "+ppt/charts/chart6.xml",
+            "+ppt/charts/_rels/chart6.xml.rels",
+            "+ppt/charts/chart7.xml",
+            "+ppt/charts/_rels/chart7.xml.rels",
+            "+ppt/embeddings/Microsoft_Excel_Sheet6.xlsx",
+            "+ppt/embeddings/Microsoft_Excel_Sheet7.xlsx",
+        ])
+    );
+    for (chart, own, original) in [
+        ("chart6", "Sheet6", "Sheet4"),
+        ("chart7", "Sheet7", "Sheet5"),
+    ] {
+        let r = pkg
+            .text(&format!("ppt/charts/_rels/{chart}.xml.rels"))
+            .unwrap();
+        assert!(
+            r.contains(&format!(
+                "Target=\"../embeddings/Microsoft_Excel_{own}.xlsx\""
+            )),
+            "{r}"
+        );
+        assert_eq!(
+            pkg.bytes(&format!("ppt/embeddings/Microsoft_Excel_{own}.xlsx"))
+                .unwrap(),
+            files
+                .part(
+                    &format!("ppt/embeddings/Microsoft_Excel_{original}.xlsx"),
+                    u64::MAX
+                )
+                .unwrap()
+        );
+    }
+    // The originals still point at theirs.
+    assert!(pkg
+        .text("ppt/charts/_rels/chart4.xml.rels")
+        .unwrap()
+        .contains("Microsoft_Excel_Sheet4.xlsx"));
+    assert_eq!(model_ids(&pkg), ids(&pkg));
+    // A copy of the copy reads its workbooks from this edit's memory.
+    let copy = *ids(&pkg)
+        .iter()
+        .find(|i| **i != id && slide_at(&pkg, **i).unwrap().part == "ppt/slides/slide22.xml")
+        .unwrap();
+    let d = run(&mut pkg, json!({"op": "duplicate_slide", "slide": copy})).unwrap();
+    assert!(
+        d.line.ends_with("with their own data workbooks)"),
+        "{}",
+        d.line
+    );
+    assert_eq!(
+        pkg.bytes("ppt/embeddings/Microsoft_Excel_Sheet8.xlsx")
+            .unwrap(),
+        pkg.bytes("ppt/embeddings/Microsoft_Excel_Sheet6.xlsx")
+            .unwrap()
+    );
+}
+
+/// The business theme sample's slide with two charts.
+fn chart_slide(pkg: &Pkg) -> u32 {
+    slide_list(pkg)
         .unwrap()
         .iter()
         .find(|s| s.part == "ppt/slides/slide10.xml")
         .unwrap()
-        .id;
-    let d = run(&mut pkg, json!({"op": "duplicate_slide", "slide": id})).unwrap();
-    assert!(
-        d.line
-            .ends_with("(2 charts copied (the data workbooks are shared))"),
-        "{}",
-        d.line
+        .id
+}
+
+/// Parts of the given sizes, as zeros: workbooks too large to make.
+struct Sized(u64);
+
+impl Files for Sized {
+    fn stat(&self, path: &str) -> Result<(u64, u64), String> {
+        Err(path.into())
+    }
+    fn read(&self, path: &str, _: u64, _: u32) -> Result<Vec<u8>, String> {
+        Err(path.into())
+    }
+    fn fallback(&self, _: &str) -> Option<(Bytes, Vec<u8>)> {
+        None
+    }
+    fn part(&self, _: &str, cap: u64) -> Result<Vec<u8>, String> {
+        assert!(self.0 <= cap);
+        Ok(vec![0; self.0 as usize])
+    }
+}
+
+#[test]
+fn a_chart_duplicate_is_refused_when_its_data_is_too_large_or_unreadable() {
+    let bytes = theme_deck("business-sample");
+    let base = pkg_of(&bytes);
+    let id = chart_slide(&base);
+    let books = [
+        "ppt/embeddings/Microsoft_Excel_Sheet4.xlsx",
+        "ppt/embeddings/Microsoft_Excel_Sheet5.xlsx",
+    ];
+    let sized = |n: u64| {
+        let mut p = base.clone();
+        for b in books {
+            p.listed.get_mut(b).unwrap().size = n;
+        }
+        p
+    };
+    // One workbook over 4 MiB.
+    let mut pkg = sized(6 << 20);
+    let e = bad(run_with(
+        &mut pkg,
+        &Sized(6 << 20),
+        json!({"op": "duplicate_slide", "slide": id}),
+    ));
+    assert_eq!(
+        e,
+        format!("slide {id}'s chart data is 6.0 MiB: duplicate it in PowerPoint")
     );
-    let c = changed(&pkg);
+    assert!(changed(&pkg).is_empty());
+    // Two copies fit one call (7 MiB); a third would hold 10.5 MiB beside them.
+    let mut pkg = sized(7 << 19);
+    let mut cx = Cx::new(&mut pkg, &Sized(7 << 19), 3);
+    let ops = vec![
+        json!({"op": "duplicate_slide", "slide": id}),
+        json!({"op": "duplicate_slide", "slide": id}),
+    ];
+    let e = match apply(&mut cx, &ops, None) {
+        Err(e) => e,
+        Ok(_) => panic!("a third workbook pair fits"),
+    };
     assert!(
-        c.contains(&"+ppt/charts/chart6.xml".to_string())
-            && c.contains(&"+ppt/charts/chart7.xml".to_string()),
-        "{c:?}"
+        e.contains(&format!("slide {id}'s chart data is 7.0 MiB and this call already copies 7.0 MiB of chart data: duplicate it in another deck_edit call")),
+        "{e}"
     );
-    assert_eq!(model_ids(&pkg), ids(&pkg));
+    // Not readable here (no package access), or not the size listed.
+    let mut pkg = base.clone();
+    let e = bad(run(&mut pkg, json!({"op": "duplicate_slide", "slide": id})));
+    assert!(
+        e.starts_with(&format!("slide {id}'s chart data could not be read ("))
+            && e.ends_with("): try again, or duplicate it in PowerPoint"),
+        "{e}"
+    );
+    assert!(changed(&pkg).is_empty());
+    let e = bad(run_with(
+        &mut pkg,
+        &Sized(10),
+        json!({"op": "duplicate_slide", "slide": id}),
+    ));
+    assert!(e.contains("could not be read whole"), "{e}");
+    assert!(changed(&pkg).is_empty());
 }
 
 #[test]
@@ -951,6 +1126,26 @@ fn morph_from_pairs_listed_and_ambiguous_shapes_on_both_slides() {
 }
 
 #[test]
+fn morph_from_gives_a_copied_chart_its_own_workbook() {
+    let bytes = corpus("objects");
+    let mut pkg = pkg_of(&bytes);
+    let files = ZipFiles(bytes);
+    let mut cx = Cx::new(&mut pkg, &files, 7);
+    let d = morph_with(
+        &mut cx,
+        &json!({"op": "morph_from", "slide": 256}),
+        fake_transition,
+    )
+    .unwrap();
+    assert!(d.line.starts_with("slide 257 added"), "{}", d.line);
+    assert!(changed(&pkg).contains(&"+ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx".to_string()));
+    assert!(pkg
+        .text("ppt/charts/_rels/chart2.xml.rels")
+        .unwrap()
+        .contains("Target=\"../embeddings/Microsoft_Excel_Worksheet1.xlsx\""));
+}
+
+#[test]
 fn morph_from_refusals() {
     let mut pkg = pkg_of(&corpus("objects"));
     let e = bad(morph(
@@ -973,10 +1168,15 @@ fn morph_from_refusals() {
         &mut pkg,
         json!({"op": "morph_from", "slide": 256, "pair": ["999/2"]}),
     ));
-    // Until the timing lane lands, the real writer refuses.
-    let e = bad(run(&mut pkg, json!({"op": "morph_from", "slide": 256})));
-    assert!(e.contains("not built"), "{e}");
     assert!(changed(&pkg).is_empty());
+    // With the real transition writer, and the chart's workbook readable.
+    let d = run_with(
+        &mut pkg,
+        &ZipFiles(corpus("objects")),
+        json!({"op": "morph_from", "slide": 256}),
+    )
+    .unwrap();
+    assert!(d.line.contains("(morph by-object 2s)"), "{}", d.line);
 }
 
 // ---- a whole call through `apply` ----
@@ -1046,7 +1246,7 @@ fn accept_slides_decks() {
             "duplicate",
             corpus("objects"),
             "objects",
-            "the slide with a picture, a table, a chart, a group and animation duplicated twice (the chart copied each time, the workbook shared)",
+            "the slide with a picture, a table, a chart, a group and animation duplicated twice (the chart copied each time, each copy with its own workbook)",
             json!([
                 {"op": "duplicate_slide", "slide": 256},
                 {"op": "duplicate_slide", "slide": 256, "after": "end"}
@@ -1067,7 +1267,7 @@ fn accept_slides_decks() {
             "duplicate-charts",
             theme_deck("business-sample"),
             "themes/out/business-sample",
-            "a slide with two charts and a slide with a picture duplicated",
+            "a slide with two charts (each copy with its own workbook) and a slide with a picture duplicated",
             json!([
                 {"op": "duplicate_slide", "slide": 265},
                 {"op": "duplicate_slide", "slide": 269}
@@ -1137,7 +1337,8 @@ fn accept_slides_decks() {
     let mut index = Vec::new();
     for (case, bytes, from, what, ops) in cases {
         let mut pkg = pkg_of(&bytes);
-        let mut cx = Cx::new(&mut pkg, &NoFiles, 0x5eed_0000 + index.len() as u64);
+        let files = ZipFiles(bytes.clone());
+        let mut cx = Cx::new(&mut pkg, &files, 0x5eed_0000 + index.len() as u64);
         let done = apply(&mut cx, ops.as_array().unwrap(), None).unwrap();
         assert_eq!(done.left(), 0);
         pkg.deck().unwrap();

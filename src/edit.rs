@@ -93,6 +93,12 @@ pub struct Pkg {
     pub gen: u64,
 }
 
+/// A part the edit loads: XML, relationships, the content types.
+fn loaded_kind(name: &str) -> bool {
+    let n = lower(name);
+    n.ends_with(".xml") || n.ends_with(".rels")
+}
+
 fn lower(name: &str) -> String {
     name.to_ascii_lowercase()
 }
@@ -205,6 +211,19 @@ impl Pkg {
             .unwrap_or_default()
     }
 
+    /// Bytes this edit holds in memory for added parts it does not load
+    /// (copied workbooks): the host takes a bounded amount per write.
+    pub fn added_binary(&self) -> u64 {
+        self.added
+            .iter()
+            .filter(|(n, _)| !loaded_kind(n))
+            .map(|(_, b)| match b {
+                Bytes::Mem(v) => v.len() as u64,
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// Every part name there is now.
     pub fn names(&self) -> impl Iterator<Item = &String> {
         self.listed
@@ -249,6 +268,10 @@ impl Pkg {
     pub fn deck(&self) -> Result<Deck, String> {
         let mut w = zip::Writer::new();
         for name in self.names() {
+            // An added binary part (a copied workbook) is no reader's business.
+            if !loaded_kind(name) {
+                continue;
+            }
             if let Some(b) = self.bytes(name) {
                 w.stored(name, b)?;
             }
@@ -269,6 +292,11 @@ pub trait Files {
     /// The PNG to store beside an SVG (found beside it, or made by the
     /// tool before the edit): where it is and its first bytes.
     fn fallback(&self, svg: &str) -> Option<(Bytes, Vec<u8>)>;
+    /// A part of the package being edited that is not loaded (a chart's
+    /// workbook), whole; at most `cap` bytes, else an error.
+    fn part(&self, name: &str, _cap: u64) -> Result<Vec<u8>, String> {
+        Err(format!("{name}: this part can't be read here"))
+    }
 }
 
 /// No files: for operations that read none.
@@ -1610,6 +1638,33 @@ pub mod testkit {
             }
         }
         Pkg::new(listed, parts)
+    }
+
+    /// A deck file's parts for `Files::part` (workspace files: none).
+    pub struct ZipFiles(pub Vec<u8>);
+
+    impl Files for ZipFiles {
+        fn stat(&self, path: &str) -> Result<(u64, u64), String> {
+            Err(format!("{path}: no workspace files here"))
+        }
+        fn read(&self, path: &str, _: u64, _: u32) -> Result<Vec<u8>, String> {
+            Err(format!("{path}: no workspace files here"))
+        }
+        fn fallback(&self, _: &str) -> Option<(Bytes, Vec<u8>)> {
+            None
+        }
+        fn part(&self, name: &str, cap: u64) -> Result<Vec<u8>, String> {
+            let z = zip::Zip::open(&self.0)?;
+            let e = z
+                .entries
+                .iter()
+                .find(|e| e.name == name)
+                .ok_or_else(|| format!("{name} is not in the deck"))?;
+            if e.size > cap {
+                return Err(format!("{name} is over {cap} bytes"));
+            }
+            z.read(&self.0, name)
+        }
     }
 
     /// A corpus deck (`tests/fixtures/timing/decks/<name>.pptx`).

@@ -456,10 +456,20 @@ fn prepare_pictures(_h: &dyn Host, _path: &str, _ops: &[Value]) -> Prep {
     Prep::Ready(BTreeMap::new())
 }
 
+/// Where the package being edited is read from, for its parts that were
+/// not loaded (a chart's workbook a duplicate copies).
+enum PartFrom<'a> {
+    /// The deck on disk, as long as its sha256 is the one the edit loaded.
+    Deck { path: &'a str, sha: String },
+    /// A curated theme's bytes, built into the plugin.
+    Zip(&'static [u8]),
+}
+
 /// Workspace files for the operations, through the host.
 struct HostFiles<'a> {
     h: &'a dyn Host,
-    prepared: BTreeMap<String, (Bytes, Vec<u8>)>,
+    prepared: &'a BTreeMap<String, (Bytes, Vec<u8>)>,
+    from: PartFrom<'a>,
 }
 
 impl edit::Files for HostFiles<'_> {
@@ -475,6 +485,31 @@ impl edit::Files for HostFiles<'_> {
     }
     fn fallback(&self, svg: &str) -> Option<(Bytes, Vec<u8>)> {
         self.prepared.get(svg).cloned()
+    }
+    fn part(&self, name: &str, cap: u64) -> Result<Vec<u8>, String> {
+        match &self.from {
+            PartFrom::Deck { path, sha } => {
+                match read_part(self.h, path, name, sha, Vec::new(), cap)? {
+                    Some(b) => Ok(b),
+                    None => Err("the file changed while it was read".into()),
+                }
+            }
+            PartFrom::Zip(bytes) => {
+                // The theme's bytes (well under 1 MiB) in the form the zip reader takes.
+                let src = bytes.to_vec();
+                let z = zip::Zip::open(&src)?;
+                let size = z
+                    .entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .map(|e| e.size)
+                    .ok_or_else(|| format!("{name} is not in the deck"))?;
+                if size > cap {
+                    return Err(format!("{name} is over {}", mib(cap)));
+                }
+                z.read(&src, name)
+            }
+        }
     }
 }
 
@@ -708,7 +743,6 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         Prep::Ready(m) => m,
         Prep::Wait { job, text } => return Answer::Wait { job, text },
     };
-    let files = HostFiles { h, prepared };
     let mut block = String::new();
     for attempt in 0..2 {
         let loaded = match load(h, path) {
@@ -736,6 +770,14 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
             if !block.is_empty() {
                 record_look(h, path, &now, Some(&loaded.sha));
             }
+        };
+        let files = HostFiles {
+            h,
+            prepared: &prepared,
+            from: PartFrom::Deck {
+                path,
+                sha: loaded.sha.clone(),
+            },
         };
         let applied = {
             let mut cx = edit::Cx::new(&mut pkg, &files, h.now_ms());
@@ -921,17 +963,26 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
         Ok(s) => s,
         Err(e) => return Answer::Error(e),
     };
-    let (mut pkg, from, label) = match &source {
+    let (mut pkg, from, label, parts) = match &source {
         Source::Theme(t) => match pkg_of_zip(t.pptx) {
             Ok(p) => (
                 p,
                 format!("output:themes/{}.pptx", t.id),
                 format!("the {} theme", t.name),
+                PartFrom::Zip(t.pptx),
             ),
             Err(e) => return Answer::Error(format!("Nothing was written. {e}")),
         },
         Source::Template(p) => match load(h, p) {
-            Ok(l) => (l.pkg, p.clone(), format!("the template {p}")),
+            Ok(l) => (
+                l.pkg,
+                p.clone(),
+                format!("the template {p}"),
+                PartFrom::Deck {
+                    path: p.as_str(),
+                    sha: l.sha,
+                },
+            ),
             Err(e) => return Answer::Error(format!("Nothing was written. {p}: {e}")),
         },
     };
@@ -950,9 +1001,11 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
             return Answer::Error(format!("Nothing was written: {label} does not read ({e})"))
         }
     };
+    let prepared = BTreeMap::new();
     let files = HostFiles {
         h,
-        prepared: BTreeMap::new(),
+        prepared: &prepared,
+        from: parts,
     };
     let applied = {
         let mut cx = edit::Cx::new(&mut pkg, &files, h.now_ms());
@@ -1391,10 +1444,7 @@ fn replay_one(
     let Some(entry) = q.entries.first().cloned() else {
         return One::Later;
     };
-    let files = HostFiles {
-        h,
-        prepared: BTreeMap::new(),
-    };
+    let prepared = BTreeMap::new();
     for attempt in 0..2 {
         let loaded = match load(h, path) {
             Ok(l) => l,
@@ -1406,6 +1456,14 @@ fn replay_one(
             Err(e) => return One::Failed(format!("{path} does not read as a deck ({e})")),
         };
         let now = Snapshot::of(&before, &loaded.stamp);
+        let files = HostFiles {
+            h,
+            prepared: &prepared,
+            from: PartFrom::Deck {
+                path,
+                sha: loaded.sha.clone(),
+            },
+        };
         let applied = {
             let mut cx = edit::Cx::new(&mut pkg, &files, h.now_ms());
             apply(&mut cx, &entry.ops, Some((base, &now)))
@@ -2624,6 +2682,52 @@ mod tests {
         f.put(PATH, parts);
         let e = load(&f, PATH).err().unwrap();
         assert!(e.contains("too large to edit here"), "{e}");
+    }
+
+    #[test]
+    fn a_part_that_is_not_loaded_is_read_whole_at_the_loaded_sha() {
+        use crate::edit::Files;
+        let f = Fake::new();
+        let mut parts = unzip(&corpus("paragraphs"));
+        let book: Vec<u8> = (0..(9u32 << 20)).map(|i| (i % 251) as u8).collect();
+        let name = "ppt/embeddings/Microsoft_Excel_Sheet1.xlsx";
+        parts.push((name.into(), book.clone()));
+        f.put(PATH, parts);
+        let l = load(&f, PATH).unwrap();
+        assert!(l.pkg.bytes(name).is_none(), "a workbook is not loaded");
+        let prepared = BTreeMap::new();
+        let files = HostFiles {
+            h: &f,
+            prepared: &prepared,
+            from: PartFrom::Deck {
+                path: PATH,
+                sha: l.sha.clone(),
+            },
+        };
+        // Over 8 MiB: two reads by offset.
+        assert_eq!(files.part(name, 16 << 20).unwrap(), book);
+        assert!(files.part(name, 1 << 20).unwrap_err().contains("is over"));
+        assert!(files.part("ppt/nothing.bin", 1 << 20).is_err());
+        f.bump(PATH);
+        assert_eq!(
+            files.part(name, 16 << 20).unwrap_err(),
+            "the file changed while it was read"
+        );
+        // A new deck from a curated theme reads the theme's own bytes.
+        let t = &themes::THEMES[0];
+        let files = HostFiles {
+            h: &f,
+            prepared: &prepared,
+            from: PartFrom::Zip(t.pptx),
+        };
+        let z = zip::Zip::open(&t.pptx.to_vec()).unwrap();
+        let ct = z.read(&t.pptx.to_vec(), "[Content_Types].xml").unwrap();
+        assert_eq!(files.part("[Content_Types].xml", 1 << 20).unwrap(), ct);
+        assert!(files
+            .part("[Content_Types].xml", 10)
+            .unwrap_err()
+            .contains("is over"));
+        assert!(files.part("ppt/nothing.bin", 1 << 20).is_err());
     }
 
     #[test]
