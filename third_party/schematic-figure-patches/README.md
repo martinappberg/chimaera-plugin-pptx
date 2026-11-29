@@ -190,6 +190,18 @@ Each of these made the converter report a faithful conversion of a wrong picture
 
 Evidence: against the previous run of the series, no test-set or sample file scores worse and no file's rule outcome changes; markers 0.36 to 0.34 and pathway 0.25 to 0.23 (shapes no longer cut needlessly), and five sample icons write one to three fewer shapes or cuts.
 
+## For upstream, outside this series: the browser it starts and the macOS keychain
+
+Not a patch here (the series touches only the converter, and the bundled copy of the skill is never edited), and not yet sent: a suggestion to add to the pull request above.
+
+`foundation/tools/lib/cdp.mjs`, `launch()`, starts the headless browser with `--headless=new --remote-debugging-port=0 --user-data-dir=<tmp> --no-first-run --disable-gpu --hide-scrollbars --font-render-hinting=none --no-proxy-server`. On macOS a Chrome started that way still goes to the keychain for its "Chrome Safe Storage" key. Where the process has no usable login keychain (a sandboxed agent, a stand-in home folder, a CI runner, some remote sessions) macOS answers with a dialog on the person's screen ("Keychain Not Found", or a request to use the keychain), once per start, and the render waits behind it. The usual remedy in tools that drive Chrome (Puppeteer and Playwright pass it by default) is one more argument:
+
+```js
+'--use-mock-keychain',   // macOS: never go to the keychain (no "Chrome Safe Storage" prompt)
+```
+
+It was seen here on 2026-11-28 and 2026-11-29: the eval harness ran Codex with an empty stand-in home, and "Keychain Not Found. A keychain cannot be found to store "Chrome."" came up on the screen again and again while schematic tasks ran (the link to the browser start is inferred, not reproduced on purpose). The harness now works around it without touching the skill (`tests/evals/README.md`, "The stand-in home, and the browser wrapper"): it names a wrapper in `CHROME` that adds the flag.
+
 ## Counters after the patches
 
 No existing key was renamed. Keys that can no longer occur: `marker -> triangle line end`, `gradientTransform ignored`, `tspan dx ignored`, `multi-line text with different x: first x used`, `text halo (paint-order stroke) dropped`, `clip-path dropped (not a single convex shape)`, `text outside its clip path dropped`, and after 0013 and 0015 `fill-rule evenodd: PowerPoint decides holes` and `clip: stroke reaching past the clip edge kept`.
