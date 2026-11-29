@@ -2088,25 +2088,20 @@ mod tests {
         pptx::read(&z, &bytes).unwrap()
     }
 
-    const DECKS: &[&str] = &[
-        "agent-written-raw",
-        "agent-written",
-        "colours",
-        "emphasis",
-        "entrances",
-        "exits-emphasis",
-        "filters",
-        "interactive",
-        "morph",
-        "morph-pairs",
-        "objects",
-        "order",
-        "paragraphs",
-        "paths",
-        "transition-kinds",
-        "transitions",
-        "triggers",
-    ];
+    /// Every corpus deck in the contract's folder, sorted: what the golden
+    /// test reads, so a test over the corpus misses none.
+    fn decks() -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(format!("{DIR}/decks"))
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                (p.extension()? == "pptx").then(|| p.file_stem()?.to_str().map(str::to_string))?
+            })
+            .collect();
+        v.sort();
+        assert_eq!(v.len(), 21, "{v:?}");
+        v
+    }
 
     /// JSON values equal as the contract means it: numbers by value
     /// (`0` and `0.0` alike), objects whatever their key order.
@@ -2258,7 +2253,7 @@ mod tests {
     /// R9: PowerPoint wrote every `after` to start when all before it ended.
     #[test]
     fn every_after_starts_when_the_step_has_ended() {
-        for name in DECKS {
+        for name in &decks() {
             for slide in &corpus(name).slides {
                 for step in &slide.timeline.steps {
                     let mut ended = 0;
@@ -2397,7 +2392,7 @@ mod tests {
     #[test]
     fn the_timeline_text_reads_back_what_it_carries_on_every_slide_and_case() {
         let mut lines = 0;
-        for name in DECKS {
+        for name in &decks() {
             for slide in &corpus(name).slides {
                 let tl = &slide.timeline;
                 let text = render(tl, &names(slide)).join("\n");
@@ -2417,13 +2412,25 @@ mod tests {
                 }
                 assert_eq!(tl.transition, back.transition, "{name} {}", slide.n);
                 // Visibility and paths come back; what emphasis holds is
-                // derived from behaviours the text doesn't carry (R24).
+                // derived from behaviours the text doesn't carry (R24), and
+                // a keep line's path stays in the slide's XML, not the text
+                // (`paths-more` slide 2: a loop too long to print).
+                let kept: BTreeSet<String> = tl
+                    .effects()
+                    .map(|(_, e)| e)
+                    .filter(|e| e.as_keep() && e.path.is_some())
+                    .filter_map(|e| e.target.as_ref().map(Target::key))
+                    .collect();
                 let seen = |t: &Timeline| -> Vec<State> {
                     states(t)
                         .into_iter()
                         .map(|s| State {
                             hidden: s.hidden,
-                            moved: s.moved,
+                            moved: s
+                                .moved
+                                .into_iter()
+                                .filter(|(k, _)| !kept.contains(k))
+                                .collect(),
                             ..State::default()
                         })
                         .collect()
