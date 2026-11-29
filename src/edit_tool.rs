@@ -667,7 +667,6 @@ pub fn deck_edit(h: &dyn Host, args: &Value, apply: ApplyFn) -> Answer {
         Err(e) => return Answer::Error(e),
     };
     settle(h, apply);
-    let head = take_results(h, &path);
     let answer = if args["undo"].as_bool() == Some(true) {
         if args["ops"].as_array().is_some_and(|l| !l.is_empty()) {
             Answer::Error("undo takes no ops: send {path, undo: true} alone".into())
@@ -677,6 +676,12 @@ pub fn deck_edit(h: &dyn Host, args: &Value, apply: ApplyFn) -> Answer {
     } else {
         edit_call(h, &path, args, apply)
     };
+    // A waiting answer resumes this call: what replays left waits for its
+    // final answer.
+    if matches!(answer, Answer::Wait { .. }) {
+        return answer;
+    }
+    let head = take_results(h, &path);
     answer.led(&head)
 }
 
@@ -778,7 +783,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         match h.package_write(path, None, Some(&loaded.sha), &edit) {
             Ok(WriteOutcome::Written(new)) => {
                 let undo_line = match kept {
-                    Ok(k) => finish_undo(h, &key, k, &new, loaded.list),
+                    Ok(k) => finish_undo(h, path, &key, k, &new, loaded.list),
                     Err(why) => {
                         clear_undo(h, &key);
                         format!("(No undo for this edit: {why}.)\n")
@@ -1103,6 +1108,7 @@ fn keep_for_undo(
 /// line about it.
 fn finish_undo(
     h: &dyn Host,
+    path: &str,
     key: &str,
     mut u: Undo,
     new: &str,
@@ -1123,7 +1129,10 @@ fn finish_undo(
     if let Some(o) = old.filter(|o| o.dir != u.dir) {
         let _ = h.output_remove(&o.dir);
     }
-    "Undo: deck_edit {\"path\": …, \"undo\": true}, while the file stays as it is now.\n".into()
+    format!(
+        "Undo: deck_edit {{\"path\": {}, \"undo\": true}}, while the file stays as it is now.\n",
+        json!(path)
+    )
 }
 
 fn undo(h: &dyn Host, path: &str) -> Answer {
@@ -1360,6 +1369,9 @@ enum One {
     Written {
         done: Vec<String>,
         left: Vec<String>,
+        /// The file before and after (the same when nothing was written).
+        before: Box<Snapshot>,
+        after: Box<Snapshot>,
     },
     Held,
     /// The file kept changing, or the queue could not be stored: try later.
@@ -1408,10 +1420,13 @@ fn replay_one(
         };
         let b = body(&applied, &after);
         let changes = pkg.changes();
+        let after_snap = Box::new(Snapshot::of(&after, &loaded.stamp));
         if changes.is_empty() {
             return One::Written {
                 done: b.done,
                 left: b.left,
+                before: Box::new(now.clone()),
+                after: Box::new(now),
             };
         }
         // Marked before the write: a replay stopped between the write and
@@ -1437,6 +1452,8 @@ fn replay_one(
                 return One::Written {
                     done: b.done,
                     left: b.left,
+                    before: Box::new(now),
+                    after: after_snap,
                 }
             }
             Ok(WriteOutcome::Held(_)) => return One::Held,
@@ -1446,6 +1463,61 @@ fn replay_one(
         }
     }
     One::Later
+}
+
+/// `base` with the changes from `before` to `after` (a replayed entry's own
+/// write) taken in: slides and shapes that write changed, added or removed
+/// read as it left them, so a later entry does not take them for a
+/// person's change.
+fn carry(base: &Snapshot, before: &Snapshot, after: &Snapshot) -> Snapshot {
+    let mut out = base.clone();
+    let find = |s: &Snapshot, id: u32| s.slides.iter().position(|x| x.id == id);
+    for b in &before.slides {
+        if find(after, b.id).is_none() {
+            out.slides.retain(|x| x.id != b.id);
+        }
+    }
+    for a in &after.slides {
+        let old = find(before, a.id).map(|i| &before.slides[i]);
+        if old == Some(a) {
+            continue;
+        }
+        let Some(at) = find(&out, a.id) else {
+            if old.is_none() {
+                out.slides.push(a.clone());
+            }
+            continue;
+        };
+        let Some(old) = old else { continue };
+        let s = &mut out.slides[at];
+        if old.hidden != a.hidden {
+            s.hidden = a.hidden;
+        }
+        if old.notes != a.notes {
+            s.notes = a.notes;
+        }
+        if old.transition != a.transition {
+            s.transition = a.transition.clone();
+        }
+        if old.effects != a.effects {
+            s.effects = a.effects.clone();
+        }
+        for o in &old.shapes {
+            if !a.shapes.iter().any(|x| x.id == o.id) {
+                s.shapes.retain(|x| x.id != o.id);
+            }
+        }
+        for sh in &a.shapes {
+            if old.shapes.iter().any(|x| x == sh) {
+                continue;
+            }
+            match s.shapes.iter_mut().find(|x| x.id == sh.id) {
+                Some(x) => *x = sh.clone(),
+                None => s.shapes.push(sh.clone()),
+            }
+        }
+    }
+    out
 }
 
 /// What a replay did.
@@ -1509,8 +1581,29 @@ pub fn replay(h: &dyn Host, path: &str, apply: ApplyFn, over_hold: bool) -> Repl
             continue;
         };
         match replay_one(h, path, &key, &mut q, &base, apply, over_hold) {
-            One::Written { done, left } => {
+            One::Written {
+                done,
+                left,
+                before,
+                after,
+            } => {
                 let gone = q.entries.remove(0);
+                // What this replay wrote is not a person's change to the
+                // entries after it: their bases take it in.
+                if before != after {
+                    for later in &q.entries {
+                        let f = base_file(&key, later.n);
+                        let patched = h
+                            .output_read(&f, 0, snapshot::BYTES_MAX as u32 + 1)
+                            .ok()
+                            .and_then(|b| Snapshot::from_bytes(&b))
+                            .map(|b| carry(&b, &before, &after))
+                            .and_then(|b| b.to_bytes());
+                        if let Some(bytes) = patched {
+                            let _ = h.output_write(&f, &bytes);
+                        }
+                    }
+                }
                 q.tell(
                     gone.session.clone(),
                     &queue::result_text(path, when, &done, &left),
@@ -1687,4 +1780,1008 @@ pub fn schema() -> Value {
         "dry_run": {"type": "boolean", "description": "Say what would change; write nothing"},
         "undo": {"type": "boolean", "description": "Take back this deck's last deck_edit (no ops)"},
     }, "required": ["path"]})
+}
+
+#[cfg(test)]
+mod tests {
+    //! The whole flow on a fake host: packages in memory with a made-up
+    //! sha256 that changes on every write, an output folder, state, a clock,
+    //! holds, and the chips published. The operations are stand-ins
+    //! (`fake_apply`) under real operation names, so these tests do not
+    //! depend on the operation lanes.
+    use super::*;
+    use crate::edit::testkit::corpus;
+    use chimaera_plugin_api::{PartBytes, PartInfo, PartSource};
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
+
+    const PATH: &str = "talk.pptx";
+    const SLIDE: &str = "ppt/slides/slide1.xml";
+
+    #[derive(Clone)]
+    struct File {
+        parts: Vec<(String, Vec<u8>)>,
+        sha: String,
+        mtime: u64,
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        files: RefCell<BTreeMap<String, File>>,
+        output: RefCell<BTreeMap<String, Vec<u8>>>,
+        state: RefCell<BTreeMap<String, Value>>,
+        held: RefCell<BTreeSet<String>>,
+        chips: RefCell<Vec<(String, Value)>>,
+        watched: RefCell<Vec<String>>,
+        /// Writes that find the file saved by someone else first.
+        tamper: Cell<usize>,
+        writes: Cell<usize>,
+        over_hold: Cell<usize>,
+        clock: Cell<u64>,
+        seq: Cell<u64>,
+        session: RefCell<Option<String>>,
+        notes: RefCell<Vec<String>>,
+        settings: RefCell<BTreeMap<String, Value>>,
+    }
+
+    fn unzip(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let src = bytes.to_vec();
+        let z = zip::Zip::open(&src).unwrap();
+        z.entries
+            .iter()
+            .map(|e| (e.name.clone(), z.read(&src, &e.name).unwrap()))
+            .collect()
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            let f = Fake::default();
+            f.clock.set(1_000_000);
+            *f.session.borrow_mut() = Some("A".into());
+            f
+        }
+        fn next_sha(&self) -> (String, u64) {
+            let n = self.seq.get() + 1;
+            self.seq.set(n);
+            (format!("{n:064x}"), n)
+        }
+        fn put(&self, path: &str, parts: Vec<(String, Vec<u8>)>) {
+            let (sha, mtime) = self.next_sha();
+            self.files
+                .borrow_mut()
+                .insert(path.into(), File { parts, sha, mtime });
+        }
+        fn deck(&self) {
+            self.put(PATH, unzip(&corpus("paragraphs")));
+        }
+        fn sha(&self, path: &str) -> String {
+            self.files.borrow()[path].sha.clone()
+        }
+        fn parts(&self, path: &str) -> BTreeMap<String, Vec<u8>> {
+            self.files.borrow()[path].parts.iter().cloned().collect()
+        }
+        fn part(&self, name: &str) -> String {
+            String::from_utf8(self.parts(PATH)[name].clone()).unwrap()
+        }
+        /// The file saved again, as it was.
+        fn bump(&self, path: &str) {
+            let (sha, mtime) = self.next_sha();
+            if let Some(f) = self.files.borrow_mut().get_mut(path) {
+                f.sha = sha;
+                f.mtime = mtime;
+            }
+        }
+        /// A person's edit, saved: `from` replaced by `to` in a part.
+        fn person(&self, name: &str, from: &str, to: &str) {
+            {
+                let mut files = self.files.borrow_mut();
+                let f = files.get_mut(PATH).unwrap();
+                let p = f.parts.iter_mut().find(|(n, _)| n == name).unwrap();
+                let text = String::from_utf8(p.1.clone()).unwrap();
+                assert!(text.contains(from), "{from}");
+                p.1 = text.replacen(from, to, 1).into_bytes();
+            }
+            self.bump(PATH);
+        }
+        fn last_chip(&self) -> Value {
+            self.chips
+                .borrow()
+                .last()
+                .map(|(_, v)| v.clone())
+                .unwrap_or(Value::Null)
+        }
+    }
+
+    impl Host for Fake {
+        fn session(&self) -> Option<String> {
+            self.session.borrow().clone()
+        }
+        fn now_ms(&self) -> u64 {
+            self.clock.set(self.clock.get() + 1);
+            self.clock.get()
+        }
+        fn log(&self, _: &str) {}
+        fn stat(&self, path: &str) -> Result<(u64, u64, bool), String> {
+            let files = self.files.borrow();
+            let f = files.get(path).ok_or(format!("{path}: no such file"))?;
+            let size = f.parts.iter().map(|(_, b)| b.len() as u64).sum();
+            Ok((size, f.mtime, false))
+        }
+        fn read_at(&self, path: &str, _: u64, _: u32) -> Result<Vec<u8>, String> {
+            Err(format!("{path}: no such file"))
+        }
+        fn package_read(
+            &self,
+            path: &str,
+            names: &[&str],
+            offset: u64,
+            cap: u32,
+        ) -> Result<PackageView, String> {
+            let files = self.files.borrow();
+            let f = files.get(path).ok_or(format!("{path}: no such file"))?;
+            assert!(names.len() <= NAMES_MAX);
+            let mut left = cap.min(8 << 20) as usize;
+            let mut data = Vec::new();
+            for (i, n) in names.iter().enumerate() {
+                let (_, b) = f
+                    .parts
+                    .iter()
+                    .find(|(p, _)| p == n)
+                    .ok_or(format!("{n}: no such part"))?;
+                let from = if i == 0 { offset as usize } else { 0 };
+                let avail = b.len().saturating_sub(from);
+                let take = avail.min(left);
+                left -= take;
+                data.push(PartBytes {
+                    name: n.to_string(),
+                    offset: from as u64,
+                    bytes: b[from.min(b.len())..from.min(b.len()) + take].to_vec(),
+                    truncated: take < avail,
+                });
+            }
+            Ok(PackageView {
+                sha256: f.sha.clone(),
+                size: f.parts.iter().map(|(_, b)| b.len() as u64).sum(),
+                parts: f
+                    .parts
+                    .iter()
+                    .map(|(n, b)| PartInfo {
+                        name: n.clone(),
+                        size: b.len() as u64,
+                        crc32: zip::crc32(b),
+                    })
+                    .collect(),
+                data,
+            })
+        }
+        fn package_write(
+            &self,
+            target: &str,
+            source: Option<&str>,
+            expect: Option<&str>,
+            edit: &PackageEdit,
+        ) -> Result<WriteOutcome, String> {
+            if self.held.borrow().contains(target) && !edit.over_hold {
+                return Ok(WriteOutcome::Held(HoldBy::Office));
+            }
+            let mut parts = match source {
+                Some(src) => {
+                    if self.files.borrow().contains_key(target) {
+                        return Ok(WriteOutcome::Changed(None));
+                    }
+                    match src.strip_prefix("output:") {
+                        Some(o) => unzip(
+                            self.output
+                                .borrow()
+                                .get(o)
+                                .ok_or(format!("{src}: no such file"))?,
+                        ),
+                        None => self.files.borrow()[src].parts.clone(),
+                    }
+                }
+                None => {
+                    if self.tamper.get() > 0 {
+                        self.tamper.set(self.tamper.get() - 1);
+                        self.bump(target);
+                    }
+                    let files = self.files.borrow();
+                    let Some(f) = files.get(target) else {
+                        return Ok(WriteOutcome::Changed(None));
+                    };
+                    if Some(f.sha.as_str()) != expect {
+                        return Ok(WriteOutcome::Changed(Some(f.sha.clone())));
+                    }
+                    f.parts.clone()
+                }
+            };
+            let bytes_of = |s: &PartSource| -> Result<Vec<u8>, String> {
+                match s {
+                    PartSource::Bytes(v) => Ok(v.clone()),
+                    PartSource::Output(p) => self
+                        .output
+                        .borrow()
+                        .get(p.trim_start_matches("output:"))
+                        .cloned()
+                        .ok_or(format!("{p}: no such output file")),
+                    PartSource::File(p) => Err(format!("{p}: no workspace files here")),
+                }
+            };
+            for w in &edit.replace {
+                let i = parts
+                    .iter()
+                    .position(|(n, _)| *n == w.name)
+                    .ok_or(format!("replace {}: not in the package", w.name))?;
+                parts[i].1 = bytes_of(&w.source)?;
+            }
+            for w in &edit.add {
+                if parts.iter().any(|(n, _)| *n == w.name) {
+                    return Err(format!("add {}: in the package already", w.name));
+                }
+                parts.push((w.name.clone(), bytes_of(&w.source)?));
+            }
+            for n in &edit.remove {
+                let i = parts
+                    .iter()
+                    .position(|(p, _)| p == n)
+                    .ok_or(format!("remove {n}: not in the package"))?;
+                parts.remove(i);
+            }
+            if let Some(n) = &edit.note {
+                assert!(n.chars().count() <= 200);
+                self.notes.borrow_mut().push(n.clone());
+            }
+            self.writes.set(self.writes.get() + 1);
+            if edit.over_hold {
+                self.over_hold.set(self.over_hold.get() + 1);
+            }
+            self.put(target, parts);
+            Ok(WriteOutcome::Written(self.sha(target)))
+        }
+        fn held(&self, path: &str) -> Result<Option<HoldBy>, String> {
+            Ok(self.held.borrow().contains(path).then_some(HoldBy::Office))
+        }
+        fn watch_hold(&self, path: &str) -> Result<(), String> {
+            if !self.held.borrow().contains(path) {
+                return Err(format!("{path} is not held"));
+            }
+            self.watched.borrow_mut().push(path.into());
+            Ok(())
+        }
+        fn status(&self, path: &str, data: &Value) -> Result<(), String> {
+            if let Some(t) = data["text"].as_str() {
+                assert!(t.chars().count() <= 120 && !t.chars().any(char::is_control));
+            }
+            self.chips.borrow_mut().push((path.into(), data.clone()));
+            Ok(())
+        }
+        fn output_read(&self, path: &str, offset: u64, cap: u32) -> Result<Vec<u8>, String> {
+            let out = self.output.borrow();
+            let b = out.get(path).ok_or(format!("{path}: no such file"))?;
+            let from = (offset as usize).min(b.len());
+            Ok(b[from..(from + cap as usize).min(b.len())].to_vec())
+        }
+        fn output_write(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
+            assert!(bytes.len() <= 8 << 20);
+            self.output.borrow_mut().insert(path.into(), bytes.to_vec());
+            Ok(())
+        }
+        fn output_remove(&self, path: &str) -> Result<(), String> {
+            let under = format!("{path}/");
+            self.output
+                .borrow_mut()
+                .retain(|k, _| k != path && !k.starts_with(&under));
+            Ok(())
+        }
+        fn output_list(&self, dir: &str) -> Vec<String> {
+            let under = format!("{dir}/");
+            let mut names: Vec<String> = self
+                .output
+                .borrow()
+                .keys()
+                .filter_map(|k| k.strip_prefix(&under))
+                .map(|r| r.split('/').next().unwrap_or(r).to_string())
+                .collect();
+            names.dedup();
+            names
+        }
+        fn state_get(&self, key: &str) -> Value {
+            self.state.borrow().get(key).cloned().unwrap_or(Value::Null)
+        }
+        fn state_keep(&self, key: &str, value: &Value) -> Result<(), String> {
+            assert!(value.to_string().len() < 64 << 10);
+            self.state.borrow_mut().insert(key.into(), value.clone());
+            Ok(())
+        }
+        fn setting(&self, key: &str) -> Option<Value> {
+            self.settings.borrow().get(key).cloned()
+        }
+        fn ensure_themes(&self) {
+            for t in themes::THEMES {
+                self.output
+                    .borrow_mut()
+                    .insert(format!("themes/{}.pptx", t.id), t.pptx.to_vec());
+            }
+        }
+    }
+
+    /// Stand-ins under real operation names: `rename` renames (and is left
+    /// out when the shape was renamed since the agent's look), `add_text`
+    /// adds a part `name` with `text`, `delete_slide` removes a part `name`,
+    /// `hide_slide` changes nothing, `duplicate_slide` claims a slide that
+    /// is not there, `z_order` fails.
+    fn fake_apply(
+        cx: &mut edit::Cx<'_>,
+        ops: &[Value],
+        changed: Option<(&Snapshot, &Snapshot)>,
+    ) -> Result<Applied, String> {
+        let mut out = Applied::default();
+        for (i, op) in ops.iter().enumerate() {
+            let name = op["op"].as_str().unwrap_or("").to_string();
+            let bad = |f: edit::Fail| f.text().to_string();
+            let end = match name.as_str() {
+                "create" => End::Done(edit::Done::line("a new deck")),
+                "rename" => {
+                    let r = cx.shape_arg(op, "shape").map_err(bad)?;
+                    let name_in = |s: &Snapshot| {
+                        s.slides
+                            .iter()
+                            .find(|x| x.id == r.slide)
+                            .and_then(|x| x.shapes.iter().find(|sh| sh.id == r.id))
+                            .map(|sh| sh.name.clone())
+                    };
+                    if changed.is_some_and(|(seen, now)| name_in(seen) != name_in(now)) {
+                        End::Left(format!(
+                            "slide {} #{}: it was renamed since your last look",
+                            r.slide, r.id
+                        ))
+                    } else {
+                        let (at, xml) = cx.slide_xml(r.slide).map_err(bad)?;
+                        let s = edit::shape_at(&at.part, &xml, &r).map_err(bad)?;
+                        let from =
+                            s.range.start + xml[s.range.clone()].find("name=\"").unwrap() + 6;
+                        let to = from + xml[from..].find('"').unwrap();
+                        let new = edit::splice(
+                            &xml,
+                            vec![edit::Splice::new(
+                                from..to,
+                                edit::esc_attr(op["to"].as_str().unwrap()),
+                            )],
+                        )?;
+                        cx.pkg.set(&at.part, new.into_bytes())?;
+                        End::Done(edit::Done {
+                            line: format!("slide {} #{} renamed to {}", r.slide, r.id, op["to"]),
+                            timelines: vec![r.slide],
+                            ..edit::Done::default()
+                        })
+                    }
+                }
+                "add_text" => {
+                    cx.pkg.add(
+                        op["name"].as_str().unwrap(),
+                        Bytes::Mem(op["text"].as_str().unwrap().as_bytes().to_vec()),
+                    )?;
+                    End::Done(edit::Done::line("a part added"))
+                }
+                "delete_slide" => {
+                    cx.pkg.remove(op["name"].as_str().unwrap())?;
+                    End::Done(edit::Done::line("a part removed"))
+                }
+                "hide_slide" => End::Done(edit::Done::line("nothing")),
+                "duplicate_slide" => End::Done(edit::Done {
+                    line: "slide 9999 added".into(),
+                    made: Some(Made::Slide(9999)),
+                    ..edit::Done::default()
+                }),
+                "z_order" => return Err(format!("operation {} (z_order): it fails", i + 1)),
+                other => return Err(format!("{other}: no stand-in")),
+            };
+            cx.made.push(match &end {
+                End::Done(d) => d.made,
+                End::Left(_) => None,
+            });
+            out.ends.push((name, end));
+        }
+        Ok(out)
+    }
+
+    fn run(f: &Fake, args: Value) -> Answer {
+        deck_edit(f, &args, &fake_apply)
+    }
+
+    fn rename(shape: &str, to: &str) -> Value {
+        json!({"op": "rename", "shape": shape, "to": to})
+    }
+
+    fn ok(a: Answer) -> String {
+        match a {
+            Answer::Text(t) => t,
+            other => panic!("not a text answer: {other:?}"),
+        }
+    }
+
+    fn err(a: Answer) -> String {
+        match a {
+            Answer::Error(t) => t,
+            other => panic!("not an error: {other:?}"),
+        }
+    }
+
+    /// What deck_read's look records.
+    fn read_deck(f: &Fake, path: &str) {
+        let l = load(f, path).unwrap();
+        let d = l.pkg.deck().unwrap();
+        assert!(record_look(
+            f,
+            path,
+            &Snapshot::of(&d, &l.stamp),
+            Some(&l.sha)
+        ));
+    }
+
+    fn seen_sha(f: &Fake, path: &str) -> Option<String> {
+        snapshot::seen(&Looks(f), Some("A"), path).and_then(|s| s.sha)
+    }
+
+    #[test]
+    fn a_write_lands_and_the_look_moves() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "Heading")]}),
+        ));
+        assert!(
+            t.starts_with(
+                "talk.pptx: 1 change written.\n  1 rename: slide 256 #2 renamed to \"Heading\"\n"
+            ),
+            "{t}"
+        );
+        assert!(t.contains("Slide 256's timeline now:"), "{t}");
+        assert!(
+            t.ends_with("Undo: deck_edit {\"path\": \"talk.pptx\", \"undo\": true}, while the file stays as it is now.\n"),
+            "{t}"
+        );
+        assert!(f.part(SLIDE).contains("name=\"Heading\""));
+        assert_eq!(seen_sha(&f, PATH), Some(f.sha(PATH)));
+        assert_eq!(f.notes.borrow().as_slice(), ["deck_edit: rename"]);
+        // The next edit starts from that look: no change block.
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/3", "Text"), rename("256/2", "H2")]}),
+        ));
+        assert!(t.starts_with("talk.pptx: 2 changes written."), "{t}");
+        assert_eq!(f.notes.borrow()[1], "deck_edit: rename ×2");
+        assert_eq!(f.writes.get(), 2);
+    }
+
+    #[test]
+    fn no_look_no_edit() {
+        let f = Fake::new();
+        f.deck();
+        let e = err(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "X")]}),
+        ));
+        assert!(
+            e.contains("call deck_read {\"path\": \"talk.pptx\"} first"),
+            "{e}"
+        );
+        // A look from before looks kept the file's sha is not enough.
+        let l = load(&f, PATH).unwrap();
+        record_look(
+            &f,
+            PATH,
+            &Snapshot::of(&l.pkg.deck().unwrap(), &l.stamp),
+            None,
+        );
+        let e = err(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "X")]}),
+        ));
+        assert!(e.contains("call deck_read"), "{e}");
+        // Nor is another session's.
+        read_deck(&f, PATH);
+        *f.session.borrow_mut() = Some("B".into());
+        let e = err(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "X")]}),
+        ));
+        assert!(e.contains("call deck_read"), "{e}");
+        assert_eq!(f.writes.get(), 0);
+    }
+
+    #[test]
+    fn a_persons_change_is_reported_kept_and_wins() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        f.person(SLIDE, "name=\"Title\"", "name=\"Mine\"");
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "Agent"), rename("256/3", "Body2")]}),
+        ));
+        assert!(t.starts_with("Changed since your last look"), "{t}");
+        assert!(t.contains("slide 256 #2 \"Mine\""), "{t}");
+        assert!(t.contains("talk.pptx: 1 change written."), "{t}");
+        assert!(t.contains("Not applied (the file changed since your last look; what a person changed stands):\n  1 rename: slide 256 #2: it was renamed since your last look\n"), "{t}");
+        let xml = f.part(SLIDE);
+        assert!(
+            xml.contains("name=\"Mine\"")
+                && xml.contains("name=\"Body2\"")
+                && !xml.contains("Agent")
+        );
+        // Told once: the next answer has no block.
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/3", "B3")]}),
+        ));
+        assert!(!t.contains("Changed since"), "{t}");
+    }
+
+    #[test]
+    fn a_failed_or_unreadable_edit_writes_nothing() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let e = err(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "X"), {"op": "z_order"}]}),
+        ));
+        assert!(
+            e.starts_with("Nothing was written. operation 2 (z_order): it fails"),
+            "{e}"
+        );
+        let e = err(run(
+            &f,
+            json!({"path": PATH, "ops": [{"op": "duplicate_slide"}]}),
+        ));
+        assert!(
+            e.contains(
+                "Nothing was written (the result did not read back: slide 9999 is not in it)"
+            ),
+            "{e}"
+        );
+        let e = err(run(&f, json!({"path": PATH, "ops": [{"op": "nope"}]})));
+        assert!(e.contains("is not an operation"), "{e}");
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [{"op": "hide_slide"}]}),
+        ));
+        assert!(t.starts_with("talk.pptx: nothing to write"), "{t}");
+        assert_eq!(f.writes.get(), 0);
+    }
+
+    #[test]
+    fn a_save_between_read_and_write_is_read_again_once() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        f.tamper.set(1);
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "X")]}),
+        ));
+        assert!(
+            t.contains("1 change written") && !t.contains("Changed since"),
+            "{t}"
+        );
+        assert_eq!(f.writes.get(), 1);
+        read_deck(&f, PATH);
+        f.tamper.set(2);
+        let before = f.parts(PATH);
+        let e = err(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "Y")]}),
+        ));
+        assert!(
+            e.contains("the file keeps changing; nothing was written"),
+            "{e}"
+        );
+        assert_eq!((f.writes.get(), f.parts(PATH)), (1, before));
+    }
+
+    #[test]
+    fn a_dry_run_writes_nothing_and_keeps_the_look() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let at = snapshot::seen(&Looks(&f), Some("A"), PATH).unwrap().at;
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "dry_run": true, "ops": [rename("256/2", "X")]}),
+        ));
+        assert!(
+            t.starts_with(
+                "Would change (dry run, nothing written): talk.pptx, 1 change.\n  1 rename:"
+            ),
+            "{t}"
+        );
+        assert_eq!(f.writes.get(), 0);
+        assert!(f.part(SLIDE).contains("name=\"Title\""));
+        assert_eq!(snapshot::seen(&Looks(&f), Some("A"), PATH).unwrap().at, at);
+        // With a change block shown, the look moves (the agent was told).
+        f.person(SLIDE, "name=\"Body\"", "name=\"Mine\"");
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "dry_run": true, "ops": [rename("256/2", "X")]}),
+        ));
+        assert!(t.starts_with("Changed since"), "{t}");
+        assert_eq!(seen_sha(&f, PATH), Some(f.sha(PATH)));
+    }
+
+    /// A held deck with one rename of `shape` queued.
+    fn queued(f: &Fake, shape: &str, to: &str) -> String {
+        f.held.borrow_mut().insert(PATH.into());
+        ok(run(f, json!({"path": PATH, "ops": [rename(shape, to)]})))
+    }
+
+    #[test]
+    fn a_held_deck_queues_and_replays_on_top_of_what_was_saved() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let t = queued(&f, "256/3", "Queued");
+        assert!(t.starts_with("PowerPoint has talk.pptx open: 1 change is queued and will be applied when it closes, on top of what is saved then. Do not send it again.\n  1 rename:"), "{t}");
+        assert_eq!(f.writes.get(), 0);
+        assert_eq!(
+            f.last_chip()["text"],
+            "1 change waiting until PowerPoint closes"
+        );
+        assert_eq!(f.last_chip()["actions"][0]["id"], "apply");
+        assert!(f.last_chip()["detail"].as_str().unwrap().contains("rename"));
+        assert_eq!(f.watched.borrow().as_slice(), [PATH]);
+        assert_eq!(queue::waiting_decks(&f.state_get(QUEUES)), [PATH]);
+        // While it is open the person changes another shape and saves.
+        f.person(SLIDE, "name=\"Title\"", "name=\"Person\"");
+        // A deck tool while it is still held: nothing applies, the watch is
+        // asked for again (watches do not survive a restart).
+        settle(&f, &fake_apply);
+        assert_eq!((f.writes.get(), f.watched.borrow().len()), (0, 2));
+        // PowerPoint closes it.
+        f.held.borrow_mut().clear();
+        let r = replay(&f, PATH, &fake_apply, false);
+        assert_eq!((r.applied, r.unfit, r.waiting), (1, 0, 0));
+        let xml = f.part(SLIDE);
+        assert!(xml.contains("name=\"Person\"") && xml.contains("name=\"Queued\""));
+        assert_eq!(f.over_hold.get(), 0);
+        assert!(f.last_chip().is_null());
+        // A replay does not move the look: the next read reports both changes.
+        assert_ne!(seen_sha(&f, PATH), Some(f.sha(PATH)));
+        // Its session's next deck tool answer starts with the result, once.
+        let res = take_results(&f, PATH);
+        assert!(res.starts_with("While PowerPoint had talk.pptx open, your queued changes were applied when it closed:\n  1 rename: slide 256 #3"), "{res}");
+        assert_eq!(take_results(&f, PATH), "");
+        // Never twice: a second hold-ended or settle does nothing.
+        assert_eq!(replay(&f, PATH, &fake_apply, false), Replayed::default());
+        settle(&f, &fake_apply);
+        assert_eq!(f.writes.get(), 1);
+        assert!(queue::waiting_decks(&f.state_get(QUEUES)).is_empty());
+        assert!(f.output.borrow().keys().all(|k| !k.contains("/base-")));
+    }
+
+    #[test]
+    fn a_queued_change_whose_target_the_person_changed_is_left_out() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        queued(&f, "256/2", "Agent");
+        f.person(SLIDE, "name=\"Title\"", "name=\"Mine\"");
+        f.held.borrow_mut().clear();
+        // The agent's next call, on any deck tool, settles first.
+        read_deck(&f, PATH);
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/3", "B")]}),
+        ));
+        assert!(t.starts_with("While PowerPoint had talk.pptx open, none of your queued changes could be applied when it closed:\nNot applied (what the person changed while it was open stands):\n  1 rename: slide 256 #2: it was renamed since your last look\n"), "{t}");
+        assert!(t.contains("talk.pptx: 1 change written."), "{t}");
+        assert!(f.part(SLIDE).contains("name=\"Mine\""));
+        // The chip says what no longer fits until the person dismisses it.
+        let chips = f.chips.borrow().clone();
+        let unfit = chips.iter().rev().find(|(_, v)| !v.is_null()).unwrap();
+        assert_eq!(unfit.1["text"], "1 queued change no longer fits");
+        assert_eq!(unfit.1["actions"][1]["id"], "dismiss");
+        let m = status_action(&f, PATH, "show", &fake_apply)
+            .unwrap()
+            .unwrap();
+        assert!(
+            m["message"].as_str().unwrap().contains("No longer fit"),
+            "{m}"
+        );
+        status_action(&f, PATH, "dismiss", &fake_apply).unwrap();
+        assert!(f.last_chip().is_null());
+        assert!(f.state_get(QUEUES).as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_entry_caught_mid_write_is_never_applied_twice() {
+        let set_applying = |f: &Fake, sha: String| {
+            let key = crate::plugin::key(PATH);
+            let mut q = load_queue(f, &key);
+            q.entries[0].applying = Some(sha);
+            assert!(store_queue(f, PATH, &key, &q));
+        };
+        // The sha moved since the mark: it may have landed. Dropped, said.
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        queued(&f, "256/3", "Q");
+        set_applying(&f, "f".repeat(64));
+        f.held.borrow_mut().clear();
+        settle(&f, &fake_apply);
+        assert_eq!(f.writes.get(), 0);
+        let res = take_results(&f, PATH);
+        assert!(res.contains("may or may not have been applied (the plugin was interrupted while writing): read the deck and check"), "{res}");
+        assert!(queue::waiting_decks(&f.state_get(QUEUES)).is_empty());
+        // Still the sha it marked: the write did not land. Replayed.
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        queued(&f, "256/3", "Q");
+        set_applying(&f, f.sha(PATH));
+        f.held.borrow_mut().clear();
+        settle(&f, &fake_apply);
+        assert_eq!(f.writes.get(), 1);
+        assert!(f.part(SLIDE).contains("name=\"Q\""));
+    }
+
+    #[test]
+    fn the_chip_applies_discards_and_shows() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        queued(&f, "256/3", "Q");
+        let m = status_action(&f, PATH, "show", &fake_apply)
+            .unwrap()
+            .unwrap();
+        let m = m["message"].as_str().unwrap();
+        assert!(
+            m.starts_with("Waiting until PowerPoint closes talk.pptx:\nrename: slide 256 #3"),
+            "{m}"
+        );
+        // Apply now writes over the hold.
+        let m = status_action(&f, PATH, "apply", &fake_apply)
+            .unwrap()
+            .unwrap();
+        assert!(m["message"].as_str().unwrap().starts_with("Applied 1 change. PowerPoint still shows the version it opened: close it there without saving, or its next save replaces these changes."), "{m}");
+        assert_eq!((f.writes.get(), f.over_hold.get()), (1, 1));
+        assert!(f.last_chip().is_null());
+        let res = take_results(&f, PATH);
+        assert!(
+            res.contains("applied when the person chose Apply now in Chimaera"),
+            "{res}"
+        );
+        // Discard drops what waits and tells its session.
+        queued(&f, "256/2", "D");
+        let m = status_action(&f, PATH, "discard", &fake_apply)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m["message"], "Discarded 1 change.");
+        assert_eq!(f.writes.get(), 1);
+        assert!(f.last_chip().is_null());
+        f.held.borrow_mut().clear();
+        settle(&f, &fake_apply);
+        assert_eq!(f.writes.get(), 1);
+        let t = take_results(&f, PATH);
+        assert!(
+            t.contains("were discarded by the person in Chimaera:\n  rename"),
+            "{t}"
+        );
+        assert!(status_action(&f, PATH, "explode", &fake_apply).is_err());
+    }
+
+    #[test]
+    fn the_queue_is_bounded() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        for i in 0..queue::ENTRIES_MAX {
+            queued(&f, "256/3", &format!("Q{i}"));
+        }
+        assert_eq!(
+            f.last_chip()["text"],
+            "8 changes waiting until PowerPoint closes"
+        );
+        let e = err(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/3", "more")]}),
+        ));
+        assert!(e.contains("PowerPoint has talk.pptx open, and 8 edits are already waiting for it to close: nothing was written."), "{e}");
+        // They replay in order: the last name stands.
+        f.held.borrow_mut().clear();
+        let r = replay(&f, PATH, &fake_apply, false);
+        assert_eq!(r.applied, 8);
+        assert!(f.part(SLIDE).contains("name=\"Q7\""));
+        // Too many operations, a deck too large, another kind of deck.
+        let many: Vec<Value> = (0..65).map(|_| rename("256/3", "x")).collect();
+        let e = err(run(&f, json!({"path": PATH, "ops": many})));
+        assert!(e.contains("at most 64"), "{e}");
+        let e = err(run(
+            &f,
+            json!({"path": "talk.pptm", "ops": [rename("256/3", "x")]}),
+        ));
+        assert_eq!(
+            e,
+            "\"talk.pptm\": only .pptx decks are changed; save a copy as .pptx in PowerPoint"
+        );
+        assert!(
+            err(run(&f, json!({"path": "/abs/x.pptx", "ops": []}))).contains("workspace-relative")
+        );
+    }
+
+    #[test]
+    fn large_parts_are_read_in_pieces_and_too_much_xml_is_refused() {
+        let f = Fake::new();
+        let mut parts = unzip(&corpus("paragraphs"));
+        let big = format!("<x>{}</x>", "a".repeat(9 << 20));
+        parts.push(("ppt/big.xml".into(), big.clone().into_bytes()));
+        f.put(PATH, parts.clone());
+        let l = load(&f, PATH).unwrap();
+        assert_eq!(l.pkg.bytes("ppt/big.xml").unwrap().len(), big.len());
+        assert_eq!(l.list.len(), parts.len());
+        parts.push(("ppt/big2.xml".into(), vec![b' '; 4 << 20]));
+        f.put(PATH, parts);
+        let e = load(&f, PATH).err().unwrap();
+        assert!(e.contains("too large to edit here"), "{e}");
+    }
+
+    #[test]
+    fn undo_puts_every_part_back_and_only_over_that_edit() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let e = err(run(&f, json!({"path": PATH, "undo": true})));
+        assert!(
+            e.starts_with("There is no deck_edit of talk.pptx to undo"),
+            "{e}"
+        );
+        let before = f.parts(PATH);
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [
+                rename("256/2", "X"),
+                {"op": "add_text", "name": "ppt/extra.xml", "text": "<a/>"},
+                {"op": "delete_slide", "name": "docProps/thumbnail.jpeg"},
+                {"op": "delete_slide", "name": "docProps/app.xml"},
+            ]}),
+        ));
+        assert!(
+            t.contains("4 changes written") && t.contains("Undo:"),
+            "{t}"
+        );
+        assert_ne!(f.parts(PATH), before);
+        let t = ok(run(&f, json!({"path": PATH, "undo": true})));
+        assert_eq!(
+            t,
+            format!(
+                "Undone: all {} parts match the deck before that edit.\n",
+                before.len()
+            )
+        );
+        assert_eq!(f.parts(PATH), before);
+        // The record is gone, and the look is the file now.
+        assert!(err(run(&f, json!({"path": PATH, "undo": true}))).contains("no deck_edit"));
+        assert_eq!(seen_sha(&f, PATH), Some(f.sha(PATH)));
+        assert!(f.output.borrow().keys().all(|k| !k.contains("/undo")));
+        // Another change since the edit: undo refuses.
+        ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "Y")]}),
+        ));
+        f.person(SLIDE, "name=\"Body\"", "name=\"Mine\"");
+        let e = err(run(&f, json!({"path": PATH, "undo": true})));
+        assert!(
+            e.contains(
+                "changed since that edit, by you or someone else: undoing would overwrite that"
+            ),
+            "{e}"
+        );
+        assert!(f.part(SLIDE).contains("name=\"Mine\""));
+        // An undo is not queued.
+        read_deck(&f, PATH);
+        ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "Z")]}),
+        ));
+        f.held.borrow_mut().insert(PATH.into());
+        let e = err(run(&f, json!({"path": PATH, "undo": true})));
+        assert!(e.contains("Close it in PowerPoint first"), "{e}");
+        assert!(err(run(
+            &f,
+            json!({"path": PATH, "undo": true, "ops": [rename("256/2", "Z")]})
+        ))
+        .contains("undo takes no ops"));
+    }
+
+    #[test]
+    fn create_makes_a_new_deck_and_never_replaces_one() {
+        let f = Fake::new();
+        f.deck();
+        let e = err(run(
+            &f,
+            json!({"path": PATH, "ops": [{"op": "create", "theme": "academic"}]}),
+        ));
+        assert!(e.starts_with("talk.pptx exists already"), "{e}");
+        let e = err(run(
+            &f,
+            json!({"path": "new.pptx", "ops": [{"op": "create"}]}),
+        ));
+        assert!(
+            e.contains("no theme is set for this workspace") && e.contains("academic"),
+            "{e}"
+        );
+        let e = err(run(
+            &f,
+            json!({"path": "new.pptx", "ops": [{"op": "create", "theme": "nope"}]}),
+        ));
+        assert!(e.contains("no theme \"nope\""), "{e}");
+        let t = ok(run(
+            &f,
+            json!({"path": "new.pptx", "dry_run": true, "ops": [{"op": "create", "theme": "academic"}]}),
+        ));
+        assert!(
+            t.starts_with(
+                "Would make (dry run, nothing written): new.pptx from the Academic theme"
+            ),
+            "{t}"
+        );
+        assert_eq!(f.writes.get(), 0);
+        let t = ok(run(
+            &f,
+            json!({"path": "new.pptx", "ops": [{"op": "create", "theme": "academic"}]}),
+        ));
+        assert!(
+            t.starts_with("new.pptx: a new deck from the Academic theme, 0 changes written."),
+            "{t}"
+        );
+        assert_eq!(
+            f.parts("new.pptx").len(),
+            unzip(themes::THEMES[0].pptx).len()
+        );
+        // No deck_read needed before editing what it just made.
+        assert_eq!(seen_sha(&f, "new.pptx"), Some(f.sha("new.pptx")));
+        // The workspace's theme setting, and a template in the workspace.
+        f.settings
+            .borrow_mut()
+            .insert("theme".into(), json!("Dark"));
+        let t = ok(run(
+            &f,
+            json!({"path": "dark.pptx", "ops": [{"op": "create"}]}),
+        ));
+        assert!(t.contains("the Dark theme"), "{t}");
+        let t = ok(run(
+            &f,
+            json!({"path": "copy.pptx", "ops": [{"op": "create", "template": PATH}]}),
+        ));
+        assert!(
+            t.starts_with("copy.pptx: a new deck from the template talk.pptx"),
+            "{t}"
+        );
+        assert_eq!(f.parts("copy.pptx"), f.parts(PATH));
+    }
+
+    #[test]
+    fn the_manual_names_every_operation() {
+        let d = description();
+        for op in edit::OPS {
+            assert!(
+                OP_LINES.lines().any(|l| l.starts_with(&format!("{op} {{"))),
+                "{op}"
+            );
+        }
+        for word in [
+            "deck_read",
+            "python-pptx",
+            "dry_run",
+            "undo",
+            "create",
+            "PowerPoint has the deck open",
+            "academic",
+        ] {
+            assert!(d.contains(word), "{word}");
+        }
+        assert_eq!(schema()["required"], json!(["path"]));
+        assert_eq!(schema()["properties"]["ops"]["items"]["type"], "object");
+    }
 }

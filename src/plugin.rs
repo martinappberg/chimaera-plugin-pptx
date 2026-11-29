@@ -7,12 +7,15 @@
 //! State (the host's, per workspace, 64 KiB, memory-only): `renders` (per
 //! deck: its stamp, state, job, pages done), `jobs` (job → deck), `current`
 //! (the deck the Slides tab shows), `shown` (when the tab last drew); kept
-//! across restarts: `looks` (per deck: the snapshot an agent's answer was
-//! last made from, its stamp and when).
+//! across restarts: `looks` (per session and deck: the snapshot an agent's
+//! answer was last made from, its stamp, the file's sha256 and when) and
+//! `queues` (the decks with `deck_edit` changes waiting for PowerPoint to
+//! close them, or results waiting for a session; `edit_tool`).
 //! Files: the output folder's `decks/<key>/` (the PDF, `slide-NNN.png`,
 //! `sheet-N.png`, `m-NNN.json` per page, `deck.pptx` for a large deck),
-//! `snapshots/<key>/<ms>.json` (the newest 8 per deck) and `themes/` (each
-//! template and its preview, written on demand).
+//! `snapshots/<key>/<ms>.json` (the newest 8 per deck), `themes/` (each
+//! template and its preview, written on demand) and `edits/<key>/`
+//! (`queue.json`, `base-<n>.json`, `undo.json` and `undo-<ms>/`: `deck_edit`).
 
 use chimaera_plugin_api::serde_json::{self, json, Map, Value};
 use chimaera_plugin_api::{
@@ -2642,6 +2645,21 @@ mod tests {
             head.contains("NOT a generic pptx or presentations skill"),
             "{head}"
         );
+    }
+
+    #[test]
+    fn deck_edit_is_offered_with_its_manual() {
+        let tools = Pptx::tools();
+        let edit = tools.iter().find(|t| t.name == "deck_edit").unwrap();
+        assert!(
+            edit.description.contains("call deck_read")
+                || edit.description.contains("Call deck_read")
+        );
+        assert!(edit.description.contains(edit_tool::OP_LINES));
+        let manifest = include_str!("../plugin.toml");
+        for t in &tools {
+            assert!(manifest.contains(&format!("\"{}\"", t.name)), "{}", t.name);
+        }
     }
 
     #[test]
