@@ -1007,6 +1007,102 @@ pub fn para_lines(s: &Shape, room: &mut usize) -> Vec<String> {
     out
 }
 
+/// Link lines listed per shape, and per slide; a link's target is quoted
+/// at most this many characters.
+pub const LINK_LINES_MAX: usize = 8;
+pub const SLIDE_LINK_LINES_MAX: usize = 40;
+pub const LINK_SHOWN_MAX: usize = 120;
+
+/// What a link does, in words: `link "https://…"`, `mail link
+/// "mailto:…"`, `jumps to the next slide`, `link to a file or program
+/// "…"`, `action "ppaction://…"`; `on hover:` in front of a hover link.
+/// Every target is quoted and escaped, cut at `LINK_SHOWN_MAX`.
+pub fn link_words(l: &crate::pptx::Link) -> String {
+    let q = |t: &str| quote(&excerpt(t, LINK_SHOWN_MAX));
+    let action = l.action.as_deref().map(str::trim).unwrap_or("");
+    let low = action.to_ascii_lowercase();
+    let target = l.rel.as_ref().map(|(_, t, _)| t.as_str());
+    let w = if low.starts_with("ppaction://hlinksldjump") {
+        match target {
+            Some(t) => format!(
+                "jumps to another slide ({})",
+                q(t.rsplit('/').next().unwrap_or(t))
+            ),
+            None => "jumps to another slide".into(),
+        }
+    } else if let Some(jump) = low.strip_prefix("ppaction://hlinkshowjump?jump=") {
+        match jump {
+            "nextslide" => "jumps to the next slide".into(),
+            "previousslide" => "jumps to the previous slide".into(),
+            "firstslide" => "jumps to the first slide".into(),
+            "lastslide" => "jumps to the last slide".into(),
+            "lastslideviewed" => "jumps to the last slide viewed".into(),
+            "endshow" => "ends the show".into(),
+            _ => format!("action {}", q(action)),
+        }
+    } else if !action.is_empty() {
+        match target {
+            Some(t) => format!("action {} to {}", q(action), q(t)),
+            None => format!("action {}", q(action)),
+        }
+    } else if l.missing {
+        "link (its relationship is missing)".into()
+    } else {
+        match &l.rel {
+            Some((_, t, true)) => {
+                let tl = t.trim().to_ascii_lowercase();
+                if tl.starts_with("http://") || tl.starts_with("https://") {
+                    format!("link {}", q(t))
+                } else if tl.starts_with("mailto:") {
+                    format!("mail link {}", q(t))
+                } else {
+                    format!("link to a file or program {}", q(t))
+                }
+            }
+            Some((_, t, false)) => format!("link to {} in the deck", q(t)),
+            None => "link".into(),
+        }
+    };
+    if l.hover {
+        format!("on hover: {w}")
+    } else {
+        w
+    }
+}
+
+/// The lines of the links on a shape's words, under its paragraph lines:
+/// `    ¶2 "words" link "https://…"`; `room` is the slide's lines left.
+pub fn link_lines(s: &Shape, room: &mut usize) -> Vec<String> {
+    let pad = "  ".repeat(s.depth.min(8) as usize + 2);
+    let words: Vec<&crate::pptx::Link> = s.links.iter().filter(|l| l.para.is_some()).collect();
+    let mut out = Vec::new();
+    let total = words.len() + s.links_more;
+    for (i, l) in words.iter().enumerate() {
+        if *room == 0 || i >= LINK_LINES_MAX {
+            break;
+        }
+        *room -= 1;
+        let cell = l
+            .cell
+            .map(|(r, c)| format!("cell {r},{c} "))
+            .unwrap_or_default();
+        out.push(format!(
+            "{pad}{cell}¶{} {} {}",
+            l.para.map_or(0, |p| p + 1),
+            quote(&excerpt(&l.text, TEXT_MAX)),
+            link_words(l)
+        ));
+    }
+    let left = total - out.len();
+    if left > 0 {
+        out.push(format!(
+            "{pad}… and {left} more link{}",
+            if left == 1 { "" } else { "s" }
+        ));
+    }
+    out
+}
+
 /// Objects of one group listed before the rest are summed up.
 pub const GROUP_SHOWN: usize = 24;
 
@@ -1021,8 +1117,9 @@ pub fn inventory(slide: &Slide) -> Vec<String> {
 /// figure does not push the slide's other shapes off the list.
 pub fn inventory_of(slide: &Slide, open: Option<u32>) -> Vec<String> {
     let labels = labels(slide);
-    // Paragraph lines left on this slide (`para_lines`).
+    // Paragraph lines left on this slide (`para_lines`), and link lines.
     let mut room = SLIDE_PARA_LINES_MAX;
+    let mut link_room = SLIDE_LINK_LINES_MAX;
     // A shape's line, and the lines of its paragraphs under it.
     let mut line = |i: usize| -> (String, Vec<String>) {
         let Some(s) = slide.shapes.get(i) else {
@@ -1059,6 +1156,11 @@ pub fn inventory_of(slide: &Slide, open: Option<u32>) -> Vec<String> {
         if let Some(icon) = &s.icon {
             l.push_str(&format!(" icon:{icon}"));
         }
+        for k in s.links.iter().filter(|k| k.para.is_none()) {
+            l.push_str(&format!(" · {}", link_words(k)));
+        }
+        let mut paras = paras;
+        paras.extend(link_lines(s, &mut link_room));
         let mut ev = events(&slide.timeline, s.id);
         if let Some(m) = path_note(slide, s.id) {
             if !ev.is_empty() {

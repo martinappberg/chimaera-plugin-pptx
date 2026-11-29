@@ -113,6 +113,8 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
       {"op": "set_text", "shape": "258/3", "para": 4, "insert": true, "text": "A fourth bullet"}
       {"op": "format_text", "shape": "258/3", "paras": "1-3", "bullets": "•"}
       {"op": "format_text", "shape": "258/3", "paras": 2, "text": "blind", "bold": true}
+      {"op": "format_text", "shape": "258/4", "text": "our data", "link": "https://example.org/data"}
+      {"op": "format_text", "shape": "258/4", "paras": 3, "link": {"mail": "lab@example.org", "subject": "Data request"}}
       {"op": "add_slide", "layout": "Title and Content", "after": 258,
        "title": "What we do next", "body": ["One", "Two"]}
       {"op": "set_box", "shape": "258/5", "x": 6.2, "w": 5.5}
@@ -132,6 +134,10 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
 - Formatting is format_text, never typed characters: bullets are "•", "–",
   "number", "none" or "layout" (back to the layout's), never a "• " typed at the
   start of the text. format_text changes the look and leaves every word alone.
+- A link is a web address or a mail link: format_text's "link" on words
+  (with "text") or paragraphs, set_link on a whole shape or picture; "none"
+  takes it off. Give a mail link as {"mail", "subject"?, "cc"?, "bcc"?,
+  "body"?} (one line) and the tool writes it. deck_read shows every link.
 - To add a bullet or a line: set_text with para and insert: true (para = the
   count + 1 appends after the last). Never retype a whole shape to add one line:
   that rewrites paragraphs the person may just have changed.

@@ -354,7 +354,40 @@ pub struct Shape {
     /// What a person can change that the rest of the model does not show:
     /// what `deck_edit` checks before it overwrites a shape.
     pub guard: Guard,
+    /// Its links (its own first, then those on words of its text), at most
+    /// `LINKS_KEPT`; `links_more` counts the rest.
+    pub links: Vec<Link>,
+    pub links_more: usize,
 }
+
+/// A link on a shape (its `p:cNvPr`) or on words of its text (a run's
+/// `a:rPr`), as written: what it does is its action and its relationship.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Link {
+    /// None: the shape's own; Some(i): on paragraph i (0-based).
+    pub para: Option<usize>,
+    /// The table cell (row, column, from 1) the paragraph is in.
+    pub cell: Option<(usize, usize)>,
+    /// The words it is on, cut at `LINK_TEXT_MAX` characters.
+    pub text: String,
+    /// On hover (`hlinkHover`, `hlinkMouseOver`), not on a click.
+    pub hover: bool,
+    /// `action` as written, cut at `LINK_TARGET_MAX`.
+    pub action: Option<String>,
+    /// Its relationship: the type's last segment, the target as written
+    /// (cut at `LINK_TARGET_MAX`), and whether it is external.
+    pub rel: Option<(String, String, bool)>,
+    /// It names a relationship id the slide does not have.
+    pub missing: bool,
+}
+
+/// Links a shape's model keeps; the rest are counted.
+pub const LINKS_KEPT: usize = 16;
+/// Links read per shape (the guard hashes these; the rest are counted).
+const RAW_LINKS_MAX: usize = 1024;
+/// A link's words, and its target, as the model keeps them (characters).
+pub const LINK_TEXT_MAX: usize = 80;
+pub const LINK_TARGET_MAX: usize = 400;
 
 /// A shape's parts that `deck_edit`'s snapshot guards: a table's cell
 /// texts, its text's run formatting, its paragraphs' properties, spacing
@@ -378,6 +411,11 @@ pub struct Guard {
     /// A picture's crop: `a:srcRect` left, top, right, bottom (0 where
     /// not written).
     pub crop: Option<[i64; 4]>,
+    /// The links on its text's words, hashed (`link_digest`): where each
+    /// is, its action and its relationship's target.
+    pub text_links: Option<u64>,
+    /// Its own link (on a click and on hover), hashed the same way.
+    pub link: Option<u64>,
 }
 
 /// A fill from a shape's style (`p:style/a:fillRef`): the theme's fill
@@ -766,6 +804,237 @@ fn rels(parts: &dyn Parts, part: &str) -> HashMap<String, (String, String)> {
         }
     }
     out
+}
+
+/// A part's relationships a link may name: id → (the type's last segment,
+/// the target as written, external), external ones too.
+fn link_rels(parts: &dyn Parts, part: &str) -> HashMap<String, (String, String, bool)> {
+    let mut out = HashMap::new();
+    let Ok(text) = parts.text(&rels_name(part)) else {
+        return out;
+    };
+    let Ok(doc) = Document::parse(&text) else {
+        return out;
+    };
+    for r in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
+        if let (Some(id), Some(t), Some(target)) = (
+            r.attribute("Id"),
+            r.attribute("Type"),
+            r.attribute("Target"),
+        ) {
+            let kind = t.rsplit('/').next().unwrap_or(t).to_string();
+            let external = r.attribute("TargetMode") == Some("External");
+            out.insert(id.to_string(), (kind, target.to_string(), external));
+        }
+    }
+    out
+}
+
+/// A link element as written, before the slide's relationships resolve it.
+#[derive(Debug, Clone)]
+struct RawLink {
+    para: Option<usize>,
+    cell: Option<(usize, usize)>,
+    /// Where its words start in the paragraph, and how many (characters; a
+    /// field is one, as `format_digest` counts it).
+    from: usize,
+    len: usize,
+    text: String,
+    hover: bool,
+    rid: Option<String>,
+    action: Option<String>,
+}
+
+/// A shape's links as written: its own (in `nv`'s `p:cNvPr`), then those
+/// on the words of its text body or of a table's cells (`table`).
+fn raw_links(nv: Option<Node>, body: Option<Node>, table: Option<Node>) -> (Vec<RawLink>, usize) {
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    let mut push = |l: RawLink, out: &mut Vec<RawLink>| {
+        total += 1;
+        if out.len() < RAW_LINKS_MAX {
+            out.push(l);
+        }
+    };
+    let el = |e: Node| -> (Option<String>, Option<String>) {
+        (
+            e.attribute((NS_R, "id")).map(str::to_string),
+            e.attribute("action")
+                .map(|a| a.chars().take(LINK_TARGET_MAX).collect()),
+        )
+    };
+    if let Some(c) = nv.and_then(|v| child(v, "cNvPr")) {
+        for e in c.children().filter(|e| e.is_element()) {
+            let hover = match e.tag_name().name() {
+                "hlinkClick" => false,
+                "hlinkHover" => true,
+                _ => continue,
+            };
+            let (rid, action) = el(e);
+            push(
+                RawLink {
+                    para: None,
+                    cell: None,
+                    from: 0,
+                    len: 0,
+                    text: String::new(),
+                    hover,
+                    rid,
+                    action,
+                },
+                &mut out,
+            );
+        }
+    }
+    let mut bodies: Vec<(Option<(usize, usize)>, Node)> = Vec::new();
+    if let Some(b) = body {
+        bodies.push((None, b));
+    }
+    if let Some(tbl) = table.and_then(|n| path(n, &["graphic", "graphicData", "tbl"])) {
+        for (r, tr) in children(tbl, "tr").enumerate() {
+            for (c, tc) in children(tr, "tc").enumerate() {
+                if let Some(b) = child(tc, "txBody") {
+                    bodies.push((Some((r + 1, c + 1)), b));
+                }
+            }
+        }
+    }
+    for (cell, b) in bodies {
+        for (i, p) in children(b, "p").enumerate() {
+            let mut at = 0usize;
+            for r in p.children().filter(|c| c.is_element()) {
+                let (len, text) = match r.tag_name().name() {
+                    "r" => {
+                        let t = child(r, "t").and_then(|t| t.text()).unwrap_or("");
+                        (t.chars().count(), t)
+                    }
+                    "fld" => (1, child(r, "t").and_then(|t| t.text()).unwrap_or("")),
+                    "br" => (1, ""),
+                    _ => continue,
+                };
+                for e in child(r, "rPr")
+                    .into_iter()
+                    .flat_map(|rp| rp.children().filter(|e| e.is_element()))
+                {
+                    let hover = match e.tag_name().name() {
+                        "hlinkClick" => false,
+                        "hlinkMouseOver" => true,
+                        _ => continue,
+                    };
+                    let (rid, action) = el(e);
+                    push(
+                        RawLink {
+                            para: Some(i),
+                            cell,
+                            from: at,
+                            len,
+                            text: text.chars().take(LINK_TEXT_MAX).collect(),
+                            hover,
+                            rid,
+                            action,
+                        },
+                        &mut out,
+                    );
+                }
+                at += len;
+            }
+        }
+    }
+    (out, total)
+}
+
+/// Whether a link does nothing: no relationship and no action, or
+/// `ppaction://noaction` (PowerPoint writes these for a link taken off).
+fn inert(l: &RawLink) -> bool {
+    let no_rel = l.rid.as_deref().is_none_or(str::is_empty);
+    let action = l.action.as_deref().map(str::trim).unwrap_or("");
+    no_rel && (action.is_empty() || action.eq_ignore_ascii_case("ppaction://noaction"))
+}
+
+/// A shape's links resolved against its slide's relationships: those kept
+/// for the model (neighbouring runs with the same link joined: PowerPoint
+/// splits and joins runs on a save), how many more there are, and the
+/// hashes of its text's links and of its own (`Guard`).
+fn links_of(
+    raw: &(Vec<RawLink>, usize),
+    rels: &HashMap<String, (String, String, bool)>,
+) -> (Vec<Link>, usize, u64, u64) {
+    let resolve = |l: &RawLink| -> Link {
+        let rel = l
+            .rid
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .map(|r| rels.get(r));
+        Link {
+            para: l.para,
+            cell: l.cell,
+            text: l.text.clone(),
+            hover: l.hover,
+            action: l.action.clone().filter(|a| !a.trim().is_empty()),
+            rel: rel
+                .flatten()
+                .map(|(k, t, e)| (k.clone(), t.chars().take(LINK_TARGET_MAX).collect(), *e)),
+            missing: rel.is_some_and(|r| r.is_none()),
+        }
+    };
+    // Joined: (link, where its words end).
+    let mut joined: Vec<(Link, usize, usize)> = Vec::new();
+    for l in raw.0.iter().filter(|l| !inert(l)) {
+        let r = resolve(l);
+        if let Some((last, _, end)) = joined.last_mut() {
+            let same = last.para == r.para
+                && last.cell == r.cell
+                && last.hover == r.hover
+                && last.action == r.action
+                && last.rel == r.rel
+                && last.missing == r.missing;
+            if same && r.para.is_some() && *end == l.from {
+                *end = l.from + l.len;
+                if last.text.chars().count() < LINK_TEXT_MAX {
+                    last.text.push_str(&l.text);
+                    last.text = last.text.chars().take(LINK_TEXT_MAX).collect();
+                }
+                continue;
+            }
+        }
+        joined.push((r, l.from, l.from + l.len));
+    }
+    let digest = |own: bool| {
+        let mut h = Fnv::new();
+        for (l, from, end) in joined.iter().filter(|(l, _, _)| l.para.is_none() == own) {
+            h.byte(0x1e);
+            if let Some((r, c)) = l.cell {
+                h.num(r as u64);
+                h.num(c as u64);
+            }
+            h.num(l.para.map_or(u64::MAX, |p| p as u64));
+            h.num(*from as u64);
+            h.num(*end as u64);
+            h.byte(u8::from(l.hover));
+            h.str(l.action.as_deref().unwrap_or("").trim());
+            h.byte(0);
+            match &l.rel {
+                Some((k, t, e)) => {
+                    h.str(k);
+                    h.byte(0);
+                    h.str(t);
+                    h.byte(u8::from(*e));
+                }
+                None => h.byte(if l.missing { 2 } else { 3 }),
+            }
+        }
+        h.num((raw.1 - raw.0.len()) as u64);
+        h.0
+    };
+    let (text, own) = (digest(false), digest(true));
+    let total = joined.len() + (raw.1 - raw.0.len());
+    let kept: Vec<Link> = joined
+        .into_iter()
+        .take(LINKS_KEPT)
+        .map(|(l, _, _)| l)
+        .collect();
+    let more = total - kept.len();
+    (kept, more, text, own)
 }
 
 /// A part's relationships as Morph reads them (R34): id → target as
@@ -1218,6 +1487,8 @@ struct RawShape {
     /// `cells`, `format` and `crop`; `image` holds the blip's relationship
     /// id until the slide's relationships resolve it.
     guard: Guard,
+    /// Its links as written, and how many there are in all.
+    links: (Vec<RawLink>, usize),
     at: usize,
 }
 
@@ -1370,6 +1641,7 @@ fn raw_shapes_in(
                 vert: None,
                 style_fill: None,
                 guard: Guard::default(),
+                links: raw_links(child(n, "nvGrpSpPr"), None, None),
                 at: n.range().start,
             });
             let inner = xfrm
@@ -1559,6 +1831,7 @@ fn raw_shapes_in(
                 None
             },
             guard: guard_of(n, elem, frame, body),
+            links: raw_links(nv, body, (frame == Some("table")).then_some(n)),
             at: n.range().start,
         });
     }
@@ -2203,6 +2476,7 @@ fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
         let bg = slide.bg.or(layout.bg).or(master.bg).flatten();
 
         let mut shapes = Vec::new();
+        let lrels = link_rels(parts, slide_part);
         for s in &slide.shapes {
             let (lay, mas) = match &s.ph {
                 Some((ty, idx)) => (
@@ -2344,6 +2618,7 @@ fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
             } else {
                 s.kind
             };
+            let (links, links_more, text_links, own_link) = links_of(&s.links, &lrels);
             shapes.push(Shape {
                 id: s.id,
                 name: s.name.clone(),
@@ -2410,8 +2685,12 @@ fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
                             g.image = Some(part.clone());
                         }
                     }
+                    g.text_links = Some(text_links);
+                    g.link = Some(own_link);
                     g
                 },
+                links,
+                links_more,
                 at: s.at,
             });
         }

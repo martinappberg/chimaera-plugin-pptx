@@ -1032,8 +1032,9 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                     Err(e) => {
                         told(h);
                         return Answer::Error(format!(
-                            "{block}Nothing was written. {e}{}",
-                            copy_hint(&ops)
+                            "{block}Nothing was written. {e}{}{}",
+                            copy_hint(&ops),
+                            mail_hint(&ops, &e.to_string())
                         ));
                     }
                     Ok(WriteOutcome::Written(_)) => unreachable!("handled above"),
@@ -1853,7 +1854,10 @@ fn replay_one(
             Ok(WriteOutcome::Held(_)) => return One::Held,
             Ok(WriteOutcome::Changed(_)) if attempt == 0 => continue,
             Ok(WriteOutcome::Changed(_)) => return One::Later(WAIT_CHANGING),
-            Err(e) => return One::Failed(e),
+            Err(e) => {
+                let hint = mail_hint(&entry.ops, &e);
+                return One::Failed(format!("{e}{hint}"));
+            }
         }
     }
     One::Later(WAIT_CHANGING)
@@ -2253,7 +2257,8 @@ hide_slide {slide, hidden?}: hidden (default true), or false to show it again.
 set_notes {slide, text}: the speaker notes, a text as in add_slide whose paragraph objects take text and level only (\"\" clears them).
 morph_from {slide, pair?, duration?, after?}: a copy of the slide (right after it by default) with a Morph transition, duration in seconds (default 2); pair: shape ids on the slide to pair by !! names on both slides (a shape not listed whose words or picture change on the copy stops pairing and fades); shapes that share a name always get them; change the copy in the same call through \"@n/<shape id>\".
 set_text {shape, text, para?, insert?, from?, cell?, bullets?, level?, align?, bold?, italic?, underline?, size?, color?, line_spacing?, space_before?, space_after?}: the shape's text (a text as in add_slide), or only paragraph para (1-based, one paragraph), or a table cell: [row, col] (1-based); paragraph i keeps old paragraph i's formatting (added ones take the last one's); format_text's properties given here are every written paragraph's (a paragraph object's own win); insert: true puts the text's paragraphs before paragraph para, para = count + 1 appends (so does para = count + 1 without insert): the other paragraphs stay as they are, so add a bullet this way, never by retyping the shape; from: the text you read (with insert, of paragraph para, or the last one when appending), checked first; a chart's text is refused.
-format_text {shape, paras?, cell?, text?, bullets?, level?, align?, bold?, italic?, underline?, size?, color?, line_spacing?, space_before?, space_after?}: formatting only, the words stay; paras: 2, \"2-4\" or a list (1-based; all when left out); text: the words whose bold, italic, underline, size or color change, the first time they occur in each paragraph (without paras, in the paragraphs that hold them); bullets: \"none\", \"layout\" (back to the layout's), \"number\" or one character (\"•\", \"–\"); level 0 to 8; align: left, center, right, justify; bold, italic, underline: true or false; size: points; color: text1, text2, background1, background2, accent1 to accent6 or six hex digits; line_spacing: a multiple (1.2); space_before, space_after: points.
+format_text {shape, paras?, cell?, text?, bullets?, level?, align?, bold?, italic?, underline?, size?, color?, line_spacing?, space_before?, space_after?, link?}: formatting only, the words stay; paras: 2, \"2-4\" or a list (1-based; all when left out); text: the words whose bold, italic, underline, size, color or link change, the first time they occur in each paragraph (without paras, in the paragraphs that hold them); bullets: \"none\", \"layout\" (back to the layout's), \"number\" or one character (\"•\", \"–\"); level 0 to 8; align: left, center, right, justify; bold, italic, underline: true or false; size: points; color: text1, text2, background1, background2, accent1 to accent6 or six hex digits; line_spacing: a multiple (1.2); space_before, space_after: points; link: a web address (\"https://…\"), a mail link {\"mail\": an address or a list, \"subject\"?, \"cc\"?, \"bcc\"?, \"body\"? (one line)}, or \"none\" to take it off.
+set_link {shape, link}: a click on the shape (a box, a picture, a group) opens link, as in format_text; a link to another slide is made in PowerPoint.
 set_box {shape, x?, y?, w?, h?, rot?}: at least one; inches as deck_read prints them, rot in degrees; a shape in a group is refused (move the group).
 rename {shape, to}.
 delete_shape {shape}: a group with what it holds; the effects that target it go too.
@@ -2281,16 +2286,40 @@ pub const APPLY_BUDGET_MS: u64 = 2_500;
 
 /// What to do when the host refuses a write that copied a slide: the copy
 /// repeats the slide's relationships, and a host may refuse to ADD an
-/// external link other than a web link, a linked picture or film, or an
-/// action, even one the deck already has elsewhere.
+/// external link other than a web or mail link, a linked picture or film,
+/// or an action. A mail link the deck already has is a repeat, which every
+/// host takes (one older than Chimaera 0.79.0 refuses only a new one).
 fn copy_hint(ops: &[Value]) -> &'static str {
     let copies = ops
         .iter()
         .any(|o| matches!(o["op"].as_str(), Some("duplicate_slide" | "morph_from")));
     if copies {
-        " If it refused something the copied slide holds (a mail or file link, a linked picture or film, an action button): make that copy in PowerPoint, or take the link off the slide first."
+        " If it refused something the copied slide holds (a file link, a linked picture or film, an action button): make that copy in PowerPoint, or take the link off the slide first."
     } else {
         ""
+    }
+}
+
+/// The first Chimaera whose `package-write` adds a mail link (chimaera
+/// #435, in v0.79.0).
+const MAIL_LINKS_FROM: &str = "0.79.0";
+
+/// What to say when the host refused a write that adds a mail link this
+/// tool built: a host older than `MAIL_LINKS_FROM` refuses every new one
+/// (its refusal names the `mailto:` target without saying what a mail
+/// link may hold, which a newer host adds).
+fn mail_hint(ops: &[Value], refusal: &str) -> String {
+    let mails = ops.iter().any(|o| {
+        matches!(o["op"].as_str(), Some("format_text" | "set_link"))
+            && edit::link::want(&o["link"]).is_ok_and(|w| w.is_mail())
+    });
+    let low = refusal.to_ascii_lowercase();
+    if mails && low.contains("mailto:") && !low.contains("a mail link may hold") {
+        format!(
+            " This Chimaera does not take mail links yet (Chimaera {MAIL_LINKS_FROM} or later does): send the operations again without the mail link, or with a web link, or update Chimaera."
+        )
+    } else {
+        String::new()
     }
 }
 
@@ -3428,6 +3457,29 @@ mod tests {
         assert_eq!(f.parts("copy.pptx"), f.parts(PATH));
     }
 
+    /// A host older than Chimaera 0.79.0 refuses every new mail link: the
+    /// refusal of one `deck_edit` built says so; a newer host's refusal
+    /// (it says what a mail link may hold) and a web link's get nothing.
+    #[test]
+    fn a_refused_mail_link_names_the_chimaera_that_takes_one() {
+        let mail =
+            [json!({"op": "format_text", "shape": "1/2", "link": {"mail": "a@example.org"}})];
+        let web = [json!({"op": "set_link", "shape": "1/2", "link": "https://example.org"})];
+        let old = "deck.pptx: the write adds active content Office could run or open: a link to \"mailto:a@example.org\" (\"hyperlink\" relationship in ppt/slides/_rels/slide1.xml.rels). A write may change …; nothing was written";
+        let new = "… a link to \"mailto:a@example.org\" (hyperlink relationship in …; a mail link may hold plain addresses and one subject, cc, bcc and body of one line, nothing else) …";
+        let h = mail_hint(&mail, old);
+        assert!(
+            h.contains(
+                "This Chimaera does not take mail links yet (Chimaera 0.79.0 or later does)"
+            ),
+            "{h}"
+        );
+        assert_eq!(mail_hint(&mail, new), "");
+        assert_eq!(mail_hint(&web, old), "");
+        assert_eq!(mail_hint(&mail, "a link to \"file:///x\""), "");
+        assert!(!copy_hint(&[json!({"op": "duplicate_slide", "slide": 1})]).contains("mail"));
+    }
+
     #[test]
     fn the_manual_names_every_operation() {
         let d = description();
@@ -3554,6 +3606,11 @@ mod tests {
                 }
                 let name = op["op"].as_str().unwrap_or("");
                 assert!(edit::op_keys(name).is_some(), "{whose}: {ex}: no such op");
+                if !op["link"].is_null() {
+                    if let Err(e) = edit::link::want(&op["link"]) {
+                        panic!("{whose}: {ex}: {e}");
+                    }
+                }
             }
             // A paragraph object shown on its own.
             for ex in objects_in(text, "text") {

@@ -9,6 +9,7 @@
 //! animation (`timing_write.rs`, called through the wrappers at the end of
 //! this file).
 
+pub mod link;
 pub mod shapes;
 pub mod slides;
 
@@ -759,6 +760,66 @@ pub fn drop_rel(pkg: &mut Pkg, part: &str, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The hyperlink relationship type.
+pub const HYPERLINK: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
+
+/// The external hyperlink relationship of `part` to `target` (checked by
+/// `link::want`): one it has with that target, else a new one; its id.
+pub fn hyperlink_rel(pkg: &mut Pkg, part: &str, target: &str) -> Result<String, String> {
+    if let Some(r) = rels(pkg, part)?
+        .into_iter()
+        .find(|r| r.external && r.kind == HYPERLINK && r.target == target)
+    {
+        return Ok(r.id);
+    }
+    add_rel_as(pkg, part, HYPERLINK, target, true)
+}
+
+/// The relationship ids a part's XML refers to: every attribute in the
+/// relationships namespace (`r:id`, `r:embed`, `r:link`, …).
+pub fn rel_refs(name: &str, xml: &str) -> Result<BTreeSet<String>, String> {
+    let doc = parse(name, xml)?;
+    Ok(doc
+        .descendants()
+        .filter(|n| n.is_element())
+        .flat_map(|n| n.attributes())
+        .filter(|a| a.namespace() == Some(NS_R))
+        .map(|a| a.value().to_string())
+        .collect())
+}
+
+/// Drop the external hyperlink relationships of `part` whose ids are in
+/// `were` and that nothing in it refers to now: a link taken off or
+/// replaced leaves no relationship behind. Others stay as they are.
+pub fn drop_unused_links(pkg: &mut Pkg, part: &str, were: &BTreeSet<String>) -> Result<(), String> {
+    let now = rel_refs(part, pkg.text(part)?)?;
+    let gone: Vec<String> = rels(pkg, part)?
+        .into_iter()
+        .filter(|r| r.external && r.kind == HYPERLINK)
+        .filter(|r| were.contains(&r.id) && !now.contains(&r.id))
+        .map(|r| r.id)
+        .collect();
+    for id in gone {
+        drop_rel(pkg, part, &id)?;
+    }
+    Ok(())
+}
+
+/// A link element (`hlinkClick`) to relationship `rid`, with the prefixes
+/// `at` sees: `r` declared on it when the part declares none for the
+/// relationships namespace.
+pub fn hlink_el(at: Node, rid: &str) -> String {
+    let a = prefix(at, NS_A);
+    match at.lookup_prefix(NS_R) {
+        Some(r) if !r.is_empty() => format!("<{a}hlinkClick {r}:id=\"{}\"/>", esc_attr(rid)),
+        _ => format!(
+            "<{a}hlinkClick xmlns:r=\"{NS_R}\" r:id=\"{}\"/>",
+            esc_attr(rid)
+        ),
+    }
+}
+
 fn content_types_edit(
     pkg: &mut Pkg,
     f: impl FnOnce(&str, Node) -> Option<Splice>,
@@ -1479,6 +1540,8 @@ enum Touch {
     Box(ShapeRef),
     /// Its name.
     Name(ShapeRef),
+    /// Its own link.
+    Link(ShapeRef),
     /// All of it (deleting it).
     Shape(ShapeRef),
     /// Every shape inside a group (deleting the group): the ids in it now.
@@ -1508,6 +1571,7 @@ fn op_fn(name: &str) -> Option<Run> {
         "morph_from" => slides::morph_from,
         "set_text" => shapes::set_text,
         "format_text" => shapes::format_text,
+        "set_link" => shapes::set_link,
         "set_box" => shapes::set_box,
         "rename" => shapes::rename,
         "delete_shape" => shapes::delete_shape,
@@ -1544,6 +1608,7 @@ pub const OPS: &[&str] = &[
     "set_notes",
     "set_text",
     "format_text",
+    "set_link",
     "set_box",
     "rename",
     "delete_shape",
@@ -1602,8 +1667,9 @@ pub const OP_KEYS: &[(&str, &[&[&str]])] = &[
     ),
     (
         "format_text",
-        &[SHAPE_KEYS, &["paras", "cell", "text"], FORMAT_KEYS],
+        &[SHAPE_KEYS, &["paras", "cell", "text", "link"], FORMAT_KEYS],
     ),
+    ("set_link", &[SHAPE_KEYS, &["link"]]),
     ("set_box", &[SHAPE_KEYS, &["x", "y", "w", "h", "rot"]]),
     ("rename", &[SHAPE_KEYS, &["to"]]),
     ("delete_shape", &[SHAPE_KEYS]),
@@ -1784,6 +1850,7 @@ fn touches(cx: &Cx, name: &str, a: &Value, seen: &Snapshot) -> Vec<Touch> {
             }]
         }
         "format_text" => one(shape().map(Touch::Text)),
+        "set_link" => one(shape().map(Touch::Link)),
         "set_box" => one(shape().map(Touch::Box)),
         "rename" => one(shape().map(Touch::Name)),
         "move_slide" => one(slide("slide").map(Touch::Order)),
@@ -2056,6 +2123,11 @@ fn conflict(seen: &Snapshot, now: &Snapshot, t: &Touch) -> Option<String> {
                     "{}: its table text changed since your last look",
                     who(r)
                 ))
+            } else if ShapeSnap::text_links_changed(a, b) {
+                Some(format!(
+                    "{}: a link on its words was added, changed or taken off since your last look",
+                    who(r)
+                ))
             } else if ShapeSnap::format_changed(a, b) {
                 Some(format!(
                     "{}: its text formatting changed since your last look",
@@ -2070,6 +2142,14 @@ fn conflict(seen: &Snapshot, now: &Snapshot, t: &Touch) -> Option<String> {
             (a.rect != b.rect || ShapeSnap::rotated(a, b)).then(|| {
                 format!(
                     "{}: it was moved, resized or rotated since your last look",
+                    who(r)
+                )
+            })
+        }),
+        Touch::Link(r) => shape(r, &|a, b| {
+            ShapeSnap::link_changed(a, b).then(|| {
+                format!(
+                    "{}: its link was added, changed or taken off since your last look",
                     who(r)
                 )
             })

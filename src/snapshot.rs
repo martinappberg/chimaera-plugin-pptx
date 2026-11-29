@@ -54,6 +54,11 @@ pub struct ShapeSnap {
     /// Its paragraphs' own line spacing, space before and after, left
     /// margin and indent, hashed.
     pub spacing: Option<u64>,
+    /// The links on its text's words, hashed: where each is and where it
+    /// goes.
+    pub text_links: Option<u64>,
+    /// Its own link, hashed.
+    pub link: Option<u64>,
     /// Each paragraph's text as the deck in hand has it (cut at
     /// `PARA_TEXT_MAX`, `PARA_HASHES_MAX` at most): what a change report
     /// quotes. Never stored, and no part of a comparison.
@@ -118,6 +123,14 @@ impl ShapeSnap {
             || !both_same(&a.paras, &b.paras)
             || !both_same(&a.spacing, &b.spacing)
     }
+    /// A link on its text's words was added, changed or taken off.
+    pub fn text_links_changed(a: &ShapeSnap, b: &ShapeSnap) -> bool {
+        !both_same(&a.text_links, &b.text_links)
+    }
+    /// Its own link was added, changed or taken off.
+    pub fn link_changed(a: &ShapeSnap, b: &ShapeSnap) -> bool {
+        !both_same(&a.link, &b.link)
+    }
     /// A picture's image or crop changed.
     pub fn picture_changed(a: &ShapeSnap, b: &ShapeSnap) -> bool {
         !both_same(&a.image, &b.image) || !both_same(&a.crop, &b.crop)
@@ -137,6 +150,8 @@ pub fn same_shape(a: &ShapeSnap, b: &ShapeSnap) -> bool {
         && !ShapeSnap::cells_changed(a, b)
         && !ShapeSnap::format_changed(a, b)
         && !ShapeSnap::picture_changed(a, b)
+        && !ShapeSnap::text_links_changed(a, b)
+        && !ShapeSnap::link_changed(a, b)
 }
 
 /// Two slides' notes the same, as far as both snapshots tell: a snapshot
@@ -236,6 +251,8 @@ impl Snapshot {
                                 &sh.paras.iter().map(|p| p.text()).collect::<Vec<_>>(),
                             )),
                             spacing: sh.guard.spacing,
+                            text_links: sh.guard.text_links,
+                            link: sh.guard.link,
                             para_texts: Now(sh
                                 .paras
                                 .iter()
@@ -282,6 +299,8 @@ impl Snapshot {
                     sh.para_hashes.as_ref().filter(|_| with_paras)
                         .map(|v| v.iter().map(u64::to_string).collect::<Vec<_>>()),
                     sh.spacing.map(|h| h.to_string()),
+                    sh.text_links.map(|h| h.to_string()),
+                    sh.link.map(|h| h.to_string()),
                 ])).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         })
@@ -369,6 +388,8 @@ impl Snapshot {
                                 .collect()
                         }),
                         spacing: opt(&sh[14]),
+                        text_links: opt(&sh[15]),
+                        link: opt(&sh[16]),
                         para_texts: Now::default(),
                     })
                     .collect(),
@@ -625,6 +646,16 @@ fn shape_changes(slide: &str, texts: bool, a: &ShapeSnap, b: &ShapeSnap, out: &m
     }
     if ShapeSnap::cells_changed(a, b) {
         out.push(format!("{who} table text changed"));
+    }
+    if ShapeSnap::text_links_changed(a, b) {
+        out.push(format!(
+            "{who} links on its words changed (added, changed or taken off): deck_read shows them"
+        ));
+    }
+    if ShapeSnap::link_changed(a, b) {
+        out.push(format!(
+            "{who} its link changed (added, changed or taken off): deck_read shows it"
+        ));
     }
     if !both_same(&a.image, &b.image) {
         out.push(format!("{who} picture replaced"));

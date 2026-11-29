@@ -1,0 +1,393 @@
+//! Links: `format_text`'s `link` on words and paragraphs, `set_link` on a
+//! shape, the relationships they leave, and what `deck_read` prints of a
+//! link, on decks PowerPoint saved (the timing corpus).
+
+use chimaera_plugin_api::serde_json::{json, Value};
+
+use crate::edit::testkit::{corpus, pkg_of};
+use crate::edit::{rels, Cx, Done, Fail, NoFiles, Pkg, HYPERLINK};
+use crate::pptx::Shape;
+use crate::read;
+
+fn run(pkg: &mut Pkg, op: &Value) -> Result<Done, Fail> {
+    let mut cx = Cx::new(pkg, &NoFiles, 7);
+    crate::edit::apply_one(&mut cx, op)
+}
+
+fn ok(pkg: &mut Pkg, op: Value) -> Done {
+    let d = run(pkg, &op).unwrap_or_else(|e| panic!("{op}: {e:?}"));
+    pkg.deck().expect("the deck still reads");
+    d
+}
+
+fn bad(pkg: &mut Pkg, op: Value) -> String {
+    let before = pkg.changes();
+    match run(pkg, &op) {
+        Err(Fail::Bad(s)) => {
+            assert_eq!(pkg.changes(), before, "a refusal changed the package");
+            s
+        }
+        other => panic!("{op}: expected Bad, got {other:?}"),
+    }
+}
+
+fn part_of(pkg: &Pkg, slide: u32) -> String {
+    crate::edit::slide_at(pkg, slide).unwrap().part
+}
+
+fn xml(pkg: &Pkg, slide: u32) -> String {
+    pkg.text(&part_of(pkg, slide)).unwrap().to_string()
+}
+
+fn rels_xml(pkg: &Pkg, slide: u32) -> String {
+    pkg.text(&crate::pptx::rels_name(&part_of(pkg, slide)))
+        .unwrap()
+        .to_string()
+}
+
+/// The slide's external hyperlink relationships: (id, target).
+fn links(pkg: &Pkg, slide: u32) -> Vec<(String, String)> {
+    rels(pkg, &part_of(pkg, slide))
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.external && r.kind == HYPERLINK)
+        .map(|r| (r.id, r.target))
+        .collect()
+}
+
+fn shape(pkg: &Pkg, slide: u32, id: u32) -> Shape {
+    pkg.deck()
+        .unwrap()
+        .slides
+        .iter()
+        .find(|s| s.id == slide)
+        .unwrap()
+        .shapes
+        .iter()
+        .find(|s| s.id == id)
+        .unwrap()
+        .clone()
+}
+
+fn inventory(pkg: &Pkg, slide: u32) -> String {
+    let deck = pkg.deck().unwrap();
+    read::inventory(deck.slides.iter().find(|s| s.id == slide).unwrap()).join("\n")
+}
+
+/// A web link on words: the run split, `a:hlinkClick` in the run's
+/// properties where the schema puts it, one external relationship with
+/// the target escaped in XML, and the reader gives the target back as
+/// written.
+#[test]
+fn a_web_link_on_words_is_written_where_powerpoint_writes_it() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let target = "https://example.org/a?b=1&c=\"2\"";
+    let d = ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "text": "Second", "link": target}),
+    );
+    assert!(
+        d.line
+            .contains("link \"https://example.org/a?b=1&c=\\\"2\\\"\""),
+        "{}",
+        d.line
+    );
+    let x = xml(&pkg, 256);
+    let l = links(&pkg, 256);
+    assert_eq!(l.len(), 1, "{l:?}");
+    let (rid, t) = &l[0];
+    assert_eq!(t, target);
+    assert!(rels_xml(&pkg, 256).contains(
+        "Target=\"https://example.org/a?b=1&amp;c=&quot;2&quot;\" TargetMode=\"External\""
+    ));
+    assert!(
+        x.contains(&format!(
+            "<a:r><a:rPr sz=\"2800\"><a:hlinkClick r:id=\"{rid}\"/></a:rPr><a:t>Second</a:t></a:r><a:r><a:rPr sz=\"2800\"/><a:t> point</a:t></a:r>"
+        )),
+        "{x}"
+    );
+    let s = shape(&pkg, 256, 3);
+    assert_eq!(s.links.len(), 1);
+    assert_eq!(s.links[0].para, Some(1));
+    assert_eq!(s.links[0].text, "Second");
+    assert_eq!(
+        s.links[0].rel,
+        Some(("hyperlink".into(), target.into(), true))
+    );
+    let inv = inventory(&pkg, 256);
+    assert!(
+        inv.contains("¶2 \"Second\" link \"https://example.org/a?b=1&c=\\\"2\\\"\""),
+        "{inv}"
+    );
+    // The same target again, on other words: the relationship is reused.
+    ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "paras": 3, "link": target}),
+    );
+    assert_eq!(links(&pkg, 256).len(), 1);
+    assert_eq!(shape(&pkg, 256, 3).links.len(), 2);
+}
+
+/// A link among the other run properties keeps the schema's order:
+/// after the fill and the typeface, before `a:rtl` and `a:extLst`.
+#[test]
+fn a_link_lands_in_schema_order_among_other_run_properties() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let part = part_of(&pkg, 256);
+    let t = pkg.text(&part).unwrap().replacen(
+        "<a:rPr sz=\"2800\"/><a:t>Second point",
+        "<a:rPr sz=\"2800\"><a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill><a:latin typeface=\"Arial\"/><a:rtl val=\"0\"/></a:rPr><a:t>Second point",
+        1,
+    );
+    pkg.set(&part, t.into_bytes()).unwrap();
+    ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "paras": 2, "link": "https://example.org"}),
+    );
+    let x = xml(&pkg, 256);
+    let rid = &links(&pkg, 256)[0].0;
+    assert!(
+        x.contains(&format!(
+            "<a:latin typeface=\"Arial\"/><a:hlinkClick r:id=\"{rid}\"/><a:rtl val=\"0\"/></a:rPr>"
+        )),
+        "{x}"
+    );
+}
+
+/// A mail link built from its parts, then a web link in its place, then no
+/// link: each relationship nothing refers to any more is dropped.
+#[test]
+fn a_mail_link_is_built_replaced_and_taken_off() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let before = rels_xml(&pkg, 256);
+    let d = ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "paras": 1, "link": {"mail": "ada@example.org", "subject": "Ada's slides"}}),
+    );
+    assert!(
+        d.line
+            .contains("mailto:ada@example.org?subject=Ada%E2%80%99s%20slides"),
+        "{}",
+        d.line
+    );
+    assert_eq!(
+        links(&pkg, 256)
+            .iter()
+            .map(|l| l.1.as_str())
+            .collect::<Vec<_>>(),
+        ["mailto:ada@example.org?subject=Ada%E2%80%99s%20slides"]
+    );
+    let inv = inventory(&pkg, 256);
+    assert!(inv.contains("¶1 \"First point\" mail link \"mailto:ada@example.org?subject=Ada%E2%80%99s%20slides\""), "{inv}");
+    // A web link in its place: the mail relationship goes.
+    ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "paras": 1, "link": "https://example.org"}),
+    );
+    assert_eq!(
+        links(&pkg, 256)
+            .iter()
+            .map(|l| l.1.as_str())
+            .collect::<Vec<_>>(),
+        ["https://example.org"]
+    );
+    // No link: the run's link and its relationship go; the slide is as it
+    // was but for the run properties PowerPoint writes as it is.
+    let d = ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "link": "none"}),
+    );
+    assert!(d.line.contains("no link"), "{}", d.line);
+    assert!(links(&pkg, 256).is_empty());
+    assert!(!xml(&pkg, 256).contains("hlinkClick"));
+    assert_eq!(rels_xml(&pkg, 256), before);
+    assert!(shape(&pkg, 256, 3).links.is_empty());
+}
+
+/// A link to the shape itself: on a picture, a text shape and a group, in
+/// `p:cNvPr` before its `a:extLst`; replaced, then taken off.
+#[test]
+fn a_link_on_a_shape_goes_in_its_non_visual_properties() {
+    let mut pkg = pkg_of(&corpus("objects"));
+    let d = ok(
+        &mut pkg,
+        json!({"op": "set_link", "shape": "256/2", "link": "https://example.org/pic"}),
+    );
+    assert!(
+        d.line
+            .contains("a click on it opens \"https://example.org/pic\""),
+        "{}",
+        d.line
+    );
+    let rid = links(&pkg, 256)[0].0.clone();
+    assert!(xml(&pkg, 256).contains(&format!(
+        "<p:cNvPr id=\"2\" name=\"Pic\" descr=\"pptx-corpus-picture.png\"><a:hlinkClick r:id=\"{rid}\"/></p:cNvPr>"
+    )));
+    assert!(inventory(&pkg, 256).contains("· link \"https://example.org/pic\""));
+    ok(
+        &mut pkg,
+        json!({"op": "set_link", "shape": "256/5", "link": {"mail": ["a@example.org", "b@example.org"]}}),
+    );
+    assert!(inventory(&pkg, 256).contains("· mail link \"mailto:a@example.org,b@example.org\""));
+    // A shape with an a:extLst in its cNvPr: the link goes before it.
+    let part = part_of(&pkg, 256);
+    let t = pkg.text(&part).unwrap().replacen(
+        "<p:cNvPr id=\"9\" name=\"Rotated\"/>",
+        "<p:cNvPr id=\"9\" name=\"Rotated\"><a:extLst><a:ext uri=\"{X}\"/></a:extLst></p:cNvPr>",
+        1,
+    );
+    pkg.set(&part, t.into_bytes()).unwrap();
+    ok(
+        &mut pkg,
+        json!({"op": "set_link", "shape": "256/9", "link": "https://example.org/pic"}),
+    );
+    assert!(
+        xml(&pkg, 256).contains(&format!(
+            "<p:cNvPr id=\"9\" name=\"Rotated\"><a:hlinkClick r:id=\"{rid}\"/><a:extLst>"
+        )),
+        "the relationship is reused"
+    );
+    assert_eq!(links(&pkg, 256).len(), 2);
+    // Replaced and taken off: what nothing refers to goes.
+    ok(
+        &mut pkg,
+        json!({"op": "set_link", "shape": "256/2", "link": "https://example.org/other"}),
+    );
+    assert_eq!(links(&pkg, 256).len(), 3, "the old one is still #9's");
+    for id in [2, 5, 9] {
+        ok(
+            &mut pkg,
+            json!({"op": "set_link", "shape": format!("256/{id}"), "link": "none"}),
+        );
+    }
+    assert!(links(&pkg, 256).is_empty());
+    assert!(!xml(&pkg, 256).contains("hlink"));
+    let d = ok(
+        &mut pkg,
+        json!({"op": "set_link", "shape": "256/2", "link": "none"}),
+    );
+    assert!(
+        d.line.contains("it had no link; nothing changed"),
+        "{}",
+        d.line
+    );
+}
+
+#[test]
+fn a_link_that_is_not_web_or_mail_is_refused_and_changes_nothing() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    for (op, why) in [
+        (
+            json!({"op": "format_text", "shape": "256/3", "link": "file:///etc/passwd"}),
+            "a link to a file",
+        ),
+        (
+            json!({"op": "format_text", "shape": "256/3", "link": {"slide": 257}}),
+            "another slide",
+        ),
+        (
+            json!({"op": "format_text", "shape": "256/3", "link": "mailto:a@example.org?attach=/x"}),
+            "subject, cc, bcc and body only",
+        ),
+        (
+            json!({"op": "format_text", "shape": "256/3", "link": {"mail": "a@example.org", "body": "a\nb"}}),
+            "one line",
+        ),
+        (
+            json!({"op": "set_link", "shape": "256/3", "link": "javascript:alert(1)"}),
+            "another program",
+        ),
+        (json!({"op": "set_link", "shape": "256/3"}), "give link"),
+        (
+            json!({"op": "format_text", "shape": "256/3", "text": "nowhere", "link": "https://example.org"}),
+            "no paragraph holds",
+        ),
+    ] {
+        let said = match run(&mut pkg, &op) {
+            Err(Fail::Bad(s)) | Err(Fail::Gone(s)) => s,
+            other => panic!("{op}: {other:?}"),
+        };
+        assert!(said.contains(why), "{op}: {said}");
+        assert!(pkg.changes().is_empty(), "{op}");
+    }
+    // A key that is not the operation's is refused before anything runs.
+    let e = bad(
+        &mut pkg,
+        json!({"op": "set_text", "shape": "256/3", "text": "x", "link": "https://example.org"}),
+    );
+    assert!(e.contains("has no \"link\""), "{e}");
+}
+
+/// Links of other kinds a deck already has are named as what they are,
+/// quoted and escaped, never dropped; a slide's link lines are bounded.
+#[test]
+fn deck_read_names_every_kind_of_link_and_bounds_them() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let part = part_of(&pkg, 256);
+    let rels_part = crate::pptx::rels_name(&part);
+    let r = pkg.text(&rels_part).unwrap().replacen(
+        "</Relationships>",
+        "<Relationship Id=\"rId90\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slide2.xml\"/><Relationship Id=\"rId91\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"file:///C:/x&quot;.docx\" TargetMode=\"External\"/></Relationships>",
+        1,
+    );
+    pkg.set(&rels_part, r.into_bytes()).unwrap();
+    let t = pkg
+        .text(&part)
+        .unwrap()
+        .replacen(
+            "<a:rPr sz=\"2800\"/><a:t>First point",
+            "<a:rPr sz=\"2800\"><a:hlinkClick r:id=\"rId90\" action=\"ppaction://hlinksldjump\"/></a:rPr><a:t>First point",
+            1,
+        )
+        .replacen(
+            "<a:rPr sz=\"2800\"/><a:t>Second point",
+            "<a:rPr sz=\"2800\"><a:hlinkClick r:id=\"rId91\"/></a:rPr><a:t>Second point",
+            1,
+        )
+        .replacen(
+            "<a:rPr sz=\"2800\"/><a:t>Third point",
+            "<a:rPr sz=\"2800\"><a:hlinkClick r:id=\"\" action=\"ppaction://hlinkshowjump?jump=nextslide\"/><a:hlinkMouseOver r:id=\"rId99\"/></a:rPr><a:t>Third point",
+            1,
+        )
+        .replacen(
+            "<p:cNvPr id=\"3\" name=\"Body\"/>",
+            "<p:cNvPr id=\"3\" name=\"Body\"><a:hlinkClick r:id=\"\" action=\"ppaction://program\"/></p:cNvPr>",
+            1,
+        );
+    pkg.set(&part, t.into_bytes()).unwrap();
+    let inv = inventory(&pkg, 256);
+    for want in [
+        "· action \"ppaction://program\"",
+        "¶1 \"First point\" jumps to another slide (\"slide2.xml\")",
+        "¶2 \"Second point\" link to a file or program \"file:///C:/x\\\".docx\"",
+        "¶3 \"Third point\" jumps to the next slide",
+        "¶3 \"Third point\" on hover: link (its relationship is missing)",
+    ] {
+        assert!(inv.contains(want), "{want}\n{inv}");
+    }
+    // Many links: the shape's are cut at LINK_LINES_MAX with a count.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let text: Vec<String> = (0..30).map(|i| format!("w{i}")).collect();
+    ok(
+        &mut pkg,
+        json!({"op": "set_text", "shape": "256/3", "text": text.join("\n")}),
+    );
+    for i in 0..30 {
+        ok(
+            &mut pkg,
+            json!({"op": "format_text", "shape": "256/3", "paras": i + 1, "link": format!("https://example.org/{i}")}),
+        );
+    }
+    let s = shape(&pkg, 256, 3);
+    assert_eq!(s.links.len(), crate::pptx::LINKS_KEPT);
+    assert_eq!(s.links_more, 30 - crate::pptx::LINKS_KEPT);
+    let inv = inventory(&pkg, 256);
+    assert_eq!(
+        inv.matches(" link \"https://example.org/").count(),
+        read::LINK_LINES_MAX
+    );
+    assert!(
+        inv.contains(&format!("… and {} more links", 30 - read::LINK_LINES_MAX)),
+        "{inv}"
+    );
+}

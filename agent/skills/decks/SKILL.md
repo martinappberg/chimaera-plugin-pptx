@@ -55,6 +55,7 @@ Read the deck first (`deck_read`; `deck_edit` refuses a deck you have not read),
   {"op": "set_text", "shape": "258/2", "text": "Warm days delay flowering"},
   {"op": "set_text", "shape": "258/3", "para": 4, "insert": true, "text": "A fourth bullet"},
   {"op": "format_text", "shape": "258/3", "paras": "1-4", "bullets": "•"},
+  {"op": "format_text", "shape": "258/4", "text": "Contact us", "link": {"mail": "lab@example.org", "subject": "Data request"}},
   {"op": "add_slide", "layout": "Title and Content", "after": 258, "title": "What we do next", "body": ["One", "Two"]},
   {"op": "add_picture", "slide": "@2", "file": "figs/fit.svg", "box": {"x": 6.2, "y": 1.6, "w": 6, "h": 4.5}},
   {"op": "set_timeline", "slide": 258, "timeline": "1 click: fade-in #3 ¶1\n2 click: fade-in #3 ¶2"},
@@ -63,7 +64,7 @@ Read the deck first (`deck_read`; `deck_edit` refuses a deck you have not read),
 ```
 
 - A slide is its id; a shape is `"<slide id>/<shape id>"`; `"@2"` is what operation 2 of the same call made. Boxes are inches. The tool's description lists every operation.
-- Formatting is `format_text` (bullets `"•"`, `"–"`, `"number"`, `"none"`, `"layout"`; level, align, bold, italic, underline, size, color; `text` picks words inside a paragraph); it leaves every word alone. A paragraph object given to `set_text`, `add_text` or `add_slide` takes the same properties; given beside `set_text`'s `text` they are every paragraph's it writes. A key an operation does not take is refused, never ignored. Never type a "• " into the text to make a bullet.
+- Formatting is `format_text` (bullets `"•"`, `"–"`, `"number"`, `"none"`, `"layout"`; level, align, bold, italic, underline, size, color; `text` picks words inside a paragraph; `link`: a web address, a mail link `{"mail", "subject"?, …}` or `"none"`, and `set_link` for a whole shape); it leaves every word alone. A paragraph object given to `set_text`, `add_text` or `add_slide` takes the same properties; given beside `set_text`'s `text` they are every paragraph's it writes. A key an operation does not take is refused, never ignored. Never type a "• " into the text to make a bullet.
 - To add a bullet or a line: `set_text` with `para` and `insert: true` (`para` = the count + 1 appends). Never retype a whole shape to add one line: it rewrites paragraphs the person may have just changed.
 - A slide for new content is `add_slide` from a layout; a deck with only a Blank layout gets `add_slide "Blank"` and `add_text` with real bullets, or `duplicate_slide` with `keep_animation: false` and its text replaced. Never a duplicate that brings the source's animation along unasked.
 - Animation is written in the timeline text `deck_read` prints (one effect per paragraph, `¶1`, `¶2`, for bullets one per click). A `keep` line is an effect this tool does not write: leave it and it stays as PowerPoint made it. `morph_from` copies a slide with a Morph transition; then move and resize shapes on the copy freely; to reword a shape or change its picture across the Morph, list it in `pair` (or give both the same `!!` name with `rename`).

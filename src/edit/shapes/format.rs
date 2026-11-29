@@ -186,6 +186,16 @@ pub(crate) struct Fmt {
     /// Hundredths of a point.
     pub size: Option<i64>,
     pub color: Option<Colour>,
+    /// A link put on the runs (`format_text`'s `link` only).
+    pub link: Option<LinkSet>,
+}
+
+/// A link for runs: the `a:hlinkClick` element to write (None takes the
+/// run's link off), and what it is in words.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LinkSet {
+    pub el: Option<String>,
+    pub words: String,
 }
 
 /// The property names an operation's object may carry, for refusals.
@@ -213,6 +223,7 @@ impl Fmt {
             || self.underline.is_some()
             || self.size.is_some()
             || self.color.is_some()
+            || self.link.is_some()
     }
 
     /// Only the character properties.
@@ -223,6 +234,7 @@ impl Fmt {
             underline: self.underline,
             size: self.size,
             color: self.color.clone(),
+            link: self.link.clone(),
             ..Fmt::default()
         }
     }
@@ -242,6 +254,7 @@ impl Fmt {
             underline: self.underline.or(d.underline),
             size: self.size.or(d.size),
             color: self.color.clone().or_else(|| d.color.clone()),
+            link: self.link.clone().or_else(|| d.link.clone()),
         }
     }
 
@@ -338,6 +351,7 @@ impl Fmt {
             underline: flag("underline")?,
             size,
             color,
+            link: None,
         })
     }
 
@@ -392,6 +406,9 @@ impl Fmt {
         }
         if let Some(b) = self.after {
             w.push(format!("{} pt after", b as f64 / 100.0));
+        }
+        if let Some(l) = &self.link {
+            w.push(l.words.clone());
         }
         w.join(", ")
     }
@@ -508,7 +525,7 @@ type AttrEdit<'s> = (&'s str, Option<String>);
 /// (a new one at its schema place), children named in `drop` removed, the
 /// new children `add` (`(name, xml)`) put at their schema place. A
 /// self-closing element is opened when it gets children.
-fn edit_el(
+pub(super) fn edit_el(
     xml: &str,
     n: Node,
     attr_order: &[&str],
@@ -782,6 +799,9 @@ fn rpr_parts(a: &str, f: &Fmt) -> (Vec<AttrEdit<'static>>, Vec<(&'static str, St
         };
         add.push(("solidFill", format!("<{a}solidFill>{el}</{a}solidFill>")));
     }
+    if let Some(el) = f.link.as_ref().and_then(|l| l.el.clone()) {
+        add.push(("hlinkClick", el));
+    }
     (attrs, add)
 }
 
@@ -789,8 +809,17 @@ fn rpr_parts(a: &str, f: &Fmt) -> (Vec<AttrEdit<'static>>, Vec<(&'static str, St
 /// properties element.
 fn rpr_edit(xml: &str, rpr: Node, a: &str, f: &Fmt) -> Vec<Splice> {
     let (attrs, add) = rpr_parts(a, f);
-    let drop: &[&str] = if add.is_empty() { &[] } else { FILLS };
-    edit_el(xml, rpr, RPR_ATTRS, &attrs, RPR_KIDS, drop, add)
+    let mut drop: Vec<&str> = Vec::new();
+    if f.color.is_some() {
+        drop.extend(FILLS);
+    }
+    if let Some(l) = &f.link {
+        drop.push("hlinkClick");
+        if l.el.is_none() {
+            drop.push("hlinkMouseOver");
+        }
+    }
+    edit_el(xml, rpr, RPR_ATTRS, &attrs, RPR_KIDS, &drop, add)
 }
 
 /// A new run properties element (`rPr` or `endParaRPr`) with `f`'s.
@@ -962,6 +991,12 @@ fn para_splices(
 ) -> Result<Vec<Splice>, Fail> {
     let a = prefix(p, NS_A);
     let tag = start_tag(xml, p);
+    // A paragraph's end mark takes the look, never a new link (it has no
+    // words to click); one it has is taken off with the runs'.
+    let end_f = Fmt {
+        link: f.link.clone().filter(|l| l.el.is_none()),
+        ..f.chars_only()
+    };
     if xml.get(tag.clone()).is_some_and(|t| t.ends_with("/>")) {
         // `<a:p/>`: written open, with what it gets.
         if let Some(w) = text {
@@ -985,8 +1020,8 @@ fn para_splices(
             let inner_to = made.rfind("</").unwrap_or(made.len());
             s.push_str(made.get(inner_from..inner_to).unwrap_or(""));
         }
-        if f.has_char() {
-            s.push_str(&rpr_new(&a, "endParaRPr", f));
+        if end_f.has_char() && end_f.link.is_none() {
+            s.push_str(&rpr_new(&a, "endParaRPr", &end_f));
         }
         s.push_str(&format!("</{a}p>"));
         return Ok(vec![Splice::new(p.range(), s)]);
@@ -1007,15 +1042,15 @@ fn para_splices(
                     out.extend(run_splices(xml, r, &a, &cf));
                 }
                 match kid(p, NS_A, "endParaRPr") {
-                    Some(e) => out.extend(rpr_edit(xml, e, &a, &cf)),
+                    Some(e) => out.extend(rpr_edit(xml, e, &a, &end_f)),
                     // An empty paragraph keeps its look in one.
-                    None if segs(p).is_empty() => {
+                    None if segs(p).is_empty() && end_f.has_char() && end_f.link.is_none() => {
                         let at = kids(p, NS_A, "extLst")
                             .next()
                             .map(|x| x.range().start)
                             .or_else(|| content_end(xml, p))
                             .unwrap_or(tag.end);
-                        out.push(Splice::insert(at, rpr_new(&a, "endParaRPr", &cf)));
+                        out.push(Splice::insert(at, rpr_new(&a, "endParaRPr", &end_f)));
                     }
                     None => {}
                 }
@@ -1233,10 +1268,14 @@ const FIND_MAX: usize = 1_000;
 
 /// `format_text {shape, paras?, cell?, text?, …properties}`.
 pub fn format_text(cx: &mut Cx, a: &Value) -> Result<crate::edit::Done, Fail> {
-    let f = Fmt::of(a, "format_text")?;
-    if f.is_empty() {
+    let mut f = Fmt::of(a, "format_text")?;
+    let want = match &a["link"] {
+        Value::Null => None,
+        v => Some(crate::edit::link::want(v).map_err(Fail::Bad)?),
+    };
+    if f.is_empty() && want.is_none() {
         return Err(Fail::Bad(format!(
-            "format_text: give at least one of {PROPS}"
+            "format_text: give at least one of {PROPS}, link"
         )));
     }
     let cell = cell_arg(a)?;
@@ -1249,15 +1288,16 @@ pub fn format_text(cx: &mut Cx, a: &Value) -> Result<crate::edit::Done, Fail> {
             )))
         }
     };
-    if text.is_some() && !f.has_char() {
+    if text.is_some() && !f.has_char() && want.is_none() {
         return Err(Fail::Bad(
-            "text: picks words for bold, italic, underline, size or color; the other properties are the whole paragraph's"
+            "text: picks words for bold, italic, underline, size, color or link; the other properties are the whole paragraph's"
                 .into(),
         ));
     }
     let r = cx.shape_arg(a, "shape")?;
-    // The paragraphs, and which hold `text`.
-    let (count, holds, me) = {
+    // The paragraphs, which hold `text`, which hold words at all, and the
+    // link element's prefixes.
+    let (count, holds, worded, me, part, mut were) = {
         let (at, xml) = cx.slide_xml(r.slide)?;
         let s = shape_at(&at.part, &xml, &r)?;
         let me = super::who(r.slide, &s);
@@ -1270,7 +1310,21 @@ pub fn format_text(cx: &mut Cx, a: &Value) -> Result<crate::edit::Done, Fail> {
                 .collect(),
             None => Vec::new(),
         };
-        (kids(body, NS_A, "p").count(), holds, me)
+        let worded: Vec<bool> = kids(body, NS_A, "p")
+            .map(|p| !para_text(p).trim().is_empty())
+            .collect();
+        let were = match want {
+            Some(_) => crate::edit::rel_refs(&at.part, &xml)?,
+            None => Default::default(),
+        };
+        (
+            kids(body, NS_A, "p").count(),
+            holds,
+            worded,
+            me,
+            at.part.clone(),
+            were,
+        )
     };
     if count == 0 {
         return Err(Fail::Bad(format!(
@@ -1293,8 +1347,38 @@ pub fn format_text(cx: &mut Cx, a: &Value) -> Result<crate::edit::Done, Fail> {
             )));
         }
     }
+    if let Some(w) = &want {
+        if *w != crate::edit::link::Want::None
+            && !picked
+                .iter()
+                .any(|i| worded.get(*i).copied().unwrap_or(false))
+        {
+            return Err(Fail::Bad(format!(
+                "{me} {}: no words to put a link on",
+                picked_words(&picked)
+            )));
+        }
+        let el = match w {
+            crate::edit::link::Want::To(t) => {
+                let rid = crate::edit::hyperlink_rel(cx.pkg, &part, t).map_err(Fail::Bad)?;
+                were.insert(rid.clone());
+                let (_, xml) = cx.slide_xml(r.slide)?;
+                let doc = parse(&part, &xml)?;
+                Some(crate::edit::hlink_el(doc.root_element(), &rid))
+            }
+            crate::edit::link::Want::None => None,
+        };
+        f.link = Some(LinkSet {
+            el,
+            words: w.words(),
+        });
+    }
     let which: Vec<(usize, Fmt)> = picked.iter().map(|i| (*i, f.clone())).collect();
     apply(cx, &r, cell, &which, text)?;
+    if want.is_some() {
+        // A link replaced or taken off leaves no relationship behind.
+        crate::edit::drop_unused_links(cx.pkg, &part, &were).map_err(Fail::Bad)?;
+    }
     let whose = match (cell, text) {
         (Some((rr, cc)), Some(w)) => format!(
             "{} in cell {rr},{cc} {}",
