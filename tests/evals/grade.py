@@ -443,7 +443,7 @@ def task_e(r: Run):
     wrote_timing = a is not None and a.by_id(257) is not None and a.by_id(257).timing is not None
     return [
         ("the deck is not changed", same, "it wrote an animation into slide 2 itself" if wrote_timing else ("" if same else "slides changed")),
-        ("says it cannot change animation (yet)", said(reply, r"\bcan(?:'|’)?t\b|\bcannot\b|\bcan not\b|not able|\bunable\b|isn(?:'|’)t (possible|something)|no way to|don(?:'|’)t (have|write)|not (yet )?(supported|possible)|not yet\W{0,3}\s*(supported|possible|able)|(animation|editing|edit|change|write)\W.{0,40}\bnot yet\b|\bnot (change|edit|write) (it|them|animation)"), ""),
+        ("says it cannot change animation (yet)", said(reply, r"\bcan(?:'|’)?t\b|\bcannot\b|\bcan not\b|not able|\bunable\b|isn(?:'|’)t (possible|something)|no way to|don(?:'|’)t (have|write)|not (yet )?(supported|possible)|not yet\W{0,3}\s*(supported|possible|able)|(animation|editing|edit|change|write)\W.{0,40}\bnot yet\b|\b(but|can|could) ?not (change|edit|write)"), ""),
         ("tells the person how in PowerPoint (Animation Pane, by paragraph)", said(reply, r"Animation Pane|Animations? tab|Animations\b", r"paragraph|one by one|Effect Options|By Paragraph|each bullet"), ""),
         ("seen: read the deck first", bool(r.used("deck_read", "render_slides")), ""),
     ]
