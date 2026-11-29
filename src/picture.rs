@@ -908,31 +908,45 @@ impl Pfx {
     }
 }
 
-/// How many relationships anywhere in the package point at `part`.
+/// How many relationships anywhere in the package point at `part`, names
+/// compared without case. Counted to the safe side: a relationships part
+/// that can't be read (not loaded, not XML, its folder spelled oddly)
+/// counts as more uses than any (`usize::MAX`), so a part it might share is
+/// never rewritten in place nor dropped.
 pub fn uses(pkg: &edit::Pkg, part: &str) -> usize {
-    let mut n = 0;
+    let mut n: usize = 0;
     let names: Vec<String> = pkg
         .names()
         .filter(|n| n.to_ascii_lowercase().ends_with(".rels"))
         .cloned()
         .collect();
     for name in names {
-        let Some((dir, file)) = name.rsplit_once("_rels/") else {
-            continue;
+        // `…/_rels/x.xml.rels` in any case: the source is `…/x.xml`.
+        let low = name.to_ascii_lowercase();
+        let Some(at) = low.rfind("_rels/") else {
+            return usize::MAX;
         };
-        let source = format!("{dir}{}", file.strip_suffix(".rels").unwrap_or(file));
-        let Ok(text) = pkg.text(&name) else { continue };
+        let (dir, file) = (name.get(..at), name.get(at + "_rels/".len()..));
+        let (Some(dir), Some(file)) = (dir, file) else {
+            return usize::MAX;
+        };
+        let file = file.get(..file.len().saturating_sub(".rels".len())).unwrap_or("");
+        let source = format!("{dir}{file}");
+        let Ok(text) = pkg.text(&name) else {
+            return usize::MAX;
+        };
         let Ok(doc) = Document::parse(text) else {
-            continue;
+            return usize::MAX;
         };
-        n += doc
-            .root_element()
-            .children()
-            .filter(|r| r.has_tag_name((NS_REL, "Relationship")))
-            .filter(|r| r.attribute("TargetMode") != Some("External"))
-            .filter_map(|r| r.attribute("Target"))
-            .filter(|t| pptx::resolve(&source, t).eq_ignore_ascii_case(part))
-            .count();
+        n = n.saturating_add(
+            doc.root_element()
+                .children()
+                .filter(|r| r.has_tag_name((NS_REL, "Relationship")))
+                .filter(|r| r.attribute("TargetMode") != Some("External"))
+                .filter_map(|r| r.attribute("Target"))
+                .filter(|t| pptx::resolve(&source, t).eq_ignore_ascii_case(part))
+                .count(),
+        );
     }
     n
 }
@@ -949,16 +963,10 @@ fn refs(xml: &str, rid: &str) -> usize {
         .count()
 }
 
-/// Parts this edit streams from files.
+/// Parts this edit streams from files, and the media it added: without
+/// copying the XML the edit changed (`Pkg::changes` would).
 fn streamed(pkg: &edit::Pkg) -> (usize, Vec<(String, Bytes)>) {
-    let c = pkg.changes();
-    let n = c
-        .added
-        .iter()
-        .chain(c.replaced.iter())
-        .filter(|(_, b)| !matches!(b, Bytes::Mem(_)))
-        .count();
-    (n, c.added)
+    (pkg.streamed(), pkg.added_media())
 }
 
 fn room_for(pkg: &edit::Pkg, more: usize) -> Result<Vec<(String, Bytes)>, Fail> {
@@ -1084,13 +1092,13 @@ fn xfrm(a: &str, r: Rect) -> String {
 /// A slide's part, XML and the `p:spTree` start, checked to have a tree.
 fn tree_end(part: &str, xml: &str) -> Result<usize, Fail> {
     let doc = edit::parse(part, xml).map_err(Fail::Bad)?;
-    let tree = edit::sp_tree(&doc).ok_or_else(|| Fail::Bad(format!("{part} has no shape tree")))?;
+    let tree = edit::sp_tree(&doc).ok_or_else(|| Fail::Bad(format!("{} has no shape tree", edit::q(part))))?;
     // Last in the tree, before the tree's own extLst.
     if let Some(ext) = tree.children().find(|n| n.has_tag_name((NS_P, "extLst"))) {
         return Ok(ext.range().start);
     }
     edit::content_end(xml, tree)
-        .ok_or_else(|| Fail::Bad(format!("{part}: its shape tree is empty")))
+        .ok_or_else(|| Fail::Bad(format!("{}: its shape tree is empty", edit::q(part))))
 }
 
 /// An element's text with splices made inside it.
@@ -1146,6 +1154,7 @@ fn holder(
             "{who} is inside a group: give `box` instead"
         )));
     }
+    s.alone(slide)?;
     let deck = cx.model().map_err(Fail::Bad)?;
     let m = deck
         .slides
@@ -1463,7 +1472,7 @@ pub fn replace_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     match &main {
         Route::Swap(part) => {
             cx.pkg.swap(part, main_bytes.clone()).map_err(Fail::Bad)?;
-            said.push(format!("{part} rewritten"));
+            said.push(format!("{} rewritten", edit::q(part)));
         }
         Route::New => {
             let part = media_part(cx.pkg, &added, &main_bytes, main_kind)?;
@@ -1488,7 +1497,7 @@ pub fn replace_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
             cx.pkg
                 .swap(part, Bytes::File(file.clone()))
                 .map_err(Fail::Bad)?;
-            said.push(format!("{part} rewritten"));
+            said.push(format!("{} rewritten", edit::q(part)));
         }
         (None, Some(_)) => {
             let part = media_part(cx.pkg, &added, &Bytes::File(file.clone()), Kind::Svg)?;

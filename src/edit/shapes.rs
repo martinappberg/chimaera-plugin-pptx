@@ -447,6 +447,7 @@ fn timing_mentions(xml: &str, id: u32) -> bool {
 pub fn delete_shape(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     let t = target(cx, a)?;
     let s = &t.s;
+    s.alone(t.r.slide)?;
     let was = who(t.r.slide, s);
     let all = shapes_at(&t.slide.part, &t.xml)?;
     // The shape and, for a group, everything in it.
@@ -551,6 +552,7 @@ pub fn z_order(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     }
     let t = target(cx, a)?;
     let s = &t.s;
+    s.alone(t.r.slide)?;
     let was = who(t.r.slide, s);
     let all = shapes_at(&t.slide.part, &t.xml)?;
     let (splices, line) = {

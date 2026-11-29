@@ -19,7 +19,7 @@ use chimaera_plugin_api::serde_json::Value;
 use roxmltree::{Document, Node};
 
 use crate::pptx::{self, Deck};
-use crate::snapshot::{ShapeSnap, SlideSnap, Snapshot};
+use crate::snapshot::{self, ShapeSnap, SlideSnap, Snapshot};
 use crate::timing;
 use crate::zip;
 
@@ -99,6 +99,16 @@ fn loaded_kind(name: &str) -> bool {
     n.ends_with(".xml") || n.ends_with(".rels")
 }
 
+/// A part name as an answer quotes it: a relationship's `Target` can hold
+/// anything (newlines, any length).
+pub fn q(name: &str) -> String {
+    timing::label(name)
+}
+
+fn is_rels(name: &str) -> bool {
+    lower(name).ends_with(".rels")
+}
+
 fn lower(name: &str) -> String {
     name.to_ascii_lowercase()
 }
@@ -135,8 +145,8 @@ impl Pkg {
     pub fn text(&self, name: &str) -> Result<&str, String> {
         let b = self
             .bytes(name)
-            .ok_or_else(|| format!("{name} is not in the deck"))?;
-        std::str::from_utf8(b).map_err(|_| format!("{name} is not UTF-8"))
+            .ok_or_else(|| format!("{} is not in the deck", q(name)))?;
+        std::str::from_utf8(b).map_err(|_| format!("{} is not UTF-8", q(name)))
     }
 
     /// Replace a part's content (a loaded part, or one added in this edit).
@@ -147,14 +157,14 @@ impl Pkg {
             return Ok(());
         }
         if !self.has(name) {
-            return Err(format!("{name} is not in the deck"));
+            return Err(format!("{} is not in the deck", q(name)));
         }
         if let Some(old) = self.parts.insert(name.to_string(), bytes) {
             self.before.entry(name.to_string()).or_insert(old);
             Ok(())
         } else {
             self.parts.remove(name);
-            Err(format!("{name} was not loaded"))
+            Err(format!("{} was not loaded", q(name)))
         }
     }
 
@@ -166,7 +176,7 @@ impl Pkg {
             return Ok(());
         }
         if !self.has(name) {
-            return Err(format!("{name} is not in the deck"));
+            return Err(format!("{} is not in the deck", q(name)));
         }
         self.swapped.insert(name.to_string(), with);
         Ok(())
@@ -177,7 +187,12 @@ impl Pkg {
     pub fn add(&mut self, name: &str, bytes: Bytes) -> Result<(), String> {
         let taken = |n: &String| lower(n) == lower(name);
         if self.listed.keys().any(taken) || self.added.keys().any(taken) {
-            return Err(format!("{name} is already in the deck"));
+            return Err(format!("{} is already in the deck", q(name)));
+        }
+        // A relationships part needs a content type: the `rels` default
+        // most packages have, else an override of its own.
+        if is_rels(name) && name != CT_NAME && self.has(CT_NAME) {
+            ensure_rels_type(self, name)?;
         }
         self.gen += 1;
         self.added.insert(name.to_string(), bytes);
@@ -186,7 +201,11 @@ impl Pkg {
 
     pub fn remove(&mut self, name: &str) -> Result<(), String> {
         if !self.has(name) {
-            return Err(format!("{name} is not in the deck"));
+            return Err(format!("{} is not in the deck", q(name)));
+        }
+        // A removed part must not keep an override.
+        if is_rels(name) && self.has(CT_NAME) {
+            drop_override(self, name)?;
         }
         self.gen += 1;
         if self.added.remove(name).is_none() {
@@ -237,6 +256,24 @@ impl Pkg {
         self.before.get(name).map(Vec::as_slice)
     }
 
+    /// How many parts this edit streams from files (added, or replacing
+    /// one on disk).
+    pub fn streamed(&self) -> usize {
+        let file = |b: &Bytes| !matches!(b, Bytes::Mem(_));
+        self.added.values().filter(|b| file(b)).count()
+            + self.swapped.values().filter(|b| file(b)).count()
+    }
+
+    /// The parts this edit added that it does not load (media, copied
+    /// workbooks), with where their bytes come from.
+    pub fn added_media(&self) -> Vec<(String, Bytes)> {
+        self.added
+            .iter()
+            .filter(|(n, _)| !loaded_kind(n))
+            .map(|(n, b)| (n.clone(), b.clone()))
+            .collect()
+    }
+
     /// What the edit changes. A part set back to its bytes is no change.
     pub fn changes(&self) -> Changes {
         let mut c = Changes::default();
@@ -278,7 +315,30 @@ impl Pkg {
         }
         let bytes = w.finish();
         let z = zip::Zip::open(&bytes)?;
-        pptx::read(&z, &bytes)
+        let mut deck = pptx::read(&z, &bytes)?;
+        // A picture's image is not loaded: its stamp is the part list's, as
+        // the file on disk has it (none for one this edit replaced or added).
+        for sh in deck.slides.iter_mut().flat_map(|s| s.shapes.iter_mut()) {
+            if let Some(name) = &sh.guard.image {
+                sh.guard.image_stamp = self.stamp_of(name);
+            }
+        }
+        Ok(deck)
+    }
+
+    /// A part's size and CRC-32 on disk, while this edit has not replaced,
+    /// removed or added it (names compared without case, as OPC does).
+    pub fn stamp_of(&self, name: &str) -> Option<(u64, u32)> {
+        let on_disk = self.listed.get_key_value(name).or_else(|| {
+            let want = lower(name);
+            self.listed.iter().find(|(n, _)| lower(n) == want)
+        })?;
+        let n = on_disk.0;
+        let touched = self.removed.contains(n)
+            || self.swapped.contains_key(n)
+            || self.added.contains_key(n)
+            || self.before.contains_key(n);
+        (!touched).then_some((on_disk.1.size, on_disk.1.crc))
     }
 }
 
@@ -295,7 +355,7 @@ pub trait Files {
     /// A part of the package being edited that is not loaded (a chart's
     /// workbook), whole; at most `cap` bytes, else an error.
     fn part(&self, name: &str, _cap: u64) -> Result<Vec<u8>, String> {
-        Err(format!("{name}: this part can't be read here"))
+        Err(format!("{}: this part can't be read here", q(name)))
     }
 }
 
@@ -390,7 +450,7 @@ pub fn splice(xml: &str, mut splices: Vec<Splice>) -> Result<String, String> {
 
 /// A part parsed; a part that isn't well-formed XML is an error to report.
 pub fn parse<'a>(name: &str, xml: &'a str) -> Result<Document<'a>, String> {
-    Document::parse(xml).map_err(|e| format!("{name}: {e}"))
+    Document::parse(xml).map_err(|e| format!("{}: {e}", q(name)))
 }
 
 /// The prefix an element's namespace has where `n` stands (`p`, `a`, …),
@@ -652,6 +712,45 @@ fn content_types_edit(
     Ok(())
 }
 
+/// A splice that puts `child` into `root`, first or last; a self-closing
+/// root (`<Types …/>`) is opened up around it.
+fn into_root(text: &str, root: Node, first: bool, child: String) -> Splice {
+    let tag = start_tag(text, root);
+    let written = text.get(tag.clone()).unwrap_or("");
+    if let Some(head) = written.strip_suffix("/>") {
+        let head = head.trim_end();
+        let qname: String = head
+            .get(1..)
+            .unwrap_or("")
+            .chars()
+            .take_while(|c| !c.is_whitespace())
+            .collect();
+        return Splice::new(tag, format!("{head}>{child}</{qname}>"));
+    }
+    match content_end(text, root) {
+        Some(at) if !first => Splice::insert(at, child),
+        _ => Splice::insert(tag.end, child),
+    }
+}
+
+pub const CT_RELS: &str = "application/vnd.openxmlformats-package.relationships+xml";
+
+/// A new relationships part's content type: nothing when the package has
+/// a `rels` default, else an override for it.
+pub fn ensure_rels_type(pkg: &mut Pkg, part: &str) -> Result<(), String> {
+    let text = pkg.text(CT_NAME)?;
+    let doc = parse(CT_NAME, text)?;
+    let has_default = doc.root_element().children().any(|n| {
+        n.has_tag_name((NS_CT, "Default"))
+            && n.attribute("Extension")
+                .is_some_and(|e| e.eq_ignore_ascii_case("rels"))
+    });
+    if has_default {
+        return Ok(());
+    }
+    ensure_override(pkg, part, CT_RELS)
+}
+
 /// `<Default Extension=ext ContentType=…/>`, unless the extension has one.
 pub fn ensure_default(pkg: &mut Pkg, ext: &str, content_type: &str) -> Result<(), String> {
     content_types_edit(pkg, |text, root| {
@@ -664,9 +763,10 @@ pub fn ensure_default(pkg: &mut Pkg, ext: &str, content_type: &str) -> Result<()
             return None;
         }
         // Defaults come before overrides: right after the root's start tag.
-        let at = start_tag(text, root).end;
-        Some(Splice::insert(
-            at,
+        Some(into_root(
+            text,
+            root,
+            true,
             format!(
                 "<Default Extension=\"{}\" ContentType=\"{}\"/>",
                 esc_attr(ext),
@@ -688,9 +788,10 @@ pub fn ensure_override(pkg: &mut Pkg, part: &str, content_type: &str) -> Result<
         if has {
             return None;
         }
-        let at = content_end(text, root)?;
-        Some(Splice::insert(
-            at,
+        Some(into_root(
+            text,
+            root,
+            false,
             format!(
                 "<Override PartName=\"{}\" ContentType=\"{}\"/>",
                 esc_attr(&want),
@@ -744,7 +845,11 @@ pub fn slide_list(pkg: &Pkg) -> Result<Vec<SlideAt>, String> {
         .filter(|n| n.has_tag_name((NS_P, "sldId")))
         .filter_map(|s| {
             let rid = s.attribute((NS_R, "id"))?;
-            let rel = prels.iter().find(|r| r.id == rid)?;
+            // Only a slide: a list entry that points at a master or a
+            // layout is no slide to move or delete.
+            let rel = prels
+                .iter()
+                .find(|r| r.id == rid && !r.external && r.short() == "slide")?;
             Some((
                 s.attribute("id")?.parse().ok()?,
                 rid.to_string(),
@@ -788,6 +893,28 @@ pub struct ShapeAt {
     /// It is a placeholder: `(type, idx)` as written (type `body` and idx 0
     /// when left out… as written: None for an attribute not there).
     pub ph: Option<(Option<String>, Option<String>)>,
+    /// The other shapes its `mc:AlternateContent` wrapper holds at its
+    /// level: what moving or deleting `outer` would take along.
+    pub mates: Vec<u32>,
+}
+
+impl ShapeAt {
+    /// Refused when its wrapper holds other shapes too: moving, deleting or
+    /// replacing it would take them along.
+    pub fn alone(&self, slide: u32) -> Result<(), Fail> {
+        match self.mates.as_slice() {
+            [] => Ok(()),
+            m => Err(Fail::Bad(format!(
+                "slide {slide} #{} shares its wrapper (mc:AlternateContent) with {}: change it in PowerPoint",
+                self.id,
+                m.iter()
+                    .take(8)
+                    .map(|i| format!("#{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
+    }
 }
 
 fn is_shape(n: Node) -> bool {
@@ -835,6 +962,7 @@ fn shape_of(n: Node, outer: Range<usize>, group: Option<u32>) -> ShapeAt {
         }),
         group,
         ph,
+        mates: Vec::new(),
     }
 }
 
@@ -852,9 +980,17 @@ fn shapes_in(tree: Node, group: Option<u32>, depth: u32, out: &mut Vec<ShapeAt>)
                     shapes_in(b, group, depth, out);
                 }
             }
+            let level: Vec<u32> = out[before..]
+                .iter()
+                .filter(|s| s.group == group)
+                .map(|s| s.id)
+                .collect();
             for s in &mut out[before..] {
                 if s.group == group {
                     s.outer = n.range();
+                    if level.len() > 1 {
+                        s.mates = level.iter().copied().filter(|i| *i != s.id).collect();
+                    }
                 }
             }
             continue;
@@ -950,18 +1086,19 @@ pub fn shape_at(part: &str, xml: &str, r: &ShapeRef) -> Result<ShapeAt, Fail> {
     Ok(s.clone())
 }
 
-/// A shape id no shape of the slide has: one more than the largest.
+/// A shape id no shape of the slide has: one more than the largest
+/// `p:cNvPr@id` anywhere in the tree (the tree's own, groups deeper than the
+/// reader lists, `mc:Fallback` branches).
 pub fn free_shape_id(part: &str, xml: &str) -> Result<u32, String> {
-    let all = shapes_at(part, xml)?;
-    // The tree itself has an id too (usually 1).
     let doc = parse(part, xml)?;
-    let tree_id = sp_tree(&doc)
-        .and_then(nv)
-        .and_then(|v| v.children().find(|c| c.has_tag_name((NS_P, "cNvPr"))))
-        .and_then(|c| c.attribute("id"))
-        .and_then(|v| v.parse::<u32>().ok())
+    // `descendants` walks without recursion: no depth to bound.
+    let max = sp_tree(&doc)
+        .into_iter()
+        .flat_map(|t| t.descendants())
+        .filter(|n| n.has_tag_name((NS_P, "cNvPr")))
+        .filter_map(|c| c.attribute("id")?.trim().parse::<u32>().ok())
+        .max()
         .unwrap_or(1);
-    let max = all.iter().map(|s| s.id).max().unwrap_or(0).max(tree_id);
     max.checked_add(1)
         .filter(|v| *v < 0x7fff_ffff)
         .ok_or_else(|| "the slide's shape ids are used up".to_string())
@@ -1036,7 +1173,12 @@ pub struct Cx<'a> {
     pub seed: u64,
     /// `made[i]`: what operation i+1 made.
     pub made: Vec<Option<Made>>,
-    model: Option<(u64, Deck)>,
+    /// The model and the (`restores`, `pkg.gen`) it was built at.
+    model: Option<((u64, u64), Deck)>,
+    /// Bumped each time `apply` puts the package back after a failed
+    /// operation: `pkg.gen` goes back then, so it alone can't say a model
+    /// is stale. Only ever goes up.
+    restores: u64,
 }
 
 impl<'a> Cx<'a> {
@@ -1047,6 +1189,7 @@ impl<'a> Cx<'a> {
             seed,
             made: Vec::new(),
             model: None,
+            restores: 0,
         }
     }
 
@@ -1054,10 +1197,22 @@ impl<'a> Cx<'a> {
     /// names, paragraph counts). Rebuilt only after a change: ask for it
     /// when the XML alone doesn't say.
     pub fn model(&mut self) -> Result<&Deck, String> {
-        if self.model.as_ref().is_none_or(|(g, _)| *g != self.pkg.gen) {
-            self.model = Some((self.pkg.gen, self.pkg.deck()?));
+        let at = (self.restores, self.pkg.gen);
+        if self.model.as_ref().is_none_or(|(g, _)| *g != at) {
+            self.model = None;
+            self.model = Some((at, self.pkg.deck()?));
         }
-        Ok(&self.model.as_ref().expect("just set").1)
+        match &self.model {
+            Some((_, d)) => Ok(d),
+            None => Err("the deck could not be read".into()),
+        }
+    }
+
+    /// The package put back as it was before an operation that failed.
+    fn restore(&mut self, keep: Pkg) {
+        *self.pkg = keep;
+        self.restores += 1;
+        self.model = None;
     }
 
     /// The next pseudo-random number (xorshift), for ids.
@@ -1228,6 +1383,10 @@ enum Touch {
     Name(ShapeRef),
     /// All of it (deleting it).
     Shape(ShapeRef),
+    /// Every shape inside a group (deleting the group): the ids in it now.
+    Inside(ShapeRef, Vec<u32>),
+    /// The slide's place in the show: the slide before it.
+    Order(u32),
     Notes(u32),
     Hidden(u32),
     Transition(u32),
@@ -1301,7 +1460,18 @@ fn touches(cx: &Cx, name: &str, a: &Value) -> Vec<Touch> {
         "set_text" => one(shape().map(Touch::Text)),
         "set_box" => one(shape().map(Touch::Box)),
         "rename" => one(shape().map(Touch::Name)),
-        "delete_shape" => one(shape().map(Touch::Shape)),
+        "move_slide" => one(slide("slide").map(Touch::Order)),
+        "delete_shape" => {
+            let Some(r) = shape() else {
+                return Vec::new();
+            };
+            let mut out = vec![Touch::Shape(r.clone())];
+            let kids = group_kids(cx, &r);
+            if !kids.is_empty() {
+                out.push(Touch::Inside(r, kids));
+            }
+            out
+        }
         // A placeholder a person filled or deleted since the look stays
         // theirs. `name` there names the new picture: it is no check.
         "add_picture" if !a["placeholder"].is_null() => {
@@ -1315,9 +1485,121 @@ fn touches(cx: &Cx, name: &str, a: &Value) -> Vec<Touch> {
         }
         "replace_picture" => one(shape().map(Touch::Shape)),
         "set_transition" => one(slide("slide").map(Touch::Transition)),
-        "add_effect" | "remove_effect" | "set_timeline" => one(slide("slide").map(Touch::Effects)),
+        // A `transition:` line in a timeline sets the transition too.
+        "set_timeline" => {
+            let Some(id) = slide("slide") else {
+                return Vec::new();
+            };
+            let sets_transition = a["timeline"].as_str().is_some_and(|t| {
+                t.lines()
+                    .any(|l| l.trim_start().to_ascii_lowercase().starts_with("transition:"))
+            });
+            let mut out = vec![Touch::Effects(id)];
+            if sets_transition {
+                out.push(Touch::Transition(id));
+            }
+            out
+        }
+        "add_effect" | "remove_effect" => one(slide("slide").map(Touch::Effects)),
         _ => Vec::new(),
     }
+}
+
+/// The ids of the shapes inside the group `r` names, as the slide is now
+/// (none when it is no group, or can't be found).
+fn group_kids(cx: &Cx, r: &ShapeRef) -> Vec<u32> {
+    let Ok((at, xml)) = cx.slide_xml(r.slide) else {
+        return Vec::new();
+    };
+    let Ok(g) = shape_at(&at.part, &xml, r) else {
+        return Vec::new();
+    };
+    if g.elem != "grpSp" {
+        return Vec::new();
+    }
+    shapes_at(&at.part, &xml)
+        .unwrap_or_default()
+        .iter()
+        .filter(|x| x.range.start >= g.range.start && x.range.end <= g.range.end)
+        .filter(|x| x.range != g.range)
+        .map(|x| x.id)
+        .collect()
+}
+
+/// A raw argument that names something an earlier operation of this call
+/// made (`@2`, `@3`, `@2/5`): no check against the last look.
+fn by_op(a: &Value, key: &str) -> bool {
+    a[key].as_str().is_some_and(|s| s.trim().starts_with('@'))
+}
+
+/// The first slide or shape an operation names (its `slide`, `shape`,
+/// `after`, `placeholder` and `pair` entries) that is not in what the agent
+/// last read: an id it never saw may be a person's new slide or shape that
+/// took the number since. None: every one was seen.
+fn unseen(cx: &Cx, a: &Value, seen: &Snapshot) -> Option<String> {
+    let again = "deck_read, then send it again";
+    let slide_seen = |id: u32| find_slide(seen, id).is_some();
+    let shape_seen = |slide: u32, id: u32| {
+        find_slide(seen, slide).is_some_and(|s| s.shapes.iter().any(|x| x.id == id))
+    };
+    let slide_said = |id: u32| format!("slide {id} is not in what you last read: {again}");
+    let shape_said = |slide: u32, id: u32| {
+        if slide_seen(slide) {
+            format!("slide {slide} #{id} is not in what you last read: {again}")
+        } else {
+            slide_said(slide)
+        }
+    };
+    for key in ["slide", "after"] {
+        if a[key].is_null() || by_op(a, key) {
+            continue;
+        }
+        // `after: "start"` / `"end"` name no slide.
+        if let Ok(id) = cx.slide_arg(a, key) {
+            if !slide_seen(id) {
+                return Some(slide_said(id));
+            }
+        }
+    }
+    for key in ["shape", "placeholder"] {
+        if a[key].is_null() || by_op(a, key) {
+            continue;
+        }
+        if let Ok(r) = cx.shape_arg(a, key) {
+            if !shape_seen(r.slide, r.id) {
+                return Some(shape_said(r.slide, r.id));
+            }
+        }
+    }
+    if let (Some(pairs), false) = (a["pair"].as_array(), by_op(a, "slide")) {
+        if let Ok(src) = cx.slide_arg(a, "slide") {
+            for v in pairs.iter().take(OPS_PAIRS_MAX) {
+                if let Ok(id) = slides::pair_id(v, src) {
+                    if !shape_seen(src, id) {
+                        return Some(shape_said(src, id));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `pair` entries checked against the last look (`morph_from` takes no
+/// more).
+const OPS_PAIRS_MAX: usize = 4096;
+
+/// The slide before `id` among the slides both snapshots hold (None: it is
+/// first, or not in both): slides added or removed elsewhere don't move it.
+fn before_in(s: &Snapshot, other: &Snapshot, id: u32) -> Option<Option<u32>> {
+    let both: Vec<u32> = s
+        .slides
+        .iter()
+        .map(|x| x.id)
+        .filter(|x| find_slide(other, *x).is_some())
+        .collect();
+    let at = both.iter().position(|x| *x == id)?;
+    Some(at.checked_sub(1).and_then(|i| both.get(i).copied()))
 }
 
 fn find_slide(s: &Snapshot, id: u32) -> Option<&SlideSnap> {
@@ -1363,17 +1645,33 @@ fn conflict(seen: &Snapshot, now: &Snapshot, t: &Touch) -> Option<String> {
     let who = |r: &ShapeRef| format!("slide {} #{}", r.slide, r.id);
     match t {
         Touch::Text(r) => shape(r, &|a, b| {
-            (a.text_hash != b.text_hash).then(|| {
-                format!(
+            if a.text_hash != b.text_hash {
+                Some(format!(
                     "{}: its text changed since your last look (now {})",
                     who(r),
                     cut(&b.text)
-                )
-            })
+                ))
+            } else if ShapeSnap::cells_changed(a, b) {
+                Some(format!(
+                    "{}: its table text changed since your last look",
+                    who(r)
+                ))
+            } else if ShapeSnap::format_changed(a, b) {
+                Some(format!(
+                    "{}: its text formatting changed since your last look",
+                    who(r)
+                ))
+            } else {
+                None
+            }
         }),
         Touch::Box(r) => shape(r, &|a, b| {
-            (a.rect != b.rect)
-                .then(|| format!("{}: it was moved or resized since your last look", who(r)))
+            (a.rect != b.rect || ShapeSnap::rotated(a, b)).then(|| {
+                format!(
+                    "{}: it was moved, resized or rotated since your last look",
+                    who(r)
+                )
+            })
         }),
         Touch::Name(r) => shape(r, &|a, b| {
             (a.name != b.name).then(|| {
@@ -1385,11 +1683,39 @@ fn conflict(seen: &Snapshot, now: &Snapshot, t: &Touch) -> Option<String> {
             })
         }),
         Touch::Shape(r) => shape(r, &|a, b| {
-            (a != b).then(|| format!("{}: it was changed since your last look", who(r)))
+            (!snapshot::same_shape(a, b))
+                .then(|| format!("{}: it was changed since your last look", who(r)))
+        }),
+        Touch::Inside(r, kids) => {
+            let (old, new) = (find_slide(seen, r.slide)?, find_slide(now, r.slide)?);
+            kids.iter().find_map(|k| {
+                fn one(s: &SlideSnap, k: u32) -> Option<&ShapeSnap> {
+                    let mut hits = s.shapes.iter().filter(|x| x.id == k);
+                    let first = hits.next()?;
+                    hits.next().is_none().then_some(first)
+                }
+                match (one(old, *k), one(new, *k)) {
+                    (Some(a), Some(b)) if snapshot::same_shape(a, b) => None,
+                    (Some(_), Some(_)) => Some(format!(
+                        "{}: #{k} in it was changed since your last look",
+                        who(r)
+                    )),
+                    // Two shapes with that id: no telling them apart.
+                    _ if old.shapes.iter().any(|x| x.id == *k) => None,
+                    _ => Some(format!(
+                        "{}: #{k} was added to it since your last look",
+                        who(r)
+                    )),
+                }
+            })
+        }
+        Touch::Order(id) => slide_gone(*id).or_else(|| {
+            let (a, b) = (before_in(seen, now, *id)?, before_in(now, seen, *id)?);
+            (a != b).then(|| format!("slide {id}: it was moved since your last look"))
         }),
         Touch::Notes(id) => slide_gone(*id).or_else(|| {
             let (a, b) = (find_slide(seen, *id)?, find_slide(now, *id)?);
-            (a.notes != b.notes)
+            (!snapshot::same_notes(seen.notes_full, a, now.notes_full, b))
                 .then(|| format!("slide {id}: its notes changed since your last look"))
         }),
         Touch::Hidden(id) => slide_gone(*id).or_else(|| {
@@ -1414,10 +1740,15 @@ fn conflict(seen: &Snapshot, now: &Snapshot, t: &Touch) -> Option<String> {
         Touch::Slide(id) => slide_gone(*id).or_else(|| {
             let (a, b) = (find_slide(seen, *id)?, find_slide(now, *id)?);
             let same = a.hidden == b.hidden
-                && a.notes == b.notes
+                && snapshot::same_notes(seen.notes_full, a, now.notes_full, b)
                 && a.transition == b.transition
                 && a.effects == b.effects
-                && a.shapes == b.shapes;
+                && a.shapes.len() == b.shapes.len()
+                && a
+                    .shapes
+                    .iter()
+                    .zip(&b.shapes)
+                    .all(|(x, y)| snapshot::same_shape(x, y));
             (!same).then(|| format!("slide {id}: it was changed since your last look"))
         }),
     }
@@ -1507,24 +1838,30 @@ pub fn apply(
         }
         let run = op_fn(&name).ok_or_else(|| format!("operation {}: unknown", i + 1))?;
         if let Some((seen, now)) = changed {
-            if let Some(why) = touches(cx, &name, op)
-                .iter()
-                .find_map(|t| conflict(seen, now, t))
-            {
+            let why = unseen(cx, op, seen).or_else(|| {
+                touches(cx, &name, op)
+                    .iter()
+                    .find_map(|t| conflict(seen, now, t))
+            });
+            if let Some(why) = why {
                 cx.made.push(None);
                 out.ends.push((name, End::Left(why)));
                 continue;
             }
         }
-        // An operation that fails leaves the package as it was.
-        let keep = cx.pkg.clone();
+        // An operation that fails leaves the package as it was: kept only
+        // when the call goes on after a failure (otherwise any failure
+        // refuses the whole call, and nothing of it is written).
+        let keep = changed.is_some().then(|| cx.pkg.clone());
         match run(cx, op) {
             Ok(done) => {
                 cx.made.push(done.made);
                 out.ends.push((name, End::Done(done)));
             }
             Err(Fail::Gone(why)) if changed.is_some() => {
-                *cx.pkg = keep;
+                if let Some(keep) = keep {
+                    cx.restore(keep);
+                }
                 cx.made.push(None);
                 out.ends.push((name, End::Left(why)));
             }
@@ -1671,9 +2008,9 @@ pub mod testkit {
                 .entries
                 .iter()
                 .find(|e| e.name == name)
-                .ok_or_else(|| format!("{name} is not in the deck"))?;
+                .ok_or_else(|| format!("{} is not in the deck", q(name)))?;
             if e.size > cap {
-                return Err(format!("{name} is over {cap} bytes"));
+                return Err(format!("{} is over {cap} bytes", q(name)));
             }
             z.read(&self.0, name)
         }
@@ -1741,9 +2078,6 @@ mod tests {
 
     #[test]
     fn attributes_are_set_in_place_added_and_dropped() {
-        let xml = r#"<a x="1" ns:id = 'q&amp;' ><b/></a>"#;
-        let doc = Document::parse(r#"<a x="1"><b/></a>"#).unwrap();
-        let _ = doc;
         let xml2 = r#"<a x="1" y='2'><b/></a>"#;
         let doc = Document::parse(xml2).unwrap();
         let a = doc.root_element();
@@ -1757,7 +2091,43 @@ mod tests {
         assert_eq!(add, r#"<a x="1" y='2'><b k="v"/></a>"#);
         let gone = splice(xml2, vec![drop_attr(xml2, a, "y").unwrap()]).unwrap();
         assert_eq!(gone, r#"<a x="1"><b/></a>"#);
-        assert!(xml.contains("ns:id"));
+
+        // Spaces around `=`, single quotes, an entity, a prefixed name.
+        let xml = r#"<a xmlns:ns="u" x="1" ns:id = 'q&amp;' ><b/></a>"#;
+        let doc = Document::parse(xml).unwrap();
+        let a = doc.root_element();
+        assert_eq!(a.attribute(("u", "id")), Some("q&"));
+        assert_eq!(&xml[attr_span(xml, a, "ns:id").unwrap()], "q&amp;");
+        assert_eq!(&xml[attr_span(xml, a, "x").unwrap()], "1");
+        assert!(attr_span(xml, a, "id").is_none());
+        let set = splice(xml, vec![set_attr(xml, a, "ns:id", "r&s")]).unwrap();
+        assert_eq!(set, r#"<a xmlns:ns="u" x="1" ns:id = 'r&amp;s' ><b/></a>"#);
+        assert_eq!(
+            Document::parse(&set).unwrap().root_element().attribute(("u", "id")),
+            Some("r&s")
+        );
+        let add = splice(xml, vec![set_attr(xml, a, "z", "3")]).unwrap();
+        // Added at the tag's end, after the space written there.
+        assert_eq!(add, r#"<a xmlns:ns="u" x="1" ns:id = 'q&amp;'  z="3"><b/></a>"#);
+        let gone = splice(xml, vec![drop_attr(xml, a, "ns:id").unwrap()]).unwrap();
+        assert_eq!(gone, r#"<a xmlns:ns="u" x="1" ><b/></a>"#);
+        Document::parse(&gone).unwrap();
+
+        // A value holding `>` (and `/>`): the tag doesn't end there.
+        let xml = r#"<a v="1>2/>" w='x>' k="0"/>"#;
+        let doc = Document::parse(xml).unwrap();
+        let a = doc.root_element();
+        assert_eq!(start_tag(xml, a), 0..xml.len());
+        assert_eq!(&xml[attr_span(xml, a, "w").unwrap()], "x>");
+        assert_eq!(&xml[attr_span(xml, a, "k").unwrap()], "0");
+        let set = splice(xml, vec![set_attr(xml, a, "k", "1")]).unwrap();
+        assert_eq!(set, r#"<a v="1>2/>" w='x>' k="1"/>"#);
+        let add = splice(xml, vec![set_attr(xml, a, "n", "2")]).unwrap();
+        assert_eq!(add, r#"<a v="1>2/>" w='x>' k="0" n="2"/>"#);
+        let gone = splice(xml, vec![drop_attr(xml, a, "w").unwrap()]).unwrap();
+        assert_eq!(gone, r#"<a v="1>2/>" k="0"/>"#);
+        let gone = splice(xml, vec![drop_attr(xml, a, "v").unwrap()]).unwrap();
+        assert_eq!(gone, r#"<a w='x>' k="0"/>"#);
     }
 
     #[test]

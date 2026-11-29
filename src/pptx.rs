@@ -237,6 +237,26 @@ pub struct Shape {
     /// Its fill comes from its style (`p:style/a:fillRef`): the index and
     /// colour, so shapes sharing a style can be named together.
     pub style_fill: Option<StyleFill>,
+    /// What a person can change that the rest of the model does not show:
+    /// what `deck_edit` checks before it overwrites a shape.
+    pub guard: Guard,
+}
+
+/// A shape's parts that `deck_edit`'s snapshot guards: a table's cell
+/// texts, its text's run formatting, a picture's image and crop.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Guard {
+    /// A table's cell texts, hashed (a graphic frame holding `a:tbl`).
+    pub cells: Option<u64>,
+    /// Its text's run formatting, hashed (`format_digest`).
+    pub format: Option<u64>,
+    /// A picture's image part (`a:blip@r:embed`, resolved).
+    pub image: Option<String>,
+    /// That part's size and CRC-32 as the package lists them.
+    pub image_stamp: Option<(u64, u32)>,
+    /// A picture's crop: `a:srcRect` left, top, right, bottom (0 where
+    /// not written).
+    pub crop: Option<[i64; 4]>,
 }
 
 /// A fill from a shape's style (`p:style/a:fillRef`): the theme's fill
@@ -325,6 +345,9 @@ pub struct Slide {
     pub bg: Option<Rgb>,
     /// The speaker notes' text (the notes slide's body), capped.
     pub notes: String,
+    /// The whole notes text, hashed (`snapshot::hash`): a change past the
+    /// cap shows here.
+    pub notes_hash: u64,
     pub timeline: Timeline,
     /// Shapes in groups nested deeper than `GROUP_DEPTH_MAX`: counted only.
     pub unlisted: usize,
@@ -1045,6 +1068,9 @@ struct RawShape {
     flip: bool,
     vert: Option<String>,
     style_fill: Option<StyleFill>,
+    /// `cells`, `format` and `crop`; `image` holds the blip's relationship
+    /// id until the slide's relationships resolve it.
+    guard: Guard,
 }
 
 /// A group's child space mapped into its parent's.
@@ -1187,6 +1213,7 @@ fn raw_shapes_in(
                 flip: xfrm.is_some_and(flipped),
                 vert: None,
                 style_fill: None,
+                guard: Guard::default(),
             });
             let inner = xfrm
                 .and_then(|x| {
@@ -1367,8 +1394,170 @@ fn raw_shapes_in(
             } else {
                 None
             },
+            guard: guard_of(n, elem, frame, body),
         });
     }
+}
+
+/// What a shape element holds that `Guard` keeps (the image as its
+/// relationship id).
+fn guard_of(n: Node, elem: &str, frame: Option<&str>, body: Option<Node>) -> Guard {
+    let mut g = Guard::default();
+    if frame == Some("table") {
+        if let Some(tbl) = path(n, &["graphic", "graphicData", "tbl"]) {
+            let bodies = || {
+                children(tbl, "tr")
+                    .flat_map(|tr| children(tr, "tc"))
+                    .filter_map(|tc| child(tc, "txBody"))
+            };
+            let mut h = Fnv::new();
+            for tr in children(tbl, "tr") {
+                h.byte(0x1e);
+                for tc in children(tr, "tc") {
+                    h.byte(0x1f);
+                    for p in tc
+                        .children()
+                        .filter(|c| c.has_tag_name((NS_A, "txBody")))
+                        .flat_map(|b| children(b, "p"))
+                    {
+                        h.byte(b'\n');
+                        for t in p.descendants().filter(|d| d.has_tag_name((NS_A, "t"))) {
+                            h.str(t.text().unwrap_or(""));
+                        }
+                    }
+                }
+            }
+            g.cells = Some(h.0);
+            g.format = Some(format_digest(bodies().flat_map(|b| children(b, "p"))));
+        }
+    } else if let Some(b) = body {
+        g.format = Some(format_digest(children(b, "p")));
+    }
+    if elem == "pic" {
+        g.image = path(n, &["blipFill", "blip"])
+            .and_then(|b| b.attribute((NS_R, "embed")))
+            .map(str::to_string);
+        let crop = path(n, &["blipFill", "srcRect"]);
+        g.crop = Some(["l", "t", "r", "b"].map(|k| crop.and_then(|c| int(c, k)).unwrap_or(0)));
+    }
+    g
+}
+
+/// FNV-1a, streamed: the snapshot's hash (`snapshot::hash`), stable across
+/// builds.
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Fnv {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+    fn byte(&mut self, b: u8) {
+        self.0 ^= u64::from(b);
+        self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+    }
+    fn str(&mut self, s: &str) {
+        s.bytes().for_each(|b| self.byte(b));
+    }
+    fn num(&mut self, n: u64) {
+        n.to_le_bytes().iter().for_each(|b| self.byte(*b));
+    }
+}
+
+/// A run's own formatting as written, in a form PowerPoint's saves keep:
+/// bold, italic, underline, strike, size, baseline, caps, typefaces,
+/// colour and highlight. Not what a save rewrites (`lang`, `dirty`, `err`,
+/// spell-check marks), and a "no" written out is the same as none.
+fn run_key(rpr: Option<Node>) -> u64 {
+    let mut h = Fnv::new();
+    let Some(r) = rpr else {
+        return h.0;
+    };
+    let on = |k: &str| matches!(r.attribute(k), Some("1" | "true"));
+    let val = |k: &str, none: &[&str]| r.attribute(k).filter(|v| !none.contains(v));
+    for (k, v) in [
+        ("b", on("b").then_some("1")),
+        ("i", on("i").then_some("1")),
+        ("u", val("u", &["none"])),
+        ("strike", val("strike", &["noStrike"])),
+        ("sz", r.attribute("sz")),
+        ("baseline", val("baseline", &["0"])),
+        ("cap", val("cap", &["none"])),
+    ] {
+        if let Some(v) = v {
+            h.str(k);
+            h.byte(b'=');
+            h.str(v);
+            h.byte(0);
+        }
+    }
+    for k in ["latin", "ea", "cs", "sym"] {
+        if let Some(f) = child(r, k).and_then(|f| f.attribute("typeface")) {
+            h.str(k);
+            h.byte(b'=');
+            h.str(f);
+            h.byte(0);
+        }
+    }
+    for k in ["solidFill", "highlight"] {
+        let Some(c) = child(r, k).and_then(|f| f.children().find(|c| c.is_element())) else {
+            continue;
+        };
+        let c = timing::clr_el(c);
+        h.str(k);
+        h.byte(b'=');
+        h.str(&c.ty);
+        for (a, v) in &c.attrs {
+            h.str(a);
+            h.byte(b'=');
+            h.str(v);
+        }
+        for (m, v) in &c.mods {
+            h.str(m);
+            h.byte(b'=');
+            h.str(v.as_deref().unwrap_or(""));
+        }
+        h.byte(0);
+    }
+    h.0
+}
+
+/// The text's run formatting as one number: per paragraph, each run's
+/// `run_key` with its length in characters, neighbours of equal formatting
+/// merged (PowerPoint splits and joins runs on a save), a field counted as
+/// one character (PowerPoint writes a slide number's cached text anew).
+fn format_digest<'a, 'i: 'a>(paras: impl Iterator<Item = Node<'a, 'i>>) -> u64 {
+    let mut h = Fnv::new();
+    for p in paras {
+        h.byte(b'\n');
+        let mut cur: Option<(u64, u64)> = None;
+        for r in p.children().filter(|c| c.is_element()) {
+            let len = match r.tag_name().name() {
+                "r" => child(r, "t")
+                    .and_then(|t| t.text())
+                    .map_or(0, |t| t.chars().count() as u64),
+                "fld" => 1,
+                _ => continue,
+            };
+            if len == 0 {
+                continue;
+            }
+            let key = run_key(child(r, "rPr"));
+            cur = match cur {
+                Some((k, n)) if k == key => Some((k, n + len)),
+                Some((k, n)) => {
+                    h.num(k);
+                    h.num(n);
+                    Some((key, len))
+                }
+                None => Some((key, len)),
+            };
+        }
+        if let Some((k, n)) = cur {
+            h.num(k);
+            h.num(n);
+        }
+    }
+    h.0
 }
 
 /// A part's own background colour, if it says one.
@@ -1611,9 +1800,9 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
         let hidden = matches!(sdoc.root_element().attribute("show"), Some("0" | "false"));
         let timeline = timing::parse_sized(sdoc.root_element(), stext.len());
         let slide_cid = slide_creation_id(sdoc.root_element());
-        let notes = rel_of_kind(&srels, "notesSlide")
+        let (notes, notes_hash) = rel_of_kind(&srels, "notesSlide")
             .map(|p| notes_text(zip, src, &p))
-            .unwrap_or_default();
+            .unwrap_or_else(|| (String::new(), crate::snapshot::hash("")));
         let slide = part(&stext, &colors)?;
         let colors = Colors {
             theme,
@@ -1821,6 +2010,17 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                     .or(mas.and_then(|m| m.vert.as_deref()))
                     .is_some_and(|v| v != "horz"),
                 style_fill: s.style_fill.clone(),
+                guard: {
+                    let mut g = s.guard.clone();
+                    // The blip's relationship id → the part, and its stamp.
+                    if let Some(rid) = g.image.take() {
+                        if let Some((_, part)) = srels.get(&rid) {
+                            g.image_stamp = zip.entry(part).map(|e| (e.size, e.crc));
+                            g.image = Some(part.clone());
+                        }
+                    }
+                    g
+                },
             });
         }
         deck.slides.push(Slide {
@@ -1833,6 +2033,7 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             chrome,
             bg,
             notes,
+            notes_hash,
             timeline,
             unlisted: slide.unlisted,
             unread: None,
@@ -1849,20 +2050,21 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
 }
 
 /// The speaker notes: the notes slide's body placeholder, paragraph by
-/// paragraph, capped at `NOTES_MAX` characters.
-fn notes_text(zip: &Zip, src: &dyn Source, part: &str) -> String {
+/// paragraph, capped at `NOTES_MAX` characters; and the whole text's hash.
+fn notes_text(zip: &Zip, src: &dyn Source, part: &str) -> (String, u64) {
+    let none = || (String::new(), crate::snapshot::hash(""));
     let Ok(text) = zip.read_text(src, part) else {
-        return String::new();
+        return none();
     };
     let Ok(doc) = Document::parse(&text) else {
-        return String::new();
+        return none();
     };
     let body = doc.descendants().find(|n| {
         n.tag_name().name() == "sp"
             && path(*n, &["nvSpPr", "nvPr", "ph"]).and_then(|p| p.attribute("type")) == Some("body")
     });
     let Some(tx) = body.and_then(|b| child(b, "txBody")) else {
-        return String::new();
+        return none();
     };
     let paras: Vec<String> = children(tx, "p")
         .map(|p| {
@@ -1873,10 +2075,11 @@ fn notes_text(zip: &Zip, src: &dyn Source, part: &str) -> String {
         })
         .collect();
     let all = paras.join("\n").trim().to_string();
+    let h = crate::snapshot::hash(&all);
     if all.chars().count() > NOTES_MAX {
-        all.chars().take(NOTES_MAX).collect()
+        (all.chars().take(NOTES_MAX).collect(), h)
     } else {
-        all
+        (all, h)
     }
 }
 

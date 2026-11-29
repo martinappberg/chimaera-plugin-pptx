@@ -32,6 +32,74 @@ pub struct ShapeSnap {
     pub rect: Option<[i64; 4]>,
     pub text_hash: u64,
     pub text: String,
+    // What follows is guarded, not reported in full: each is None in a
+    // snapshot stored before it was kept, and a field one side lacks is
+    // never a change (`same_shape`).
+    /// Rotation, 60,000ths of a degree.
+    pub rot: Option<i64>,
+    /// A table's cell texts, hashed.
+    pub cells: Option<u64>,
+    /// Its text's run formatting, hashed: only whether `set_text` may
+    /// replace the text.
+    pub format: Option<u64>,
+    /// A picture's image part: its size and CRC-32.
+    pub image: Option<(u64, u32)>,
+    /// A picture's crop (`a:srcRect` l, t, r, b).
+    pub crop: Option<[i64; 4]>,
+}
+
+/// `a` and `b` the same where both say: an optional field one side lacks
+/// (a snapshot of an older build) is no difference.
+fn both_same<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    }
+}
+
+impl ShapeSnap {
+    /// Rotated since `a` (as far as both snapshots tell).
+    pub fn rotated(a: &ShapeSnap, b: &ShapeSnap) -> bool {
+        !both_same(&a.rot, &b.rot)
+    }
+    /// A table's cell text changed.
+    pub fn cells_changed(a: &ShapeSnap, b: &ShapeSnap) -> bool {
+        !both_same(&a.cells, &b.cells)
+    }
+    /// Its run formatting changed.
+    pub fn format_changed(a: &ShapeSnap, b: &ShapeSnap) -> bool {
+        !both_same(&a.format, &b.format)
+    }
+    /// A picture's image or crop changed.
+    pub fn picture_changed(a: &ShapeSnap, b: &ShapeSnap) -> bool {
+        !both_same(&a.image, &b.image) || !both_same(&a.crop, &b.crop)
+    }
+}
+
+/// Two snapshots of a shape show the same shape, as far as both tell (the
+/// text excerpt is left out: a snapshot may have dropped it to fit).
+pub fn same_shape(a: &ShapeSnap, b: &ShapeSnap) -> bool {
+    a.id == b.id
+        && a.name == b.name
+        && a.cid == b.cid
+        && a.kind == b.kind
+        && a.rect == b.rect
+        && a.text_hash == b.text_hash
+        && !ShapeSnap::rotated(a, b)
+        && !ShapeSnap::cells_changed(a, b)
+        && !ShapeSnap::format_changed(a, b)
+        && !ShapeSnap::picture_changed(a, b)
+}
+
+/// Two slides' notes the same, as far as both snapshots tell: a snapshot
+/// that hashed only the capped notes (`full` false) is compared with the
+/// other's capped hash.
+pub fn same_notes(a_full: bool, a: &SlideSnap, b_full: bool, b: &SlideSnap) -> bool {
+    if a_full == b_full {
+        return a.notes == b.notes;
+    }
+    let (old, new) = if a_full { (b, a) } else { (a, b) };
+    old.notes == new.notes_cut.unwrap_or(new.notes)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,7 +110,12 @@ pub struct SlideSnap {
     pub cid: Option<String>,
     pub title: String,
     pub hidden: bool,
+    /// The notes' hash: of the whole text when the snapshot's
+    /// `notes_full`, else of the text capped at `pptx::NOTES_MAX`.
     pub notes: u64,
+    /// The capped text's hash beside a whole-text `notes` (None in a
+    /// snapshot stored before), for comparing with an older snapshot.
+    pub notes_cut: Option<u64>,
     pub transition: Option<String>,
     /// `timing::effect_items`: each effect without step or labels, and
     /// `» click` between steps.
@@ -55,6 +128,9 @@ pub struct Snapshot {
     pub stamp: String,
     /// The shapes' text excerpts were kept (dropped to fit 2 MiB).
     pub texts: bool,
+    /// Slides' `notes` hash the whole notes text (false: a snapshot stored
+    /// before, hashing the capped text).
+    pub notes_full: bool,
     pub slides: Vec<SlideSnap>,
 }
 
@@ -80,7 +156,13 @@ impl Snapshot {
                 cid: s.creation_id.clone(),
                 title: s.title().map(|t| excerpt(&t, TEXT_MAX)).unwrap_or_default(),
                 hidden: s.hidden,
-                notes: hash(&s.notes),
+                // Under the cap the text read is the whole text.
+                notes: if s.notes.chars().count() < crate::pptx::NOTES_MAX {
+                    hash(&s.notes)
+                } else {
+                    s.notes_hash
+                },
+                notes_cut: Some(hash(&s.notes)),
                 transition: s.timeline.transition.as_ref().map(timing::transition_text),
                 effects: timing::effect_items(&s.timeline),
                 shapes: s
@@ -96,6 +178,11 @@ impl Snapshot {
                             rect: sh.rect.map(|r| [r.x, r.y, r.w, r.h]),
                             text_hash: hash(&text),
                             text: excerpt(&text, TEXT_MAX),
+                            rot: Some(sh.rot),
+                            cells: sh.guard.cells,
+                            format: sh.guard.format,
+                            image: sh.guard.image_stamp,
+                            crop: sh.guard.crop,
                         }
                     })
                     .collect(),
@@ -104,6 +191,7 @@ impl Snapshot {
         Snapshot {
             stamp: stamp.to_string(),
             texts: true,
+            notes_full: true,
             slides,
         }
     }
@@ -113,6 +201,7 @@ impl Snapshot {
             "v": 2,
             "stamp": self.stamp,
             "texts": with_text && self.texts,
+            "notes_full": self.notes_full,
             "slides": self.slides.iter().map(|s| json!({
                 "id": s.id,
                 "pos": s.pos,
@@ -120,11 +209,14 @@ impl Snapshot {
                 "title": s.title,
                 "hidden": s.hidden,
                 "notes": s.notes.to_string(),
+                "notes_cut": s.notes_cut.map(|n| n.to_string()),
                 "transition": s.transition,
                 "effects": s.effects,
                 "shapes": s.shapes.iter().map(|sh| json!([
                     sh.id, sh.name, sh.cid, sh.kind, sh.rect,
                     sh.text_hash.to_string(), if with_text { sh.text.as_str() } else { "" },
+                    sh.rot, sh.cells.map(|h| h.to_string()), sh.format.map(|h| h.to_string()),
+                    sh.image.map(|(size, crc)| json!([size, crc])), sh.crop,
                 ])).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         })
@@ -147,6 +239,7 @@ impl Snapshot {
             return None;
         }
         let num = |v: &Value| v.as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let opt = |v: &Value| v.as_str().and_then(|s| s.parse::<u64>().ok());
         let strs = |v: &Value| -> Vec<String> {
             v.as_array()
                 .into_iter()
@@ -164,6 +257,7 @@ impl Snapshot {
                 title: s["title"].as_str().unwrap_or("").to_string(),
                 hidden: s["hidden"].as_bool().unwrap_or(false),
                 notes: num(&s["notes"]),
+                notes_cut: opt(&s["notes_cut"]),
                 transition: s["transition"].as_str().map(str::to_string),
                 effects: strs(&s["effects"]),
                 shapes: s["shapes"]
@@ -181,6 +275,18 @@ impl Snapshot {
                         }),
                         text_hash: num(&sh[5]),
                         text: sh[6].as_str().unwrap_or("").to_string(),
+                        rot: sh[7].as_i64(),
+                        cells: opt(&sh[8]),
+                        format: opt(&sh[9]),
+                        image: sh[10].as_array().and_then(|v| {
+                            let size = v.first()?.as_u64()?;
+                            let crc = u32::try_from(v.get(1)?.as_u64()?).ok()?;
+                            Some((size, crc))
+                        }),
+                        crop: sh[11].as_array().and_then(|r| {
+                            let v: Vec<i64> = r.iter().filter_map(Value::as_i64).collect();
+                            (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]])
+                        }),
                     })
                     .collect(),
             })
@@ -188,6 +294,7 @@ impl Snapshot {
         Some(Snapshot {
             stamp: v["stamp"].as_str().unwrap_or("").to_string(),
             texts: v["texts"].as_bool().unwrap_or(false),
+            notes_full: v["notes_full"].as_bool().unwrap_or(false),
             slides,
         })
     }
@@ -339,6 +446,17 @@ fn shape_changes(slide: &str, texts: bool, a: &ShapeSnap, b: &ShapeSnap, out: &m
                 inches(s.h)
             ));
         }
+    }
+    if ShapeSnap::rotated(a, b) {
+        out.push(format!("{who} rotated"));
+    }
+    if ShapeSnap::cells_changed(a, b) {
+        out.push(format!("{who} table text changed"));
+    }
+    if !both_same(&a.image, &b.image) {
+        out.push(format!("{who} picture replaced"));
+    } else if !both_same(&a.crop, &b.crop) {
+        out.push(format!("{who} picture cropped"));
     }
     if a.kind != b.kind {
         out.push(format!("{who} is now {} (was {})", b.kind, a.kind));
@@ -509,7 +627,7 @@ pub fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
                 if s.hidden { "hidden" } else { "shown again" }
             ));
         }
-        if o.notes != s.notes {
+        if !same_notes(old.notes_full, o, new.notes_full, s) {
             out.push(format!("{label} speaker notes changed"));
         }
         if o.transition != s.transition {

@@ -990,7 +990,7 @@ fn the_same_kind_rewrites_the_part_in_place() {
     let before = slide_xml(&pkg, "ppt/slides/slide1.xml");
     let a = run(&mut pkg, &f, json!([{"op": "replace_picture", "shape": "256/2", "name": "Pic", "file": "figs/same.png"}])).unwrap();
     let d = done(&a, 0);
-    assert!(d.line.starts_with("slide 256 #2 \"Pic\": picture replaced by \"figs/same.png\" (PNG 1500×1100), ppt/media/image1.png rewritten"), "{}", d.line);
+    assert!(d.line.starts_with("slide 256 #2 \"Pic\": picture replaced by \"figs/same.png\" (PNG 1500×1100), \"ppt/media/image1.png\" rewritten"), "{}", d.line);
     assert!(d.notes.is_empty(), "{:?}", d.notes);
     // Only the bytes change: the slide's XML stays byte for byte.
     assert_eq!(slide_xml(&pkg, "ppt/slides/slide1.xml"), before);
@@ -1025,7 +1025,7 @@ fn another_kind_gets_a_new_part_and_the_old_one_goes() {
     .unwrap();
     let d = done(&a, 0);
     assert!(
-        d.line.contains("ppt/media/image1.png rewritten"),
+        d.line.contains("\"ppt/media/image1.png\" rewritten"),
         "{}",
         d.line
     );
@@ -1136,7 +1136,7 @@ fn an_svg_comes_and_goes_with_its_extension() {
     // The PNG fallback goes in the PNG's own part; the SVG in a new one.
     assert!(
         d.line
-            .contains("ppt/media/image1.png rewritten, SVG stored as ppt/media/image2.svg"),
+            .contains("\"ppt/media/image1.png\" rewritten, SVG stored as ppt/media/image2.svg"),
         "{}",
         d.line
     );
@@ -1165,7 +1165,7 @@ fn an_svg_comes_and_goes_with_its_extension() {
     )
     .unwrap();
     assert!(
-        done(&a, 0).line.contains("ppt/media/image1.png rewritten"),
+        done(&a, 0).line.contains("\"ppt/media/image1.png\" rewritten"),
         "{}",
         done(&a, 0).line
     );
@@ -1310,7 +1310,7 @@ fn replace_picture_refuses_in_words() {
         json!([{"op": "replace_picture", "shape": "256/2", "file": "figs/same.png"}]),
     )
     .unwrap();
-    assert!(done(&a, 0).line.contains("ppt/media/image1.png rewritten"));
+    assert!(done(&a, 0).line.contains("\"ppt/media/image1.png\" rewritten"));
     // A linked picture has no part to change.
     let mut pkg = pkg_of(&objects);
     let linked =
