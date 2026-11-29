@@ -859,8 +859,7 @@ fn raw_links(nv: Option<Node>, body: Option<Node>, table: Option<Node>) -> (Vec<
     let el = |e: Node| -> (Option<String>, Option<String>) {
         (
             e.attribute((NS_R, "id")).map(str::to_string),
-            e.attribute("action")
-                .map(|a| a.chars().take(LINK_TARGET_MAX).collect()),
+            e.attribute("action").map(str::to_string),
         )
     };
     if let Some(c) = nv.and_then(|v| child(v, "cNvPr")) {
@@ -970,23 +969,38 @@ fn links_of(
             cell: l.cell,
             text: l.text.clone(),
             hover: l.hover,
-            action: l.action.clone().filter(|a| !a.trim().is_empty()),
+            action: l
+                .action
+                .as_deref()
+                .filter(|a| !a.trim().is_empty())
+                .map(|a| a.chars().take(LINK_TARGET_MAX).collect()),
             rel: rel
                 .flatten()
                 .map(|(k, t, e)| (k.clone(), t.chars().take(LINK_TARGET_MAX).collect(), *e)),
             missing: rel.is_some_and(|r| r.is_none()),
         }
     };
-    // Joined: (link, where its words end).
-    let mut joined: Vec<(Link, usize, usize)> = Vec::new();
+    // What a link is, whole (the model keeps its target and action cut):
+    // what the guard hashes and what two neighbours are compared on.
+    let whole = |l: &RawLink| -> (String, String) {
+        let target = l
+            .rid
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .and_then(|r| rels.get(r))
+            .map_or(String::new(), |(k, t, e)| format!("{k}\0{t}\0{e}"));
+        (target, l.action.as_deref().unwrap_or("").trim().to_string())
+    };
+    // Joined: (link, where its words start and end, what it is whole).
+    let mut joined: Vec<(Link, usize, usize, (String, String))> = Vec::new();
     for l in raw.0.iter().filter(|l| !inert(l)) {
         let r = resolve(l);
-        if let Some((last, _, end)) = joined.last_mut() {
+        let w = whole(l);
+        if let Some((last, _, end, lw)) = joined.last_mut() {
             let same = last.para == r.para
                 && last.cell == r.cell
                 && last.hover == r.hover
-                && last.action == r.action
-                && last.rel == r.rel
+                && *lw == w
                 && last.missing == r.missing;
             if same && r.para.is_some() && *end == l.from {
                 *end = l.from + l.len;
@@ -997,11 +1011,11 @@ fn links_of(
                 continue;
             }
         }
-        joined.push((r, l.from, l.from + l.len));
+        joined.push((r, l.from, l.from + l.len, w));
     }
     let digest = |own: bool| {
         let mut h = Fnv::new();
-        for (l, from, end) in joined.iter().filter(|(l, _, _)| l.para.is_none() == own) {
+        for (l, from, end, (target, action)) in joined.iter().filter(|j| j.0.para.is_none() == own) {
             h.byte(0x1e);
             if let Some((r, c)) = l.cell {
                 h.num(r as u64);
@@ -1011,16 +1025,13 @@ fn links_of(
             h.num(*from as u64);
             h.num(*end as u64);
             h.byte(u8::from(l.hover));
-            h.str(l.action.as_deref().unwrap_or("").trim());
+            h.str(action);
             h.byte(0);
-            match &l.rel {
-                Some((k, t, e)) => {
-                    h.str(k);
-                    h.byte(0);
-                    h.str(t);
-                    h.byte(u8::from(*e));
-                }
-                None => h.byte(if l.missing { 2 } else { 3 }),
+            if l.rel.is_some() {
+                h.str(target);
+                h.byte(1);
+            } else {
+                h.byte(if l.missing { 2 } else { 3 });
             }
         }
         h.num((raw.1 - raw.0.len()) as u64);
@@ -1031,7 +1042,7 @@ fn links_of(
     let kept: Vec<Link> = joined
         .into_iter()
         .take(LINKS_KEPT)
-        .map(|(l, _, _)| l)
+        .map(|(l, ..)| l)
         .collect();
     let more = total - kept.len();
     (kept, more, text, own)

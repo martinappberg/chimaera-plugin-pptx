@@ -440,6 +440,29 @@ fn a_new_link_never_takes_an_id_the_slide_refers_to_already() {
     assert_ne!(links(&pkg, 256)[0].0, "rId2");
 }
 
+/// Finding 6: a person's change past the 400 characters the model keeps of
+/// a long web address is still a change to the guard.
+#[test]
+fn a_change_far_into_a_long_address_is_seen() {
+    let long = format!("https://example.org/{}", "a".repeat(500));
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "paras": 1, "link": format!("{long}1")}),
+    );
+    let before = shape(&pkg, 256, 3).guard.text_links;
+    let rels_part = crate::pptx::rels_name(&part_of(&pkg, 256));
+    edit_part(&mut pkg, &rels_part, &format!("{long}1"), &format!("{long}2"));
+    let after = shape(&pkg, 256, 3);
+    assert_eq!(
+        after.links[0].rel.as_ref().unwrap().1.chars().count(),
+        crate::pptx::LINK_TARGET_MAX
+    );
+    assert_ne!(before, after.guard.text_links);
+}
+
+
+
 // ---- decks for PowerPoint's acceptance run ----
 
 fn theme(name: &str) -> Vec<u8> {
