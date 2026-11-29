@@ -777,3 +777,155 @@ fn the_formatting_digest_guards_paragraph_properties() {
         assert_eq!(sa.format != sq.format, p == 1, "{op}");
     }
 }
+
+// ---- decks for PowerPoint's acceptance run ----
+
+/// Writes `a3f-format-<case>.pptx` and `a3f-format.json` into `$A3_OUT`.
+#[test]
+#[ignore]
+fn accept_format_decks() {
+    let Ok(out) = std::env::var("A3_OUT") else {
+        eprintln!("A3_OUT is not set: nothing written");
+        return;
+    };
+    std::fs::create_dir_all(&out).unwrap();
+    let src = |n: &str| match n {
+        "academic-sample" => theme("academic"),
+        n => corpus(n),
+    };
+    let cases: Vec<(&str, &str, &str, Value)> = vec![
+        ("bullets-textbox", "paragraphs", "a text box's paragraphs: a character bullet, numbered, none; a dash then back to the layout's", json!([
+            {"op": "format_text", "shape": "256/3", "paras": 1, "bullets": "•"},
+            {"op": "format_text", "shape": "256/3", "paras": 2, "bullets": "number"},
+            {"op": "format_text", "shape": "256/3", "paras": 3, "bullets": "none"},
+            {"op": "format_text", "shape": "257/2", "bullets": "–"},
+            {"op": "format_text", "shape": "257/2", "paras": "4-5", "bullets": "layout"}])),
+        ("bullets-placeholder", "academic-sample", "a body placeholder that inherits bullets: none on ¶1, numbered ¶2, a square ¶3; another slide's back to the layout's after none", json!([
+            {"op": "format_text", "shape": "259/3", "paras": 1, "bullets": "none"},
+            {"op": "format_text", "shape": "259/3", "paras": 2, "bullets": "number"},
+            {"op": "format_text", "shape": "259/3", "paras": 3, "bullets": "■"},
+            {"op": "format_text", "shape": "257/3", "paras": 1, "bullets": "none"},
+            {"op": "format_text", "shape": "257/3", "paras": 1, "bullets": "layout"}])),
+        ("levels", "paragraphs", "bulleted paragraphs on levels 0, 1 and 2", json!([
+            {"op": "format_text", "shape": "256/3", "bullets": "•"},
+            {"op": "format_text", "shape": "256/3", "paras": 2, "level": 1},
+            {"op": "format_text", "shape": "256/3", "paras": 3, "level": 2, "bullets": "–"}])),
+        ("align-spacing", "paragraphs", "center, right and justify; 1.5 line spacing, 6 pt before and 12 pt after", json!([
+            {"op": "format_text", "shape": "256/3", "paras": 1, "align": "center", "line_spacing": 1.5},
+            {"op": "format_text", "shape": "256/3", "paras": 2, "align": "right", "space_before": 6, "space_after": 12},
+            {"op": "format_text", "shape": "256/3", "paras": 3, "align": "justify"}])),
+        ("chars-whole", "paragraphs", "whole paragraphs bold, italic, underlined, 20.5 pt, accent2, #1F4E79; then bold switched off", json!([
+            {"op": "format_text", "shape": "256/3", "paras": 1, "bold": true, "italic": true, "underline": true},
+            {"op": "format_text", "shape": "256/3", "paras": 2, "size": 20.5, "color": "accent2"},
+            {"op": "format_text", "shape": "256/3", "paras": 3, "color": "1F4E79", "bold": true},
+            {"op": "format_text", "shape": "256/3", "paras": 3, "bold": false}])),
+        ("chars-substring", "paragraphs", "words inside a run and across two runs: bold, accent1, underlined", json!([
+            {"op": "format_text", "shape": "256/3", "paras": 2, "text": "cond", "bold": true},
+            {"op": "format_text", "shape": "256/3", "paras": 2, "text": "ond po", "color": "accent1"},
+            {"op": "format_text", "shape": "256/3", "paras": 1, "text": "First", "underline": true}])),
+        ("add-text", "paragraphs", "a formatted text box: bullets for all, one paragraph a dash and bold, a theme colour", json!([
+            {"op": "add_text", "slide": 259, "box": {"x": 1, "y": 5.6, "w": 6, "h": 1.4},
+             "text": ["Arabica", "Robusta", {"text": "Liberica", "bullets": "–", "bold": true, "level": 1}],
+             "bullets": "•", "size": 18, "color": "accent1"}])),
+        ("table-cell", "objects", "a table cell bold and centred, another cell's word italic", json!([
+            {"op": "format_text", "shape": "256/3", "cell": [1, 2], "bold": true, "align": "center"},
+            {"op": "format_text", "shape": "256/3", "cell": [2, 1], "text": "c1", "italic": true}])),
+        ("set-text", "paragraphs", "set_text with paragraph properties; a paragraph inserted and one appended", json!([
+            {"op": "set_text", "shape": "257/2", "text": [
+                {"text": "Warm nights", "bullets": "•"},
+                {"text": "Cool nights", "bullets": "•", "level": 1, "bold": true},
+                {"text": "Done", "bullets": "none", "align": "right", "color": "text2"}]},
+            {"op": "set_text", "shape": "256/3", "para": 2, "insert": true, "text": "Inserted"},
+            {"op": "set_text", "shape": "256/3", "para": 5, "text": "Appended"}])),
+        ("add-slide", "academic-sample", "a new slide whose body paragraphs carry their own bullets and look", json!([
+            {"op": "add_slide", "layout": "Title and Content", "title": "Coffee",
+             "body": [{"text": "Grown in the tropics", "bullets": "none"}, "Arabica", {"text": "Robusta", "level": 1, "italic": true}]}])),
+        ("duplicate-keep", "paragraphs", "a slide with a by-paragraph build duplicated with its animation", json!([
+            {"op": "duplicate_slide", "slide": 256}])),
+        ("duplicate-plain", "paragraphs", "the same slide duplicated without its animation and transition", json!([
+            {"op": "duplicate_slide", "slide": 256, "keep_animation": false}])),
+    ];
+    let mut list = Vec::new();
+    for (case, from, what, ops) in cases {
+        let bytes = src(from);
+        let mut pkg = pkg_of(&bytes);
+        {
+            let mut cx = Cx::new(&mut pkg, &NoFiles, 7);
+            for op in ops.as_array().unwrap() {
+                match crate::edit::apply_one(&mut cx, op) {
+                    Ok(d) => cx.made.push(d.made),
+                    Err(e) => panic!("{case}: {e:?}"),
+                }
+            }
+        }
+        pkg.deck().unwrap();
+        let deck = format!("a3f-format-{case}.pptx");
+        std::fs::write(
+            format!("{out}/{deck}"),
+            crate::edit::testkit::written(&bytes, &pkg, &|_| Vec::new()),
+        )
+        .unwrap();
+        list.push(json!({"deck": deck, "from": from, "what": what, "ops": ops}));
+    }
+    std::fs::write(
+        format!("{out}/a3f-format.json"),
+        chimaera_plugin_api::serde_json::to_string_pretty(&Value::Array(list)).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Every paragraph's look, as `deck_read` says it, the same in each
+/// written deck and PowerPoint's save of it: `A3_COMPARE=<folder>`.
+#[test]
+#[ignore]
+fn accept_format_kept() {
+    let Ok(dir) = std::env::var("A3_COMPARE") else {
+        return;
+    };
+    let read_deck = |p: &std::path::Path| {
+        let b = std::fs::read(p).unwrap();
+        let z = crate::zip::Zip::open(&b).unwrap();
+        crate::pptx::read(&z, &b).unwrap()
+    };
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter_map(|n| n.strip_suffix("-saved.pptx").map(str::to_string))
+        .collect();
+    names.sort();
+    let mut bad = Vec::new();
+    for n in &names {
+        let (a, b) = (
+            read_deck(&std::path::Path::new(&dir).join(format!("{n}.pptx"))),
+            read_deck(&std::path::Path::new(&dir).join(format!("{n}-saved.pptx"))),
+        );
+        let mut paras = 0;
+        for sa in &a.slides {
+            let sb = b.slides.iter().find(|s| s.id == sa.id).unwrap();
+            for x in &sa.shapes {
+                let Some(y) = sb.shapes.iter().find(|y| y.id == x.id) else {
+                    continue;
+                };
+                for (i, (p, q)) in x.paras.iter().zip(&y.paras).enumerate() {
+                    paras += 1;
+                    let (wp, wq) = (read::para_words(p), read::para_words(q));
+                    // A slide number's cached text is PowerPoint's to fill.
+                    if wp != wq || (p.text() != q.text() && p.text() != "‹#›") {
+                        bad.push(format!(
+                            "{n} slide {} #{} ¶{}: {wp} → {wq}",
+                            sa.id,
+                            x.id,
+                            i + 1
+                        ));
+                    }
+                }
+                if x.paras.len() != y.paras.len() {
+                    bad.push(format!("{n} slide {} #{}: paragraph count", sa.id, x.id));
+                }
+            }
+        }
+        println!("{n}: {paras} paragraphs compared");
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(!names.is_empty(), "no pairs in {dir}");
+}

@@ -1655,9 +1655,10 @@ fn format_digest<'a, 'i: 'a>(paras: impl Iterator<Item = Node<'a, 'i>>) -> u64 {
 }
 
 /// The paragraphs' own properties `deck_edit` sets, as one number: level,
-/// alignment and bullet as each paragraph's `a:pPr` writes them; a level 0
-/// or a left alignment written out is the same as none (a save may write
-/// either), and indents are left out (PowerPoint writes them with bullets).
+/// alignment and bullet as each paragraph's `a:pPr` writes them; a level 0,
+/// a left alignment or an empty `a:pPr` written out is the same as none
+/// (PowerPoint's save drops an empty one), and indents are left out
+/// (PowerPoint writes them with bullets).
 fn para_digest<'a, 'i: 'a>(paras: impl Iterator<Item = Node<'a, 'i>>) -> u64 {
     let mut h = Fnv::new();
     for p in paras {
@@ -1688,7 +1689,6 @@ fn para_digest<'a, 'i: 'a>(paras: impl Iterator<Item = Node<'a, 'i>>) -> u64 {
             }
             Some(Bullet::Picture) => h.str("buBlip"),
         }
-        h.byte(0);
     }
     h.0
 }
