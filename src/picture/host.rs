@@ -241,14 +241,24 @@ impl Record {
     /// bounded.
     pub fn started(&mut self, key: &str, job: &str, plain: bool) {
         self.jobs.insert(key.to_string(), (job.to_string(), plain));
-        while self.jobs.len() > JOBS_KEPT {
-            let first = self.jobs.keys().next().cloned();
-            if let Some(k) = first {
-                self.jobs.remove(&k);
-            }
-        }
         self.order.retain(|k| k != key);
         self.order.push(key.to_string());
+        // The job started longest ago goes (by `order`), never the one just
+        // started: a key's place among the others says nothing of its age.
+        while self.jobs.len() > JOBS_KEPT {
+            let oldest = self
+                .order
+                .iter()
+                .find(|k| k.as_str() != key && self.jobs.contains_key(*k))
+                .cloned()
+                .or_else(|| self.jobs.keys().find(|k| k.as_str() != key).cloned());
+            match oldest {
+                Some(k) => {
+                    self.jobs.remove(&k);
+                }
+                None => break,
+            }
+        }
         let over = self.order.len().saturating_sub(MEDIA_KEPT * 2);
         self.order.drain(..over);
     }
@@ -469,6 +479,16 @@ mod tests {
         assert_eq!(r.jobs.len(), JOBS_KEPT);
         assert_eq!(r.order.len(), MEDIA_KEPT * 2);
         assert_eq!(r.order.last().unwrap(), "k199");
+        // The newest jobs are the ones kept, whatever their keys' order
+        // ("k199" sorts before "k2").
+        assert!(
+            (200 - JOBS_KEPT..200).all(|i| r.jobs.contains_key(&format!("k{i}"))),
+            "{:?}",
+            r.jobs.keys()
+        );
+        // A key that sorts before every other is kept when it is the newest.
+        r.started("a-first", "j-new", true);
+        assert!(r.jobs.contains_key("a-first") && r.jobs.len() == JOBS_KEPT);
         assert_eq!(Record::of(&r.value()), r);
         assert_eq!(Record::of(&Value::Null), Record::default());
     }

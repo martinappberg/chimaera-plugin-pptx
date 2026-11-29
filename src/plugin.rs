@@ -240,20 +240,30 @@ fn read_deck(cx: &Context, path: &str, by: &str) -> Result<Read, String> {
     Ok(Read::Copying)
 }
 
+/// Jobs remembered at once. Several agents work in one workspace, each
+/// call of a large deck starts a copy job and each render another: a run of
+/// five agents started 205 jobs in an hour. An entry is about 80 bytes.
+const JOBS_MAX: usize = 128;
+/// Calls waiting for a job, and the bytes their arguments may take in the
+/// plugin's state (64 KiB for everything it keeps).
+const WAITS_MAX: usize = 48;
+const WAITS_BYTES: usize = 24 << 10;
+
 pub(crate) fn remember_job(cx: &Context, job: &str, path: &str, kind: &str) {
     let mut jobs = get(cx, "jobs").as_object().cloned().unwrap_or_default();
-    jobs.insert(job.to_string(), json!({"deck": path, "kind": kind}));
-    while jobs.len() > 32 {
-        let first = jobs.keys().next().cloned();
-        if let Some(k) = first {
-            jobs.remove(&k);
-        }
-    }
+    // The oldest goes, never the one with the smallest id: the host's ids
+    // are random, and a new job dropped at once cannot be resumed.
+    insert_bounded(
+        &mut jobs,
+        job,
+        json!({"deck": path, "kind": kind}),
+        JOBS_MAX,
+    );
     put(cx, "jobs", &Value::Object(jobs));
 }
 
 fn job_of(cx: &Context, job: &str) -> Option<(String, String)> {
-    let j = get(cx, "jobs")[job].clone();
+    let j = get(cx, "jobs")[job]["v"].clone();
     Some((
         j["deck"].as_str()?.to_string(),
         j["kind"].as_str()?.to_string(),
@@ -388,7 +398,8 @@ fn edit_answer(cx: &Context, args: &Value, answer: edit_tool::Answer) -> ToolRes
 /// What a waiting tool call asked for, by its job.
 fn remember_wait(cx: &Context, job: &str, args: &Value) {
     let mut waits = get(cx, "waits").as_object().cloned().unwrap_or_default();
-    insert_bounded(&mut waits, job, args.clone(), 16);
+    insert_bounded(&mut waits, job, args.clone(), WAITS_MAX);
+    trim_bytes(&mut waits, job, WAITS_BYTES);
     put(cx, "waits", &Value::Object(waits));
 }
 
@@ -416,9 +427,52 @@ fn insert_bounded(map: &mut Obj, key: &str, value: Value, max: usize) {
     }
 }
 
+/// The oldest entries dropped until the map takes at most `max` bytes as
+/// JSON; `keep` (the newest) stays whatever its size.
+fn trim_bytes(map: &mut Obj, keep: &str, max: usize) {
+    let size = |m: &Obj| -> usize {
+        m.iter()
+            .map(|(k, v)| k.len() + v.to_string().len() + 4)
+            .sum()
+    };
+    while size(map) > max {
+        let oldest = map
+            .iter()
+            .filter(|(k, _)| k.as_str() != keep)
+            .min_by_key(|(_, v)| v["seq"].as_u64().unwrap_or(0))
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                map.remove(&k);
+            }
+            None => break,
+        }
+    }
+}
+
+/// A key set in a map of at most `max` entries where no order is kept (a
+/// person's choice per deck): another entry goes, never the one just set.
+fn set_bounded(map: &mut Obj, key: &str, value: Value, max: usize) {
+    map.insert(key.to_string(), value);
+    while map.len() > max {
+        let other = map.keys().find(|k| k.as_str() != key).cloned();
+        match other {
+            Some(k) => {
+                map.remove(&k);
+            }
+            None => break,
+        }
+    }
+}
+
+/// What the waiting call asked for; null when it was not kept (more calls
+/// waited than are remembered).
 fn waited(cx: &Context, job: &str) -> Value {
     get(cx, "waits")[job]["v"].clone()
 }
+
+const NOT_KEPT: &str =
+    "that call could not be resumed (too many calls were waiting at once); call the tool again";
 
 /// Decks a session's last render is remembered for.
 const VIEWED_MAX: usize = 16;
@@ -2428,6 +2482,11 @@ impl Plugin for Pptx {
         let Some((path, kind)) = job_of(&cx, job) else {
             return ToolResult::error("that job is no longer known; call the tool again");
         };
+        // The call's own arguments: without them it would be answered as
+        // another call (a deck_read of two slides as the whole overview).
+        if waited(&cx, job).is_null() {
+            return ToolResult::error(NOT_KEPT);
+        }
         if name == "deck_edit" {
             let args = waited(&cx, job);
             let answer = edit_tool::deck_edit(&edit_host(&cx), &args, &edit::apply);
@@ -2538,13 +2597,7 @@ impl Plugin for Pptx {
                 let file = payload["file"].as_str().ok_or("which deck?")?.to_string();
                 let value = payload["value"].as_str().unwrap_or("all");
                 let mut picks = get(&cx, "pick").as_object().cloned().unwrap_or_default();
-                picks.insert(file.clone(), json!(value));
-                while picks.len() > DECKS_KEPT {
-                    let first = picks.keys().next().cloned();
-                    if let Some(k) = first {
-                        picks.remove(&k);
-                    }
-                }
+                set_bounded(&mut picks, &file, json!(value), DECKS_KEPT);
                 put(&cx, "pick", &Value::Object(picks));
                 let mut b = get(&cx, "bpick").as_object().cloned().unwrap_or_default();
                 b.remove(&file);
@@ -2555,13 +2608,7 @@ impl Plugin for Pptx {
                 let file = payload["file"].as_str().ok_or("which deck?")?.to_string();
                 let value = payload["value"].as_str().unwrap_or("all");
                 let mut b = get(&cx, "bpick").as_object().cloned().unwrap_or_default();
-                b.insert(file.clone(), json!(value));
-                while b.len() > DECKS_KEPT {
-                    let first = b.keys().next().cloned();
-                    if let Some(k) = first {
-                        b.remove(&k);
-                    }
-                }
+                set_bounded(&mut b, &file, json!(value), DECKS_KEPT);
                 put(&cx, "bpick", &Value::Object(b));
                 Ok(Some(slides_view(&cx, &file, false)))
             }
@@ -2965,6 +3012,78 @@ mod tests {
         assert_eq!((got, stamp.as_deref(), reads.get()), (2, Some("b"), 2));
         let (got, stamp) = stamped(|| Some("x".into()), || Ok(7)).unwrap();
         assert_eq!((got, stamp.as_deref()), (7, Some("x")));
+    }
+
+    /// The host's job ids are random: whatever a new job's id, it is kept,
+    /// and the oldest goes. (0.3.0 dropped the smallest id, so once 32 jobs
+    /// were known a new one was lost at once whenever its id sorted first.)
+    #[test]
+    fn a_new_job_is_never_the_one_dropped() {
+        let mut jobs = Obj::new();
+        let mut ids: Vec<String> = Vec::new();
+        // A fixed scramble of ids, as the host's tokens come: no order in them.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..(JOBS_MAX * 6) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let id = format!("j-{:010x}", x & 0xff_ffff_ffff);
+            insert_bounded(
+                &mut jobs,
+                &id,
+                json!({"deck": "d.pptx", "kind": "copy"}),
+                JOBS_MAX,
+            );
+            ids.push(id);
+            let newest = ids.last().unwrap();
+            assert_eq!(
+                jobs[newest]["v"]["kind"], "copy",
+                "{newest} was dropped as it came"
+            );
+        }
+        assert_eq!(jobs.len(), JOBS_MAX);
+        // The last JOBS_MAX are the ones kept, in whatever order their ids sort.
+        assert!(ids[ids.len() - JOBS_MAX..]
+            .iter()
+            .all(|id| jobs.contains_key(id)));
+        assert!(!jobs.contains_key(&ids[0]));
+        // A choice per deck: the deck just chosen stays, also when its name sorts first.
+        let mut picks = Obj::new();
+        for name in ["z.pptx", "y.pptx", "m.pptx", "a.pptx"] {
+            set_bounded(&mut picks, name, json!("all"), 2);
+            assert_eq!(picks[name], "all");
+            assert!(picks.len() <= 2);
+        }
+        // Waiting calls: bounded in bytes too, the newest kept whatever its size.
+        let mut waits = Obj::new();
+        for i in 0..40 {
+            let key = format!("j-{i:02}");
+            insert_bounded(
+                &mut waits,
+                &key,
+                json!({"ops": "x".repeat(2000)}),
+                WAITS_MAX,
+            );
+            trim_bytes(&mut waits, &key, WAITS_BYTES);
+            assert!(waits.contains_key(&key));
+        }
+        let bytes: usize = waits
+            .iter()
+            .map(|(k, v)| k.len() + v.to_string().len() + 4)
+            .sum();
+        assert!(
+            bytes <= WAITS_BYTES && waits.len() >= 8,
+            "{bytes} bytes, {} kept",
+            waits.len()
+        );
+        insert_bounded(
+            &mut waits,
+            "big",
+            json!({"ops": "x".repeat(WAITS_BYTES * 2)}),
+            WAITS_MAX,
+        );
+        trim_bytes(&mut waits, "big", WAITS_BYTES);
+        assert!(waits.len() == 1 && waits.contains_key("big"));
     }
 
     #[test]
