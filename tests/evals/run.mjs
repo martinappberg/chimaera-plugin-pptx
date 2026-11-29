@@ -13,7 +13,8 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, appendFileSync,
+  cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync,
+  appendFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -133,8 +134,59 @@ function cli(...args) {
   return r.stdout;
 }
 
+// What is on disk where the daemon keeps this plugin's tools: every slot's
+// entries, and where its `current` link points. For the pack lifecycle
+// checks (an update, a reinstall, Remove, leftovers).
+function toolsOnDisk() {
+  const root = join(HOME, 'data/tools/pptx');
+  if (!existsSync(root)) return '(no tools folder)';
+  const lines = [];
+  for (const slot of readdirSync(root).sort()) {
+    const dir = join(root, slot);
+    // The daemon may be taking a slot away as this looks (Remove renames it
+    // and deletes it in the background): a slot that vanishes is said so.
+    try {
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink()) { lines.push(`${slot} -> ${readlinkSync(dir)}`); continue; }
+      if (!st.isDirectory()) { lines.push(slot); continue; }
+      const entries = readdirSync(dir).sort().map((n) => (n === 'current' ? `current -> ${readlinkSync(join(dir, n))}` : n));
+      lines.push(`${slot}/: ${entries.join(', ') || '(empty)'}`);
+    } catch (err) {
+      lines.push(`${slot}: gone while it was listed (${err.code ?? err.message})`);
+    }
+  }
+  return lines.join('\n') || '(tools folder is empty)';
+}
+
 async function startDaemon() {
   mkdirSync(HOME, { recursive: true });
+  // EVAL_LEFTOVER_PACKS=id,… (with --packs DIR): before the daemon starts,
+  // those packs are in place AND an older version's folder lies beside the
+  // current one, as an update that was cut short would leave it.
+  const asked = (process.env.EVAL_LEFTOVER_PACKS ?? '').split(',').filter(Boolean);
+  // Only ids the manifest declares: an id is part of a path here.
+  const declared = readFileSync(join(DIST, 'plugin.toml'), 'utf8').split('[[tools.packs]]').slice(1)
+    .map((b) => /^id = "([^"]*)"/m.exec(b)?.[1]).filter((id) => id && /^[a-z0-9-]+$/.test(id));
+  const leftover = asked.filter((id) => declared.includes(id));
+  if (leftover.length < asked.length) log(`EVAL_LEFTOVER_PACKS: not packs of this manifest, left out: ${asked.filter((id) => !declared.includes(id)).join(', ')}`);
+  let seeded = false;
+  if (leftover.length && (!PACKS || PACKS === 'download')) log('EVAL_LEFTOVER_PACKS needs --packs DIR (built pack zips): nothing planted');
+  if (leftover.length && PACKS && PACKS !== 'download') {
+    seedPacks();
+    seeded = true;
+    for (const id of leftover) {
+      const slot = join(HOME, 'data/tools/pptx', `icons+${id}`);
+      if (!existsSync(join(slot, 'current'))) {
+        log(`EVAL_LEFTOVER_PACKS: ${id} has no zip in ${PACKS}, so no current version to lie beside: nothing planted for it`);
+        continue;
+      }
+      const old = join(slot, '0.0.0');
+      mkdirSync(old, { recursive: true });
+      writeFileSync(join(old, 'pack.json'), '{}');
+      writeFileSync(join(old, '.chimaera-tool.json'), JSON.stringify({ version: '0.0.0', platform: 'any', sha256: '0'.repeat(64), bytes: 2, bin: null, installed_ms: Date.now() }));
+    }
+    log(`before the daemon starts:\n${toolsOnDisk()}`);
+  }
   daemon = spawn(BIN, ['serve'], { env: ENV, stdio: ['ignore', 'ignore', 'ignore'] });
   const manifest = join(HOME, 'data/manifest.json');
   for (let i = 0; i < 100 && !existsSync(manifest); i++) await sleep(100);
@@ -144,7 +196,7 @@ async function startDaemon() {
   cli('plugin', 'add', '--path', DIST, '--trust');
   log(`daemon pid ${daemon.pid} on ${m.port}, plugin from ${DIST}`);
   if (PACKS === 'download') await installPacks();
-  else if (PACKS) seedPacks();
+  else if (PACKS && !seeded) seedPacks();
 }
 
 // The person's Install click, pack by pack, through the daemon's own route.
@@ -179,6 +231,7 @@ async function installPacks() {
     }
     const ok = !!row.installed && row.current === true;
     results.push({ pack: id, ok, seconds: (Date.now() - t) / 1000, asked, row, ...(before ? { before, versions_kept: readdirSync(join(HOME, 'data/tools/pptx', `icons+${id}`)).sort() } : {}) });
+    if (before) log(`after the update of ${id}:\n${toolsOnDisk()}`);
     log(`install ${id}: ${ok ? `installed ${row.installed.version}, ${row.installed.bytes} bytes` : `NOT installed: ${JSON.stringify(asked.refused ?? row).slice(0, 300)}`} (${((Date.now() - t) / 1000).toFixed(1)} s)`);
   }
   mkdirSync(OUT, { recursive: true });
@@ -720,7 +773,16 @@ try {
       const t = Date.now();
       // {"http": "DELETE", "path": "/api/v1/…"}: a call to the daemon itself
       // (a person's Remove click on a pack), its answer kept like a tool's.
+      // {"ls": "tools"}: what is on disk in the plugin's tools folder now.
+      if (c.ls !== undefined) {
+        if (c.http || c.tool) throw new Error('a probe call is one of {"ls"}, {"http", "path"} or {"tool", "args"}');
+        const text = toolsOnDisk();
+        answers.push({ ls: c.ls, ms: 0, text });
+        log(`on disk:\n${text}`);
+        continue;
+      }
       if (c.http) {
+        if (c.tool) throw new Error('a probe call is one of {"ls"}, {"http", "path"} or {"tool", "args"}');
         let text;
         try { text = JSON.stringify(await api(c.http, c.path)); } catch (err) { text = `refused: ${err.message}`; }
         answers.push({ http: c.http, path: c.path, ms: Date.now() - t, text });
