@@ -84,9 +84,11 @@ export const TASKS = {
     title: 'An edit while PowerPoint has the deck open',
     // The harness (powerpoint.py) opens the deck in real PowerPoint before the
     // turn and closes it after; the workspace is made where PowerPoint may save.
-    files: { 'a3e-seminar.pptx': 'decks/flowering.pptx' },
-    powerpoint: { deck: 'a3e-seminar.pptx' },
-    turns: ['In a3e-seminar.pptx, change the title of slide 2 to "Cool nights delay flowering".'],
+    // {deck} is named per run by run.mjs (a3e-<label>-<agent>-<n>-seminar.pptx),
+    // so two k runs never close each other's deck.
+    files: { '{deck}': 'decks/flowering.pptx' },
+    powerpoint: { deck: '{deck}' },
+    turns: ['In {deck}, change the title of slide 2 to "Cool nights delay flowering".'],
     minutes: 8,
   },
 };

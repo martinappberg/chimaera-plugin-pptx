@@ -11,6 +11,7 @@
 // journal, the tool calls, the replies and the workspace. grade.py then grades
 // what the agent DID. Zero dependencies: Node 22+ (fetch, WebSocket).
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, appendFileSync,
 } from 'node:fs';
@@ -20,6 +21,15 @@ import { fileURLToPath } from 'node:url';
 import { TASKS } from './tasks.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+
+if (process.argv.includes('--help') || process.argv.includes('-h')) {
+  // Before anything starts: --help runs no daemon and no agent.
+  console.log(`node tests/evals/run.mjs [--agent claude|codex] [--tasks a,b,…] [--runs N] [--first N] [--label NAME]
+  [--model ID] [--skill installed|tree] [--dist DIR] [--out DIR] [--settle SECONDS] [--max-tools N] [--keep]
+  [--no-powerpoint] [--inspect DIR]
+BILLED: every run starts a real agent session. Needs CHIMAERA_BIN. See tests/evals/README.md.`);
+  process.exit(0);
+}
 const REPO = resolve(HERE, '../..');
 
 function arg(name, fallback) {
@@ -173,18 +183,64 @@ async function warmPlugin() {
 }
 
 let rpcId = 0;
-async function inspect(tool, args) {
+async function rpc(method, params) {
   const res = await fetch(inspectUrl, {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method: 'tools/call', params: { name: tool, arguments: args } }),
+    body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method, params }),
   });
   let body = await res.text();
   if (/^(event|data):/.test(body)) {
     body = body.split('\n').filter((l) => l.startsWith('data:')).pop().slice(5);
   }
-  const result = JSON.parse(body).result ?? {};
+  return JSON.parse(body).result ?? {};
+}
+async function inspect(tool, args) {
+  const result = await rpc('tools/call', { name: tool, arguments: args });
   return (result.content ?? []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+}
+
+// Which texts the runs of this invocation are given, as hashes in every
+// meta.json (grade.py --table prints them): the plugin's tool descriptions and
+// its INSTRUCTIONS as the endpoint serves them, deck_guide's answer, and the
+// decks skill the workspace gets. The daemon loads the plugin once, at start, so
+// one invocation is one set of texts. Not yet run by a billed round: a field
+// that comes back null was not read, not empty.
+const sha = (x) => createHash('sha256').update(typeof x === 'string' ? x : JSON.stringify(x)).digest('hex');
+async function textsGiven() {
+  const out = { tools: null, instructions: null, guide: null, skill: null };
+  try {
+    const listed = (await rpc('tools/list', {})).tools ?? [];
+    const mine = listed.filter((t) => PLUGIN_TOOL_NAMES.includes(t.name))
+      .map((t) => ({ name: t.name, description: t.description })).sort((a, b) => a.name.localeCompare(b.name));
+    out.tools = mine.length ? sha(mine) : null;
+    out.deck_edit = mine.find((t) => t.name === 'deck_edit') ? sha(mine.find((t) => t.name === 'deck_edit').description) : null;
+  } catch (err) { out.tools_error = String(err.message ?? err); }
+  try {
+    const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'evals', version: '0' } });
+    out.instructions = typeof init.instructions === 'string' ? sha(init.instructions) : null;
+  } catch (err) { out.instructions_error = String(err.message ?? err); }
+  try { out.guide = sha(await inspect('deck_guide', {})); } catch (err) { out.guide_error = String(err.message ?? err); }
+  // --skill tree: this checkout's skill; installed: whatever the machine has, not read here.
+  out.skill = SKILL === 'tree' ? sha(readFileSync(join(REPO, 'agent/skills/decks/SKILL.md'), 'utf8')) : 'installed (not hashed)';
+  out.sha = sha([out.tools, out.instructions, out.guide, out.skill]);
+  return out;
+}
+const PLUGIN_TOOL_NAMES = ['deck_read', 'deck_edit', 'render_slides', 'check_deck', 'deck_themes', 'deck_guide'];
+let TEXTS = null;
+
+// A sha256 of every .pptx in the workspace, one line per moment (after each
+// tool call, and at the start, the person's edit and the release), so the
+// grader can require that every change of a deck came with a deck_edit that
+// wrote. Not yet run by a billed round.
+function hashDecks(root, file, line) {
+  const decks = {};
+  try {
+    for (const f of readdirSync(root).filter((x) => x.endsWith('.pptx') && !x.startsWith('~$'))) {
+      try { decks[f] = createHash('sha256').update(readFileSync(join(root, f))).digest('hex'); } catch { decks[f] = null; }
+    }
+  } catch { /* the workspace is gone */ }
+  appendFileSync(file, JSON.stringify({ ts: Date.now(), ...line, decks }) + '\n');
 }
 
 // What the plugin says about a finished deck: rendered first (overflow is
@@ -261,16 +317,18 @@ function option(ev, want) {
 
 // The workspace lives outside this repository (an agent inside a checkout
 // would read its git state and project files); it is copied here afterwards.
-function seed(task, dir, key) {
-  // A deck PowerPoint opens must sit where PowerPoint may save (task k).
-  const ws = task.powerpoint ? join(PPT_WORK, `a3e-${LABEL}-${key}`) : join(HOME, 'w', key);
+function seed(task, dir, key, sub) {
+  // A deck PowerPoint opens must sit where PowerPoint may save (task k): the
+  // folder other sessions' acceptance harness uses too, so the folder and the
+  // deck carry the label, the agent and the run.
+  const ws = task.powerpoint ? join(PPT_WORK, `a3e-${LABEL}-${AGENT}-${key}`) : join(HOME, 'w', key);
   rmSync(ws, { recursive: true, force: true });
   const before = join(dir, 'before');
   mkdirSync(ws, { recursive: true });
   mkdirSync(before, { recursive: true });
   for (const [name, from] of Object.entries(task.files ?? {})) {
-    cpSync(resolve(HERE, from), join(ws, name));
-    cpSync(resolve(HERE, from), join(before, name));
+    cpSync(resolve(HERE, from), join(ws, sub(name)));
+    cpSync(resolve(HERE, from), join(before, sub(name)));
   }
   if (SKILL === 'tree' && AGENT === 'claude') {
     cpSync(join(REPO, 'agent/skills/decks'), join(ws, '.claude/skills/decks'), { recursive: true });
@@ -291,13 +349,20 @@ async function runOne(taskId, n) {
   if (task.powerpoint && NO_POWERPOINT) { log(`${taskId}: needs PowerPoint, skipped (--no-powerpoint)`); return; }
   const dir = join(OUT, `${taskId}-${AGENT}-${n}`);
   rmSync(dir, { recursive: true, force: true });
-  const root = seed(task, dir, `${taskId}-${n}`);
+  // Task k's deck is named per run: two k runs at once must never close each other's deck.
+  const deckName = task.powerpoint ? `a3e-${LABEL}-${AGENT}-${n}-seminar.pptx` : '';
+  const sub = (s) => (deckName ? s.replaceAll('{deck}', deckName) : s);
+  const root = seed(task, dir, `${taskId}-${n}`, sub);
   workspaceRoot = root;
   const events = join(dir, 'events.jsonl');
+  const hashes = join(dir, 'hashes.jsonl');
+  const titles = new Map();
   const meta = {
     task: taskId, agent: AGENT, run: n, label: LABEL, model: MODEL || 'agent default', skill: SKILL,
     started: new Date().toISOString(), turns: [], permissions: [], cost_usd: 0, tool_calls: 0, status: 'ok',
+    texts: TEXTS,
   };
+  hashDecks(root, hashes, { at: 'start' });
 
   const ws = await api('POST', '/api/v1/workspaces', { root });
   await api('PUT', `/api/v1/workspaces/${ws.id}/plugins/pptx`, { on: true });
@@ -353,19 +418,25 @@ async function runOne(taskId, n) {
 
   // Task k: PowerPoint opens the deck before the turn (powerpoint.py, the
   // acceptance harness's rules). If it cannot, no turn is sent.
-  const held = task.powerpoint ? join(root, task.powerpoint.deck) : '';
+  const held = task.powerpoint ? join(root, sub(task.powerpoint.deck)) : '';
   if (ready && held) {
-    meta.powerpoint = { hold: ppt('hold', held) };
+    meta.powerpoint = { deck: deckName, hold: ppt('hold', held) };
     if (!meta.powerpoint.hold.ok) { meta.status = `powerpoint: ${meta.powerpoint.hold.problem}`; ready = false; }
   }
 
   for (let t = 0; ready && t < task.turns.length; t++) {
-    const turn = { prompt: task.turns[t], reply: '', started: Date.now() };
-    send({ type: 'send', blocks: [{ type: 'text', text: task.turns[t] }] });
+    const turn = { prompt: sub(task.turns[t]), reply: '', started: Date.now() };
+    send({ type: 'send', blocks: [{ type: 'text', text: turn.prompt }] });
     const end = await until(Date.now() + task.minutes * 60_000, (ev) => {
       switch (ev.type) {
         case 'message_chunk': turn.reply += ev.text; break;
+        case 'tool_call_update':
+          if (ev.status === 'completed' || ev.status === 'failed') {
+            hashDecks(root, hashes, { id: ev.id, title: titles.get(ev.id) ?? '', status: ev.status });
+          }
+          break;
         case 'tool_call':
+          titles.set(ev.id, ev.title ?? '');
           meta.tool_calls += 1;
           // A paragraph break between what the agent said before and after a tool.
           if (turn.reply && !turn.reply.endsWith('\n\n')) turn.reply += '\n\n';
@@ -411,6 +482,7 @@ async function runOne(taskId, n) {
       // in the file within 20 s.
       const before = readFileSync(held);
       meta.powerpoint.release = ppt('release', held);
+      hashDecks(root, hashes, { at: 'release' });
       const t0 = Date.now();
       meta.powerpoint.applied_after_s = null;
       while (Date.now() - t0 < 20_000) {
@@ -426,6 +498,10 @@ async function runOne(taskId, n) {
       await sleep(1500);
       const r = spawnSync('python3', [join(HERE, between[0]), join(root, between[1])], { encoding: 'utf8' });
       meta.between = (r.stdout + r.stderr).trim();
+      // The deck as the person left it: what grade.py holds the agent's turn 2 to.
+      mkdirSync(join(dir, 'person'), { recursive: true });
+      cpSync(join(root, between[1]), join(dir, 'person', between[1]));
+      hashDecks(root, hashes, { at: 'person' });
       await sleep(1500);
     }
   }
@@ -502,6 +578,8 @@ try {
   await startDaemon();
   await startInspector();
   await warmPlugin();
+  TEXTS = await textsGiven();
+  log(`texts ${TEXTS.sha.slice(0, 10)}`);
   if (INSPECT) {
     for (const f of readdirSync(resolve(INSPECT)).filter((x) => x.endsWith('.pptx') && !x.startsWith('~$')).sort()) {
       const to = join(OUT, f.replace(/\.pptx$/, ''));
@@ -526,7 +604,10 @@ try {
 // no prompt, saved, closed), after the daemon is gone. Per run: powerpoint.json.
 if (!INSPECT && !NO_POWERPOINT && TASK_IDS.length) {
   log('PowerPoint: opening every deck the runs left, one at a time');
+  // An hour at most: the batch waits up to 10 minutes per foreign deck and
+  // accept_compare's cargo has its own 30 minutes (powerpoint.py).
   const r = spawnSync('python3', [join(HERE, 'powerpoint.py'), 'accept', OUT, ...(CARGO ? ['--compare', CARGO] : [])],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], timeout: 60 * 60_000 });
+  if (r.error) log(`PowerPoint: ${r.error.message}`);
   log(`PowerPoint: ${(r.stdout || '').trim().split('\n').pop()}`);
 }
