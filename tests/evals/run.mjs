@@ -10,7 +10,7 @@
 // task's prompts, answers permission prompts by a fixed rule, and saves the
 // journal, the tool calls, the replies and the workspace. grade.py then grades
 // what the agent DID. Zero dependencies: Node 22+ (fetch, WebSocket).
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, appendFileSync,
@@ -44,7 +44,11 @@ const LABEL = arg('label', 'run');
 const MODEL = arg('model', AGENT === 'claude' ? 'sonnet' : '');
 // "installed": whatever decks skill the agent has on this machine (none, or a
 // released one). "tree": this checkout's skill, as a project skill (for Claude
-// with the installed copy switched off for the workspace).
+// with the installed copy switched off for the workspace). "bundled": every
+// skill of this checkout's agent bundle (decks, schematic-figure) as project
+// skills, and none of the person's own: Claude starts without the user's
+// settings and skills, Codex with an empty home folder beside its own
+// configuration, so a personal copy of a skill cannot be what passes a task.
 const SKILL = arg('skill', 'installed');
 const OUT = resolve(arg('out', join(HERE, 'runs')), LABEL);
 const DIST = resolve(arg('dist', join(REPO, 'dist')));
@@ -231,6 +235,31 @@ async function startInspector() {
   await api('PUT', '/api/v1/settings', {});
   const left = (await api('GET', '/api/v1/settings')).settings ?? {};
   if (left['agents.claude.path']) throw new Error('could not clear agents.claude.path');
+  if (SKILL === 'bundled') await onlyBundledSkills();
+}
+
+// --skill bundled: each agent CLI is started through a small wrapper.
+// Claude: `--setting-sources project,local` leaves out the user's settings,
+// and with them the skills and plugins under ~/.claude (it stays signed in:
+// its login is not a setting). Codex: HOME is an empty folder, so ~/.claude
+// and ~/.agents are not there to be found, and CODEX_HOME names its real
+// configuration, where its login is. The graders then check that nothing
+// under the person's own skill folders was read.
+async function onlyBundledSkills() {
+  const which = (name) => execFileSync('/usr/bin/which', [name], { env: ENV, encoding: 'utf8' }).trim();
+  const q = (v) => `'${v.replace(/'/g, `'\\''`)}'`;
+  const empty = join(HOME, 'agent-home');
+  mkdirSync(empty, { recursive: true });
+  const claude = join(HOME, 'claude-bundled.sh');
+  writeFileSync(claude, `#!/bin/sh\nexec ${q(which('claude'))} --setting-sources project,local "$@"\n`, { mode: 0o755 });
+  const codex = join(HOME, 'codex-bundled.sh');
+  writeFileSync(
+    codex,
+    `#!/bin/sh\nCODEX_HOME=${q(process.env.CODEX_HOME ?? join(homedir(), '.codex'))} HOME=${q(empty)} exec ${q(which('codex'))} "$@"\n`,
+    { mode: 0o755 },
+  );
+  await api('PUT', '/api/v1/settings', { 'agents.claude.path': claude, 'agents.codex.path': codex });
+  log(`agents see only the bundled skills (wrappers in ${HOME})`);
 }
 
 // A debug daemon compiles the plugin on its first call, which takes longer
@@ -396,6 +425,10 @@ function seed(task, dir, key, sub) {
   for (const [name, from] of Object.entries(task.files ?? {})) {
     cpSync(resolve(HERE, from), join(ws, sub(name)));
     cpSync(resolve(HERE, from), join(before, sub(name)));
+  }
+  if (SKILL === 'bundled') {
+    // The agent bundle's skills, all of them, where each agent reads project skills.
+    cpSync(join(REPO, 'agent/skills'), join(ws, AGENT === 'claude' ? '.claude/skills' : '.agents/skills'), { recursive: true });
   }
   if (SKILL === 'tree' && AGENT === 'claude') {
     cpSync(join(REPO, 'agent/skills/decks'), join(ws, '.claude/skills/decks'), { recursive: true });

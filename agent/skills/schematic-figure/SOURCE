@@ -1,0 +1,10 @@
+schematic-figure, a skill by Jinchen Zhao and Logan Wright (LGW Lab, Yale University), MIT: see LICENSE. The
+fonts in foundation/fonts are under the GUST Font License: see foundation/fonts/LICENSE.txt.
+
+Source: https://github.com/lgwrightlab/schematic-figure
+Commit: 09d8b6e98d04b91de6e8b6632b3356b9fc237417
+Path:   .claude/skills/schematic-figure/
+
+This folder is that path byte for byte, plus LICENSE (upstream's, from its repository root) and this file.
+It is copied by third_party/sync_schematic_figure.py of chimaera-plugin-pptx and never edited here: changes
+go upstream.

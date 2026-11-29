@@ -561,7 +561,7 @@ pub fn add_icon(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     let name = name.unwrap_or_else(|| f.name.clone());
     let mut notes = Vec::new();
     let (shape, placed, how) =
-        match svgshapes::place(cx, &at.part, &f.svg, frame, Some(&name), Some(&tint))? {
+        match svgshapes::place(cx, &at.part, &f.svg, frame, Some(&name), Some(&tint), false)? {
             Ok(p) => {
                 if p.tinted.is_none() && !a["color"].is_null() {
                     notes.push("`color` was not used: this icon has colours of its own".into());

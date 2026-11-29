@@ -448,7 +448,8 @@ fn an_embedded_picture_is_handed_back_with_a_token() {
 fn what_cannot_be_drawn_is_counted_never_silent() {
     let cases: &[(&str, &str)] = &[
         (
-            r#"<filter id="f"><feGaussianBlur stdDeviation="2"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter><rect filter="url(#f)" width="50" height="50"/>"#,
+            // the blur over the shape, not under it: no glow PowerPoint has
+            r#"<filter id="f"><feGaussianBlur stdDeviation="2" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="b"/></feMerge></filter><rect filter="url(#f)" width="50" height="50"/>"#,
             "glow filter (blur + merge) dropped",
         ),
         (
@@ -910,8 +911,216 @@ fn the_test_set_gets_the_pinned_answers() {
         assert_eq!(Some(g), want.get(id), "{id}");
     }
     let shapes = got.values().filter(|v| v["mode"] == "shapes").count();
+    // One more than the Python converter's 33: the schematic-figure
+    // engine's demo, whose glows are drawn here and dropped there.
     assert_eq!(
-        shapes, 33,
-        "33 of the 39 are native shapes, 6 stay pictures"
+        shapes, 34,
+        "34 of the 39 are native shapes, 5 stay pictures"
     );
+}
+
+/// What the schematic-figure engine writes: parts named by `data-part`, the
+/// page under the figure marked by its role, everything inside one wrapper
+/// group with the id "root", the figure's name on the `<svg>` itself.
+#[test]
+fn a_schematic_engines_parts_keep_their_names() {
+    let c = convert(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 40" data-name="cool-night"><rect width="100" height="40" fill="#fff" data-role="background"/><g id="root"><g data-part="flowering"><rect x="60" y="10" width="30" height="20" fill="#5a9a4a"/><text x="75" y="22" font-size="6" text-anchor="middle" data-role="label">Flowering later</text></g><g data-part="arrow"><path data-part="arrow-shaft" d="M40 20H55" stroke="#333" fill="none"/><polygon data-part="arrowhead" points="55,18 59,20 55,22" fill="#333"/></g></g></svg>"##,
+        &opts(),
+    );
+    check_xml(&c);
+    assert_eq!(mode(&c), Mode::Shapes, "{:?}", c.report);
+    let names: Vec<(&str, &str, u32)> = c
+        .parts
+        .iter()
+        .map(|p| (p.name.as_str(), p.kind, p.depth))
+        .collect();
+    assert_eq!(names[0], ("cool-night", "group", 0), "{names:?}");
+    // the wrapper is no part: the parts are the figure's own children
+    assert!(!names.iter().any(|n| n.0 == "root"), "{names:?}");
+    // a name wrapped around one ready-made group is that group's name
+    let wrapped = run(
+        r##"<g data-part="arrow-1"><g data-part="arrow"><path d="M40 20H55" stroke="#333" fill="none"/><polygon points="55,18 59,20 55,22" fill="#333"/></g></g><rect width="5" height="5"/>"##,
+    );
+    assert!(wrapped
+        .parts
+        .iter()
+        .any(|p| p.name == "arrow-1" && p.kind == "group"));
+    assert!(!wrapped.parts.iter().any(|p| p.name == "arrow"));
+    for want in [
+        ("background", "shape", 1),
+        ("flowering", "group", 1),
+        ("arrow", "group", 1),
+        ("arrow-shaft", "shape", 2),
+        ("arrowhead", "shape", 2),
+    ] {
+        assert!(names.contains(&want), "{want:?} in {names:?}");
+    }
+}
+
+/// A glow is the shape's own blur under it. In one plain colour that is a
+/// shadow with no offset; anything else gets a blurred copy of itself.
+#[test]
+fn a_glow_is_a_shadow_or_a_blurred_copy_under_the_shape() {
+    let filter = r#"<filter id="g" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#;
+    let plain = run(&format!(
+        r##"{filter}<rect x="20" y="20" width="40" height="10" fill="#e8322b" filter="url(#g)"/>"##
+    ));
+    check_xml(&plain);
+    assert_eq!(mode(&plain), Mode::Shapes, "{:?}", plain.report);
+    assert_eq!(
+        plain
+            .report
+            .stats
+            .get("glows -> a shadow of the shape's colour"),
+        Some(&1)
+    );
+    assert!(plain.xml.contains("outerShdw") && plain.xml.contains("dist=\"0\""));
+    assert!(plain.xml.contains("E8322B"));
+    assert_eq!(plain.ids, 1);
+
+    let shaded = run(&format!(
+        r##"<linearGradient id="l" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e8322b" stop-opacity="0"/><stop offset="0.5" stop-color="#e8322b"/><stop offset="1" stop-color="#e8322b" stop-opacity="0"/></linearGradient>{filter}<rect x="20" y="20" width="40" height="10" fill="url(#l)" filter="url(#g)"/>"##
+    ));
+    check_xml(&shaded);
+    assert_eq!(mode(&shaded), Mode::Shapes, "{:?}", shaded.report);
+    assert_eq!(
+        shaded
+            .report
+            .stats
+            .get("glows -> a blurred copy under the shape"),
+        Some(&1)
+    );
+    // two shapes in a group: the blurred one first (under), then the sharp one
+    assert_eq!(shaded.ids, 3);
+    assert_eq!(shaded.report.stats.get("shapes"), Some(&2));
+    let blur = shaded.xml.find("<a:blur ").expect("a blur");
+    let second = shaded.xml.rfind("<p:sp>").unwrap();
+    assert!(blur < second, "the blurred copy is drawn first");
+    assert_eq!(shaded.xml.matches("<a:blur ").count(), 1);
+    assert_eq!(
+        shaded.xml.matches("gradFill").count(),
+        4,
+        "both keep the gradient"
+    );
+    // grow: the blur reaches past the shape, as the SVG's does; its radius
+    // is three standard deviations (2 user units each, in EMU on the slide)
+    let rad: f64 = shaded.xml[blur..]
+        .split("rad=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let per_unit = shaded.placed.unwrap().w as f64 / shaded.size.0;
+    assert!(
+        (rad / (6.0 * per_unit) - 1.0).abs() < 0.01,
+        "{rad} for {per_unit}"
+    );
+    assert!(shaded.xml[blur..].starts_with("<a:blur rad=") && shaded.xml.contains("grow=\"1\""));
+}
+
+/// With `loose` the figure's parts are top-level elements, each with the
+/// declarations it needs, and no two share a name.
+#[test]
+fn loose_parts_lie_on_the_slide_with_names_of_their_own() {
+    let body = r##"<g id="box"><rect width="10" height="10" fill="#246"/></g><g data-part="arrow"><path d="M12 5H20" stroke="#333" fill="none"/><path d="M12 7H20" stroke="#333" fill="none"/></g><g data-part="arrow"><path d="M22 5H30" stroke="#333" fill="none"/><path d="M22 7H30" stroke="#333" fill="none"/></g>"##;
+    let mut o = opts();
+    o.loose = true;
+    o.decl =
+        r#" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#.into();
+    let c = convert(&svg(body), &o);
+    assert_eq!(mode(&c), Mode::Shapes, "{:?}", c.report);
+    assert_eq!(c.tops.len(), 3);
+    assert_eq!(c.id, c.tops[0]);
+    let tops: Vec<&str> = c
+        .parts
+        .iter()
+        .filter(|p| p.depth == 0)
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(tops, ["!!box", "!!arrow", "!!arrow 2"]);
+    // a part the SVG did not name keeps its made-up name: no `!!`
+    let mixed = convert(
+        &svg(
+            r#"<g id="box"><rect width="10" height="10"/></g><rect x="20" width="5" height="5"/>"#,
+        ),
+        &o,
+    );
+    let names: Vec<&str> = mixed.parts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names[0], "!!box");
+    assert!(names[1].starts_with("Rectangle"), "{names:?}");
+    // each top element is well formed alone, with the declaration it was given
+    assert_eq!(c.xml.matches("xmlns:r=").count(), 3);
+    let wrapped = format!(
+        r#"<w xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">{}</w>"#,
+        c.xml
+    );
+    let doc = roxmltree::Document::parse(&wrapped).unwrap();
+    assert_eq!(
+        doc.root_element()
+            .children()
+            .filter(|n| n.is_element())
+            .count(),
+        3
+    );
+    // every id from first_id is used once, and no group was made around them
+    let mut ids: Vec<u32> = doc
+        .descendants()
+        .filter(|n| {
+            n.has_tag_name((
+                "http://schemas.openxmlformats.org/presentationml/2006/main",
+                "cNvPr",
+            ))
+        })
+        .map(|n| n.attribute("id").unwrap().parse().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (o.first_id..o.first_id + c.ids).collect::<Vec<_>>());
+    // one object stays one object
+    let one = convert(&svg(r#"<rect width="10" height="10"/>"#), &o);
+    assert_eq!(one.tops, vec![one.id]);
+}
+
+/// A designed slide figure drawn with the schematic-figure engine
+/// (docs/examples/flc-mechanism/figure.js): all of it native, its two rows
+/// and their parts by the names the drawing gave them, every label live.
+#[test]
+fn a_designed_schematic_is_all_native_with_its_parts_named() {
+    let svg = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/flc-mechanism.svg"),
+    )
+    .unwrap();
+    let c = convert(&svg, &opts());
+    check_xml(&c);
+    assert_eq!(mode(&c), Mode::Shapes, "{:?}", c.report);
+    assert!(
+        c.report.warn.is_empty() && c.report.approx.is_empty(),
+        "{:?}",
+        c.report
+    );
+    assert_eq!(c.report.stats.get("text boxes"), Some(&17));
+    assert_eq!(c.parts[0].name, "flc-mechanism");
+    let rows: Vec<&str> = c
+        .parts
+        .iter()
+        .filter(|p| p.depth == 1)
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(rows, ["warm-night", "cool-night"]);
+    for part in [
+        "night",
+        "thermometer",
+        "flc-gene",
+        "flc-transcripts",
+        "flc-blocks-ft",
+        "ft-gene",
+        "plant",
+        "rosette",
+    ] {
+        assert!(
+            c.parts.iter().any(|p| p.name == part && p.kind == "group"),
+            "{part}"
+        );
+    }
 }

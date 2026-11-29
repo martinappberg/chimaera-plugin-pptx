@@ -5,13 +5,13 @@
     "url": "https://github.com/martinappberg"
   },
   "metadata": {
-    "description": "Decks for agents: curated PowerPoint themes, a design checklist and a python-pptx helper.",
+    "description": "Decks for agents: curated PowerPoint themes, a design checklist and a python-pptx helper, with the schematic-figure skill for drawing figures.",
     "version": "0.3.0"
   },
   "plugins": [
     {
       "name": "decks",
-      "description": "Make professional PowerPoint decks from curated themes: layouts and placeholders, native charts, and a checklist.",
+      "description": "Make professional PowerPoint decks from curated themes (layouts and placeholders, native charts, a checklist), and draw publication-quality schematic figures as vector graphics from code.",
       "source": "./agent"
     }
   ]

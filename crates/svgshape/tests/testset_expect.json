@@ -288,11 +288,9 @@
     ],
     "mode": "picture",
     "pictures": 0,
-    "shapes": 185,
+    "shapes": 186,
     "text boxes": 7,
-    "warn": [
-      "glow filter (blur + merge) dropped"
-    ]
+    "warn": []
   },
   "schematics/markers.svg": {
     "approx": [],
@@ -322,12 +320,10 @@
   },
   "upstream-engine/demo.svg": {
     "approx": [],
-    "mode": "picture",
+    "mode": "shapes",
     "pictures": 0,
-    "shapes": 212,
+    "shapes": 215,
     "text boxes": 11,
-    "warn": [
-      "glow filter (blur + merge) dropped"
-    ]
+    "warn": []
   }
 }

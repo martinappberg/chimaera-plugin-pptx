@@ -8,6 +8,7 @@
 //! only when they change what is drawn: a shape a clip leaves whole keeps
 //! its curves.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use usvg::tiny_skia_path as tsp;
@@ -75,6 +76,50 @@ impl Item {
         format!("{}{}{}", self.pre, esc(&self.name), self.post)
     }
 
+    /// This shape again, blurred, with an id of its own: what lies under a
+    /// shape that glows. `rad` is PowerPoint's blur radius in EMU. None for
+    /// anything but a plain shape or line without an effect, and past the
+    /// object limit.
+    fn blurred(&self, cx: &mut Ctx, rad: f64) -> Option<Item> {
+        let (p, a) = (cx.opt.p.clone(), cx.opt.a.clone());
+        let shape = self.pre.starts_with(&format!("<{p}sp>"))
+            || self.pre.starts_with(&format!("<{p}cxnSp>"));
+        let old = format!("id=\"{}\"", self.id);
+        let at = self.pre.find(&old)?;
+        let end = self.post.rfind(&format!("</{p}spPr>"))?;
+        if !shape || self.post.contains(&format!("<{a}effectLst>")) || !cx.object("shapes") {
+            return None;
+        }
+        cx.rep.stat("glows -> a blurred copy under the shape");
+        let id = cx.new_id();
+        let pre = format!(
+            "{}id=\"{id}\"{}",
+            &self.pre[..at],
+            &self.pre[at + old.len()..]
+        );
+        let post = format!(
+            "{}<{a}effectLst><{a}blur rad=\"{}\" grow=\"1\"/></{a}effectLst>{}",
+            &self.post[..end],
+            int(rad, 1, I32 as i64),
+            &self.post[end..]
+        );
+        let b = BBox {
+            x0: self.bbox.x0 - rad,
+            y0: self.bbox.y0 - rad,
+            x1: self.bbox.x1 + rad,
+            y1: self.bbox.y1 + rad,
+        };
+        Some(Item::new(
+            pre,
+            format!("Glow {id}"),
+            post,
+            b,
+            id,
+            "shape",
+            true,
+        ))
+    }
+
     fn rename(&mut self, name: &str) {
         self.name = clean_name(name);
         self.auto = false;
@@ -103,6 +148,12 @@ pub(crate) enum Effect {
     },
     Soft {
         rad: f64,
+    },
+    /// A blurred copy of the shape under it (blur merged with the source
+    /// graphic): the blur radius in EMU. Its colour is the shape's own,
+    /// known only where the shape is written.
+    Glow {
+        blur: f64,
     },
 }
 
@@ -244,32 +295,68 @@ pub(crate) fn run(svg: &str, opt: &Options) -> Result<Converted, String> {
         tinted,
         ..Converted::default()
     };
-    let top = match items.len() {
-        0 => None,
-        1 => {
-            let mut one = items.into_iter().next().expect("one item");
-            if one.auto || opt.name.is_some() {
-                one.rename(&top_name);
-            }
-            Some(one)
+    // Declarations the slide's root lacks go on each top element.
+    let declared = |xml: String| -> String {
+        if opt.decl.is_empty() {
+            return xml;
         }
-        // The top group's id comes after its children's: it is known to be
-        // needed only now, and every id counted in `ids` is one written.
-        _ => Some(wrap(&mut cx, items, &top_name, false)),
+        match xml.find([' ', '>']) {
+            Some(i) => format!("{}{}{}", &xml[..i], opt.decl, &xml[i..]),
+            None => xml,
+        }
     };
-    if let Some(top) = top {
-        let xml = top.xml();
-        // Declarations the slide's root lacks go on the top element.
-        out.xml = if opt.decl.is_empty() {
-            xml
-        } else {
-            match xml.find([' ', '>']) {
-                Some(i) => format!("{}{}{}", &xml[..i], opt.decl, &xml[i..]),
-                None => xml,
+    if opt.loose && items.len() > 1 {
+        // No group of their own: the parts lie on the slide, for a Morph
+        // between two versions of the figure. A part the SVG named gets
+        // PowerPoint's own mark for that, a name starting with `!!`: Morph
+        // pairs a `!!` shape with its namesake on the other slide whatever
+        // else changed, and with nothing else. Two of a name are told apart
+        // by a number, in drawing order (the same in every version drawn in
+        // the same order). A part with a made-up name keeps it, and pairs
+        // as any shape does, by kind and content.
+        let mut items = items;
+        let mut seen: HashMap<String, u32> = HashMap::new();
+        for it in &mut items {
+            if it.auto {
+                continue;
             }
+            let n = seen.entry(it.name.clone()).or_insert(0);
+            *n += 1;
+            let plain = it.name.trim_start_matches('!').to_string();
+            let name = if *n > 1 {
+                format!("!!{plain} {}", *n)
+            } else {
+                format!("!!{plain}")
+            };
+            it.rename(&name);
+        }
+        out.id = items[0].id;
+        for it in items {
+            out.xml.push_str(&declared(it.xml()));
+            out.tops.push(it.id);
+            out.parts.extend(it.parts);
+        }
+    } else {
+        let top = match items.len() {
+            0 => None,
+            1 => {
+                let mut one = items.into_iter().next().expect("one item");
+                if one.auto || opt.name.is_some() {
+                    one.rename(&top_name);
+                }
+                Some(one)
+            }
+            // The top group's id comes after its children's: it is known to
+            // be needed only now, and every id counted in `ids` is one
+            // written.
+            _ => Some(wrap(&mut cx, items, &top_name, false)),
         };
-        out.id = top.id;
-        out.parts = top.parts;
+        if let Some(top) = top {
+            out.xml = declared(top.xml());
+            out.id = top.id;
+            out.tops.push(top.id);
+            out.parts = top.parts;
+        }
     }
     let last = cx.next_id.saturating_sub(1);
     if last > u64::from(u32::MAX) {
@@ -544,6 +631,11 @@ fn effect_of(cx: &mut Ctx, g: &usvg::Group, m: &Mat) -> Option<Effect> {
             rad: 1.5 * f64::from(b.std_dev_x().get().max(b.std_dev_y().get())) * scale,
         });
     }
+    if let Some(blur) = glow_of(prims) {
+        return Some(Effect::Glow {
+            blur: 2.0 * blur * scale,
+        });
+    }
     if kinds.contains(&"feMerge") {
         cx.rep.warn("glow filter (blur + merge) dropped");
     } else {
@@ -551,6 +643,44 @@ fn effect_of(cx: &mut Ctx, g: &usvg::Group, m: &Mat) -> Option<Effect> {
             .warn(&format!("filter dropped ({})", kinds.join("+")));
     }
     None
+}
+
+/// The standard deviation of a glow: exactly a Gaussian blur of the source
+/// graphic, merged under the source graphic itself. That is what a shadow
+/// with no offset draws, in the shape's own colour.
+fn glow_of(prims: &[usvg::filter::Primitive]) -> Option<f64> {
+    use usvg::filter::{Input, Kind};
+    let [blur, merge] = prims else { return None };
+    let (Kind::GaussianBlur(b), Kind::Merge(m)) = (blur.kind(), merge.kind()) else {
+        return None;
+    };
+    if !matches!(b.input(), Input::SourceGraphic) {
+        return None;
+    }
+    let under = |i: &Input| matches!(i, Input::Reference(r) if r == blur.result());
+    match m.inputs() {
+        [first, Input::SourceGraphic] if under(first) => {
+            Some(f64::from(b.std_dev_x().get().max(b.std_dev_y().get())))
+        }
+        _ => None,
+    }
+}
+
+/// The one colour of a shape drawn in one plain colour: a solid fill and
+/// no stroke, or a solid stroke and no fill. Its glow is then exactly a
+/// shadow of that colour with no offset, which every program draws.
+fn plain_ink(cx: &mut Ctx, p: &usvg::Path) -> Option<(Ink, f64)> {
+    match (p.fill(), p.stroke()) {
+        (Some(f), None) => match f.paint() {
+            usvg::Paint::Color(c) => Some((cx.ink(*c), f64::from(f.opacity().get()))),
+            _ => None,
+        },
+        (None, Some(s)) => match s.paint() {
+            usvg::Paint::Color(c) => Some((cx.ink(*c), f64::from(s.opacity().get()))),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 pub(crate) fn effect_xml(cx: &mut Ctx, e: &Effect, opacity: f64, bbox: &BBox) -> String {
@@ -585,6 +715,8 @@ pub(crate) fn effect_xml(cx: &mut Ctx, e: &Effect, opacity: f64, bbox: &BBox) ->
             "<{a}effectLst><{a}softEdge rad=\"{}\"/></{a}effectLst>",
             int(*rad, 1, I32 as i64)
         ),
+        // Resolved to a shadow by the shape that knows its colour.
+        Effect::Glow { .. } => String::new(),
     }
 }
 
@@ -674,8 +806,13 @@ fn group(
         return kids;
     }
     if kids.len() == 1 {
+        // One thing inside: it takes this group's name when it has none of
+        // its own, and also when it is itself a group: a name wrapped
+        // around a ready-made part (`L.group(p, {part: "arrow-1"})` around
+        // the engine's "arrow") is the author's name for that part.
         if let Some(n) = &name {
-            if kids[0].auto {
+            let inner_group = kids[0].parts.first().is_some_and(|p| p.kind == "group");
+            if kids[0].auto || inner_group {
                 kids[0].rename(n);
             }
         }
@@ -1341,7 +1478,37 @@ fn no_fill(cx: &Ctx) -> String {
     format!("<{}noFill/>", cx.opt.a)
 }
 
+/// A path's shapes. One that glows (its own blur under it) and is not one
+/// plain colour gets what the SVG asks for: a blurred copy of each of its
+/// shapes, under them. PowerPoint draws that blur as a Gaussian of a third
+/// of its radius (measured, svgr-blurcal.pptx); LibreOffice draws no blur,
+/// so there the copy is hidden under the shape and the glow is missing.
 fn path(cx: &mut Ctx, p: &usvg::Path, m: &Mat, st: &State, points: &mut usize) -> Vec<Item> {
+    let blur = match &st.effect {
+        Some(Effect::Glow { blur }) if plain_ink(cx, p).is_none() => *blur,
+        _ => return path_shapes(cx, p, m, st, points),
+    };
+    let mut sharp = st.clone();
+    sharp.effect = None;
+    let made = path_shapes(cx, p, m, &sharp, points);
+    if made.is_empty() {
+        return made;
+    }
+    // `blur` is twice the standard deviation in EMU; the radius is three times it.
+    let under: Option<Vec<Item>> = made.iter().map(|i| i.blurred(cx, 1.5 * blur)).collect();
+    match under {
+        Some(mut all) => {
+            all.extend(made);
+            all
+        }
+        None => {
+            cx.rep.warn("glow filter (blur + merge) dropped");
+            made
+        }
+    }
+}
+
+fn path_shapes(cx: &mut Ctx, p: &usvg::Path, m: &Mat, st: &State, points: &mut usize) -> Vec<Item> {
     if !p.is_visible() || (p.fill().is_none() && p.stroke().is_none()) {
         return Vec::new();
     }
@@ -1524,6 +1691,25 @@ fn path(cx: &mut Ctx, p: &usvg::Path, m: &Mat, st: &State, points: &mut usize) -
     };
     let effect_for = |cx: &mut Ctx, b: &BBox| -> String {
         match &effect {
+            // Only a shape in one plain colour comes here with a glow (see
+            // `path`): its glow is a shadow of that colour.
+            Some(Effect::Glow { blur }) => match plain_ink(cx, p) {
+                Some((ink, alpha)) => {
+                    cx.rep.stat("glows -> a shadow of the shape's colour");
+                    let shadow = Effect::Shadow {
+                        dx: 0.0,
+                        dy: 0.0,
+                        blur: *blur,
+                        ink,
+                        alpha,
+                    };
+                    effect_xml(cx, &shadow, st.opacity, b)
+                }
+                None => {
+                    cx.rep.warn("glow filter (blur + merge) dropped");
+                    String::new()
+                }
+            },
             Some(e) => effect_xml(cx, e, st.opacity, b),
             None => String::new(),
         }
