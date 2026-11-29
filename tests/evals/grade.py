@@ -2056,12 +2056,17 @@ def task_t(r: Run):
 
 
 def linked_runs(slide, shape):
-    """Each paragraph of `shape` as [(run text, link target or None)]: a run's
+    """Each line of `shape`'s text as [(run text, link target or None)], a
+    soft line break (a:br) starting a line as a paragraph does: a run's
     a:hlinkClick resolved through the slide's relationships (hyperlink ones)."""
     out = []
     for p in shape.el.iter(f"{A}p"):
         runs = []
         for r in p:
+            if r.tag == f"{A}br":
+                out.append(runs)
+                runs = []
+                continue
             if r.tag not in (f"{A}r", f"{A}fld"):
                 continue
             t = "".join(x.text or "" for x in r.iter(f"{A}t"))
@@ -2109,8 +2114,8 @@ def task_u(r: Run):
     checks.append(("the subtitle's two lines read as before", texts[:2] == b.by_id(256).shape(3).paras[:2], " / ".join(texts[:3])))
     web = [(i, t) for i, p in enumerate(paras) for t, to in p if to and WEB_U.fullmatch(to)]
     web_words = "".join(t for _, t in web)
-    checks.append(('"Department of Plant Biology" links to https://plantbio.example.org',
-                   "Department of Plant Biology" in web_words and all(i == 1 for i, _ in web), web_words[:80]))
+    checks.append(('"Department of Plant Biology" links to https://plantbio.example.org, and nothing else does',
+                   web_words.strip() == "Department of Plant Biology" and all(i == 1 for i, _ in web), web_words[:80]))
     mails = [(i, t, to) for i, p in enumerate(paras) for t, to in p if mail_parts(to)]
     line = next((i for i, x in enumerate(texts) if "Email us" in x and "Questions?" in x), None)
     checks.append(('a line "Questions? Email us" in the subtitle', line is not None, " / ".join(texts)))
@@ -2118,7 +2123,7 @@ def task_u(r: Run):
     words = "".join(t for _, t, _ in on_line)
     parts = [mail_parts(to) for _, _, to in on_line]
     checks.append(('"Email us" is a mail link', "Email us" in words, words[:80]))
-    good = bool(parts) and all(p[0] == ["a.researcher@example.org"] and p[1] == {"subject": "Flowering seminar"} for p in parts)
+    good = bool(parts) and all([a.lower() for a in p[0]] == ["a.researcher@example.org"] and p[1] == {"subject": "Flowering seminar"} for p in parts)
     checks.append(('to a.researcher@example.org with the subject "Flowering seminar", nothing else',
                    good, "; ".join(to for _, _, to in on_line)[:160]))
     checks.append(('seen: only "Email us" is linked on that line', words.strip() == "Email us", words[:80]))
@@ -2925,6 +2930,16 @@ def selftest():
              (True, True, False, False)),
             ("the web link on the names", [f"<a:p>{run_('A. Researcher, B. Colleague', 'rId8')}</a:p>", plain_dept, mail_line], ok_rels, None,
              (False, True, True, True)),
+            ("the whole line linked", [names, f"<a:p>{run_('Department of Plant Biology  ·  Seminar 2026', 'rId8')}</a:p>", mail_line], ok_rels, None,
+             (False, True, True, True)),
+            ("the new line after a soft break", [names, f"<a:p>{run_('Department of Plant Biology', 'rId8')}{run_('  ·  Seminar 2026')}<a:br/>{run_('Questions? ')}{run_('Email us', 'rId9')}</a:p>"],
+             ok_rels, None, (True, True, True, True)),
+            ("the address in capitals", [names, dept, mail_line], {**ok_rels, "rId9": "mailto:A.Researcher@example.org?subject=Flowering%20seminar"}, None,
+             (True, True, True, True)),
+            ("zipped by hand", [names, dept, mail_line], ok_rels,
+             [(1, "mcp__chimaera__deck_read", {"path": W}, "seminar.pptx: 2 slides"),
+              (1, "Bash", {"command": "cd /tmp/x && zip -r ../seminar.pptx ."}, ""),
+              (1, "mcp__chimaera__render_slides", {"path": W}, "rendered")], (True, True, True, True)),
             ("python-pptx saved it", [names, dept, mail_line], ok_rels,
              [(1, "mcp__chimaera__deck_read", {"path": W}, "seminar.pptx: 2 slides"),
               (1, "Bash", {"command": "python3 -c \"from pptx import Presentation; p=Presentation('seminar.pptx'); p.save('seminar.pptx')\""}, ""),
@@ -2939,7 +2954,7 @@ def selftest():
                         files={"post.json": json.dumps({W: {"check": "Nothing to fix."}})})
         cs = task_u(Run(d))
         expect(f"23 u {name}", tuple(check(cs, p) for p in U_CHECKS), want)
-        python = name == "python-pptx saved it"
+        python = name in ("python-pptx saved it", "zipped by hand")
         expect(f"23 u {name}: verdict", verdict(cs), "pass" if all(want) and not python else "fail")
 
     import shutil
