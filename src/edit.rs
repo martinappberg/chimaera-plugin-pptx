@@ -2186,3 +2186,6 @@ mod tests {
 
 #[cfg(test)]
 mod accept;
+
+#[cfg(test)]
+mod guard_tests;
