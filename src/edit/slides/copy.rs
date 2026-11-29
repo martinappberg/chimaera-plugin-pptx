@@ -43,7 +43,10 @@ fn plan_rels(
 ) -> Result<Vec<(String, Plan)>, String> {
     let rs = rels(pkg, part)?;
     if rs.len() > RELS_MAX {
-        return Err(format!("{} has over {RELS_MAX} relationships", crate::edit::q(part)));
+        return Err(format!(
+            "{} has over {RELS_MAX} relationships",
+            crate::edit::q(part)
+        ));
     }
     rs.iter().map(|r| Ok((r.id.clone(), what(r)?))).collect()
 }

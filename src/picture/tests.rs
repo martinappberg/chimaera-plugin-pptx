@@ -1165,7 +1165,9 @@ fn an_svg_comes_and_goes_with_its_extension() {
     )
     .unwrap();
     assert!(
-        done(&a, 0).line.contains("\"ppt/media/image1.png\" rewritten"),
+        done(&a, 0)
+            .line
+            .contains("\"ppt/media/image1.png\" rewritten"),
         "{}",
         done(&a, 0).line
     );
@@ -1310,7 +1312,9 @@ fn replace_picture_refuses_in_words() {
         json!([{"op": "replace_picture", "shape": "256/2", "file": "figs/same.png"}]),
     )
     .unwrap();
-    assert!(done(&a, 0).line.contains("\"ppt/media/image1.png\" rewritten"));
+    assert!(done(&a, 0)
+        .line
+        .contains("\"ppt/media/image1.png\" rewritten"));
     // A linked picture has no part to change.
     let mut pkg = pkg_of(&objects);
     let linked =

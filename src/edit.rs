@@ -1491,8 +1491,11 @@ fn touches(cx: &Cx, name: &str, a: &Value) -> Vec<Touch> {
                 return Vec::new();
             };
             let sets_transition = a["timeline"].as_str().is_some_and(|t| {
-                t.lines()
-                    .any(|l| l.trim_start().to_ascii_lowercase().starts_with("transition:"))
+                t.lines().any(|l| {
+                    l.trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("transition:")
+                })
             });
             let mut out = vec![Touch::Effects(id)];
             if sets_transition {
@@ -1744,8 +1747,7 @@ fn conflict(seen: &Snapshot, now: &Snapshot, t: &Touch) -> Option<String> {
                 && a.transition == b.transition
                 && a.effects == b.effects
                 && a.shapes.len() == b.shapes.len()
-                && a
-                    .shapes
+                && a.shapes
                     .iter()
                     .zip(&b.shapes)
                     .all(|(x, y)| snapshot::same_shape(x, y));
@@ -1914,7 +1916,9 @@ fn infos_in(tree: Node, depth: u32, out: &mut Vec<crate::timing_write::ShapeInfo
             }
             continue;
         }
-        if !is_shape(n) || tag == "contentPart" || (tag == "grpSp" && depth >= pptx::GROUP_DEPTH_MAX)
+        if !is_shape(n)
+            || tag == "contentPart"
+            || (tag == "grpSp" && depth >= pptx::GROUP_DEPTH_MAX)
         {
             continue;
         }
@@ -2145,12 +2149,18 @@ mod tests {
         let set = splice(xml, vec![set_attr(xml, a, "ns:id", "r&s")]).unwrap();
         assert_eq!(set, r#"<a xmlns:ns="u" x="1" ns:id = 'r&amp;s' ><b/></a>"#);
         assert_eq!(
-            Document::parse(&set).unwrap().root_element().attribute(("u", "id")),
+            Document::parse(&set)
+                .unwrap()
+                .root_element()
+                .attribute(("u", "id")),
             Some("r&s")
         );
         let add = splice(xml, vec![set_attr(xml, a, "z", "3")]).unwrap();
         // Added at the tag's end, after the space written there.
-        assert_eq!(add, r#"<a xmlns:ns="u" x="1" ns:id = 'q&amp;'  z="3"><b/></a>"#);
+        assert_eq!(
+            add,
+            r#"<a xmlns:ns="u" x="1" ns:id = 'q&amp;'  z="3"><b/></a>"#
+        );
         let gone = splice(xml, vec![drop_attr(xml, a, "ns:id").unwrap()]).unwrap();
         assert_eq!(gone, r#"<a xmlns:ns="u" x="1" ><b/></a>"#);
         Document::parse(&gone).unwrap();

@@ -760,7 +760,7 @@ fn the_model_is_built_again_after_a_restore() {
     cx.pkg
         .set(
             &part,
-            xml.replacen("<p:spTree>", "<p:spTree>", 1).into_bytes(),
+            xml.replacen("<p:spTree>", "<p:spTree> ", 1).into_bytes(),
         )
         .unwrap();
     let a = xml.replacen("</p:spTree>", WRAPPED, 1);
@@ -880,9 +880,22 @@ fn picture_uses_count_to_the_safe_side() {
 #[test]
 fn shape_infos_from_the_xml_are_the_readers() {
     for name in [
-        "objects", "paragraphs", "morph", "transitions", "triggers", "emphasis", "filters",
-        "entrances", "exits-emphasis", "interactive", "order", "paths", "autofit", "colours",
-        "agent-written", "agent-written-raw",
+        "objects",
+        "paragraphs",
+        "morph",
+        "transitions",
+        "triggers",
+        "emphasis",
+        "filters",
+        "entrances",
+        "exits-emphasis",
+        "interactive",
+        "order",
+        "paths",
+        "autofit",
+        "colours",
+        "agent-written",
+        "agent-written-raw",
     ] {
         let pkg = pkg_of(&corpus(name));
         let deck = pkg.deck().unwrap();
@@ -897,7 +910,12 @@ fn shape_infos_from_the_xml_are_the_readers() {
                 })
                 .collect();
             let xml = pkg.text(&s.part).unwrap();
-            assert_eq!(shape_infos(&s.part, xml).unwrap(), model, "{name} slide {}", s.id);
+            assert_eq!(
+                shape_infos(&s.part, xml).unwrap(),
+                model,
+                "{name} slide {}",
+                s.id
+            );
         }
     }
 }

@@ -463,8 +463,8 @@ fn set_creation_id(part: &str, xml: &str, cid: u32) -> Result<String, String> {
                 }
             },
             None => {
-                let at =
-                    content_end(xml, csld).ok_or_else(|| format!("{}: p:cSld is empty", crate::edit::q(part)))?;
+                let at = content_end(xml, csld)
+                    .ok_or_else(|| format!("{}: p:cSld is empty", crate::edit::q(part)))?;
                 Splice::insert(at, creation_ext(&p, cid))
             }
         }

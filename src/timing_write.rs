@@ -1061,6 +1061,18 @@ fn write_main(
     drop: Option<&str>,
 ) -> Result<(String, Stats), Fail> {
     let cur = read_cur(xml)?;
+    write_main_read(xml, &cur, shapes, ask, drop)
+}
+
+/// `write_main` with the slide already read (`read_cur(xml)`): a large
+/// slide is parsed once less.
+fn write_main_read(
+    xml: &str,
+    cur: &Cur,
+    shapes: &[ShapeInfo],
+    ask: &mut Timeline,
+    drop: Option<&str>,
+) -> Result<(String, Stats), Fail> {
     let total: usize = ask.steps.iter().map(Vec::len).sum();
     if total > timing::EFFECTS_MAX {
         return Err(Fail::Bad(format!(
@@ -1078,13 +1090,13 @@ fn write_main(
     if ask.steps.is_empty() {
         ask.steps.push(Vec::new());
     }
-    let rows = plan(&cur, ask)?;
+    let rows = plan(cur, ask)?;
     let mut stats = Stats::default();
     // Complete and check what is new; check the trigger order of every
     // step that gets rebuilt.
     let mut verb: Vec<Option<usize>> = Vec::new();
     for (k, row) in rows.iter().enumerate() {
-        let v = verbatim(&cur, k, row);
+        let v = verbatim(cur, k, row);
         verb.push(v);
         for (i, it) in row.iter().enumerate() {
             if matches!(it, Item::New) {
@@ -1133,7 +1145,7 @@ fn write_main(
                     trig,
                     delay,
                 } => {
-                    let ck = cur_step(&cur, *g);
+                    let ck = cur_step(cur, *g);
                     let ci = *g - cur.steps.get(ck).map_or(0, |r| r.start);
                     if trig.is_some() || delay.is_some() {
                         stats.retimed += 1;
@@ -1168,7 +1180,7 @@ fn write_main(
     // Build groups in use after the change.
     let mut w = Writer {
         xml,
-        cur: &cur,
+        cur,
         ids: Ids {
             next: cur.max_id.saturating_add(1),
         },
@@ -1179,7 +1191,7 @@ fn write_main(
     for it in rows.iter().flatten() {
         if let Item::Reuse { cur: g, .. } = it {
             let ce = &cur.effects[*g];
-            let ck = cur_step(&cur, *g);
+            let ck = cur_step(cur, *g);
             let old = &cur.tl.steps[ck][*g - cur.steps[ck].start];
             if let (Some(grp), Some(t)) = (ce.grp, old.target.as_ref()) {
                 w.groups
@@ -1291,7 +1303,7 @@ fn write_main(
         .iter()
         .enumerate()
         .filter_map(|(i, ce)| {
-            let ck = cur_step(&cur, i);
+            let ck = cur_step(cur, i);
             let old = cur.tl.steps.get(ck)?.get(i - cur.steps.get(ck)?.start)?;
             Some((old.target.as_ref()?.spid().to_string(), ce.grp?))
         })
@@ -1785,7 +1797,7 @@ pub fn add_effect(
         format!("{k}.{}", i + 1)
     };
     let inter = cur.tl.interactive.clone();
-    let (out, mut stats) = write_main(slide_xml, shapes, &mut ask, None)?;
+    let (out, mut stats) = write_main_read(slide_xml, &cur, shapes, &mut ask, None)?;
     check_back(&out, shapes, &ask, &inter)?;
     let names = names_of(shapes);
     let (k, i) = parse_at(&label)?;
@@ -1863,7 +1875,7 @@ pub fn remove_effect(
         ask.steps.remove(k);
     }
     let inter = cur.tl.interactive.clone();
-    let (out, _) = write_main(slide_xml, shapes, &mut ask, None)?;
+    let (out, _) = write_main_read(slide_xml, &cur, shapes, &mut ask, None)?;
     check_back(&out, shapes, &ask, &inter)?;
     let after = Timeline {
         steps: ask.steps.clone(),

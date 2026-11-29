@@ -930,7 +930,9 @@ pub fn uses(pkg: &edit::Pkg, part: &str) -> usize {
         let (Some(dir), Some(file)) = (dir, file) else {
             return usize::MAX;
         };
-        let file = file.get(..file.len().saturating_sub(".rels".len())).unwrap_or("");
+        let file = file
+            .get(..file.len().saturating_sub(".rels".len()))
+            .unwrap_or("");
         let source = format!("{dir}{file}");
         let Ok(text) = pkg.text(&name) else {
             return usize::MAX;
@@ -1092,7 +1094,8 @@ fn xfrm(a: &str, r: Rect) -> String {
 /// A slide's part, XML and the `p:spTree` start, checked to have a tree.
 fn tree_end(part: &str, xml: &str) -> Result<usize, Fail> {
     let doc = edit::parse(part, xml).map_err(Fail::Bad)?;
-    let tree = edit::sp_tree(&doc).ok_or_else(|| Fail::Bad(format!("{} has no shape tree", edit::q(part))))?;
+    let tree = edit::sp_tree(&doc)
+        .ok_or_else(|| Fail::Bad(format!("{} has no shape tree", edit::q(part))))?;
     // Last in the tree, before the tree's own extLst.
     if let Some(ext) = tree.children().find(|n| n.has_tag_name((NS_P, "extLst"))) {
         return Ok(ext.range().start);
