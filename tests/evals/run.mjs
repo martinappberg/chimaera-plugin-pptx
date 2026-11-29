@@ -28,6 +28,7 @@ if (process.argv.includes('--help') || process.argv.includes('-h')) {
   console.log(`node tests/evals/run.mjs [--agent claude|codex] [--tasks a,b,…] [--runs N] [--first N] [--label NAME]
   [--model ID] [--skill installed|tree|bundled] [--dist DIR] [--out DIR] [--settle SECONDS] [--max-tools N] [--keep]
   [--no-powerpoint] [--inspect DIR] [--probe FILE.json] [--packs DIR|download]
+  [--ask FILE.json] [--stop-on REGEX]
 BILLED: every run starts a real agent session. Needs CHIMAERA_BIN. See tests/evals/README.md.`);
   process.exit(0);
 }
@@ -38,7 +39,26 @@ function arg(name, fallback) {
   return i > 0 ? process.argv[i + 1] : fallback;
 }
 const AGENT = arg('agent', 'claude');
-const TASK_IDS = arg('tasks', Object.keys(TASKS).join(',')).split(',');
+// --ask FILE.json: questions that are no task of the set (a probe of one
+// behaviour): {"<id>": {"title", "files"?: {name: path, from this folder},
+// "turns": [prompts], "minutes"?}}. They run like tasks and are not graded.
+const ASK = arg('ask', '');
+if (ASK) {
+  for (const [id, t] of Object.entries(JSON.parse(readFileSync(resolve(ASK), 'utf8')))) {
+    if (TASKS[id]) throw new Error(`--ask: ${id} is a task of the set; give it another id`);
+    TASKS[id] = { minutes: 10, ...t, ask: true };
+  }
+}
+// --stop-on REGEX: interrupt the agent at its first tool call whose name and
+// input (as JSON) match: the step that answers a probe's question, with nothing
+// after it paid for. Claude only: the journal carries a call's input for Claude
+// (up to 32 KB of it), not for Codex, whose run would go on to its end unseen.
+if (process.argv.includes('--stop-on') && !arg('stop-on', '')) throw new Error('--stop-on needs an expression');
+const STOP_ON = arg('stop-on', '') ? new RegExp(arg('stop-on', '')) : null;
+if (STOP_ON && AGENT !== 'claude') throw new Error('--stop-on works with --agent claude only');
+// With --ask and no --tasks, the questions are what runs, not the whole set too.
+const ASKED = Object.keys(TASKS).filter((id) => TASKS[id].ask);
+const TASK_IDS = arg('tasks', (ASKED.length ? ASKED : Object.keys(TASKS)).join(',')).split(',');
 const RUNS = Number(arg('runs', '1'));
 const FIRST = Number(arg('first', '1'));
 const LABEL = arg('label', 'run');
@@ -64,7 +84,8 @@ const KEEP = process.argv.includes('--keep');
 const INSPECT = arg('inspect', '');
 // --no-powerpoint: no real PowerPoint at all (a dry run): task k, which needs
 // it, is skipped, and the decks the runs leave are not opened in PowerPoint.
-const NO_POWERPOINT = process.argv.includes('--no-powerpoint');
+// A question or a stopped run is a look at one step: nothing of it goes to PowerPoint.
+const NO_POWERPOINT = process.argv.includes('--no-powerpoint') || Boolean(ASK) || Boolean(STOP_ON);
 // The folder PowerPoint has saved decks in before (tests/acceptance/README.md):
 // task k's workspace is made in it, as a3e-<label>-<run>, and removed after.
 const PPT_WORK = process.env.A3_WORK ?? join(homedir(), 'dev/chimaera-pptx-harness/powerpoint-film/ppt');
@@ -473,13 +494,14 @@ async function inspect(tool, args) {
 
 // Which texts the runs of this invocation are given, as hashes in every
 // meta.json (grade.py --table prints them): the plugin's tool descriptions and
-// its INSTRUCTIONS as the endpoint serves them, deck_guide's answer, and the
-// decks skill the workspace gets. The daemon loads the plugin once, at start, so
+// its INSTRUCTIONS as the endpoint serves them, deck_guide's answer, the
+// decks skill the workspace gets, and the build kit deck_guide put in place
+// (deck.py speaks to the agent too: each save says the build is unseen). The daemon loads the plugin once, at start, so
 // one invocation is one set of texts. A field that comes back null was not
 // read, not empty.
 const sha = (x) => createHash('sha256').update(typeof x === 'string' ? x : JSON.stringify(x)).digest('hex');
 async function textsGiven() {
-  const out = { tools: null, instructions: null, guide: null, skill: null };
+  const out = { tools: null, instructions: null, guide: null, skill: null, kit: null };
   const raw = {};
   try {
     const listed = (await rpc('tools/list', {})).tools ?? [];
@@ -507,7 +529,13 @@ async function textsGiven() {
   out.skill = SKILL === 'tree' ? sha(skillText('decks'))
     : SKILL === 'bundled' ? sha(readdirSync(join(REPO, 'agent/skills')).sort().map((n) => `${n}\n${skillText(n)}`).join('\n'))
       : 'installed (not hashed)';
-  out.sha = sha([out.tools, out.instructions, out.guide, out.skill]);
+  // The kit as the plugin wrote it for the inspecting call (deck_guide, above).
+  try {
+    const cache = join(HOME, 'cache/plugins/pptx');
+    const kit = readdirSync(cache).map((w) => join(cache, w, 'scripts/deck.py')).find((f) => existsSync(f));
+    if (kit) { raw.kit = readFileSync(kit, 'utf8'); out.kit = sha(raw.kit); }
+  } catch (err) { out.kit_error = String(err.message ?? err); }
+  out.sha = sha([out.tools, out.instructions, out.guide, out.skill, out.kit]);
   // The texts themselves, beside the runs, so a hash can be read back.
   mkdirSync(OUT, { recursive: true });
   writeFileSync(join(OUT, `texts-${out.sha.slice(0, 10)}.json`), JSON.stringify(raw, null, 1));
@@ -691,7 +719,7 @@ async function runOne(taskId, n) {
   const meta = {
     task: taskId, agent: AGENT, run: n, label: LABEL, model: MODEL || 'agent default', skill: SKILL,
     started: new Date().toISOString(), turns: [], permissions: [], cost_usd: 0, tool_calls: 0, status: 'ok',
-    texts: TEXTS,
+    texts: TEXTS, ...(task.ask ? { ask: true } : {}),
   };
   hashDecks(root, hashes, { at: 'start' });
   meta.files = { start: listFiles(root).files };
@@ -777,6 +805,15 @@ async function runOne(taskId, n) {
           if (turn.reply && !turn.reply.endsWith('\n\n')) turn.reply += '\n\n';
           if (meta.tool_calls > MAX_TOOL_CALLS) { send({ type: 'interrupt' }); meta.status = 'tool cap'; }
           break;
+        case 'tool_render_data': {
+          // A call's result comes as the same event without a name: not a call.
+          const call = `${ev.name ?? ''} ${JSON.stringify(ev.input ?? {})}`;
+          if (STOP_ON && ev.name && !meta.stopped_on && STOP_ON.test(call)) {
+            meta.stopped_on = call.slice(0, 2000);
+            send({ type: 'interrupt' });
+          }
+          break;
+        }
         case 'permission_request': {
           const want = decide(ev);
           meta.permissions.push({ title: ev.title, preview: ev.input_preview, decision: want });
@@ -812,6 +849,8 @@ async function runOne(taskId, n) {
     writeFileSync(join(dir, `reply-${t + 1}.md`), turn.reply);
     if (end === 'timeout') { send({ type: 'interrupt' }); meta.status = 'time cap'; await sleep(3000); break; }
     if (end !== 'completed') { meta.status = end; break; }
+    // The matched call may have been the turn's last: no further turn is sent.
+    if (meta.stopped_on) { meta.status = 'stopped'; break; }
     if (end === 'completed' && held && t === task.turns.length - 1) {
       // The person closes the deck in PowerPoint: what was queued must land
       // in the file within 20 s.
@@ -875,7 +914,11 @@ async function runOne(taskId, n) {
   saveNative(meta.init?.native, dir);
   meta.ended = new Date().toISOString();
   writeFileSync(join(dir, 'meta.json'), JSON.stringify(meta, null, 2));
-  const g = spawnSync('python3', [join(HERE, 'grade.py'), dir], { encoding: 'utf8' });
+  // A question (--ask) and a run stopped at the asked step (--stop-on) answer
+  // by their transcript: no grader applies, and none is run.
+  const g = task.ask || meta.stopped_on
+    ? { stdout: task.ask ? 'not graded (a question)' : 'not graded (stopped at the asked step)' }
+    : spawnSync('python3', [join(HERE, 'grade.py'), dir], { encoding: 'utf8' });
   log(`${taskId}-${AGENT}-${n}: ${meta.status}, ${meta.tool_calls} tools, $${meta.cost_usd.toFixed(2)} · ${g.stdout.trim().split('\n').pop()}`);
 }
 
@@ -923,7 +966,7 @@ try {
   await startInspector();
   await warmPlugin();
   TEXTS = await textsGiven();
-  log(`texts ${TEXTS.sha.slice(0, 10)} (tools ${String(TEXTS.tools).slice(0, 8)}, instructions ${String(TEXTS.instructions).slice(0, 8)}, guide ${String(TEXTS.guide).slice(0, 8)}, skill ${String(TEXTS.skill).slice(0, 8)})`);
+  log(`texts ${TEXTS.sha.slice(0, 10)} (tools ${String(TEXTS.tools).slice(0, 8)}, instructions ${String(TEXTS.instructions).slice(0, 8)}, guide ${String(TEXTS.guide).slice(0, 8)}, skill ${String(TEXTS.skill).slice(0, 8)}, kit ${String(TEXTS.kit).slice(0, 8)})`);
   if (INSPECT) {
     for (const f of readdirSync(resolve(INSPECT)).filter((x) => x.endsWith('.pptx') && !x.startsWith('~$')).sort()) {
       const to = join(OUT, f.replace(/\.pptx$/, ''));

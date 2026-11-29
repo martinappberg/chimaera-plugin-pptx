@@ -20,12 +20,15 @@ An existing deck is changed in place, never rebuilt (ids are deck_read's):
     python deck.py layouts academic|path/to/template.potx   # layout names and placeholder idx
 
 add() says on stderr (and in deck.WARNINGS) when a text will not fit its placeholder.
+Every save of a .pptx by a script that imports this module says on stderr that the
+build has not been looked at yet (deck.SAY_SAVED = False turns that off).
 """
 from __future__ import annotations
 
 import copy
 import io
 import math
+import os
 import re
 import sys
 import zipfile
@@ -38,6 +41,7 @@ from pptx.dml.color import RGBColor
 from pptx.enum.chart import (XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION, XL_MARKER_STYLE,
                              XL_TICK_MARK)
 from pptx.enum.dml import MSO_THEME_COLOR
+from pptx.presentation import Presentation as _Deck
 from pptx.enum.shapes import MSO_SHAPE, PP_PLACEHOLDER
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
@@ -284,6 +288,58 @@ def _settle(slide, ph, fit, grown, anchors):
 def _warn(message: str):
     WARNINGS.append(message)
     print(f"deck.py: {message}", file=sys.stderr)
+
+
+SAY_SAVED = True
+
+
+def saved_line(file, slides: int) -> str | None:
+    """What a save says: None for anything but a .pptx file on disk.
+
+    The deck is named by its whole path: a script may run in any folder, and a
+    name relative to that folder could be another deck's name in the workspace.
+    """
+    try:
+        path = os.fspath(file)
+    except TypeError:
+        return None
+    if not isinstance(path, str) or not path.lower().endswith(".pptx"):
+        return None
+    shown = os.path.abspath(path).replace(os.sep, "/")
+    return (f"deck.py: saved {shown}, {slides} slide{'' if slides == 1 else 's'}. Not rendered since this build: "
+            "render it and look before you answer (the PowerPoint plugin's render_slides tool, with the deck's "
+            "path in the workspace; without the plugin, LibreOffice).")
+
+
+def _say_saved():
+    """A deck built or changed by a script passes through no tool that could say
+    it is unseen, so the save says it: once per save, for every script that
+    imports this module (a build with open_theme, a change in place). Saying it
+    never fails a save that worked."""
+    if not getattr(_Deck.save, "_says_saved", False):
+        plain = _Deck.save
+
+        def save(self, file):
+            plain(self, file)
+            try:
+                # Every copy of this module in the process may switch the line off.
+                if sys.stderr is None or not all(g.get("SAY_SAVED", True) for g in save._copies):
+                    return
+                ids = self._element.sldIdLst
+                line = saved_line(file, len(ids) if ids is not None else 0)
+                if line:
+                    print(line, file=sys.stderr)
+            except Exception:  # a gone working folder, a closed stderr: the deck is saved all the same
+                pass
+
+        save._says_saved = True
+        save._copies = []
+        _Deck.save = save
+    if globals() not in _Deck.save._copies:
+        _Deck.save._copies.append(globals())
+
+
+_say_saved()
 
 
 def _copy_chrome(slide, layout_ph, text=None):

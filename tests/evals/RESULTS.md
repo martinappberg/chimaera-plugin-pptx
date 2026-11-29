@@ -1,3 +1,67 @@
+# After 0.3.0: Claude's two misses in the follow-up, looked at step by step, 2026-11-29
+
+What this establishes. Neither miss came from what the follow-up changed. Task f has a cause and a fix that held in every session since: a deck rebuilt by its script passed through no tool that could say "render again", and now the build kit says it. Task n has no cause among the things that changed, and no fix here: typing the SVG by hand after starting the schematic-figure skill is a shortcut Claude on Sonnet takes at draft depth in some sessions, 3 of 9, and it took it again in the confirming run on the new wording. What this does not establish: a rate for either. Six f sessions and nine n sessions are too few.
+
+No agent session was started before the transcripts were read. Then: eight short Claude sessions on Sonnet as probes (four of them stopped at the step that answers the question), and the confirming runs the cadence rule allows, f and n once each, with f once more after the review changed the kit's line. No Codex run: it passed every run of these tasks.
+
+## A correction to the section below
+
+The follow-up's write-up said the two rounds differed in the daemon, "which also offers agents an `update_plan` tool". That was wrong. Both daemons offered it. In the gate's n runs and in the follow-up's, the system prompt, the tool list, the workbench's and the plugin's instructions, the skill list, the task's prompt and the schematic-figure skill's text (8,107 characters) are byte for byte the same, apart from the name of the throwaway folder. The texts #20 changed (links in `deck_edit`'s operation list, in the guide and in the `decks` skill) say nothing about schematics, and the browser wrapper of #18 was never reached: no failing run started the engine, probed for Chrome or saw an error from either.
+
+## The confirming runs
+
+| Task | Result | What happened |
+|---|---|---|
+| f A new deck with one chart, run 1 | pass, $0.26, 28 s | built by script, the kit's line, rendered; one title fix with `deck_edit`, its render line, rendered again |
+| n The skill draws, as shapes, one part on a click | **fail**, $0.20, 25 s | started the skill, read one of its files, typed the SVG by hand; everything else as asked |
+| f, run 2, on the kit's final line | pass, $0.18, 19 s | built by script and rendered in one step, the kit's line, answered |
+
+Runs 1 on texts `5d9382bb42` (tools `95017622`, instructions `c782b6eb`, guide `29f4c8d8`, skills `c74f98e1`, kit `5d5bfe9a`); f run 2 on `dbe281a3c0`, which differs in the kit alone (`df18fd2b`): the review changed how the kit's line names the deck, so f, the task that reads it, ran once more. All three decks opened in PowerPoint with no prompt, were saved and closed, and read back the same.
+
+The n run is a fail by a check this branch adds. As the grader stood it passed: it asked only that a file of the bundled skill was named, and this run read `reference/process.md` before typing its SVG. The task is "the skill draws", so tasks h, n and t now also require that a command ran the skill's `render.mjs`. Re-graded from their files, every earlier run of h, n and t keeps its verdict: all the gate's and the follow-up's passes ran the engine.
+
+## Task n: the skill started, the SVG typed by hand
+
+Where the sessions part: the first step after the skill's text arrives. On that identical input Claude either calls `deck_guide` at once, without loading it, or first loads the plugin's tools by name, which puts `deck_edit`'s whole description in front of it (how an SVG goes on a slide as shapes).
+
+| Session | Texts | First step after the skill | Read the guide before drawing | Drew with |
+|---|---|---|---|---|
+| gate n run 1 | gate | `deck_guide` | yes | the engine |
+| gate n run 2 | gate | `deck_guide` | yes | the engine |
+| follow-up n run 1 | 0.3.0 | loads the tools, plans "Draw SVG schematic" | yes | an SVG typed by hand |
+| follow-up n run 2 | 0.3.0 | loads the tools | yes | an SVG typed by hand |
+| probe 1 | 0.3.0 | `deck_guide` | yes | the engine (stopped as it opened the skill's files) |
+| probe 2 | 0.3.0 | loads the tools, plans "Draw the 3-box schematic as SVG" | yes | the engine (stopped as it wrote `figure.js`) |
+| probe 3 | new | `deck_guide` | yes | the engine (stopped as it wrote `figure.js`) |
+| probe 4 | new | loads the tools | yes | the engine (stopped as it read `render.mjs`) |
+| confirming run | new | loads the tools | **no** | an SVG typed by hand |
+
+- All three sessions that typed the SVG loaded the tools first: 3 of 5 such sessions, against 0 of 4 that called `deck_guide` first. That is a lead, not a finding; with nine sessions it can be chance.
+- All three replies say it themselves, in nearly the same words: "At draft depth I wrote the SVG by hand and skipped the skill's `figure.js` and `check.mjs` gate". Claude read "simple", "three boxes" and "a quick draft is fine (depth=draft)" as leave to skip the engine. The skill's text does not grant that (its draft depth still runs the gate), but it does not say in so many words that a draft is still drawn by `figure.js`.
+- The wording this branch adds to the guide and to the `decks` skill (once the skill is named or started, its engine draws, a quick draft or three boxes too) cannot be said to work. Two probes on it used the engine; the confirming run never opened the guide at all, against the lead text's "before … putting a schematic on a slide: deck_guide", and typed its SVG. The wording stays because it is true and because eight of the nine sessions did read the guide before drawing, two of the three failing ones among them.
+- What would reach every session is the skill's own text, the last thing Claude reads before it decides. The bundled copy is upstream's and is not patched. The suggestion for its authors is in the pull request.
+
+## Task f: a deck rebuilt by its script after the render, not rendered again
+
+In the gate's failing run and in the follow-up's the same thing happened: the deck was built by a script and rendered, Claude then saw a wrong number in its own slide text, changed it in the script with `sed`, built again and answered. Both replies say so ("I haven't re-rendered since"). The rule was not missing: the lead text ("After a change: render_slides, look"), the guide's loop ("Render again") and the skill's checklist ("Render after every change") had all been read. What was missing is a voice at that moment. Of the four f runs of the two rounds, three made a late change: the one made with `deck_edit` was answered with the render line and was rendered; the two made by a script rebuild were answered with an empty shell result and were not.
+
+Changed: the build kit speaks. Every save of a `.pptx` by a script that imports `deck.py` prints one line on stderr, `deck.py: saved /…/booster.pptx, 5 slides. Not rendered since this build: render it and look before you answer (the PowerPoint plugin's render_slides tool, with the deck's path in the workspace; without the plugin, LibreOffice).` That covers a build with `open_theme` and a change in place with python-pptx. The guide's loop and the skill's checklist now say that every build counts, the one after a one-word fix too.
+
+| Session | What it did | Rendered after its last build |
+|---|---|---|
+| probe: f prompt, 1 | one build, the line, render | yes |
+| probe: f prompt, 2 | one build, the line, render | yes |
+| probe: f prompt, 3 | two builds (a text fix before any render), the line each time, render | yes |
+| probe: f prompt, then "change it in your build script and build the deck again" | turn 1: build, render, a title fix with `deck_edit`, render. Turn 2: rebuild from the script, the line, render of the changed slide | yes |
+| confirming run 1 | build, the line, render, a title fix with `deck_edit`, its line, render | yes |
+| confirming run 2 | build and render in one step, the line | yes |
+
+Six of six, against two of four before. None of the plain sessions rebuilt by script after its first render, so none reached the failing step by itself (in two of them a late fix went through `deck_edit` instead); the fourth probe reached it because it was asked to. There Claude sent the render in the same message as the rebuild, before it had read the line, so that probe shows the outcome and not that the line caused it. In probes 1 and 2 Claude first called `render_slides` by its bare name, as the line then printed it, was told there is no such tool, loaded it and rendered; the line was reworded to "the PowerPoint plugin's render_slides tool" after that. The review then found that a file name relative to the script's folder can be another deck's name in the workspace, so the line now names the saved file by its whole path and gives no ready-made call; only confirming run 2 had that last wording.
+
+## How it was run
+
+Same Mac, same harness (`--skill bundled`, Claude Code 2.1.332 on `sonnet`), a debug Chimaera daemon built from chimaera `main` at `a8ac6063`, 18:32 to 18:59 UTC. Probes with `--no-powerpoint`; the n probes with `--stop-on '<svg|render\.mjs|check\.mjs|export default function draw'`, which interrupts the session at the first tool call that either types an SVG or touches the engine. A stopped session is billed, but its cost is not reported, so the cost is known only for the seven sessions that ran to their end: $1.70. Probes 1 and 2 of n ran on the build 0.3.0 was released from (texts `7a60822bac`); everything else on this branch's. The text hash now covers the build kit too, since it speaks to the agent, so the hashes of the confirming runs are not comparable with earlier ones. Runs are in `runs/probe-n-base`, `runs/probe-n-fix`, `runs/probe-f-fix`, `runs/probe-f-rebuild` and `runs/after-0.3.0`.
+
 # Follow-up to the gate (`deck-edit-followup`), 2026-11-29: the render line and links, affected tasks only
 
 What these runs establish: Codex passed all six of its runs (f twice, n twice, the new links task u, and t, which replaces its void gate run). Claude passed u and one run of f. What they do not establish: that the new render line cures what failed in the gate. Claude failed f once more for the same reason, in a way no tool answer can reach (below), and failed n twice for a reason the gate did not show. Eleven runs say little about how often.
@@ -18,7 +82,7 @@ All eleven decks the runs left opened in PowerPoint with no prompt, were saved a
 ## The failures
 
 - **Claude f, run 2: the same failure as in the gate, where no tool answer can reach it.** It built the deck with a script, rendered, changed one figure in the script with `sed` ("12×" to "about 13×"), rebuilt the deck and answered. After the rebuild it called no tool of the plugin at all, so there was no answer in which `check_deck` or `deck_edit` could say that the file had changed since its render. The line this branch adds can only speak when a tool is called; what would reach this case is the texts an agent reads before it starts, which were left as they are.
-- **Claude n, runs 1 and 2: the skill was started and then not used.** Both runs called the schematic-figure skill, stated its assumptions, and then wrote the SVG by hand with one shell command, never opening a file of the skill. The grader's "the schematic-figure skill it read is the bundled copy in the workspace" fails with "none of its files named". In the gate both Claude n runs drew with the skill's engine; the skill's text the agent received is the same in both rounds (8,107 characters). What differs between the rounds: the daemon (`a8ac6063`, which also offers agents an `update_plan` tool, against `80bd51ea`), the link wording in the guide, the `decks` skill and `deck_edit`'s operation list, and the harness's browser wrapper. Which of these, if any, is the cause was not found; no further run was made to find out. Apart from that check both runs did what the task asks: the figure is on the slide as native shapes with a part on a click, written through `deck_edit`, and both rendered after their last change with `builds`, the call the new line gives.
+- **Claude n, runs 1 and 2: the skill was started and then not used.** Both runs called the schematic-figure skill, stated its assumptions, and then wrote the SVG by hand with one shell command, never opening a file of the skill. The grader's "the schematic-figure skill it read is the bundled copy in the workspace" fails with "none of its files named". In the gate both Claude n runs drew with the skill's engine; the skill's text the agent received is the same in both rounds (8,107 characters). What differs between the rounds: the daemon (`a8ac6063`, which also offers agents an `update_plan` tool, against `80bd51ea`), the link wording in the guide, the `decks` skill and `deck_edit`'s operation list, and the harness's browser wrapper. Which of these, if any, is the cause was not found; no further run was made to find out. (Corrected later the same day: both daemons offered `update_plan`, and nothing Claude was given before the step where the rounds part differed. See the section above.) Apart from that check both runs did what the task asks: the figure is on the slide as native shapes with a part on a click, written through `deck_edit`, and both rendered after their last change with `builds`, the call the new line gives.
 
 ## What the runs show of the new line
 

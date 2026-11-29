@@ -170,6 +170,60 @@ def helpers_together(out: Path):
     print("in-place helpers and chart options: ok")
 
 
+def save_says_unseen(out: Path):
+    """A deck a script saves passes through no tool: the save itself says the build is unseen."""
+    import contextlib
+    import io
+    import os
+
+    def said(prs, file, cwd=None):
+        err = io.StringIO()
+        here = os.getcwd()
+        try:
+            if cwd:
+                os.chdir(cwd)
+            with contextlib.redirect_stderr(err):
+                prs.save(file)
+        finally:
+            os.chdir(here)
+        return err.getvalue()
+
+    prs = open_theme("academic")
+    add(prs, "Title", title="T", p1="A. Researcher")
+    add(prs, "Title and Content", title="One", p1=["a"])
+    whole = str((out / "said.pptx").resolve()).replace(os.sep, "/")
+    tail = ("Not rendered since this build: render it and look before you answer (the PowerPoint plugin's "
+            "render_slides tool, with the deck's path in the workspace; without the plugin, LibreOffice).\n")
+    other = tempfile.mkdtemp(prefix="deck-test-other-")
+    deck.SAY_SAVED = True
+    try:
+        # The deck is named by its whole path, wherever the script runs and however it named the file.
+        assert said(prs, "said.pptx", cwd=out) == f"deck.py: saved {whole}, 2 slides. {tail}"
+        assert said(prs, str(out.resolve() / "said.pptx"), cwd=other).startswith(f"deck.py: saved {whole}, 2 slides.")
+        # A change in place by plain python-pptx says it too: the script imports this module.
+        again = Presentation(str(out / "said.pptx"))
+        assert f"saved {whole}, 2 slides" in said(again, Path("said.pptx"), cwd=out)
+        # Not a deck on disk: nothing. One line per save.
+        assert said(prs, io.BytesIO()) == "" and deck.saved_line("theme.potx", 1) is None
+        assert said(prs, "said.pptx", cwd=out).count("\n") == 1
+        # Saying it never fails a save that worked: a closed stderr, no stderr at all.
+        real = sys.stderr
+        closed = io.StringIO()
+        closed.close()
+        for err in (closed, None):
+            sys.stderr = err
+            try:
+                prs.save(str(out / "said.pptx"))
+            finally:
+                sys.stderr = real
+        deck.SAY_SAVED = False
+        assert said(prs, "said.pptx", cwd=out) == ""
+    finally:
+        deck.SAY_SAVED = False
+        shutil.rmtree(other, ignore_errors=True)
+    print("a save says the build is unseen: ok")
+
+
 def render(path: Path) -> int:
     subprocess.run([SOFFICE, "--headless", f"-env:UserInstallation=file://{path.parent.resolve()}/lo-profile",
                     "--convert-to", "pdf", "--outdir", str(path.parent), str(path)],
@@ -216,6 +270,7 @@ def template_and_made_theme(out: Path):
 
 
 def main(argv):
+    deck.SAY_SAVED = False  # the builds below are looked at by this script; save_says_unseen turns it on
     out = Path(argv[0]) if argv else Path(tempfile.mkdtemp(prefix="deck-test-"))
     out.mkdir(parents=True, exist_ok=True)
     for theme in themekit.THEMES:
@@ -229,6 +284,7 @@ def main(argv):
         print(f"{theme}: ok  {made}" + (f"  ({pages} pages rendered)" if pages else "  (LibreOffice not found)"))
     helpers_together(out)
     template_and_made_theme(out)
+    save_says_unseen(out)
 
 
 if __name__ == "__main__":

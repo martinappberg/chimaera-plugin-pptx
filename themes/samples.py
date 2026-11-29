@@ -197,6 +197,7 @@ def main(argv):
     scripts = Path(argv[argv.index("--scripts") + 1]) if "--scripts" in argv else SCRIPTS
     sys.path.insert(0, str(scripts))
     import deck  # noqa: E402
+    deck.SAY_SAVED = False  # samples for the repository, not a deck an agent answers about
     sys.path.insert(0, str(SCRIPTS))
     import themekit  # noqa: E402  (the stand-in picture; always the current one)
     themes = [a for a in argv[1:] if not a.startswith("--") and a != str(scripts)] or sorted(

@@ -25,6 +25,8 @@ The same repository is a Claude Code and Codex marketplace with one plugin, `dec
 
 An agent meets this plugin through four texts: the paragraph the host puts at the head of its MCP instructions (`INSTRUCTIONS` in `src/plugin.rs`), the tool descriptions, the guide `deck_guide` returns (`src/guide.md`), and the `decks` skill. The paragraph has under 1 KB: in a chat the host shares the lead of its instructions between its own plan text and every plugin's paragraph, Claude Code keeps only the first 4 KB of a server's instructions, and a longer paragraph is moved behind the host's text where Claude never reads it (a test holds the size). So the paragraph says which tool reads, shows, checks and changes a deck and the rules that protect a person's work (change in place with `deck_edit`, only what was asked; your changes queue while PowerPoint has the deck open; keep what changed since your last look), and sends the agent to `deck_guide` for the rest, including which of the other deck tools an agent may have (a generic pptx skill, science-presentation, schematic-figure, Manimble) is the right one when.
 
+Two more places speak at the moment a deck has changed and not been looked at: a written `deck_edit` answer and `check_deck` end with the `render_slides` call to make, and the build kit `deck.py` prints one such line on stderr each time a script saves a `.pptx` (a deck built or rebuilt by a script passes through no tool that could say it).
+
 `tests/evals/` runs real agents (Claude Code, Codex) against those texts through an isolated daemon and grades what they did. Billed, by hand, never in CI: [tests/evals/README.md](tests/evals/README.md), results in [tests/evals/RESULTS.md](tests/evals/RESULTS.md).
 
 ## Build

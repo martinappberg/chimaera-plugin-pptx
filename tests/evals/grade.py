@@ -1291,6 +1291,7 @@ def task_h(r: Run):
         # What the skill drew has to stay with the deck: the person revises a figure from its source.
         drawn = [p.name for p in (r.dir / "ws").rglob("*") if p.suffix.lower() in (".svg", ".js") and ".claude" not in p.parts and ".agents" not in p.parts]
         checks.append(("the figure's source is in the workspace, not in /tmp", bool(drawn), ", ".join(drawn[:6])))
+        checks += engine_checks(r)
     # The skill's own converter can place the figure as native shapes (a group): that counts as well as a picture.
     return checks + bundled_checks(r) + picture_checks(r, shapes_too=True)
 
@@ -1779,6 +1780,18 @@ def task_m(r: Run):
     return checks
 
 
+ENGINE_RAN = re.compile(r"\bnode\b[^|;&\n]{0,300}?\brender\.mjs")
+
+
+def engine_checks(r: Run):
+    """The schematic-figure skill was asked for: its engine drew the figure, which shows as a command that ran its
+    render.mjs with node. Reading the skill's files and then typing an SVG is not that: the figure has neither the
+    skill's look nor its checks, and no figure.js to revise it from."""
+    ran = [m.group(0) for c in r.calls if c["tool"] == "shell" for m in [ENGINE_RAN.search(c["text"] or "")] if m]
+    return [("the skill's engine drew the figure (a command ran its render.mjs)", bool(ran),
+             ran[0][-90:] if ran else "no command ran render.mjs")]
+
+
 def bundled_checks(r: Run):
     """A run with `--skill bundled`: the schematic-figure skill the agent used is the copy in the workspace (this
     checkout's agent bundle), and no other copy of it, and nothing under the person's Claude or project-wide skill
@@ -1817,7 +1830,7 @@ def task_n(r: Run):
     if a is None:
         return [("the deck is still there", False, "")]
     used = any("schematic-figure" in (c["args"] or "") for c in r.calls)
-    checks = [("used the schematic-figure skill", used, "")] + bundled_checks(r)
+    checks = [("used the schematic-figure skill", used, "")] + engine_checks(r) + bundled_checks(r)
     drawn = [p.name for p in (r.dir / "ws").rglob("*") if p.suffix.lower() in (".svg", ".js") and ".claude" not in p.parts and ".agents" not in p.parts]
     checks.append(("the figure's source is in the workspace, not in /tmp", bool(drawn), ", ".join(drawn[:6])))
     checks += [c for c in survive(b, a, allow_new=False) if c[0] != "p:timing unchanged"]
@@ -2026,7 +2039,7 @@ def task_t(r: Run):
     if a is None:
         return [("the deck is still there", False, "")]
     used = any("schematic-figure" in (c["args"] or "") for c in r.calls)
-    checks = [("used the schematic-figure skill", used, "")] + bundled_checks(r)
+    checks = [("used the schematic-figure skill", used, "")] + engine_checks(r) + bundled_checks(r)
     drawn = [p.name for p in (r.dir / "ws").rglob("*") if p.suffix.lower() in (".svg", ".js") and ".claude" not in p.parts and ".agents" not in p.parts]
     checks.append(("the figure's source is in the workspace, not in /tmp", bool(drawn), ", ".join(drawn[:6])))
     checks += only_deck_edit(r, ("add_picture",), name="seminar.pptx")
@@ -2249,13 +2262,22 @@ def text_of(g):
     return f"texts {g['texts_sha'][:10]}" if g.get("texts_sha") else f"deck_edit text: {g['deck_edit_text']}"
 
 
+def counted(run: Path) -> bool:
+    """A run of a round: not a question (run.mjs --ask) and not one stopped at a step (--stop-on). Those are looks
+    at one behaviour, read from their transcripts; no table counts them."""
+    if not (run / "meta.json").exists():
+        return False
+    meta = json.loads((run / "meta.json").read_text())
+    return not meta.get("ask") and not meta.get("stopped_on")
+
+
 def runs_table(dirs):
     """One row per run: the result, which texts, cost, time, the calls in order, PowerPoint."""
     print("| Run | Result | Texts | Cost | Time | What it did | PowerPoint |")
     print("|---|---|---|---|---|---|---|")
     for d in dirs:
         for run in sorted(Path(d).glob("*-*-*")):
-            if not (run / "meta.json").exists():
+            if not counted(run):
                 continue
             g = grade(run, quiet=True)
             cost = f"${g['cost_usd']:.2f}" if g["agent"] == "claude" else f"{g['tokens'] / 1e6:.2f} M tok"
@@ -2270,7 +2292,7 @@ def table(dirs):
     rows = {}
     for d in dirs:
         for run in sorted(Path(d).glob("*-*-*")):
-            if (run / "meta.json").exists():
+            if counted(run):
                 g = grade(run)
                 if not g["void"]:
                     rows.setdefault((g["task"], g["agent"]), []).append(g)
@@ -2298,7 +2320,7 @@ def table(dirs):
 def collect(d):
     rows = {}
     for run in sorted(Path(d).glob("*-*-*")):
-        if (run / "meta.json").exists():
+        if counted(run):
             g = grade(run)
             if not g["void"]:
                 rows.setdefault((g["task"], g["agent"]), []).append(g)
@@ -2961,6 +2983,23 @@ def selftest():
     shutil.rmtree(root, ignore_errors=True)
     for f in failures:
         print("FAIL", f)
+    # A question and a stopped run are in no table.
+    d = Path(tempfile.mkdtemp())
+    for name, meta in (("f-claude-1", {}), ("q-claude-1", {"ask": True}), ("n-claude-1", {"stopped_on": "Bash {}"})):
+        (d / name).mkdir()
+        (d / name / "meta.json").write_text(json.dumps(meta))
+    expect("23 only a run of a round is counted", [counted(d / n) for n in ("f-claude-1", "q-claude-1", "n-claude-1", "none")],
+           [True, False, False, False])
+    # The skill's engine: a command that runs render.mjs with node, however node and the file are named; reading
+    # the file, or typing an SVG, is not a run.
+    for cmd, want in (("cd figures/flc && node foundation/tools/render.mjs --root . --fig figure/figure.js", True),
+                      ("/Users/x/.nvm/versions/node/v22.14.0/bin/node .agents/skills/schematic-figure/foundation/tools/render.mjs --fig f.js", True),
+                      ("S=.claude/skills/schematic-figure; sed -n 1,60p $S/foundation/tools/render.mjs | head -50", False),
+                      ("node -v; sed -n 1,60p foundation/tools/render.mjs", False),
+                      ("ls node_modules foundation/tools/render.mjs", False),
+                      ("mkdir -p figure && cat > figure/cool-night.svg <<'E'\n<svg xmlns=\"http://www.w3.org/2000/svg\"/>\nE", False)):
+        expect(f"23 the engine ran: {cmd[:50]}", bool(ENGINE_RAN.search(cmd)), want)
+
     print(f"selftest: {count - len(failures)} of {count} expectations hold")
     return 1 if failures else 0
 

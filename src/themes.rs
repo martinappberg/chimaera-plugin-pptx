@@ -121,9 +121,9 @@ pub const LAYOUTS: &str = include_str!("../themes/layouts.json");
 pub const DECK_PY: &str = include_str!("../agent/skills/decks/scripts/deck.py");
 pub const THEMEKIT_PY: &str = include_str!("../agent/skills/decks/scripts/themekit.py");
 
-/// Bumped when a theme's files change, so a copy written to the output
-/// folder by an older version is replaced.
-pub const VERSION: &str = "4";
+/// Bumped when a theme's files or the scripts beside them change, so a copy
+/// written to the output folder by an older version is replaced.
+pub const VERSION: &str = "5";
 
 pub fn find(name: &str) -> Option<&'static Theme> {
     let want = name.trim().to_ascii_lowercase();
