@@ -1382,6 +1382,9 @@ pub fn box_arg(a: &Value, key: &str) -> Result<pptx::Rect, Fail> {
 enum Touch {
     /// The shape's text.
     Text(ShapeRef),
+    /// Paragraphs added to the shape's text: only that the shape is still
+    /// there (a person's change to its other paragraphs stands beside them).
+    Append(ShapeRef),
     /// Its box.
     Box(ShapeRef),
     /// Its name.
@@ -1414,6 +1417,7 @@ fn op_fn(name: &str) -> Option<Run> {
         "set_notes" => slides::set_notes,
         "morph_from" => slides::morph_from,
         "set_text" => shapes::set_text,
+        "format_text" => shapes::format_text,
         "set_box" => shapes::set_box,
         "rename" => shapes::rename,
         "delete_shape" => shapes::delete_shape,
@@ -1430,6 +1434,14 @@ fn op_fn(name: &str) -> Option<Run> {
     })
 }
 
+/// One operation run by its name (tests).
+#[cfg(test)]
+pub fn apply_one(cx: &mut Cx, op: &Value) -> Result<Done, Fail> {
+    let run = op_fn(op["op"].as_str().unwrap_or(""))
+        .ok_or_else(|| Fail::Bad("no such operation".into()))?;
+    run(cx, op)
+}
+
 /// Every operation's name, for the error that lists them.
 pub const OPS: &[&str] = &[
     "add_slide",
@@ -1439,6 +1451,7 @@ pub const OPS: &[&str] = &[
     "hide_slide",
     "set_notes",
     "set_text",
+    "format_text",
     "set_box",
     "rename",
     "delete_shape",
@@ -1462,7 +1475,22 @@ fn touches(cx: &Cx, name: &str, a: &Value) -> Vec<Touch> {
         "delete_slide" => one(slide("slide").map(Touch::Slide)),
         "hide_slide" => one(slide("slide").map(Touch::Hidden)),
         "set_notes" => one(slide("slide").map(Touch::Notes)),
-        "set_text" => one(shape().map(Touch::Text)),
+        "set_text" => {
+            let Some(r) = shape() else {
+                return Vec::new();
+            };
+            let appends = a["insert"] == Value::Bool(true)
+                || (a["cell"].is_null()
+                    && a["para"].as_u64().is_some_and(|n| {
+                        shapes::para_count(cx, &r).is_some_and(|c| c > 0 && n as usize == c + 1)
+                    }));
+            vec![if appends {
+                Touch::Append(r)
+            } else {
+                Touch::Text(r)
+            }]
+        }
+        "format_text" => one(shape().map(Touch::Text)),
         "set_box" => one(shape().map(Touch::Box)),
         "rename" => one(shape().map(Touch::Name)),
         "move_slide" => one(slide("slide").map(Touch::Order)),
@@ -1673,6 +1701,7 @@ fn conflict(seen: &Snapshot, now: &Snapshot, t: &Touch) -> Option<String> {
                 None
             }
         }),
+        Touch::Append(r) => shape(r, &|_, _| None),
         Touch::Box(r) => shape(r, &|a, b| {
             (a.rect != b.rect || ShapeSnap::rotated(a, b)).then(|| {
                 format!(

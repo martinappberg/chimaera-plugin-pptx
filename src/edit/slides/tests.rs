@@ -499,7 +499,7 @@ fn a_slide_with_a_picture_table_chart_and_animation_is_duplicated() {
     .unwrap();
     assert_eq!(
         d.line,
-        "slide 257 added at position 2, a copy of slide 256 (1 chart copied with its own data workbook)"
+        "slide 257 added at position 2, a copy of slide 256 WITH its animation (6 clicks) (keep_animation: false makes a copy without them) (1 chart copied with its own data workbook)"
     );
     assert_eq!(ids(&pkg), vec![256, 257]);
     assert_eq!(
@@ -583,7 +583,7 @@ fn duplicate_goes_where_it_is_told_and_copies_notes() {
     .unwrap();
     assert_eq!(
         d.line,
-        "slide 260 added at position 5, a copy of slide 257 (notes copied)"
+        "slide 260 added at position 5, a copy of slide 257 WITH its animation (2 clicks) (keep_animation: false makes a copy without them) (notes copied)"
     );
     assert_eq!(ids(&pkg), vec![256, 257, 258, 259, 260]);
     assert_eq!(sections(&pkg), vec![vec![256, 257], vec![258, 259, 260]]);

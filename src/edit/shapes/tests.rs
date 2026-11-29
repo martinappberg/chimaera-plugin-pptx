@@ -200,7 +200,7 @@ fn set_text_on_one_paragraph_and_the_from_check() {
     assert!(g.contains("First point / Middle / Third point"), "{g}");
     gone(
         &mut pkg,
-        json!({"op": "set_text", "shape": "256/3", "para": 4, "text": "x"}),
+        json!({"op": "set_text", "shape": "256/3", "para": 5, "text": "x"}),
     );
     let b = bad(
         &mut pkg,
@@ -759,7 +759,7 @@ fn add_text_makes_a_text_box_as_powerpoint_does() {
         json!({"size": 401}),
         json!({"color": "red"}),
         json!({"color": "12345"}),
-        json!({"align": "justify"}),
+        json!({"align": "middle"}),
         json!({"bold": "yes"}),
         json!({"name": ""}),
     ] {

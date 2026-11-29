@@ -2,6 +2,9 @@
 //! simple table. Each one splices the slide's XML: what lies outside the
 //! shape's span (or the one element a change touches) stays byte for byte.
 
+mod format;
+#[cfg(test)]
+mod format_tests;
 mod new;
 #[cfg(test)]
 mod tests;
@@ -20,7 +23,10 @@ use super::{
 use crate::read;
 use crate::timing;
 
+pub use format::format_text;
+pub(crate) use format::{apply as format_apply, now_words, Fmt};
 pub use new::{add_table, add_text};
+pub(crate) use text::para_count;
 pub use text::set_text;
 
 /// A shape's name: what PowerPoint's selection pane takes.

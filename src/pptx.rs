@@ -88,7 +88,7 @@ pub enum Kind {
     Group,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Run {
     pub text: String,
     /// Points.
@@ -100,18 +100,90 @@ pub struct Run {
     /// `tx1` when nothing sets one.
     pub clr: Option<Clr>,
     pub bold: bool,
+    pub italic: bool,
+    /// Underlined (any `u` but `none`).
+    pub underline: bool,
     /// Its colour is the shape's style's (`fontRef`) untouched: nothing on
     /// the run or in the shape's own list style sets one.
     pub themed: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Para {
     pub level: u32,
     pub runs: Vec<Run>,
     /// Its spacing in absolute units, resolved through the list styles:
     /// what grows with a held grow.
     pub spacing: Spacing,
+    /// Its bullet, resolved through the list styles (none when nothing
+    /// says one).
+    pub bullet: Bullet,
+    /// The bullet is set on the paragraph itself (`a:pPr`), not inherited.
+    pub bullet_own: bool,
+    /// Its alignment as written (`l`, `ctr`, `r`, `just`, …), resolved;
+    /// `l` when nothing says one.
+    pub align: String,
+    /// Its own `a:pPr` sets `marL` or `indent`.
+    pub own_indent: bool,
+    /// The paragraph itself sets its alignment, or a run of it bold,
+    /// italic or underline on: a look of its own, not its layout's.
+    pub own_look: bool,
+    /// The first line's indent resolved (`indent`, EMU; negative hangs).
+    pub indent: i64,
+}
+
+/// A paragraph's bullet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Bullet {
+    #[default]
+    None,
+    /// `a:buChar`: the character (bounded).
+    Char(String),
+    /// `a:buAutoNum`: its type (`arabicPeriod`, …).
+    Number(String),
+    /// `a:buBlip`: a picture.
+    Picture,
+}
+
+/// What a paragraph properties element (`a:pPr`, `a:lvl1pPr`) says of the
+/// paragraph's look, each optional: bullet and alignment.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParaProps {
+    pub bullet: Option<Bullet>,
+    pub algn: Option<String>,
+}
+
+impl ParaProps {
+    pub fn of(n: Node) -> ParaProps {
+        let bullet = n.children().filter(|c| c.is_element()).find_map(|c| {
+            Some(match c.tag_name().name() {
+                "buNone" => Bullet::None,
+                "buChar" => {
+                    Bullet::Char(c.attribute("char").unwrap_or("").chars().take(4).collect())
+                }
+                "buAutoNum" => Bullet::Number(
+                    c.attribute("type")
+                        .unwrap_or("arabicPeriod")
+                        .chars()
+                        .take(24)
+                        .collect(),
+                ),
+                "buBlip" => Bullet::Picture,
+                _ => return None,
+            })
+        });
+        ParaProps {
+            bullet,
+            algn: n.attribute("algn").map(|a| a.chars().take(12).collect()),
+        }
+    }
+
+    fn under(self, more: &ParaProps) -> ParaProps {
+        ParaProps {
+            bullet: self.bullet.or_else(|| more.bullet.clone()),
+            algn: self.algn.or_else(|| more.algn.clone()),
+        }
+    }
 }
 
 /// A paragraph's lengths that are absolute (not percentages): margin and
@@ -250,6 +322,9 @@ pub struct Guard {
     pub cells: Option<u64>,
     /// Its text's run formatting, hashed (`format_digest`).
     pub format: Option<u64>,
+    /// Its paragraphs' own level, alignment and bullet, hashed
+    /// (`para_digest`).
+    pub paras: Option<u64>,
     /// A picture's image part (`a:blip@r:embed`, resolved).
     pub image: Option<String>,
     /// That part's size and CRC-32 as the package lists them.
@@ -824,8 +899,12 @@ struct RunStyle {
     color: Option<Rgb>,
     clr: Option<Clr>,
     bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
     /// A level's paragraph spacing (list styles only).
     sp: Spacing,
+    /// A level's bullet and alignment (list styles only).
+    pp: ParaProps,
 }
 
 impl RunStyle {
@@ -841,7 +920,10 @@ impl RunStyle {
             color: colors.solid(n),
             clr: solid_clr(n),
             bold: n.attribute("b").map(|b| b == "1" || b == "true"),
+            italic: n.attribute("i").map(|b| b == "1" || b == "true"),
+            underline: n.attribute("u").map(|u| u != "none"),
             sp: Spacing::default(),
+            pp: ParaProps::default(),
         }
     }
 
@@ -852,7 +934,10 @@ impl RunStyle {
             color: self.color.or(more.color),
             clr: self.clr.or_else(|| more.clr.clone()),
             bold: self.bold.or(more.bold),
+            italic: self.italic.or(more.italic),
+            underline: self.underline.or(more.underline),
             sp: self.sp.under(&more.sp),
+            pp: self.pp.under(&more.pp),
         }
     }
 }
@@ -1027,6 +1112,7 @@ fn list_style(n: Option<Node>, colors: &Colors) -> ListStyle {
             .map(|d| RunStyle::from_rpr(d, colors))
             .unwrap_or_default();
         st.sp = Spacing::of(lvl);
+        st.pp = ParaProps::of(lvl);
         out.insert(level, st);
     }
     out
@@ -1034,8 +1120,9 @@ fn list_style(n: Option<Node>, colors: &Colors) -> ListStyle {
 
 // ---- shapes in a part ----
 
-/// A paragraph as declared: level, own spacing, runs with their own style.
-type RawPara = (u32, Spacing, Vec<(String, RunStyle)>);
+/// A paragraph as declared: level, own spacing, own bullet and alignment
+/// (and whether it sets its own indent), runs with their own style.
+type RawPara = (u32, Spacing, (ParaProps, bool), Vec<(String, RunStyle)>);
 
 /// A shape as a part declares it, before inheritance.
 #[derive(Debug, Clone)]
@@ -1320,8 +1407,13 @@ fn raw_shapes_in(
                         _ => {}
                     }
                 }
-                let sp = child(p, "pPr").map(Spacing::of).unwrap_or_default();
-                paras.push((level, sp, runs));
+                let ppr = child(p, "pPr");
+                let sp = ppr.map(Spacing::of).unwrap_or_default();
+                let pp = ppr.map(ParaProps::of).unwrap_or_default();
+                let own_indent = ppr.is_some_and(|x| {
+                    x.attribute("marL").is_some() || x.attribute("indent").is_some()
+                });
+                paras.push((level, sp, (pp, own_indent), runs));
             }
         }
         let sp_pr = child(n, "spPr");
@@ -1429,9 +1521,11 @@ fn guard_of(n: Node, elem: &str, frame: Option<&str>, body: Option<Node>) -> Gua
             }
             g.cells = Some(h.0);
             g.format = Some(format_digest(bodies().flat_map(|b| children(b, "p"))));
+            g.paras = Some(para_digest(bodies().flat_map(|b| children(b, "p"))));
         }
     } else if let Some(b) = body {
         g.format = Some(format_digest(children(b, "p")));
+        g.paras = Some(para_digest(children(b, "p")));
     }
     if elem == "pic" {
         g.image = path(n, &["blipFill", "blip"])
@@ -1556,6 +1650,45 @@ fn format_digest<'a, 'i: 'a>(paras: impl Iterator<Item = Node<'a, 'i>>) -> u64 {
             h.num(k);
             h.num(n);
         }
+    }
+    h.0
+}
+
+/// The paragraphs' own properties `deck_edit` sets, as one number: level,
+/// alignment and bullet as each paragraph's `a:pPr` writes them; a level 0
+/// or a left alignment written out is the same as none (a save may write
+/// either), and indents are left out (PowerPoint writes them with bullets).
+fn para_digest<'a, 'i: 'a>(paras: impl Iterator<Item = Node<'a, 'i>>) -> u64 {
+    let mut h = Fnv::new();
+    for p in paras {
+        h.byte(b'\n');
+        let Some(ppr) = child(p, "pPr") else {
+            continue;
+        };
+        if let Some(l) = ppr.attribute("lvl").filter(|l| *l != "0") {
+            h.str("lvl=");
+            h.str(l);
+            h.byte(0);
+        }
+        if let Some(a) = ppr.attribute("algn").filter(|a| *a != "l") {
+            h.str("algn=");
+            h.str(a);
+            h.byte(0);
+        }
+        match ParaProps::of(ppr).bullet {
+            None => {}
+            Some(Bullet::None) => h.str("buNone"),
+            Some(Bullet::Char(c)) => {
+                h.str("buChar=");
+                h.str(&c);
+            }
+            Some(Bullet::Number(t)) => {
+                h.str("buAutoNum=");
+                h.str(&t);
+            }
+            Some(Bullet::Picture) => h.str("buBlip"),
+        }
+        h.byte(0);
     }
     h.0
 }
@@ -1859,7 +1992,7 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 Some("title" | "ctrTitle")
             );
             let mut paras = Vec::new();
-            for (level, own_sp, runs) in &s.paras {
+            for (level, own_sp, (own_pp, own_indent), runs) in &s.paras {
                 let lvl = level + 1;
                 let mut chain = RunStyle::default();
                 if let Some(st) = s.lst.get(&lvl) {
@@ -1891,7 +2024,11 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                     .lst
                     .get(&lvl)
                     .is_some_and(|st| st.color.is_some() || st.clr.is_some());
-                let runs = runs
+                let own_look = own_pp.algn.is_some()
+                    || runs.iter().any(|(_, r)| {
+                        r.bold == Some(true) || r.italic == Some(true) || r.underline == Some(true)
+                    });
+                let runs: Vec<Run> = runs
                     .iter()
                     .map(|(text, own)| {
                         // The style's text colour, and one of the theme's.
@@ -1925,14 +2062,24 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                                 })
                             }),
                             bold: st.bold.unwrap_or(false),
+                            italic: st.italic.unwrap_or(false),
+                            underline: st.underline.unwrap_or(false),
                             themed,
                         }
                     })
                     .collect();
+                let pp = own_pp.clone().under(&chain.pp);
+                let spacing = own_sp.under(&chain.sp);
                 paras.push(Para {
                     level: *level,
                     runs,
-                    spacing: own_sp.under(&chain.sp),
+                    spacing,
+                    bullet: pp.bullet.unwrap_or_default(),
+                    bullet_own: own_pp.bullet.is_some(),
+                    align: pp.algn.unwrap_or_else(|| "l".into()),
+                    own_indent: *own_indent,
+                    own_look,
+                    indent: spacing.indent.unwrap_or(0),
                 });
             }
             // The paint: its own, else its layout's or master's placeholder's;

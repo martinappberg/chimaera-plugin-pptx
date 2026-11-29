@@ -562,7 +562,7 @@ struct Body {
 
 /// `queued`: the edit is not written yet; timelines are as it will leave
 /// them once applied.
-fn body(applied: &Applied, after: &Deck, queued: bool) -> Body {
+fn body(applied: &Applied, after: &Deck, queued: bool, path: &str) -> Body {
     let mut b = Body {
         text: String::new(),
         done: Vec::new(),
@@ -607,6 +607,12 @@ fn body(applied: &Applied, after: &Deck, queued: bool) -> Body {
         }
         for l in lines {
             b.text.push_str(&format!("  {l}\n"));
+        }
+        if s.timeline.clicks() > 0 {
+            b.text.push_str(&format!(
+                "  See each click: render_slides {{\"path\": {}, \"builds\": \"id:{id}\"}}\n",
+                crate::timing::quote(path)
+            ));
         }
     }
     b
@@ -829,7 +835,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                 ));
             }
         };
-        let b = body(&applied, &after, false);
+        let b = body(&applied, &after, false, path);
         let n = b.done.len();
         if dry {
             told(h);
@@ -878,7 +884,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                     why,
                 },
                 &block,
-                &body(&applied, &after, true),
+                &body(&applied, &after, true, path),
             );
         }
         let key = crate::plugin::key(path);
@@ -925,7 +931,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                                 why: Why::Held(by),
                             },
                             &block,
-                            &body(&applied, &after, true),
+                            &body(&applied, &after, true, path),
                         );
                     }
                     Err(e) => {
@@ -1096,7 +1102,7 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
             ))
         }
     };
-    let b = body(&applied, &after, false);
+    let b = body(&applied, &after, false, path);
     // What is listed is what is counted (`create` is one of the lines).
     let n = b.done.len();
     if dry {
@@ -1711,7 +1717,7 @@ fn replay_one(
             Ok(d) => d,
             Err(e) => return One::Failed(format!("the result did not read back: {e}")),
         };
-        let b = body(&applied, &after, false);
+        let b = body(&applied, &after, false, path);
         let changes = pkg.changes();
         let after_snap = Box::new(Snapshot::of(&after, &loaded.stamp));
         if changes.is_empty() {
@@ -2144,19 +2150,20 @@ pub fn status_action(
 /// One line per operation, with its arguments: the agent's reference.
 /// Kept in one place so it can follow the operations as they are built.
 pub const OP_LINES: &str = "\
-add_slide {layout, after?, title?, body?, texts?, notes?}: a new slide from a layout of this deck, by its name, with the layout's placeholders (not date, footer or slide number); after: a slide id, \"start\" or \"end\" (default); title fills the title placeholder, body the first body, content or subtitle one; texts: {\"<placeholder idx>\": text}; a text is a string (\\n between paragraphs) or a list of paragraphs, each a string or {\"text\", \"level\"} (level 0 to 8, 0 the first); the answer names the new slide's id and its placeholders' ids.
-duplicate_slide {slide, after?}: a copy (right after it by default) with its own notes and a copy of each chart's workbook; pictures are shared; shapes keep their ids and names, so Morph pairs them.
+add_slide {layout, after?, title?, body?, texts?, notes?}: a new slide from a layout of this deck, by its name, with the layout's placeholders (not date, footer or slide number); after: a slide id, \"start\" or \"end\" (default); title fills the title placeholder, body the first body, content or subtitle one; texts: {\"<placeholder idx>\": text}; a text is a string (\\n between paragraphs) or a list of paragraphs, each a string or {\"text\", \"level\", …} with format_text's properties (level 0 to 8, 0 the first); the answer names the new slide's id and its placeholders' ids. A deck whose only layout is Blank: add_slide \"Blank\", then add_text with bullets.
+duplicate_slide {slide, after?, keep_animation?}: a copy (right after it by default) with its own notes and a copy of each chart's workbook; pictures are shared; shapes keep their ids and names, so Morph pairs them; it keeps the source's animation and transition unless keep_animation: false (for a slide of new content).
 delete_slide {slide}: with its notes, and out of its sections and custom shows; refused while another slide links to it.
 move_slide {slide, after}: after a slide id, \"start\" or \"end\".
 hide_slide {slide, hidden?}: hidden (default true), or false to show it again.
 set_notes {slide, text}: the speaker notes, a text as in add_slide (\"\" clears them).
 morph_from {slide, pair?, duration?, after?}: a copy of the slide (right after it by default) with a Morph transition, duration in seconds (default 2); pair: shape ids on the slide to pair by !! names on both slides; shapes that share a name always get them; change the copy in the same call through \"@n/<shape id>\".
-set_text {shape, text, para?, from?, cell?}: the shape's text (a text as in add_slide), or only paragraph para (1-based, one paragraph), or a table cell: [row, col] (1-based); paragraph i keeps old paragraph i's formatting (added ones take the last one's); from: the text you read, checked first; a chart's text is refused.
+set_text {shape, text, para?, insert?, from?, cell?}: the shape's text (a text as in add_slide), or only paragraph para (1-based, one paragraph), or a table cell: [row, col] (1-based); paragraph i keeps old paragraph i's formatting (added ones take the last one's); insert: true puts the text's paragraphs before paragraph para, para = count + 1 appends (so does para = count + 1 without insert): the other paragraphs stay as they are, so add a bullet this way, never by retyping the shape; from: the text you read (with insert, of paragraph para, or the last one when appending), checked first; a chart's text is refused.
+format_text {shape, paras?, cell?, text?, bullets?, level?, align?, bold?, italic?, underline?, size?, color?, line_spacing?, space_before?, space_after?}: formatting only, the words stay; paras: 2, \"2-4\" or a list (1-based; all when left out); text: the words in each paragraph whose bold, italic, underline, size or color change (the first time they occur); bullets: \"none\", \"layout\" (back to the layout's), \"number\" or one character (\"•\", \"–\"); level 0 to 8; align: left, center, right, justify; bold, italic, underline: true or false; size: points; color: text1, text2, background1, background2, accent1 to accent6 or six hex digits; line_spacing: a multiple (1.2); space_before, space_after: points.
 set_box {shape, x?, y?, w?, h?, rot?}: at least one; inches as deck_read prints them, rot in degrees; a shape in a group is refused (move the group).
 rename {shape, to}.
 delete_shape {shape}: a group with what it holds; the effects that target it go too.
 z_order {shape, to}: front, back, forward or backward, within its slide or group.
-add_text {slide, box, text, name?, size?, bold?, italic?, color?, align?}: a text box; text as in add_slide; size in points (1 to 400); bold, italic: true or false; color: six hex digits (\"1F4E79\"); align: left, center or right.
+add_text {slide, box, text, name?, size?, bold?, italic?, underline?, color?, align?, bullets?}: a text box; text as in add_slide (paragraph objects take format_text's properties); size in points (1 to 400); bold, italic, underline: true or false; color as in format_text; align: left, center, right or justify; bullets as in format_text, for every paragraph: a list gets real bullets, never typed \"• \".
 add_table {slide, box, rows, header?, name?}: rows: lists of cell texts (50 rows, 20 columns at most; short rows are padded); header (default true) styles the first row as a header.
 add_picture {slide, file, box | placeholder, fit?, name?, alt?}: a PNG, JPEG or SVG from the workspace, in a box or in an empty picture, content or body placeholder (\"257/4\"); fit: contain (default, all of it inside) or cover (fills, cropped); alt: alt text; an SVG is stored with a PNG fallback: the PNG beside it with the same name, else one LibreOffice makes (the call waits for it).
 replace_picture {shape, file}: a picture's file (or a shape filled with a picture, PNG or JPEG only); place, size, crop, name, animation and Morph pairing stay.
@@ -3505,6 +3512,7 @@ mod tests {
             .skip(1)
             .take_while(|l| l.starts_with("  "))
             .map(|l| l.trim().to_string())
+            .filter(|l| !l.starts_with("See each click: "))
             .collect()
     }
 
@@ -3559,6 +3567,10 @@ mod tests {
         assert!(on(src, "5") > 0);
         assert_eq!(on(copy, "5"), 0);
         assert_eq!(timeline_in(&t, 258), read::timeline_lines(copy));
+        assert!(
+            t.contains("  See each click: render_slides {\"path\": \"talk.pptx\", \"builds\": \"id:258\"}\n"),
+            "{t}"
+        );
         // The picture's bytes, in place.
         assert_eq!(media_with(&f, ".png", &png(300, 220)).len(), 1);
         let after_one = f.parts(PATH);
