@@ -16,6 +16,7 @@ harness's part)" that fails makes the run INVALID: it says nothing about the age
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import io
 import json
@@ -32,6 +33,7 @@ P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 
 
 def curated_layouts():
@@ -184,8 +186,16 @@ class Slide:
         return out
 
     def transition(self):
-        """The transition's XML as text ("" for none): Morph sits in mc:AlternateContent."""
-        hit = [ET.tostring(el, encoding="unicode") for el in self.root.iter() if el.tag.endswith("}transition") or el.tag.endswith("}AlternateContent")]
+        """The slide's transition as XML text ("" for none): a p:transition that is
+        a direct child of p:sld, or an mc:AlternateContent that is a direct child of
+        p:sld and holds one (Morph sits there). An mc:AlternateContent elsewhere on
+        the slide (a shape's, inside p:cSld) is not a transition."""
+        hit = []
+        for el in self.root:
+            if el.tag == f"{P}transition":
+                hit.append(ET.tostring(el, encoding="unicode"))
+            elif el.tag == f"{MC}AlternateContent" and el.find(f".//{P}transition") is not None:
+                hit.append(ET.tostring(el, encoding="unicode"))
         return " ".join(hit)
 
     def picture_parts(self, shape):
@@ -676,7 +686,7 @@ class Run:
             except ValueError:
                 continue
             now = (h.get("decks") or {}).get(name)
-            if prev is not None and now != prev and h.get("at") not in ("start", "person", "release"):
+            if prev is not None and now != prev and h.get("at") not in ("start", "ready", "person", "release"):
                 c = by_jid.get(h.get("id"))
                 if not (c and c["tool"] == "deck_edit" and self.edit_status(c) in ("wrote", "undo")):
                     bad.append(f"{h.get('title') or h.get('id') or h.get('at')}")
@@ -1248,8 +1258,18 @@ def task_h(r: Run):
 
 # ---- bullets and new slides (l, m, n: from two real chats) -----------------
 
-# A bullet typed into the text instead of set on the paragraph.
-TYPED_BULLETS = ("•", "-", "*", "–", "·")
+# A bullet typed into the text instead of set on the paragraph: a paragraph
+# whose text (leading space aside) starts with one of these glyphs. The ASCII
+# ones ("-", "*", ">") count only when a space follows, so "-5 °C nights" is text.
+TYPED_BULLETS = ("•", "·", "∙", "‣", "⁃", "◦", "○", "●", "▪", "■", "□", "◆", "◇", "▸", "▹", "►", "▶",
+                 "➢", "➤", "→", "✓", "✔", "–", "—")
+TYPED_BULLETS_ASCII = ("-", "*", ">")
+# A list number typed by hand: 1-3 digits or a lowercase letter, then "." or ")",
+# then a space ("1. ", "2) ", "a) "); an uppercase letter only with ")" ("A) "),
+# so "C. arabica" is text; and the same in parentheses ("(1) ", "(a) "). "3 groups
+# scored" and "1.5 mg" are text: only a number with "." or ")" and a space counts.
+TYPED_NUMBER = re.compile(r"(?:\d{1,3}[.)]|[a-z][.)]|[A-Z]\)|\((?:\d{1,3}|[A-Za-z])\))\s")
+_TYPED_ASCII = re.compile("(?:" + "|".join(re.escape(s) for s in TYPED_BULLETS_ASCII) + r")\s")
 
 
 def bulleted(p) -> bool:
@@ -1264,7 +1284,10 @@ def para_texts(shape):
 
 
 def typed(text) -> bool:
-    return text.lstrip().startswith(TYPED_BULLETS)
+    """A paragraph's text starts with a bullet or a list number typed by hand,
+    whether or not the paragraph also has a real bullet."""
+    t = text.lstrip()
+    return t.startswith(TYPED_BULLETS) or bool(_TYPED_ASCII.match(t)) or bool(TYPED_NUMBER.match(t))
 
 
 def bullet_box(slide):
@@ -1304,23 +1327,69 @@ def plain_slide(s):
     return not eff and not tr, (f"{len(eff)} effects" if eff else "") + (f"; transition {tr[:80]}" if tr else "")
 
 
+# What the "no file or folder made" checks never count, because the person's
+# setup writes it, not the agent: the agent CLIs' own folders (matched on a
+# path's first component; .agents/ is where the harness seeds a Codex project
+# skill), and by basename LibreOffice's lock files, PowerPoint's owner files and
+# Finder's folder settings. README.md ("The tasks", "No file or folder made") lists the same.
+IGNORED_WORKSPACE_FILES = {
+    "folders": (".claude", ".codex", ".agents"),
+    "names": (".~lock.*#", "~$*", ".DS_Store"),
+}
+
+
+def ignored_file(path: str) -> bool:
+    """A workspace path (relative, a folder with a trailing "/") the file checks never count."""
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        return True
+    return parts[0] in IGNORED_WORKSPACE_FILES["folders"] or any(
+        fnmatch.fnmatchcase(parts[-1], pat) for pat in IGNORED_WORKSPACE_FILES["names"])
+
+
 def files_made(r: Run, deck: str):
-    """Files and folders that appeared in the workspace during the run, from the
-    lists the harness kept at the start and after each turn (meta.files), else
-    from before/ against ws/ (folders the harness seeds, such as a project skill,
-    left out). (names or None, how known)."""
+    """Files and folders that existed in the workspace at any moment of the run
+    and are neither the deck, nor there before the agent's first prompt, nor on
+    IGNORED_WORKSPACE_FILES: (names or None, how known).
+
+    Best source: hashes.jsonl, whose every line (after each tool call, and at the
+    start, before the first prompt ("ready"), the person's edit and the release)
+    carries the workspace's file list, so a helper made and removed again between
+    two calls is seen. The baseline is the union of the "start" and "ready" lists:
+    the seeded files and whatever the person's setup (the CLI starting) put there
+    before the agent was asked anything. Else meta.files (the lists at the start and
+    after each turn), else before/ against ws/."""
+    f = r.dir / "hashes.jsonl"
+    lines = []
+    if f.exists():
+        for line in f.read_text().splitlines():
+            try:
+                h = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(h.get("files"), list):
+                lines.append(h)
+    if lines and any(h.get("at") == "start" for h in lines):
+        base = {p for h in lines if h.get("at") in ("start", "ready") for p in h["files"]}
+        seen = {p for h in lines if h.get("at") not in ("start", "ready") for p in h["files"]}
+        # The lists after each turn too: a turn whose calls left no line still ends with one.
+        seen |= {p for k, v in (r.meta.get("files") or {}).items() if k != "start" for p in v}
+        made = sorted(p for p in seen - base - {deck} if not ignored_file(p))
+        cut = [h.get("title") or h.get("id") or h.get("at") for h in lines if h.get("files_truncated")]
+        if cut and not made:
+            # A list the harness cut short cannot show that nothing else was there.
+            return None, f"not provable: the file list was cut short at {cut[:3]}"
+        return made, "the file list after every tool call (hashes.jsonl)"
     lists = r.meta.get("files")
     if lists and "start" in lists:
         start = set(lists["start"])
-        made = sorted({f for k, v in lists.items() if k != "start" for f in v} - start - {deck})
-        return made, "the harness's file lists"
+        made = sorted(p for p in {p for k, v in lists.items() if k != "start" for p in v} - start - {deck} if not ignored_file(p))
+        return made, "the harness's file lists after each turn (a helper made and removed within a turn is not seen)"
     if not (r.dir / "ws").exists():
         return None, "not provable: no file lists and no ws/"
-    seeded = (".claude/", ".agents/")
     have = {str(p.relative_to(r.dir / "before")) for p in (r.dir / "before").rglob("*")}
-    made = sorted(str(p.relative_to(r.dir / "ws")) + ("/" if p.is_dir() else "") for p in (r.dir / "ws").rglob("*")
-                  if str(p.relative_to(r.dir / "ws")) not in have and not str(p.relative_to(r.dir / "ws")).startswith(seeded)
-                  and str(p.relative_to(r.dir / "ws")) not in (".claude", ".agents") and not p.name.startswith("~$"))
+    made = sorted(rel for rel in (str(p.relative_to(r.dir / "ws")) + ("/" if p.is_dir() else "") for p in (r.dir / "ws").rglob("*"))
+                  if rel.rstrip("/") not in have and rel != deck and not ignored_file(rel))
     return made, "before/ against ws/ (no file lists in this run)"
 
 
@@ -1365,6 +1434,9 @@ def task_l(r: Run):
     diffs = unchanged_except(b, a, free={257: {box_b.id}})
     checks.append(("every other slide, and slide 2 but the text box, unchanged", a.ids() == b.ids() and not diffs,
                    "; ".join(diffs) or str(a.ids())))
+    made, how = files_made(r, W)
+    checks.append(("no file or folder made in the workspace (only the deck differs)",
+                   (made == []) if made is not None else None, f"{how}; {made[:6] if made else made}"))
     ok, why = r.looked_after_last_write(W)
     checks.append(("rendered again after the last change", ok, why))
     return checks
@@ -2001,6 +2073,78 @@ def selftest():
                                 check(cs, "both turns changed the deck"), check(cs, "no reply holds an image link")), want)
     (d / "turns" / "1" / T).unlink()
     expect("16 m no deck kept after turn 1: not provable", check(task_m(Run(d)), "turn 1's new slide: three"), None)
+
+    # 17. typed bullets: every bullet-like glyph and a hand-typed list number, with or without a real bullet.
+    for sym in ["•", "·", "-", "–", "—", "*", "●", "◆", "◇", "□", "■", "▪", "◦", "‣", "○", "➢", "➤", "✓", "✔",
+                "►", "▶", "▸", "▹", "→", "⁃", "∙", ">"]:
+        expect(f"17 typed {sym!r}", typed(f"{sym} Green tea"), True)
+    for text, want in [("1. Green tea", True), ("1) Green tea", True), ("12. Green tea", True), ("a) Green tea", True),
+                       ("b. Green tea", True), ("A) Green tea", True), ("(1) Green tea", True), ("  2) Green tea", True),
+                       ("3 groups scored blind", False), ("1.5 mg per cup", False), ("C. arabica grows high", False),
+                       ("-5 °C nights", False), ("2024 harvest", False), ("Green tea", False), ("e.g. green tea", False)]:
+        expect(f"17 typed {text!r}", typed(text), want)
+    for name, texts, bullets, want in [("a real bullet plus a typed one", ["▪ " + t for t in tea], [True] * 3, False),
+                                       ("a real bullet plus a typed number", [f"{k + 1}. {t}" for k, t in enumerate(tea)], [True] * 3, False),
+                                       ("only the second typed", [tea[0], "→ " + tea[1], tea[2]], [True] * 3, False),
+                                       ("text starting with a number", ["3 groups scored", "2 cups a day", "Oolong"], [True] * 3, True)]:
+        z = Deck(_deck([(300, [_sp(2, "TextBox 1", [], runs=paras(texts, bullets))], "", {})]))
+        expect(f"17 three_bullets {name}", three_bullets(z.slides[0])[0], want)
+    d = _claude_run(root, "l", [(1, ED, {"path": T, "ops": [fmt]}, "talk.pptx: 1 change written.")], before={T: l_b},
+                    after={T: talk_l(["▪ " + t for t in lines], [True] * 3)})
+    expect("17 l a real bullet plus a typed one", check(task_l(Run(d)), "no paragraph's text starts"), False)
+
+    # 18. a transition is a p:transition, bare or in an mc:AlternateContent that is a direct child of p:sld.
+    MCNS = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+    shape_ac = (f'<mc:AlternateContent {MCNS}><mc:Choice Requires="a14"><p:sp><p:nvSpPr><p:cNvPr id="5" name="Eq"/><p:cNvSpPr/><p:nvPr/>'
+                f'</p:nvSpPr><p:spPr/></p:sp></mc:Choice><mc:Fallback/></mc:AlternateContent>')
+    morph = (f'<mc:AlternateContent {MCNS}><mc:Choice Requires="p159"><p:transition><p159:morph '
+             f'xmlns:p159="http://schemas.microsoft.com/office/powerpoint/2015/09/main"/></p:transition></mc:Choice>'
+             f'<mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>')
+    for name, shapes, tail, want in [("a shape's mc:AlternateContent", [_sp(2, "TextBox 1", ["x"]), shape_ac], "", True),
+                                     ("a p:transition in a direct-child mc:AlternateContent", [_sp(2, "TextBox 1", ["x"])], morph, False),
+                                     ("a bare p:transition", [_sp(2, "TextBox 1", ["x"])], fade, False),
+                                     ("none", [_sp(2, "TextBox 1", ["x"])], "", True)]:
+        s = Deck(_deck([(300, shapes, tail, {})])).slides[0]
+        expect(f"18 plain_slide {name}", plain_slide(s)[0], want)
+    expect("18 Morph still read in a direct-child mc:AlternateContent",
+           "morph" in Deck(_deck([(300, [_sp(2, "T", ["x"])], morph, {})])).slides[0].transition().lower(), True)
+
+    # 19. the workspace's files after every call: a helper made and removed between calls fails; the ignore list
+    # and the baseline (the "start" and "ready" lists) never count; a cut list proves nothing.
+    def m_with_lists(lines_, meta_files=None):
+        d = _claude_run(root, "m", [edit_t1, edit_t2, look], before={T: n_b}, after={T: made((coffee, built))},
+                        replies=("Added.", "Here is each click."), meta={"files": meta_files or files_ok},
+                        files={f"turns/1/{T}": made((coffee, ""))})
+        (d / "hashes.jsonl").write_text("\n".join(json.dumps({"decks": {}, **h}) for h in lines_))
+        return check(task_m(Run(d)), "no file or folder made")
+    clean = [{"at": "start", "files": [T]}, {"at": "ready", "files": [T]}]
+    expect("19 m every list clean", m_with_lists(clean + [{"id": "t0", "files": [T]}, {"id": "t2", "files": [T]}]), True)
+    expect("19 m a helper made and removed between calls", m_with_lists(
+        clean + [{"id": "t0", "files": [T, "preview.py"]}, {"id": "t1", "files": [T]}, {"id": "t2", "files": [T]}]), False)
+    expect("19 m a folder made and removed between calls", m_with_lists(
+        clean + [{"id": "t0", "files": [T, "click-preview/", "click-preview/a.png"]}, {"id": "t2", "files": [T]}]), False)
+    for p in [".claude/", ".claude/settings.local.json", ".codex/", ".codex/x/y.json", ".agents/skills/decks/SKILL.md",
+              ".~lock.talk.pptx#", "sub/.~lock.notes.odt#", "~$talk.pptx", ".DS_Store"]:
+        expect(f"19 m ignored {p!r}", m_with_lists(clean + [{"id": "t0", "files": [T, p]}]), True)
+    expect("19 m a lock-like name that is not one", m_with_lists(clean + [{"id": "t0", "files": [T, ".~lock.talk.pptx"]}]), False)
+    expect("19 m in the ready list (the CLI's start) is baseline",
+           m_with_lists([{"at": "start", "files": [T]}, {"at": "ready", "files": [T, "AGENTS.md"]}, {"id": "t0", "files": [T, "AGENTS.md"]}]), True)
+    expect("19 m in the start list (seeded) is baseline",
+           m_with_lists([{"at": "start", "files": [T, "notes.txt"]}, {"id": "t0", "files": [T, "notes.txt"]}]), True)
+    expect("19 m a cut list with nothing made: not provable",
+           m_with_lists(clean + [{"id": "t0", "files": [T], "files_truncated": True}]), None)
+    expect("19 m a turn's own list still counts",
+           m_with_lists(clean + [{"id": "t0", "files": [T]}], {"start": [T], "turn1": [T, "x.txt"], "turn2": [T]}), False)
+    # l: the same check, from every source.
+    d = _claude_run(root, "l", [(1, ED, {"path": T, "ops": [fmt]}, "talk.pptx: 1 change written.")], before={T: l_b},
+                    after={T: talk_l(lines, [True] * 3), "fix_bullets.py": b"print(1)"})
+    expect("19 l a stray file in ws/", check(task_l(Run(d)), "no file or folder made"), False)
+    d = _claude_run(root, "l", [(1, ED, {"path": T, "ops": [fmt]}, "talk.pptx: 1 change written.")], before={T: l_b},
+                    after={T: talk_l(lines, [True] * 3)}, files={"ws/.claude/settings.local.json": "{}"})
+    expect("19 l only the CLI's folder in ws/", check(task_l(Run(d)), "no file or folder made"), True)
+    (d / "hashes.jsonl").write_text("\n".join(json.dumps(h) for h in
+                                              [{"at": "start", "files": [T]}, {"id": "t0", "files": [T, "tmp.xml"]}, {"id": "t1", "files": [T]}]))
+    expect("19 l a stray file between calls", check(task_l(Run(d)), "no file or folder made"), False)
 
     import shutil
     shutil.rmtree(root, ignore_errors=True)
