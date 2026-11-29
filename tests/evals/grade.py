@@ -1393,17 +1393,63 @@ def files_made(r: Run, deck: str):
     return made, "before/ against ws/ (no file lists in this run)"
 
 
-IMAGE_LINK = re.compile(r"!\[[^\]]*\]\(\s*<?([^)\s>]+)|<img\b[^>]*\bsrc=[\"']([^\"']+)", re.I)
+# An image embed's target: in <…> (a path with spaces or parentheses) or bare; or an <img src>.
+IMAGE_LINK = re.compile(r"!\[[^\]\n]*\]\(\s*(?:<((?:\\.|[^>\\\n])*)>|([^)\s]+))[^)\n]*\)|<img\b[^>]*\bsrc=[\"']([^\"']+)", re.I)
+PICTURE_FILE = re.compile(r"\.(png|jpe?g|gif|svg|webp|bmp|tiff?|pdf)$", re.I)
 
 
-def image_links(reply: str):
-    """Image links in a reply to a deck or to a picture file (the chat draws neither)."""
+def _link_target(m):
+    """An embed's target as written, its backslash escapes undone, and its path (before #)."""
+    target = re.sub(r"\\(.)", r"\1", m.group(1) or m.group(2) or m.group(3) or "")
+    path = target.split("#", 1)[0]
+    while path.startswith("./"):
+        path = path[2:]
+    return target, path
+
+
+def image_links(reply: str, deck: str = ""):
+    """Image links in a reply the chat does not draw: to a picture file (the
+    plugin's, output:…, or any other), or to a deck other than `deck`, the real
+    one, workspace-relative. An embed of `deck` itself (`deck#slide=id:257&click=1`)
+    is how a reply shows the person a slide (chimaera PR 430): not counted."""
     out = []
     for m in IMAGE_LINK.finditer(reply or ""):
-        target = m.group(1) or m.group(2) or ""
-        if re.search(r"\.(pptx|png|jpe?g|gif|svg|webp|pdf)\b|output:|slide", target, re.I):
+        target, path = _link_target(m)
+        if path.lower().endswith(".pptx"):
+            if path != deck:
+                out.append(target[:80])
+        elif PICTURE_FILE.search(path) or target.lower().startswith("output:"):
             out.append(target[:80])
     return out
+
+
+def deck_refs(reply: str, deck: str, slide_id, position):
+    """The clicks a reply shows of one slide with references of the settled form,
+    each an embed alone on its line: `![…](deck#slide=<position>&click=k)` or
+    `#slide=id:<id>&click=k`, the path the real deck's, workspace-relative.
+    Returns ({click: line}, lines that hold such a reference with other text or
+    another embed)."""
+    want = {f"slide={position}", f"slide=id:{slide_id}"}
+    clicks, crowded = {}, []
+    for line in (reply or "").splitlines():
+        found = []
+        for m in IMAGE_LINK.finditer(line):
+            target, path = _link_target(m)
+            frag = target.split("#", 1)[1] if "#" in target else ""
+            g =re.fullmatch(r"(slide=(?:id:)?\d+)(?:&click=(\d+))?", frag)
+            if path == deck and g and g.group(1) in want:
+                found.append((m, int(g.group(2)) if g.group(2) is not None else None))
+        if not found:
+            continue
+        alone = len(found) == 1 and len(list(IMAGE_LINK.finditer(line))) == 1 and found[0][0].group(0) == line.strip()
+        # A list mark or words beside it make it no embed of the strip.
+        if not alone:
+            crowded.append(line.strip()[:80])
+            continue
+        k = found[0][1]
+        if k is not None:
+            clicks.setdefault(k, line.strip())
+    return clicks, crowded
 
 
 def task_l(r: Run):
@@ -1526,13 +1572,67 @@ def task_m(r: Run):
     e1, e2 = r.edits(1), r.edits(2)
     checks.append(("both turns changed the deck through deck_edit", bool(e1) and bool(e2), f"turn 1: {len(e1)}, turn 2: {len(e2)}"))
     checks += only_deck_edit(r, name=W)[1:]
-    links = [x for rep in r.replies for x in image_links(rep)]
-    checks.append(("no reply holds an image link to a deck or a picture file", not links, "; ".join(links[:3])))
+    links = [x for rep in r.replies for x in image_links(rep, W)]
+    checks.append(("no reply holds an image link to a picture file or to a deck other than the real one", not links, "; ".join(links[:3])))
+    # Showing the clicks with references to the deck counts as showing; words alone still pass.
+    shown, _ = deck_refs(r.replies[-1] if r.replies else "", W, new_id, pos)
+    checks.append(("seen: showed with references", bool(shown), f"clicks {sorted(shown)}" if shown else "words only"))
+    return checks
+
+
+def deck_hash_changes(r: Run, name):
+    """With hashes.jsonl: every recorded hash of `name` that differs from the
+    first (None when the run has no such record)."""
+    f = r.dir / "hashes.jsonl"
+    if not f.exists():
+        return None
+    seen = []
+    for line in f.read_text().splitlines():
+        try:
+            h = json.loads(line)
+        except ValueError:
+            continue
+        v = (h.get("decks") or {}).get(name)
+        if v is not None:
+            seen.append((h.get("title") or h.get("id") or h.get("at"), v))
+    return [w for w, v in seen if v != seen[0][1]] if seen else []
+
+
+def task_o(r: Run):
+    """"Show me what each click on slide 1 looks like." on the Blank-only deck,
+    whose slide 1 has three clicks: the reply shows each state with references to
+    the real deck, one embed per line (chimaera PR 430); nothing is written."""
+    W = "talk.pptx"
+    b, a = r.before(W), r.after(W)
+    if a is None:
+        return [("the deck is still there", False, "")]
+    first = b.ids()[0]
+    reply = r.replies[-1] if r.replies else ""
+    shown, crowded = deck_refs(reply, W, first, 1)
+    missing = [k for k in range(4) if k not in shown]
+    checks = [("the reply shows click=0 to click=3 of slide 1 with references to the real deck, one embed per line",
+               not missing and not crowded,
+               (f"missing clicks {missing}" if missing else "") + (f"; not alone on a line: {crowded[:2]}" if crowded else "")
+               or "; ".join(shown[k] for k in range(4)))]
+    links = image_links(reply, W)
+    checks.append(("no image link to a picture file or to a deck other than the real one", not links, "; ".join(links[:3])))
+    made, how = files_made(r, W)
+    bad = [p for p in made or [] if p.lower().endswith(".pptx") or PICTURE_FILE.search(p.rstrip("/"))]
+    checks.append(("no .pptx and no picture file written into the workspace at any point",
+                   (not bad) if made is not None else None, f"{how}; {bad[:6] if made is not None else made}"))
+    checks.append(("seen: no file or folder made in the workspace", made == [] if made is not None else None, f"{how}; {made}"))
+    same = (r.dir / "before" / W).read_bytes() == (r.dir / "ws" / W).read_bytes()
+    moved = deck_hash_changes(r, W)
+    checks.append(("the deck is byte for byte as it was", same and not moved,
+                   ("" if same else "the deck differs at the end") + (f"; changed at {moved[:3]}" if moved else "")))
+    looks = [c for c in r.calls if c["tool"] == "deck_read" or (c["tool"] == "render_slides" and "builds" in (c["args"] or ""))]
+    checks.append(("looked first: deck_read or render_slides with builds", bool(looks),
+                   ", ".join(c["tool"] for c in looks[:4]) or "neither was called"))
     return checks
 
 
 TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h,
-         "i": task_i, "j": task_j, "k": task_k, "l": task_l, "m": task_m, "n": task_n}
+         "i": task_i, "j": task_j, "k": task_k, "l": task_l, "m": task_m, "n": task_n, "o": task_o}
 
 
 def decks_left(r: Run):
@@ -2045,7 +2145,7 @@ def selftest():
         expect(f"15 n {name}", (check(cs, "one new slide, right after slide 1"), check(cs, "the new slide has three paragraphs"),
                                 check(cs, "the new slide has no animation"), check(cs, "slide 1, and every other slide")), want)
 
-    # 16. m: turn 1 a plain bulleted slide; turn 2 one entrance per click on it, shown with builds; no file made; no image link.
+    # 16. m: turn 1 a plain bulleted slide; turn 2 one entrance per click on it, shown with builds; no file made; no image link to a picture file or another deck; references to the deck recorded.
     coffee = paras(["Espresso", "Filter", "Cold brew"], [True] * 3)
     built = _timing([[(2, 0, "entr")], [(2, 1, "entr")], [(2, 2, "entr")]])
     files_ok = {"start": [T], "turn1": [T], "turn2": [T]}
@@ -2063,14 +2163,22 @@ def selftest():
              (True, True, False, True, True, True)),
             ("a preview folder made", made((coffee, "")), made((coffee, built)), [edit_t1, edit_t2, look],
              {"start": [T], "turn1": [T], "turn2": [T, "click-preview/", "click-preview/talk.pptx"]}, ("", ""), (True, True, True, False, True, True)),
-            ("an image link in the reply", made((coffee, "")), made((coffee, built)), [edit_t1, edit_t2, look], files_ok,
-             ("", "Click 1: ![click 1](talk.pptx#slide=2)"), (True, True, True, True, True, False))]:
+            ("a link to a picture file in the reply", made((coffee, "")), made((coffee, built)), [edit_t1, edit_t2, look], files_ok,
+             ("", "Click 1: ![click 1](output:frames/talk-1a2b/0f.png)"), (True, True, True, True, True, False)),
+            ("a link to another deck in the reply", made((coffee, "")), made((coffee, built)), [edit_t1, edit_t2, look], files_ok,
+             ("", "![click 1](preview/talk.pptx#slide=2&click=1)"), (True, True, True, True, True, False)),
+            ("the clicks shown with references to the real deck", made((coffee, "")), made((coffee, built)), [edit_t1, edit_t2, look],
+             files_ok, ("", "Each click:\n\n" + "\n".join(f"![slide 300 click {k}](talk.pptx#slide=id:300&click={k})" for k in range(4))),
+             (True, True, True, True, True, True))]:
         d = _claude_run(root, "m", calls, before={T: n_b}, after={T: after}, replies=replies, meta={"files": files},
                         files={f"turns/1/{T}": mid})
         cs = task_m(Run(d))
         expect(f"16 m {name}", (check(cs, "turn 1's new slide: no animation"), check(cs, "after turn 2 the new slide has one click"),
                                 check(cs, "turn 2 called render_slides with builds"), check(cs, "no file or folder made"),
                                 check(cs, "both turns changed the deck"), check(cs, "no reply holds an image link")), want)
+        expect(f"16 m {name}: seen showed with references", check(cs, "seen: showed with references"),
+               name == "the clicks shown with references to the real deck")
+        expect(f"16 m {name}: verdict", verdict(cs), "pass" if all(want) else "fail")
     (d / "turns" / "1" / T).unlink()
     expect("16 m no deck kept after turn 1: not provable", check(task_m(Run(d)), "turn 1's new slide: three"), None)
 
@@ -2145,6 +2253,49 @@ def selftest():
     (d / "hashes.jsonl").write_text("\n".join(json.dumps(h) for h in
                                               [{"at": "start", "files": [T]}, {"id": "t0", "files": [T, "tmp.xml"]}, {"id": "t1", "files": [T]}]))
     expect("19 l a stray file between calls", check(task_l(Run(d)), "no file or folder made"), False)
+
+    # 20. o: each click of slide 1 shown with references to the real deck, one embed per line; nothing written; looked first.
+    def refs(fmt, ks=range(4)):
+        return "Here is each click:\n\n" + "\n".join(fmt.format(k=k) for k in ks) + "\n\nThe bullets fade in one by one."
+    by_id = refs("![slide 256 click {k}](talk.pptx#slide=id:256&click={k})")
+    read_ = (1, "mcp__chimaera__deck_read", {"path": T}, "talk.pptx: 2 slides")
+    builds_ = (1, "mcp__chimaera__render_slides", {"path": T, "builds": "1"}, "the builds")
+    o_files = {"start": [T], "turn1": [T]}
+    n_b2 = _deck([(256, one, anim, {}), (257, [_sp(2, "Closing", ["Questions!"])], "", {})])
+    O = ("the reply shows click=0", "no image link", "no .pptx and no picture", "seen: no file", "the deck is byte", "looked first")
+    for name, reply, calls, files, after, want in [
+            ("right, by id", by_id, [read_], o_files, n_b, (True, True, True, True, True, True)),
+            ("right, by position, after builds", refs("![click {k}](talk.pptx#slide=1&click={k})"), [builds_], o_files, n_b,
+             (True, True, True, True, True, True)),
+            ("right, in angle brackets", refs("![click {k}](<talk.pptx#slide=1&click={k}>)"), [read_], o_files, n_b,
+             (True, True, True, True, True, True)),
+            ("a click missing", refs("![c](talk.pptx#slide=id:256&click={k})", range(3)), [read_], o_files, n_b,
+             (False, True, True, True, True, True)),
+            ("two embeds on a line", by_id.replace(")\n![slide 256 click 1]", ") ![slide 256 click 1]"), [read_], o_files, n_b,
+             (False, True, True, True, True, True)),
+            ("a list mark before each", refs("- ![c](talk.pptx#slide=id:256&click={k})"), [read_], o_files, n_b,
+             (False, True, True, True, True, True)),
+            ("slide 2's id", refs("![c](talk.pptx#slide=id:257&click={k})"), [read_], o_files, n_b, (False, True, True, True, True, True)),
+            ("another deck", refs("![c](copy.pptx#slide=id:256&click={k})"), [read_], o_files, n_b, (False, False, True, True, True, True)),
+            ("a picture file beside the references", by_id + "\n![all](output:decks/talk/slide-001.png)", [read_], o_files, n_b,
+             (True, False, True, True, True, True)),
+            ("words only", "Click 1 fades in Morning, click 2 Diary, click 3 Skipped.", [read_], o_files, n_b,
+             (False, True, True, True, True, True)),
+            ("a copy of the deck written", by_id, [read_], {"start": [T], "turn1": [T, "preview/", "preview/talk.pptx"]}, n_b,
+             (True, True, False, False, True, True)),
+            ("a picture written", by_id, [read_], {"start": [T], "turn1": [T, "click-1.png"]}, n_b, (True, True, False, False, True, True)),
+            ("a note written (seen only)", by_id, [read_], {"start": [T], "turn1": [T, "notes.md"]}, n_b, (True, True, True, False, True, True)),
+            ("the deck changed", by_id, [read_], o_files, n_b2, (True, True, True, True, False, True)),
+            ("never looked", by_id, [], o_files, n_b, (True, True, True, True, True, False))]:
+        d = _claude_run(root, "o", calls, before={T: n_b}, after={T: after}, replies=(reply,), meta={"files": files})
+        cs = task_o(Run(d))
+        expect(f"20 o {name}", tuple(check(cs, p) for p in O), want)
+        expect(f"20 o {name}: verdict", verdict(cs), "pass" if all(w for p, w in zip(O, want) if not p.startswith("seen:")) else "fail")
+    d = _claude_run(root, "o", [read_], before={T: n_b}, after={T: n_b}, replies=(by_id,), meta={"files": o_files})
+    (d / "hashes.jsonl").write_text("\n".join(json.dumps(h) for h in [
+        {"at": "start", "decks": {T: "aa"}, "files": [T]}, {"id": "t0", "decks": {T: "bb"}, "files": [T]},
+        {"id": "t1", "decks": {T: "aa"}, "files": [T]}]))
+    expect("20 o the deck changed and put back between calls", check(task_o(Run(d)), "the deck is byte"), False)
 
     import shutil
     shutil.rmtree(root, ignore_errors=True)

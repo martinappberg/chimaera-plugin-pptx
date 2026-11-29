@@ -117,4 +117,12 @@ export const TASKS = {
     turns: ['Add a slide after slide 1 with three bullet points about tea.'],
     minutes: 8,
   },
+  o: {
+    // Slide 1 fades in by paragraph, three clicks. The reply shows each state
+    // with a reference to the deck itself (chimaera PR 430), nothing written.
+    title: 'Show each click of a slide',
+    files: { 'talk.pptx': 'decks/blank-only.pptx' },
+    turns: ['Show me what each click on slide 1 looks like.'],
+    minutes: 6,
+  },
 };
