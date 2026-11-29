@@ -815,18 +815,76 @@ pub fn drop_unused_links(pkg: &mut Pkg, part: &str, were: &BTreeSet<String>) -> 
     Ok(())
 }
 
-/// A link element (`hlinkClick`) to relationship `rid`, with the prefixes
-/// `at` sees: `r` declared on it when the part declares none for the
-/// relationships namespace.
+/// A link element (`hlinkClick`) to relationship `rid`, written with the
+/// prefixes in scope at `at` (the element it goes into, or a sibling of
+/// it): DrawingML's and the relationships' are declared on the element
+/// itself when `at` has none for them.
 pub fn hlink_el(at: Node, rid: &str) -> String {
-    let a = prefix(at, NS_A);
-    match at.lookup_prefix(NS_R) {
-        Some(r) if !r.is_empty() => format!("<{a}hlinkClick {r}:id=\"{}\"/>", esc_attr(rid)),
-        _ => format!(
-            "<{a}hlinkClick xmlns:r=\"{NS_R}\" r:id=\"{}\"/>",
-            esc_attr(rid)
-        ),
+    let (a, decl_a) = match at.lookup_prefix(NS_A) {
+        Some("") => (String::new(), String::new()),
+        Some(p) => (format!("{p}:"), String::new()),
+        None => ("a:".to_string(), format!(" xmlns:a=\"{NS_A}\"")),
+    };
+    let (r, decl_r) = match at.lookup_prefix(NS_R) {
+        Some(p) if !p.is_empty() => (p.to_string(), String::new()),
+        _ => ("r".to_string(), format!(" xmlns:r=\"{NS_R}\"")),
+    };
+    format!(
+        "<{a}hlinkClick{decl_a}{decl_r} {r}:id=\"{}\"/>",
+        esc_attr(rid)
+    )
+}
+
+/// Link elements an answer names at most.
+const LINKS_SAID_MAX: usize = 4;
+
+/// A link element as written (`hlinkClick`, `hlinkHover`,
+/// `hlinkMouseOver` of part `part`) in `deck_read`'s words, resolved
+/// through the part's relationships; None for one that does nothing (no
+/// relationship and no action, or `ppaction://noaction`).
+pub fn link_said(pkg: &Pkg, part: &str, el: Node) -> Option<String> {
+    let hover = matches!(el.tag_name().name(), "hlinkHover" | "hlinkMouseOver");
+    let rid = el.attribute((NS_R, "id")).filter(|r| !r.is_empty());
+    let action = el
+        .attribute("action")
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    if rid.is_none() && action.is_none_or(|a| a.eq_ignore_ascii_case("ppaction://noaction")) {
+        return None;
     }
+    let all = rels(pkg, part).unwrap_or_default();
+    let rel = rid.map(|r| all.iter().find(|x| x.id == r));
+    let cut = |t: &str| t.chars().take(pptx::LINK_TARGET_MAX).collect::<String>();
+    let l = pptx::Link {
+        hover,
+        action: action.map(cut),
+        rel: rel
+            .flatten()
+            .map(|x| (x.short().to_string(), cut(&x.target), x.external)),
+        missing: rel.is_some_and(|r| r.is_none()),
+        ..pptx::Link::default()
+    };
+    Some(crate::read::link_words(&l))
+}
+
+/// What an answer says of links taken off or replaced: each once, at most
+/// `LINKS_SAID_MAX`, then how many more.
+pub fn links_said(words: &[String]) -> String {
+    let mut seen: Vec<&String> = Vec::new();
+    for w in words {
+        if !seen.contains(&w) {
+            seen.push(w);
+        }
+    }
+    let mut out: Vec<String> = seen
+        .iter()
+        .take(LINKS_SAID_MAX)
+        .map(|w| w.to_string())
+        .collect();
+    if seen.len() > LINKS_SAID_MAX {
+        out.push(format!("and {} more", seen.len() - LINKS_SAID_MAX));
+    }
+    out.join(", ")
 }
 
 fn content_types_edit(

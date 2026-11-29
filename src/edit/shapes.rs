@@ -468,7 +468,7 @@ pub fn set_link(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
         }
         crate::edit::link::Want::None => None,
     };
-    let (new, had) = {
+    let (new, had, gone) = {
         let doc = parse(&t.slide.part, &t.xml)?;
         let c = node_at(&doc, &t.s.range)
             .and_then(c_nv_pr)
@@ -476,6 +476,21 @@ pub fn set_link(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
         let had = c
             .children()
             .any(|k| k.has_tag_name((NS_A, "hlinkClick")) || k.has_tag_name((NS_A, "hlinkHover")));
+        // What goes: its click (replaced), and with "none" its hover too;
+        // named in the answer, whatever kind each was.
+        let gone: Vec<String> = c
+            .children()
+            .filter(|k| {
+                k.has_tag_name((NS_A, "hlinkClick"))
+                    || (rid.is_none() && k.has_tag_name((NS_A, "hlinkHover")))
+            })
+            .filter(|k| {
+                !(rid.is_some()
+                    && k.attribute((NS_R, "id")) == rid.as_deref()
+                    && k.attribute("action").is_none_or(|x| x.trim().is_empty()))
+            })
+            .filter_map(|k| crate::edit::link_said(cx.pkg, &t.slide.part, k))
+            .collect();
         let (drop, add): (&[&str], Vec<(&str, String)>) = match &rid {
             Some(id) => (
                 &["hlinkClick"],
@@ -484,15 +499,23 @@ pub fn set_link(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
             None => (&["hlinkClick", "hlinkHover"], Vec::new()),
         };
         let sp = format::edit_el(&t.xml, c, &[], &[], CNVPR_KIDS, drop, add);
-        (splice(&t.xml, sp)?, had)
+        (splice(&t.xml, sp)?, had, gone)
     };
     store(cx, &t, new)?;
     let mut were = were;
     were.extend(rid);
     crate::edit::drop_unused_links(cx.pkg, &t.slide.part, &were).map_err(Fail::Bad)?;
+    let said = crate::edit::links_said(&gone);
     Ok(Done::line(match &want {
-        crate::edit::link::Want::To(to) => {
+        crate::edit::link::Want::To(to) if gone.is_empty() => {
             format!("{me}: a click on it opens {}", crate::edit::link::shown(to))
+        }
+        crate::edit::link::Want::To(to) => format!(
+            "{me}: a click on it opens {} (it replaced: {said})",
+            crate::edit::link::shown(to)
+        ),
+        crate::edit::link::Want::None if !gone.is_empty() => {
+            format!("{me}: its link taken off ({said})")
         }
         crate::edit::link::Want::None if had => format!("{me}: its link taken off"),
         crate::edit::link::Want::None => format!("{me}: it had no link; nothing changed"),

@@ -190,12 +190,25 @@ pub(crate) struct Fmt {
     pub link: Option<LinkSet>,
 }
 
-/// A link for runs: the `a:hlinkClick` element to write (None takes the
-/// run's link off), and what it is in words.
+/// A link for runs: the relationship id to link to (None takes the run's
+/// link off), the `a:hlinkClick` element for it as written where it goes
+/// (`at_run`, with the prefixes in scope there), and what it is in words.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LinkSet {
+    pub rid: Option<String>,
     pub el: Option<String>,
     pub words: String,
+}
+
+/// `f` with its link element written for the run-like element `at` (a run,
+/// a field, a line break): DrawingML's prefix and the relationships' as
+/// they are in scope there, the latter declared inline when it is not.
+fn at_run(f: &Fmt, at: Node) -> Fmt {
+    let mut f = f.clone();
+    if let Some(l) = f.link.as_mut() {
+        l.el = l.rid.as_deref().map(|rid| crate::edit::hlink_el(at, rid));
+    }
+    f
 }
 
 /// The property names an operation's object may carry, for refusals.
@@ -815,7 +828,7 @@ fn rpr_edit(xml: &str, rpr: Node, a: &str, f: &Fmt) -> Vec<Splice> {
     }
     if let Some(l) = &f.link {
         drop.push("hlinkClick");
-        if l.el.is_none() {
+        if l.rid.is_none() {
             drop.push("hlinkMouseOver");
         }
     }
@@ -855,9 +868,41 @@ fn edited(xml: &str, r: Range<usize>, splices: Vec<Splice>) -> Result<String, St
 /// The character properties set on a run-like element (`a:r`, `a:fld`):
 /// its `a:rPr` edited, or one made first in it.
 fn run_splices(xml: &str, r: Node, a: &str, f: &Fmt) -> Vec<Splice> {
+    let f = &at_run(f, r);
     match kid(r, NS_A, "rPr") {
         Some(rpr) => rpr_edit(xml, rpr, a, f),
         None => vec![Splice::insert(start_tag(xml, r).end, rpr_new(a, "rPr", f))],
+    }
+}
+
+/// A line break's link, set or taken off with its paragraph's: PowerPoint
+/// keeps a link on `a:br`'s run properties (a3l-br, 2026-11-29), and the
+/// reader joins a link across a break only when the break carries it.
+fn br_splices(xml: &str, br: Node, a: &str, f: &Fmt) -> Vec<Splice> {
+    let lf = at_run(
+        &Fmt {
+            link: f.link.clone(),
+            ..Fmt::default()
+        },
+        br,
+    );
+    match kid(br, NS_A, "rPr") {
+        Some(rpr) => rpr_edit(xml, rpr, a, &lf),
+        // Nothing to take off; a link needs run properties to sit in.
+        None if lf.link.as_ref().is_some_and(|l| l.el.is_some()) => {
+            let tag = start_tag(xml, br);
+            let rpr = rpr_new(a, "rPr", &lf);
+            if xml.get(tag.clone()).is_some_and(|t| t.ends_with("/>")) {
+                let head = &xml[tag.start..tag.end - 2];
+                vec![Splice::new(
+                    tag,
+                    format!("{}>{rpr}</{a}br>", head.trim_end()),
+                )]
+            } else {
+                vec![Splice::insert(tag.end, rpr)]
+            }
+        }
+        None => Vec::new(),
     }
 }
 
@@ -890,6 +935,37 @@ fn segs<'a, 'i>(p: Node<'a, 'i>) -> Vec<Seg<'a, 'i>> {
         at += n;
     }
     out
+}
+
+/// The link elements on the runs of paragraph `p` that `text` covers (its
+/// first occurrence; all of them without it): their `a:hlinkClick`, and
+/// with `hover_too` their `a:hlinkMouseOver`.
+fn links_on<'a, 'i>(p: Node<'a, 'i>, text: Option<&str>, hover_too: bool) -> Vec<Node<'a, 'i>> {
+    let all = segs(p);
+    let range = match text {
+        None => None,
+        Some(w) => {
+            let t: String = all.iter().map(|s| s.text.as_str()).collect();
+            let Some(b) = t.find(w) else {
+                return Vec::new();
+            };
+            let lo = t[..b].chars().count();
+            Some((lo, lo + w.chars().count()))
+        }
+    };
+    all.iter()
+        .filter(|s| {
+            let n = s.text.chars().count();
+            range.is_none_or(|(lo, hi)| n > 0 && s.from < hi && s.from + n > lo)
+        })
+        .filter_map(|s| kid(s.node, NS_A, "rPr"))
+        .flat_map(|r| {
+            r.children().filter(move |c| {
+                c.has_tag_name((NS_A, "hlinkClick"))
+                    || (hover_too && c.has_tag_name((NS_A, "hlinkMouseOver")))
+            })
+        })
+        .collect()
 }
 
 /// A paragraph's text as the reader joins it.
@@ -952,6 +1028,7 @@ fn substring_splices(
                     .and_then(|r| xml.get(r.range()))
                     .unwrap_or("")
                     .to_string();
+                let f = &at_run(f, s.node);
                 let rpr_mid = match old_rpr {
                     Some(r) => edited(xml, r.range(), rpr_edit(xml, r, a, f))?,
                     None => rpr_new(a, "rPr", f),
@@ -994,7 +1071,7 @@ fn para_splices(
     // A paragraph's end mark takes the look, never a new link (it has no
     // words to click); one it has is taken off with the runs'.
     let end_f = Fmt {
-        link: f.link.clone().filter(|l| l.el.is_none()),
+        link: f.link.clone().filter(|l| l.rid.is_none()),
         ..f.chars_only()
     };
     if xml.get(tag.clone()).is_some_and(|t| t.ends_with("/>")) {
@@ -1040,6 +1117,11 @@ fn para_splices(
                     .filter(|c| c.has_tag_name((NS_A, "r")) || c.has_tag_name((NS_A, "fld")))
                 {
                     out.extend(run_splices(xml, r, &a, &cf));
+                }
+                if cf.link.is_some() {
+                    for br in kids(p, NS_A, "br") {
+                        out.extend(br_splices(xml, br, &a, &cf));
+                    }
                 }
                 match kid(p, NS_A, "endParaRPr") {
                     Some(e) => out.extend(rpr_edit(xml, e, &a, &end_f)),
@@ -1358,21 +1440,44 @@ pub fn format_text(cx: &mut Cx, a: &Value) -> Result<crate::edit::Done, Fail> {
                 picked_words(&picked)
             )));
         }
-        let el = match w {
+        let rid = match w {
             crate::edit::link::Want::To(t) => {
                 let rid = crate::edit::hyperlink_rel(cx.pkg, &part, t).map_err(Fail::Bad)?;
                 were.insert(rid.clone());
-                let (_, xml) = cx.slide_xml(r.slide)?;
-                let doc = parse(&part, &xml)?;
-                Some(crate::edit::hlink_el(doc.root_element(), &rid))
+                Some(rid)
             }
             crate::edit::link::Want::None => None,
         };
         f.link = Some(LinkSet {
-            el,
+            rid,
+            el: None,
             words: w.words(),
         });
     }
+    // The links this takes off or replaces, named in the answer.
+    let gone: Vec<String> = match f.link.as_ref() {
+        None => Vec::new(),
+        Some(l) => {
+            let (at, xml) = cx.slide_xml(r.slide)?;
+            let s = shape_at(&at.part, &xml, &r)?;
+            let doc = parse(&at.part, &xml)?;
+            let node =
+                node_at(&doc, &s.range).ok_or_else(|| Fail::Bad("the shape moved".into()))?;
+            let body = body_of(&doc, node, &s, cell, &me)?;
+            let paras: Vec<Node> = kids(body, NS_A, "p").collect();
+            picked
+                .iter()
+                .filter_map(|i| paras.get(*i))
+                .flat_map(|p| links_on(*p, text, l.rid.is_none()))
+                .filter(|k| {
+                    !(l.rid.is_some()
+                        && k.attribute((crate::edit::NS_R, "id")) == l.rid.as_deref()
+                        && k.attribute("action").is_none_or(|x| x.trim().is_empty()))
+                })
+                .filter_map(|k| crate::edit::link_said(cx.pkg, &part, k))
+                .collect()
+        }
+    };
     let which: Vec<(usize, Fmt)> = picked.iter().map(|i| (*i, f.clone())).collect();
     apply(cx, &r, cell, &which, text)?;
     if want.is_some() {
@@ -1393,9 +1498,16 @@ pub fn format_text(cx: &mut Cx, a: &Value) -> Result<crate::edit::Done, Fail> {
         None => now_words(cx, &r, &picked),
         Some(_) => None,
     };
-    let line = match now {
+    let mut line = match now {
         Some(n) => format!("{me}: {whose} formatted ({}); now {n}", f.words()),
         None => format!("{me}: {whose} formatted: {}", f.words()),
     };
+    if !gone.is_empty() {
+        let said = crate::edit::links_said(&gone);
+        match f.link.as_ref().and_then(|l| l.rid.as_ref()) {
+            Some(_) => line.push_str(&format!("; it replaced: {said}")),
+            None => line.push_str(&format!("; taken off: {said}")),
+        }
+    }
     Ok(crate::edit::Done::line(line))
 }

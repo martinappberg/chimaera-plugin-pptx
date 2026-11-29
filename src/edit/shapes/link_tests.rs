@@ -440,6 +440,170 @@ fn a_new_link_never_takes_an_id_the_slide_refers_to_already() {
     assert_ne!(links(&pkg, 256)[0].0, "rId2");
 }
 
+/// Finding 3: a whole paragraph's link takes in its soft line breaks, set
+/// and taken off alike, so the reader sees one link and none after.
+#[test]
+fn a_link_over_a_soft_break_is_one_link_and_goes_whole() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let part = part_of(&pkg, 256);
+    edit_part(
+        &mut pkg,
+        &part,
+        "<a:r><a:rPr sz=\"2800\"/><a:t>Second point</a:t></a:r>",
+        "<a:r><a:rPr sz=\"2800\"/><a:t>Second</a:t></a:r><a:br><a:rPr sz=\"2800\"/></a:br><a:r><a:rPr sz=\"2800\"/><a:t>point</a:t></a:r>",
+    );
+    ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "paras": 2, "link": "https://example.org/br"}),
+    );
+    let rid = links(&pkg, 256)[0].0.clone();
+    let x = xml(&pkg, 256);
+    assert!(
+        x.contains(&format!("<a:br><a:rPr sz=\"2800\"><a:hlinkClick r:id=\"{rid}\"/></a:rPr></a:br>")),
+        "{x}"
+    );
+    let s = shape(&pkg, 256, 3);
+    assert_eq!(s.links.len(), 1, "{:?}", s.links);
+    assert_eq!(s.links[0].text, "Secondpoint");
+    // A break with no run properties gets them.
+    let mut pkg2 = pkg_of(&corpus("paragraphs"));
+    edit_part(
+        &mut pkg2,
+        &part,
+        "<a:r><a:rPr sz=\"2800\"/><a:t>Second point</a:t></a:r>",
+        "<a:r><a:rPr sz=\"2800\"/><a:t>Second</a:t></a:r><a:br/><a:r><a:rPr sz=\"2800\"/><a:t>point</a:t></a:r>",
+    );
+    ok(
+        &mut pkg2,
+        json!({"op": "format_text", "shape": "256/3", "paras": 2, "link": "https://example.org/br"}),
+    );
+    let rid2 = links(&pkg2, 256)[0].0.clone();
+    assert!(xml(&pkg2, 256).contains(&format!("<a:br><a:rPr><a:hlinkClick r:id=\"{rid2}\"/></a:rPr></a:br>")));
+    assert_eq!(shape(&pkg2, 256, 3).links.len(), 1);
+    // Taken off: from the break too, and the relationship goes.
+    ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "paras": 2, "link": "none"}),
+    );
+    assert!(!xml(&pkg, 256).contains("hlinkClick"));
+    assert!(links(&pkg, 256).is_empty());
+    assert!(shape(&pkg, 256, 3).links.is_empty());
+}
+
+/// Finding 4: the link element is written with the DrawingML prefix in
+/// scope where it goes, not the slide root's (here the root declares none).
+#[test]
+fn a_link_is_written_in_drawingml_where_the_slide_declares_it_below_its_root() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let part = part_of(&pkg, 256);
+    let a = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"";
+    let t = pkg.text(&part).unwrap().to_string();
+    assert!(t.contains(&format!("<p:sld {a} ")));
+    let t = t
+        .replacen(&format!("<p:sld {a} "), "<p:sld ", 1)
+        .replacen("<p:cSld>", &format!("<p:cSld {a}>"), 1)
+        .replace("<p:clrMapOvr>", &format!("<p:clrMapOvr {a}>"));
+    // The text body binds DrawingML to another prefix.
+    let t = t.replacen(
+        "<p:txBody><a:bodyPr",
+        "<p:txBody xmlns:d=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:bodyPr",
+        1,
+    );
+    pkg.set(&part, t.into_bytes()).unwrap();
+    pkg.deck().unwrap();
+    ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "paras": 2, "link": "https://example.org/ns"}),
+    );
+    ok(
+        &mut pkg,
+        json!({"op": "set_link", "shape": "256/2", "link": "https://example.org/shape"}),
+    );
+    let x = xml(&pkg, 256);
+    assert!(!x.contains("<hlinkClick"), "{x}");
+    let s = shape(&pkg, 256, 3);
+    assert_eq!(s.links.len(), 1, "{x}");
+    assert_eq!(shape(&pkg, 256, 2).links.len(), 1, "{x}");
+    // And with no relationships prefix in scope at all: declared inline.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let t = pkg
+        .text(&part)
+        .unwrap()
+        .replacen(
+            " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"",
+            "",
+            1,
+        );
+    pkg.set(&part, t.into_bytes()).unwrap();
+    ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "paras": 1, "link": "https://example.org/r"}),
+    );
+    let x = xml(&pkg, 256);
+    assert!(x.contains("<a:hlinkClick xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id="), "{x}");
+    assert_eq!(shape(&pkg, 256, 3).links.len(), 1);
+}
+
+/// Finding 5: what a link operation takes off or replaces is named, in
+/// deck_read's words: a slide jump replaced, a hover link taken off.
+#[test]
+fn a_replaced_or_removed_link_is_named_in_the_answer() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let part = part_of(&pkg, 256);
+    let rels_part = crate::pptx::rels_name(&part);
+    edit_part(
+        &mut pkg,
+        &rels_part,
+        "</Relationships>",
+        "<Relationship Id=\"rId90\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slide2.xml\"/><Relationship Id=\"rId91\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://hover.example.org/&quot;x\" TargetMode=\"External\"/></Relationships>",
+    );
+    edit_part(
+        &mut pkg,
+        &part,
+        "<p:cNvPr id=\"2\" name=\"Title\"/>",
+        "<p:cNvPr id=\"2\" name=\"Title\"><a:hlinkClick r:id=\"rId90\" action=\"ppaction://hlinksldjump\"/><a:hlinkHover r:id=\"rId91\"/></p:cNvPr>",
+    );
+    edit_part(
+        &mut pkg,
+        &part,
+        "<a:rPr sz=\"2800\"/><a:t>Second point",
+        "<a:rPr sz=\"2800\"><a:hlinkClick r:id=\"rId90\" action=\"ppaction://hlinksldjump\"/><a:hlinkMouseOver r:id=\"rId91\"/></a:rPr><a:t>Second point",
+    );
+    let d = ok(
+        &mut pkg,
+        json!({"op": "set_link", "shape": "256/2", "link": "https://example.org/new"}),
+    );
+    assert!(
+        d.line.ends_with("(it replaced: jumps to another slide (\"slide2.xml\"))"),
+        "{}",
+        d.line
+    );
+    let d = ok(
+        &mut pkg,
+        json!({"op": "set_link", "shape": "256/2", "link": "none"}),
+    );
+    assert!(
+        d.line.ends_with("its link taken off (link \"https://example.org/new\", on hover: link \"https://hover.example.org/\\\"x\")"),
+        "{}",
+        d.line
+    );
+    let d = ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "text": "Second", "link": "https://example.org/w"}),
+    );
+    assert!(d.line.ends_with("; it replaced: jumps to another slide (\"slide2.xml\")"), "{}", d.line);
+    let d = ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "paras": 2, "link": "none"}),
+    );
+    assert!(
+        d.line.contains("; taken off: link \"https://example.org/w\", on hover: link \"https://hover.example.org/\\\"x\", jumps to another slide (\"slide2.xml\")"),
+        "{}",
+        d.line
+    );
+    assert!(!xml(&pkg, 256).contains("hlink"));
+}
+
 /// Finding 6: a person's change past the 400 characters the model keeps of
 /// a long web address is still a change to the guard.
 #[test]
@@ -460,8 +624,6 @@ fn a_change_far_into_a_long_address_is_seen() {
     );
     assert_ne!(before, after.guard.text_links);
 }
-
-
 
 // ---- decks for PowerPoint's acceptance run ----
 
