@@ -412,28 +412,52 @@ fn accept_link_decks() {
     };
     std::fs::create_dir_all(&out).unwrap();
     let cases: Vec<(&str, &str, Value)> = vec![
-        ("web-words", "paragraphs", json!([
+        (
+            "web-words",
+            "paragraphs",
+            json!([
             {"op": "format_text", "shape": "256/3", "text": "Second", "link": "https://example.org/a?b=1&c=2"},
-            {"op": "format_text", "shape": "256/3", "paras": 3, "link": "HTTP://Example.org/x%20y"}])),
-        ("mail-words", "paragraphs", json!([
+            {"op": "format_text", "shape": "256/3", "paras": 3, "link": "HTTP://Example.org/x%20y"}]),
+        ),
+        (
+            "mail-words",
+            "paragraphs",
+            json!([
             {"op": "format_text", "shape": "256/3", "text": "First", "link": {"mail": "ada@example.org", "subject": "Ada's slides: part 1 (draft)", "cc": ["b@example.org"], "body": "See slide 2 ✓"}},
-            {"op": "format_text", "shape": "257/2", "paras": 1, "link": "mailto:lab@example.org?subject=Hello"}])),
-        ("shape-links", "objects", json!([
+            {"op": "format_text", "shape": "257/2", "paras": 1, "link": "mailto:lab@example.org?subject=Hello"}]),
+        ),
+        (
+            "shape-links",
+            "objects",
+            json!([
             {"op": "set_link", "shape": "256/2", "link": "https://example.org/picture"},
             {"op": "set_link", "shape": "256/9", "link": {"mail": "ada@example.org", "subject": "Rotated"}},
             {"op": "set_link", "shape": "256/5", "link": "https://example.org/group"},
-            {"op": "format_text", "shape": "256/3", "cell": [1, 1], "link": "https://example.org/cell"}])),
-        ("link-removed", "paragraphs", json!([
+            {"op": "format_text", "shape": "256/3", "cell": [1, 1], "link": "https://example.org/cell"}]),
+        ),
+        (
+            "link-removed",
+            "paragraphs",
+            json!([
             {"op": "format_text", "shape": "256/3", "paras": "1-2", "link": "https://example.org/kept"},
             {"op": "format_text", "shape": "256/3", "paras": 2, "link": "none"},
             {"op": "set_link", "shape": "256/2", "link": "https://example.org/gone"},
-            {"op": "set_link", "shape": "256/2", "link": "none"}])),
-        ("duplicate-both", "paragraphs", json!([
+            {"op": "set_link", "shape": "256/2", "link": "none"}]),
+        ),
+        (
+            "duplicate-both",
+            "paragraphs",
+            json!([
             {"op": "format_text", "shape": "256/3", "text": "point", "link": "https://example.org/dup"},
             {"op": "set_link", "shape": "256/2", "link": {"mail": "ada@example.org", "subject": "Copied"}},
-            {"op": "duplicate_slide", "slide": 256}])),
-        ("picture-placeholder", "academic-sample", json!([
-            {"op": "add_slide", "layout": "Picture", "title": "An empty picture placeholder"}])),
+            {"op": "duplicate_slide", "slide": 256}]),
+        ),
+        (
+            "picture-placeholder",
+            "academic-sample",
+            json!([
+            {"op": "add_slide", "layout": "Picture", "title": "An empty picture placeholder"}]),
+        ),
     ];
     let mut list = Vec::new();
     for (case, from, ops) in cases {
@@ -509,11 +533,28 @@ fn accept_links_kept() {
                 let w = |s: &Shape| -> Vec<String> {
                     s.links
                         .iter()
-                        .map(|l| format!("{:?} {:?} {} {}", l.cell, l.para, l.text, read::link_words(l)))
+                        .map(|l| {
+                            format!(
+                                "{:?} {:?} {} {}",
+                                l.cell,
+                                l.para,
+                                l.text,
+                                read::link_words(l)
+                            )
+                        })
                         .collect()
                 };
-                if w(x) != w(y) || x.guard.text_links != y.guard.text_links || x.guard.link != y.guard.link {
-                    bad.push(format!("{n} slide {} #{}: {:?} → {:?}", sa.id, x.id, w(x), w(y)));
+                if w(x) != w(y)
+                    || x.guard.text_links != y.guard.text_links
+                    || x.guard.link != y.guard.link
+                {
+                    bad.push(format!(
+                        "{n} slide {} #{}: {:?} → {:?}",
+                        sa.id,
+                        x.id,
+                        w(x),
+                        w(y)
+                    ));
                 }
             }
         }

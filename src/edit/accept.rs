@@ -373,6 +373,51 @@ mod tests {
         }
     }
 
+    /// What PowerPoint did on saving `add_slide`'s "Picture" slide
+    /// (a3l-picture-placeholder, 2026-11-29): the empty picture
+    /// placeholder kept as written (no text body), the empty text
+    /// placeholder's `<a:p/>` written `<a:p><a:endParaRPr/></a:p>`. The
+    /// reader sees one empty paragraph either way and an end mark with no
+    /// properties is no formatting, so the comparison is the same with no
+    /// normalization: by design, not by accident.
+    #[test]
+    fn an_end_mark_powerpoint_adds_to_an_empty_paragraph_is_no_difference() {
+        use crate::edit::testkit::{pkg_of, written};
+        use chimaera_plugin_api::serde_json::json;
+        let theme = std::fs::read(format!(
+            "{}/themes/out/academic-sample.pptx",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let mut pkg = pkg_of(&theme);
+        {
+            let mut cx = crate::edit::Cx::new(&mut pkg, &crate::edit::NoFiles, 7);
+            let ops = json!([{"op": "add_slide", "layout": "Picture", "title": "An empty picture placeholder"}]);
+            crate::edit::apply(&mut cx, ops.as_array().unwrap(), None).unwrap();
+        }
+        let ours = written(&theme, &pkg, &|_| Vec::new());
+        let part = crate::edit::slide_list(&pkg)
+            .unwrap()
+            .last()
+            .unwrap()
+            .part
+            .clone();
+        let x = pkg.text(&part).unwrap().to_string();
+        assert!(x.contains("<p:ph type=\"pic\" idx=\"1\" hasCustomPrompt=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp>"), "{x}");
+        assert_eq!(x.matches("<a:p/>").count(), 1, "{x}");
+        let mut saved = pkg_of(&ours);
+        saved
+            .set(
+                &part,
+                x.replace("<a:p/>", "<a:p><a:endParaRPr/></a:p>")
+                    .into_bytes(),
+            )
+            .unwrap();
+        let theirs = written(&ours, &saved, &|_| Vec::new());
+        let c = compare("picture", &read(ours), &read(theirs));
+        assert!(c.same() && c.normalized.is_empty(), "{:#?}", c.json());
+    }
+
     #[test]
     fn a_repaired_id_and_a_nudge_are_differences() {
         // PowerPoint repaired a script's duplicated shape id.
