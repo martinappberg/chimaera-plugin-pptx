@@ -1621,55 +1621,95 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
     }
 }
 
-/// Morph pairs shapes by name only when they are the same kind (or both
-/// named `!!…`): a same-named partner of another kind fades instead.
+/// A same-named pair of shapes that Morph does not pair (R34): the one on
+/// the slide shown before fades out and this one fades in. Names decide
+/// nothing unless both start with `!!`; otherwise shapes pair only while
+/// their kind and content (words, picture, a group's shapes) stay the same.
 fn morph(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
-    let is_morph = slide
+    let Some(t) = slide
         .timeline
         .transition
         .as_ref()
-        .is_some_and(|t| t.kind == "morph");
-    if !is_morph {
+        .filter(|t| t.kind == "morph")
+    else {
         return;
-    }
+    };
     let Some(prev) = deck.shown_before(slide) else {
         return;
     };
-    for p in prev
-        .shapes
-        .iter()
-        .filter(|s| s.group.is_none() && !s.name.starts_with("!!") && !s.name.is_empty())
-    {
-        if let Some(c) = slide
-            .shapes
-            .iter()
-            .find(|c| c.group.is_none() && c.name == p.name && c.morph_kind() != p.morph_kind())
-            .filter(|_| {
-                !slide
-                    .shapes
-                    .iter()
-                    .any(|c| c.name == p.name && c.morph_kind() == p.morph_kind())
-            })
-        {
-            out.push(Finding::new(
-                slide.n,
-                Some(c),
-                "warning",
-                "morph-kind",
+    // By word and by character PowerPoint moves a text box's words into a
+    // box whose words changed (the contract's R34, not filmed which boxes).
+    let by_words = matches!(t.morph.as_deref(), Some("byWord" | "byChar"));
+    let p = crate::timing::morph::pairs(&prev.morph, &slide.morph);
+    let mut said = vec![false; p.arrive.len()];
+    for &l in p.leave.iter().take(crate::timing::morph::SHAPES_MAX) {
+        let (Some(lm), Some(ls)) = (
+            prev.morph.shapes.get(l),
+            crate::read::who(prev, l).0.and_then(|k| prev.shapes.get(k)),
+        ) else {
+            continue;
+        };
+        if ls.name.is_empty() || ls.name.starts_with("!!") {
+            continue;
+        }
+        let found = p.arrive.iter().enumerate().find_map(|(k, &a)| {
+            let am = slide.morph.shapes.get(a)?;
+            let ac = crate::read::who(slide, a)
+                .0
+                .and_then(|j| slide.shapes.get(j))?;
+            (ac.name == ls.name && !said.get(k).copied().unwrap_or(true)).then_some((k, am, ac))
+        });
+        let Some((k, am, c)) = found else {
+            continue;
+        };
+        let (why, or) = if !lm.same_kind(am) {
+            (
                 format!(
-                    "{} is a {} here and a {} on slide {}: Morph won't turn one into the other, it fades one out and the other in.",
-                    crate::timing::label(&c.name),
+                    "is a {} here and a {} on slide {}",
                     c.what(),
-                    p.what(),
+                    ls.what(),
                     prev.n
                 ),
-                &format!(
-                    "Name both shapes {} (python-pptx: shape.name = {}) so Morph pairs them, or make them the same kind.",
-                    crate::timing::label(&format!("!!{}", p.name)),
-                    crate::timing::label(&format!("!!{}", p.name))
+                ", or make them the same kind",
+            )
+        } else if lm.same_content(am) {
+            // Both alike: another shape of their kind was nearer.
+            continue;
+        } else {
+            match c.elem {
+                "sp" if by_words => continue,
+                "sp" => (
+                    format!("has other words here than on slide {}", prev.n),
+                    ", or keep its words the same",
                 ),
-            ));
+                "pic" => (
+                    format!("shows another picture here than on slide {}", prev.n),
+                    "",
+                ),
+                "grpSp" => (
+                    format!("holds other shapes here than on slide {}", prev.n),
+                    "",
+                ),
+                _ => continue,
+            }
+        };
+        if let Some(s) = said.get_mut(k) {
+            *s = true;
         }
+        let bang = crate::timing::label(&format!("!!{}", ls.name));
+        out.push(Finding::new(
+            slide.n,
+            Some(c),
+            "warning",
+            "morph-kind",
+            format!(
+                "{} {why}: Morph won't pair them by their name, it fades one out and the other in.",
+                crate::timing::label(&c.name),
+            ),
+            &format!(
+                "Name both shapes {bang} (deck_edit rename, or python-pptx: shape.name = {bang}) so Morph pairs them{or}."
+            ),
+        ));
     }
 }
 
@@ -2525,6 +2565,9 @@ mod tests {
                     f.severity != "info"
                         && (f.code.starts_with("anim") || f.code.starts_with("morph"))
                         && !matches!(f.code, "anim-held-off-slide" | "anim-held-covers")
+                        // The morph deck's slide 2 fades its reworded "Label"
+                        // on purpose (R34): the warning is true there.
+                        && !(name == "morph" && f.code == "morph-kind")
                 })
                 .map(Finding::line)
                 .collect();
@@ -2576,23 +2619,26 @@ mod tests {
     }
 
     #[test]
-    fn a_same_named_partner_of_another_kind_wont_morph() {
-        let mut d = corpus("morph");
-        let box2 = d.slides[1]
-            .shapes
-            .iter_mut()
-            .find(|s| s.name == "Box")
-            .unwrap();
-        box2.geom = Some("ellipse".into());
-        let f: Vec<Finding> = static_checks(&d)
+    fn a_same_named_shape_with_other_words_wont_morph() {
+        // The corpus's slide 2 (by object): "Label" says "Alpha", then
+        // "Alpha beta": same name and kind, other words, so it fades (R34).
+        // Slides 3 and 4 reword it by word and by character: not said.
+        let f: Vec<Finding> = static_checks(&corpus("morph"))
             .into_iter()
-            .filter(|f| f.code == "morph-kind")
+            .filter(|f| f.code.starts_with("morph"))
             .collect();
         assert_eq!(f.len(), 1, "{f:#?}");
-        assert_eq!(f[0].slide, 2);
-        assert!(f[0].fix.contains("\"!!Box\""), "{}", f[0].fix);
-        // The corpus's own !! pair (rect → ellipse) morphs.
-        assert!(anim_codes(&corpus("morph")).is_empty());
+        assert_eq!(
+            (f[0].slide, f[0].code, f[0].severity),
+            (2, "morph-kind", "warning")
+        );
+        assert_eq!(
+            f[0].message,
+            "\"Label\" has other words here than on slide 1: Morph won't pair them by their name, it fades one out and the other in."
+        );
+        assert!(f[0].fix.contains("\"!!Label\""), "{}", f[0].fix);
+        // The corpus's own !! pair (rect → ellipse) morphs: not said.
+        assert!(f.iter().all(|f| f.shape.as_deref() != Some("!!Hero")));
     }
 
     /// What a deck says outside the quotes a finding puts it in: every
@@ -2708,16 +2754,10 @@ mod tests {
         // Morph's names, in the message and the fix.
         let mut d = corpus("morph");
         for s in d.slides.iter_mut() {
-            for sh in s.shapes.iter_mut().filter(|sh| sh.name == "Box") {
+            for sh in s.shapes.iter_mut().filter(|sh| sh.name == "Label") {
                 sh.name = INJ.into();
             }
         }
-        let b2 = d.slides[1]
-            .shapes
-            .iter_mut()
-            .find(|s| s.name == INJ)
-            .unwrap();
-        b2.geom = Some("ellipse".into());
         let all = static_checks(&d);
         assert!(all.iter().any(|f| f.code == "morph-kind"), "{all:#?}");
         check(&all);

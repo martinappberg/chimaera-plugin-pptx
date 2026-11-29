@@ -344,4 +344,124 @@ mod fixture_tests {
             "{t}"
         );
     }
+
+    /// A corpus deck's part, as text.
+    fn corpus_part(name: &str, part: &str) -> String {
+        let bytes = std::fs::read(format!(
+            "{}/tests/fixtures/timing/decks/{name}.pptx",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let z = zip::Zip::open(&bytes).unwrap();
+        String::from_utf8(z.read(&bytes, part).unwrap()).unwrap()
+    }
+
+    /// A corpus deck with some parts edited (`from` → `to` in each), read.
+    fn edited(name: &str, edits: &[(&str, &str, &str)]) -> pptx::Deck {
+        let mut parts: Vec<(&str, String)> = Vec::new();
+        for (part, from, to) in edits {
+            let k = match parts.iter().position(|(p, _)| p == part) {
+                Some(k) => k,
+                None => {
+                    parts.push((part, corpus_part(name, part)));
+                    parts.len() - 1
+                }
+            };
+            let x = &mut parts[k].1;
+            assert!(x.contains(from), "{part}: {from}");
+            *x = x.replacen(from, to, 1);
+        }
+        let bytes = repack(name, &parts);
+        let z = zip::Zip::open(&bytes).unwrap();
+        pptx::read(&z, &bytes).unwrap()
+    }
+
+    fn morph_findings(deck: &pptx::Deck) -> Vec<checks::Finding> {
+        checks::static_checks(deck)
+            .into_iter()
+            .filter(|f| f.code == "morph-kind")
+            .collect()
+    }
+
+    /// R34: a same-named shape of another kind fades, and the check says so.
+    #[test]
+    fn a_same_named_shape_of_another_kind_wont_morph() {
+        // Slide 2's "Box" drawn as an ellipse: its first geometry.
+        let x = corpus_part("morph", "ppt/slides/slide2.xml");
+        let at = x.find(r#"name="Box""#).unwrap();
+        let geom = at + x[at..].find(r#"prst="rect""#).unwrap();
+        let mut y = x.clone();
+        y.replace_range(geom..geom + r#"prst="rect""#.len(), r#"prst="ellipse""#);
+        let bytes = repack("morph", &[("ppt/slides/slide2.xml", y)]);
+        let z = zip::Zip::open(&bytes).unwrap();
+        let d = pptx::read(&z, &bytes).unwrap();
+        let f: Vec<_> = morph_findings(&d)
+            .into_iter()
+            .filter(|f| f.shape.as_deref() == Some("Box"))
+            .collect();
+        assert_eq!(f.len(), 1, "{f:#?}");
+        assert_eq!(f[0].slide, 2);
+        assert!(
+            f[0].message
+                .starts_with("\"Box\" is a text:ellipse here and a text on slide 1"),
+            "{}",
+            f[0].message
+        );
+        assert!(
+            f[0].fix.contains("\"!!Box\"") && f[0].fix.contains("same kind"),
+            "{}",
+            f[0].fix
+        );
+    }
+
+    /// R34: a picture's kind is the element alone. Cropped to an ellipse
+    /// and named as the picture before, it still pairs (the same image):
+    /// nothing to say. Another image under that name fades: said.
+    #[test]
+    fn a_same_named_picture_pairs_by_its_image_not_its_crop() {
+        let crop = edited(
+            "morph-pairs",
+            &[
+                ("ppt/slides/slide6.xml", r#"name="p3""#, r#"name="p1""#),
+                (
+                    "ppt/slides/slide6.xml",
+                    r#"cy="1097280"/></a:xfrm><a:prstGeom prst="rect">"#,
+                    r#"cy="1097280"/></a:xfrm><a:prstGeom prst="ellipse">"#,
+                ),
+            ],
+        );
+        let pairs = read::morph_pairs(&crop.slides[4], &crop.slides[5]);
+        assert!(pairs
+            .pairs
+            .iter()
+            .any(|(a, b, _)| (a.1.as_str(), b.1.as_str()) == ("2", "2")));
+        assert!(
+            morph_findings(&crop).iter().all(|f| f.slide != 6),
+            "{:#?}",
+            morph_findings(&crop)
+        );
+        let other = edited(
+            "morph-pairs",
+            &[
+                ("ppt/slides/slide6.xml", r#"name="p3""#, r#"name="p1""#),
+                (
+                    "ppt/slides/_rels/slide6.xml.rels",
+                    "../media/image1.png",
+                    "../media/image9.png",
+                ),
+            ],
+        );
+        let f: Vec<_> = morph_findings(&other)
+            .into_iter()
+            .filter(|f| f.slide == 6)
+            .collect();
+        assert_eq!(f.len(), 1, "{f:#?}");
+        assert!(
+            f[0].message
+                .starts_with("\"p1\" shows another picture here than on slide 5"),
+            "{}",
+            f[0].message
+        );
+        assert!(f[0].fix.contains("\"!!p1\""), "{}", f[0].fix);
+    }
 }

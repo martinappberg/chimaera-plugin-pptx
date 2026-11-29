@@ -319,16 +319,6 @@ impl Shape {
             _ => base.to_string(),
         }
     }
-
-    /// What Morph compares: the element, its geometry and a frame's content.
-    pub fn morph_kind(&self) -> String {
-        // A shape without a preset geometry draws as a rectangle.
-        let geom = match (self.elem, self.geom.as_deref()) {
-            ("sp", None) => "rect",
-            (_, g) => g.unwrap_or(""),
-        };
-        format!("{}:{geom}:{}", self.elem, self.frame.unwrap_or(""))
-    }
 }
 
 #[derive(Debug, Clone, Default)]

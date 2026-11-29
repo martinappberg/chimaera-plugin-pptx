@@ -940,7 +940,7 @@ pub struct Pairing {
 
 /// The listed shape a Morph shape is: the top-level shape whose element
 /// starts where its does, else the first top-level one with its id.
-fn who(slide: &Slide, i: usize) -> Who {
+pub(crate) fn who(slide: &Slide, i: usize) -> Who {
     let Some(m) = slide.morph.shapes.get(i) else {
         return (None, String::new());
     };
