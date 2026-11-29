@@ -91,8 +91,9 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
   Bullets one per click: one effect per paragraph (¶1, ¶2, …), each on its own
   click line. "at": "2.1" is click 2's first effect; "2" is the end of click 2;
   no "at" is a new click at the end. morph_from puts a copy of the slide right
-  behind it with a Morph transition: then move, resize or reword shapes on the
-  copy (set_box, set_text) and PowerPoint animates the difference. A "keep" line
+  behind it with a Morph transition: then move and resize shapes on the copy
+  (set_box) and PowerPoint animates the difference; a shape you will reword or
+  give another picture must be listed in "pair", or it fades. A "keep" line
   is an effect PowerPoint has and this tool does not write: leave the line as it
   is and the effect stays exactly as PowerPoint made it. When the tool says an
   effect can't be written yet, say so and give the steps in PowerPoint's
