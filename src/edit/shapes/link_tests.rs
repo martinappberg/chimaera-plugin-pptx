@@ -474,9 +474,9 @@ fn accept_link_decks() {
             assert_eq!(done.left(), 0, "{case}");
             done.ends
                 .iter()
-                .filter_map(|(_, e)| match e {
-                    crate::edit::End::Done(d) => Some(d.line.clone()),
-                    crate::edit::End::Left(w) => Some(w.clone()),
+                .map(|(_, e)| match e {
+                    crate::edit::End::Done(d) => d.line.clone(),
+                    crate::edit::End::Left(w) => w.clone(),
                 })
                 .collect()
         };
