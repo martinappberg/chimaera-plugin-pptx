@@ -318,8 +318,8 @@ async function inspect(tool, args) {
 // meta.json (grade.py --table prints them): the plugin's tool descriptions and
 // its INSTRUCTIONS as the endpoint serves them, deck_guide's answer, and the
 // decks skill the workspace gets. The daemon loads the plugin once, at start, so
-// one invocation is one set of texts. Not yet run by a billed round: a field
-// that comes back null was not read, not empty.
+// one invocation is one set of texts. A field that comes back null was not
+// read, not empty.
 const sha = (x) => createHash('sha256').update(typeof x === 'string' ? x : JSON.stringify(x)).digest('hex');
 async function textsGiven() {
   const out = { tools: null, instructions: null, guide: null, skill: null };
@@ -368,8 +368,7 @@ let TEXTS = null;
 // line per moment (after each tool call, and at the start, before the first
 // prompt ("ready"), the person's edit and the release), so the grader can
 // require that every change of a deck came with a deck_edit that wrote, and see
-// a helper file that was made and removed again within a turn. Not yet run by a
-// billed round.
+// a helper file that was made and removed again within a turn.
 function hashDecks(root, file, line) {
   const decks = {};
   try {
