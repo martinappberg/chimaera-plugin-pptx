@@ -212,7 +212,7 @@ All seven installed, each download the size the manifest names. `deck_icons` the
 |---|---|
 | Update from the older copy | `1.83.0`, `current -> 1.83.0`: the old version's folder is gone |
 | Install again, same version | `1.83.0+31b06a9c58`, `current` pointing at it: one folder, the earlier one gone |
-| Daemon start with an old version's folder planted beside the current one (`EVAL_LEFTOVER_PACKS=lucide`) | `1.83.0`, `current -> 1.83.0`: the leftover was swept at start |
+| Daemon start with an old version's folder planted beside the current one (`EVAL_LEFTOVER_PACKS=lucide`) | `1.83.0`, `current -> 1.83.0`: the leftover is gone at the first listing after the daemon started, before any install (the harness lists before the start and at the first probe call, about two seconds after it) |
 | Remove | the slot is gone; the other pack's slot is untouched |
 
 `deck_icons` answered from the installed copy after every step, and after Remove said the pack is not installed while still searching the pack that was left.
