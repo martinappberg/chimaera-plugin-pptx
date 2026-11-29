@@ -323,8 +323,10 @@ class Run:
 
     def edits(self, turn=None):
         """deck_edit calls that sent operations (a dry run or an undo is not one)."""
+        # Claude's input is JSON ("ops": …); Codex's code mode writes a JS object (ops: …).
         return [c for c in self.used("deck_edit", turn=turn)
-                if '"ops"' in (c["args"] or "") and not re.search(r'"dry_run"\s*:\s*true', c["args"] or "")]
+                if re.search(r'"ops"|\bops\s*:', c["args"] or "")
+                and not re.search(r'"?dry_run"?\s*:\s*true', (c["args"] or "").split("tools.")[0])]
 
     def edit_index(self):
         return self.index(lambda c: c in self.edits())
