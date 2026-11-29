@@ -414,7 +414,7 @@ const EMPH: &[(i64, &str)] = &[
 
 /// The subtype PowerPoint writes for an effect's only variant (seen in the
 /// corpus): the text says `/N` only when an effect has another.
-fn usual_subtype(stem: &str) -> i64 {
+pub(crate) fn usual_subtype(stem: &str) -> i64 {
     match stem {
         "zoom" | "circle" | "box" => 16,
         "split" => 21,
@@ -424,13 +424,13 @@ fn usual_subtype(stem: &str) -> i64 {
     }
 }
 
-fn stem(name: &str) -> &str {
+pub(crate) fn stem(name: &str) -> &str {
     name.strip_suffix("-in")
         .or_else(|| name.strip_suffix("-out"))
         .unwrap_or(name)
 }
 
-fn has_sides(name: &str) -> bool {
+pub(crate) fn has_sides(name: &str) -> bool {
     matches!(stem(name), "fly" | "wipe")
 }
 
@@ -471,7 +471,7 @@ pub(crate) fn known_name(name: &str) -> bool {
 }
 
 /// A vocabulary name → (class, preset); `path` keeps the preset it's given.
-fn unvocab(name: &str) -> Option<(&'static str, i64)> {
+pub(crate) fn unvocab(name: &str) -> Option<(&'static str, i64)> {
     match name {
         "appear" => return Some(("entr", 1)),
         "disappear" => return Some(("exit", 1)),

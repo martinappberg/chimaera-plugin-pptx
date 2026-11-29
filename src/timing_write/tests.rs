@@ -273,8 +273,8 @@ fn effects_the_corpus_holds_no_save_of_are_refused_in_words() {
         None,
         "click: path [M 0 0 L 0.1 0 E] #3",
     ));
-    assert!(m.contains("path:63 (line right)"), "{m}");
-    assert!(m.contains("path:24 (loop de loop)"), "{m}");
+    assert!(m.contains("63 line right"), "{m}");
+    assert!(m.contains("24 loop de loop"), "{m}");
     let m = bad(add_effect(
         &s.xml,
         &s.shapes,
@@ -1365,4 +1365,315 @@ fn turns_and_the_loop_preset_write_powerpoints_own_effects() {
     let got = effect_blocks(&w.xml);
     assert_eq!(got.len(), 1);
     assert_eq!(no_path(&got[0]), no_path(&want[4]));
+}
+
+/// Every quoted effect line in `text` (`"click: …"`, `"with …"`,
+/// `"after …"`): what a refusal or a description offers to be copied.
+fn quoted_lines(text: &str) -> Vec<String> {
+    text.split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|q| ["click", "with", "after"].iter().any(|w| q.starts_with(w)))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A wrong line an agent sent, the refusal it gets and what that refusal
+/// offers: each offered line is written on the same slide.
+#[test]
+fn a_refused_effect_line_ends_with_its_form_and_a_line_that_is_written() {
+    let s = slide("paragraphs", 4);
+    let cases: &[(&str, &[&str])] = &[
+        // The amounts an agent guessed at, as seen in a real run.
+        (
+            "click: transparency 50% #3",
+            &[
+                "can't be chosen here (it is written at 50%)",
+                "PowerPoint's Animation Pane",
+                "click: transparency #3",
+            ],
+        ),
+        (
+            "click: grow-shrink #3 to=150%",
+            &[
+                "right after the name, before the shape",
+                "grow-shrink [150%|150%x50%] #id",
+                "click: grow-shrink 150% #3 2s",
+            ],
+        ),
+        (
+            "click: grow-shrink #3 150%",
+            &["right after the name", "click: grow-shrink 150% #3 2s"],
+        ),
+        (
+            "click: grow-shrink #3 to 150%",
+            &["to: grow-shrink's size", "click: grow-shrink 150% #3 2s"],
+        ),
+        ("click: grow-shrink to 150% #3", &["to: grow-shrink's size"]),
+        (
+            "click: grow-shrink 150 #3",
+            &["150: grow-shrink's size is a percentage"],
+        ),
+        (
+            "click: spin #3 90°",
+            &[
+                "spin's turn is degrees right after the name",
+                "click: spin 90° #3 2s",
+            ],
+        ),
+        ("click: spin 90deg #3", &["spin's turn"]),
+        (
+            "click: fade-in 50% #3",
+            &["fade-in takes no amount", "click: fade-in #3 0.5s"],
+        ),
+        ("fade-in #3 50%", &["fade-in takes no amount"]),
+        // Sides.
+        (
+            "click: fly-in #3 from-left",
+            &[
+                "side right after the name",
+                "click: fly-in from-left #3 0.5s",
+            ],
+        ),
+        (
+            "click: fly-in left #3",
+            &["from-top, from-right, from-bottom or from-left"],
+        ),
+        (
+            "click: fly-in from-up #3",
+            &["a side is top, right, bottom or left"],
+        ),
+        (
+            "click: fly-out from-left #3",
+            &["an exit goes to-", "click: fly-out to-left #3 0.5s"],
+        ),
+        ("click: fade-in from-left #3", &["fade-in has no side"]),
+        // Durations.
+        ("click: fade-in #3 0.5", &["a duration ends in s (0.5s)"]),
+        ("click: fade-in #3 500ms", &["a duration is in seconds"]),
+        ("click: fade-in #3 dur=0.5s", &["give the duration alone"]),
+        (
+            "click: fade-in #3 slow",
+            &["slow: unexpected", "fade-in #id [¶2|¶2-4|¶bg] [0.5s]"],
+        ),
+        ("click: fade-in #3 indefinite", &["needs a duration"]),
+        ("click: appear #3 0.5s", &["instant", "click: appear #3\""]),
+        ("click: transparency #3 2s", &["indefinite", "no duration"]),
+        (
+            "click: teeter #3 0.333s",
+            &["multiple of 0.01s", "click: teeter #3 1s"],
+        ),
+        // Delays and triggers.
+        (
+            "click +0.5: fade-in #3",
+            &[
+                "a delay is seconds with s, like +0.5s",
+                "click|with|after [+0.5s]:",
+            ],
+        ),
+        ("after 0.5s: fade-in #3", &["with its plus"]),
+        ("delay=0.5s: fade-in #3", &["with its plus"]),
+        (
+            "click: fade-in #3 +0.5s",
+            &["a delay goes in front, before the colon"],
+        ),
+        (
+            "with-previous: fade-in #3",
+            &["the trigger is click, with or after"],
+        ),
+        (
+            "on-click: fade-in #3",
+            &["the trigger is click, with or after"],
+        ),
+        ("click fade-in #3", &["a colon ends the trigger"]),
+        ("click: fade-in #3 with", &["the trigger goes in front"]),
+        // Repeat, paragraphs, part, sets=.
+        (
+            "click: fade-in #3 repeat=2",
+            &["can't be written here", "Animation Pane"],
+        ),
+        ("click: fade-in #3 loop", &["can't be written here"]),
+        (
+            "click: fade-in #3¶2",
+            &["a space goes between the shape and ¶"],
+        ),
+        ("click: fade-in ¶2 #3", &["the shape comes first"]),
+        (
+            "click: fade-in #3 p2",
+            &["a paragraph is ¶2, a range ¶2-4, or ¶bg"],
+        ),
+        (
+            "click: fade-in #3 ¶2,4",
+            &["a paragraph is ¶2, a range ¶2-4, or ¶bg"],
+        ),
+        ("click: fade-in #3 ¶0", &["counts from 1"]),
+        (
+            "click: fade-in #3 ¶9",
+            &["has 3 paragraphs", "click: fade-in #3 0.5s"],
+        ),
+        (
+            "click: fade-in #3 part",
+            &["part of #3 can't be written yet"],
+        ),
+        ("click: fade-in #3 part=2", &["part takes nothing after it"]),
+        ("click: fade-in #3 sets=hidden", &["leave sets= out"]),
+        (
+            "click: fade-in #3 sets=show",
+            &["sets=visible, hidden or none"],
+        ),
+        // Names.
+        (
+            "click: fade #3",
+            &["fade-in or fade-out", "Names written: appear, fade-in"],
+        ),
+        (
+            "click: fly-in-left #3",
+            &["fly-in from-left (the side is a word of its own)"],
+        ),
+        ("click: grow #3", &["The name may be grow-shrink"]),
+        (
+            "click: blorp #3",
+            &[
+                "Names written:",
+                "fill-color/2",
+                "path:N",
+                "click: fade-in #3 0.5s",
+            ],
+        ),
+        (
+            "click: fill-color #3",
+            &[
+                "write fill-color/2 instead",
+                "accent 2",
+                "click: fill-color/2 #3 2s",
+            ],
+        ),
+        (
+            "click: fill-color/2 #3 red",
+            &["red: unexpected", "no other colour"],
+        ),
+        (
+            "click: zoom-in/32 #3",
+            &["write zoom-in or zoom-in/528 instead"],
+        ),
+        ("click: entr 25/0 #3", &["keep line", "An effect line:"]),
+        // Paths.
+        (
+            "click: path #3",
+            &[
+                "needs its path",
+                "63 line right",
+                "click: path:63 [M 0 0 L 0.25 0 E] #3 2s",
+            ],
+        ),
+        (
+            "click: path [M 0 0 L 0.1 0 E] #3",
+            &["saved presets as path:N", "24 loop de loop"],
+        ),
+        (
+            "click: path:63 #3 [M 0 0 L 0.1 0 E]",
+            &["comes right after path:N, before the shape"],
+        ),
+        // Shapes.
+        (
+            "click: fade-in #99",
+            &["not a shape on this slide", "click: fade-in #2 0.5s"],
+        ),
+        ("click: fade-in", &["needs its shape"]),
+        ("click: fade-in #3 #4", &["one shape per effect"]),
+        (
+            "click: grow-shrink 0% #3",
+            &[
+                "between 0.001% and 100000%",
+                "click: grow-shrink 150% #3 2s",
+            ],
+        ),
+    ];
+    for (line, wants) in cases {
+        let m = bad(add_effect(&s.xml, &s.shapes, None, line));
+        for w in *wants {
+            assert!(m.contains(w), "{line}: {m:?} lacks {w:?}");
+        }
+        assert!(m.len() < 1200, "{line}: {} bytes", m.len());
+        for ex in quoted_lines(&m) {
+            add_effect(&s.xml, &s.shapes, None, &ex)
+                .unwrap_or_else(|e| panic!("{line}: offered {ex:?}, refused: {e:?}"));
+        }
+    }
+    // The same in a whole timeline: the line it was about, and its form.
+    let m = bad(set_timeline(
+        &s.xml,
+        &s.shapes,
+        "1 click: fade-in #2\n2 click: transparency 50% #3",
+        None,
+    ));
+    assert!(m.starts_with("line 2: 50%: transparency's amount"), "{m}");
+    assert!(m.contains("\"click: transparency #3\""), "{m}");
+    let m = bad(set_timeline(
+        &s.xml,
+        &s.shapes,
+        "1 click: spin #2 90°",
+        None,
+    ));
+    assert!(m.contains("\"click: spin 90° #2 2s\""), "{m}");
+    // A refused `at` says the form it takes.
+    let m = bad(add_effect(
+        &s.xml,
+        &s.shapes,
+        Some("click 2"),
+        "with: fade-in #3",
+    ));
+    assert!(m.contains("(\"2.1\")") && m.contains("leave at out"), "{m}");
+}
+
+/// Every form's example is written, on every name the writer writes.
+#[test]
+fn every_form_example_is_written() {
+    let s = slide("paragraphs", 4);
+    for n in forms::names().split(", ") {
+        let base = n.split(['/', ':']).next().unwrap();
+        let ex = forms::example(base, 3).unwrap();
+        add_effect(&s.xml, &s.shapes, None, &ex).unwrap_or_else(|e| panic!("{ex}: {e:?}"));
+        let tail = forms::tail(&timing::Within::Named(base.into()), Some(3));
+        assert!(tail.contains(&ex), "{tail}");
+    }
+}
+
+/// The effect lines the guide and deck_edit's operation lines show are
+/// written (their shape ids moved to one on the test slide).
+#[test]
+fn every_effect_line_the_descriptions_show_is_written() {
+    let s = slide("paragraphs", 4);
+    let on_slide = |l: &str| {
+        let mut out = String::new();
+        let mut rest = l;
+        while let Some(at) = rest.find('#') {
+            out.push_str(&rest[..=at]);
+            rest = rest[at + 1..].trim_start_matches(|c: char| c.is_ascii_digit());
+            out.push('3');
+        }
+        out.push_str(rest);
+        out
+    };
+    let guide = include_str!("../guide.md").replace("\n  ", " ");
+    let ops: String = crate::edit_tool::OP_LINES
+        .lines()
+        .filter(|l| l.starts_with("add_effect") || l.starts_with("set_timeline"))
+        .collect();
+    let mut n = 0;
+    for (whose, text) in [("guide.md", guide.as_str()), ("OP_LINES", ops.as_str())] {
+        for q in text.split('"').skip(1).step_by(2) {
+            let line = on_slide(q);
+            if ["click", "with", "after"].iter().any(|w| q.starts_with(w)) && q.contains(':') {
+                add_effect(&s.xml, &s.shapes, None, &line)
+                    .unwrap_or_else(|e| panic!("{whose}: {q:?}: {e:?}"));
+                n += 1;
+            } else if q.starts_with("1 click:") {
+                set_timeline(&s.xml, &s.shapes, &line.replace("\\n", "\n"), None)
+                    .unwrap_or_else(|e| panic!("{whose}: {q:?}: {e:?}"));
+                n += 1;
+            }
+        }
+    }
+    assert!(n >= 12, "{n} lines");
 }

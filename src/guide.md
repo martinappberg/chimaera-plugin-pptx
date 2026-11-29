@@ -161,6 +161,17 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
       {"op": "set_transition", "slide": 259, "transition": "fade 0.7s"}
       {"op": "morph_from", "slide": 258, "duration": 1.5}
 
+  An effect line is its trigger (click, with, after, then a delay like +0.5s),
+  its name, a side or an amount right after the name, the shape, paragraphs
+  and a duration: "click: fly-in from-left #5 ¶2 0.5s", "with +0.5s:
+  grow-shrink 150% #5 2s" (under 100% shrinks), "after: spin 90° #5 2s",
+  "click: path:63 [M 0 0 L 0.25 0 E] #5 2s". The names: appear, disappear,
+  fade-, fly-, wipe-, zoom-, float-, split-, wheel-, circle-, box-, blinds- and
+  dissolve-in or -out (fly and wipe with a side), grow-shrink, spin,
+  transparency, teeter, fill-color/2, darken and path:N. Transparency is
+  written at 50% and fill-color/2 in the theme's accent 2; other amounts and
+  colours, repeats and smooth starts are set in PowerPoint's Animation Pane.
+  A refusal ends with the form that effect takes and a line that is written.
   Bullets one per click: one effect per paragraph (¶1, ¶2, …), each on its own
   click line. "at": "2.1" is click 2's first effect; "2" is the end of click 2;
   no "at" is a new click at the end. morph_from puts a copy of the slide right

@@ -590,6 +590,191 @@ fn numbers_pair(w: &str) -> Option<(i64, i64)> {
     Some((preset_num(a)?, preset_num(b)?))
 }
 
+/// What a refused line was about when it was refused: the writer answers
+/// with the form that effect takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Within {
+    /// The line's own frame (its step, its order, a transition).
+    Line,
+    /// An effect whose name was not read yet (its trigger, delay or name).
+    Effect,
+    /// An effect named so, outside the vocabulary.
+    Unknown(String),
+    /// A vocabulary effect: its name.
+    Named(String),
+}
+
+/// A word where an effect's shape goes that isn't one.
+fn target_answer(w: &str, name: &str) -> String {
+    let number = !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    if w.is_empty() {
+        format!("{name} needs its shape, like #5")
+    } else if w.contains('¶') {
+        if w.starts_with('#') {
+            format!("{w}: a space goes between the shape and ¶ (#id ¶2)")
+        } else {
+            format!("{w}: the shape comes first, then the paragraph (#id ¶2)")
+        }
+    } else if amount_like(w) || (number && matches!(name, "spin" | "grow-shrink")) {
+        amount_answer(w, name)
+    } else if let Some(m) = misplaced(w, name) {
+        m
+    } else if w.strip_suffix('s').is_some_and(|d| parse_ms(d).is_ok()) {
+        format!("{w}: the duration comes after the shape ({name} #id {w})")
+    } else {
+        format!("{w}: a shape is #id (1–10 digits)")
+    }
+}
+
+/// An effect with sides, written without one.
+fn side_needed(name: &str, class: &str) -> String {
+    let d = if class == "exit" { "to" } else { "from" };
+    format!(
+        "{name} needs its side right after the name: {d}-top, {d}-right, {d}-bottom or {d}-left"
+    )
+}
+
+/// Words that name an amount: `50%`, `90°`, `to=150%`, `to`, `by`.
+fn amount_like(w: &str) -> bool {
+    let key = w.split_once('=').map(|(k, _)| k);
+    w.ends_with('%')
+        || w.ends_with('°')
+        || w.ends_with("deg")
+        || matches!(w, "to" | "by")
+        || key.is_some_and(|k| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "to" | "by"
+                    | "amount"
+                    | "scale"
+                    | "size"
+                    | "angle"
+                    | "degrees"
+                    | "opacity"
+                    | "transparency"
+                    | "percent"
+                    | "color"
+                    | "colour"
+            )
+        })
+}
+
+/// Where an amount goes, or that the effect takes none.
+fn amount_answer(w: &str, name: &str) -> String {
+    match name {
+        "grow-shrink" => format!(
+            "{w}: grow-shrink's size is a percentage right after the name, before the shape (grow-shrink 150%; under 100% shrinks)"
+        ),
+        "spin" => format!(
+            "{w}: spin's turn is degrees right after the name, before the shape (spin 90°)"
+        ),
+        // What the writer writes (its stencil's `opacity: 0.5`).
+        "transparency" => format!("{w}: transparency's amount can't be chosen here (it is written at 50%)"),
+        _ => format!("{w}: {name} takes no amount here"),
+    }
+}
+
+/// A word that doesn't belong after an effect's shape, answered with
+/// where it goes; None: no better answer than "unexpected". Only words the
+/// text never accepts reach here.
+fn misplaced(w: &str, name: &str) -> Option<String> {
+    let low = w.to_ascii_lowercase();
+    let key = low.split_once('=').map_or(low.as_str(), |(k, _)| k);
+    let digits = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    if amount_like(w) {
+        return Some(amount_answer(w, name));
+    }
+    if w.starts_with('+') || matches!(key, "delay" | "wait" | "start") {
+        return Some(format!(
+            "{w}: a delay goes in front, before the colon (after +0.5s: {name} …)"
+        ));
+    }
+    if let Some(n) = low.strip_suffix("ms").filter(|n| digits(n)) {
+        let _ = n;
+        return Some(format!(
+            "{w}: a duration is in seconds (0.5s), after the shape"
+        ));
+    }
+    if digits(w) {
+        return Some(format!("{w}: a duration ends in s ({w}s)"));
+    }
+    if matches!(key, "dur" | "duration" | "time" | "length" | "speed") {
+        return Some(format!("{w}: give the duration alone, like 0.5s"));
+    }
+    if [
+        "repeat", "loop", "rewind", "autorev", "auto-rev", "accel", "decel", "smooth", "bounce",
+    ]
+    .iter()
+    .any(|r| key.starts_with(r))
+    {
+        return Some(format!(
+            "{w}: a repeat, rewind or smooth start/end can't be written here: set it in PowerPoint's Animation Pane (Timing, Effect Options)"
+        ));
+    }
+    if key.starts_with("from-")
+        || key.starts_with("to-")
+        || matches!(key, "side" | "dir" | "direction" | "from")
+    {
+        return Some(if has_sides(name) {
+            format!("{w}: the side comes right after the name ({name} from-left #id)")
+        } else {
+            format!("{w}: {name} has no side")
+        });
+    }
+    if matches!(
+        key,
+        "p" | "para" | "paras" | "paragraph" | "paragraphs" | "bullet" | "bullets"
+    ) || (low.starts_with('p') && digits(&low[1..]))
+    {
+        return Some(format!(
+            "{w}: a paragraph is ¶2, a range ¶2-4, or ¶bg (the box's background), after the shape"
+        ));
+    }
+    if key.starts_with("part") {
+        return Some(format!(
+            "{w}: part takes nothing after it, and an effect on a part of a shape can't be written yet: animate the whole shape"
+        ));
+    }
+    if Trigger::from_word(key).is_some()
+        || matches!(
+            key,
+            "on-click"
+                | "onclick"
+                | "with-previous"
+                | "withprevious"
+                | "after-previous"
+                | "afterprevious"
+                | "trigger"
+        )
+    {
+        return Some(format!(
+            "{w}: the trigger goes in front, before the colon (with: {name} …)"
+        ));
+    }
+    None
+}
+
+/// A word in front of the colon that is no trigger and no delay.
+fn lead_answer(w: &str) -> String {
+    let low = w.to_ascii_lowercase();
+    let key = low.split_once('=').map_or(low.as_str(), |(k, _)| k);
+    let number = |v: &str| {
+        let v = v.strip_suffix('s').unwrap_or(v);
+        !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    };
+    if w.starts_with('+') {
+        format!("{w}: a delay is seconds with s, like +0.5s")
+    } else if number(w) || matches!(key, "delay" | "wait") {
+        format!("{w}: a delay is +0.5s, with its plus, before the colon (after +0.5s:)")
+    } else if unvocab(w.split([':', '/']).next().unwrap_or(w)).is_some() {
+        format!("{w}: a colon ends the trigger (click: {w} …)")
+    } else {
+        format!(
+            "{w}: the trigger is click, with or after, then a delay like +0.5s if any, then `:`"
+        )
+    }
+}
+
 /// The lead before `:`: trigger words and a `+0.2s` delay.
 fn lead(t: &mut Toks, default: Trigger) -> Result<(Trigger, i64), String> {
     let mut trig = None;
@@ -614,7 +799,7 @@ fn lead(t: &mut Toks, default: Trigger) -> Result<(Trigger, i64), String> {
                 } else if w.starts_with('-') {
                     return Err(format!("{w}: a delay can't be negative"));
                 } else {
-                    return Err(format!("{w}: expected click, with, after, +0.5s or `:`"));
+                    return Err(lead_answer(w));
                 }
                 t.next();
             }
@@ -651,7 +836,13 @@ fn blank_effect(trigger: Trigger, delay: i64) -> Effect {
     }
 }
 
-fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, String> {
+fn effect_text(
+    t: &mut Toks,
+    trigger: Trigger,
+    delay: i64,
+    within: &mut Within,
+) -> Result<Effect, String> {
+    *within = Within::Effect;
     let mut e = blank_effect(trigger, delay);
     let head = t.next().ok_or("no effect after `:`")?;
     let raw_class = match &head {
@@ -701,8 +892,11 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
         if preset.is_some() && name != "path" {
             return Err(format!("{head}: only path takes :N"));
         }
-        let (class, pid) =
-            unvocab(&name).ok_or_else(|| format!("{name}: not an effect Chimaera knows"))?;
+        let Some((class, pid)) = unvocab(&name) else {
+            *within = Within::Unknown(name.clone());
+            return Err(format!("{name}: not an effect Chimaera knows"));
+        };
+        *within = Within::Named(name.clone());
         if t.word()
             .is_some_and(|n| numbers_pair(n).is_some() || n.contains('/'))
         {
@@ -716,7 +910,7 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
         if let Some(w) = t.word() {
             if let Some(sd) = w.strip_prefix("from-").or_else(|| w.strip_prefix("to-")) {
                 if !has_sides(&name) {
-                    return Err(format!("{name} has no side"));
+                    return Err(format!("{w}: {name} has no side"));
                 }
                 if (class == "exit") != w.starts_with("to-") {
                     return Err(format!("{w}: an entrance comes from-, an exit goes to-"));
@@ -725,10 +919,10 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
                     .ok_or_else(|| format!("{w}: a side is top, right, bottom or left"))?;
                 t.next();
             } else if has_sides(&name) && sub.is_none() {
-                return Err(format!("{name} needs a side (from-left, …) or /N"));
+                return Err(side_needed(&name, class));
             }
         } else if has_sides(&name) && sub.is_none() {
-            return Err(format!("{name} needs a side (from-left, …) or /N"));
+            return Err(side_needed(&name, class));
         }
         if has_sides(&name) {
             e.dir = side(e.subtype);
@@ -767,9 +961,9 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
     e.target = if target == "#none" {
         None
     } else {
-        Some(Target::Shape(spid(target.strip_prefix('#')).ok_or_else(
-            || format!("{target}: a shape is #id (1–10 digits)"),
-        )?))
+        Some(Target::Shape(
+            spid(target.strip_prefix('#')).ok_or_else(|| target_answer(&target, &e.name))?,
+        ))
     };
     t.next();
     if let Some(Tok::Quoted(_)) = t.peek() {
@@ -780,6 +974,12 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
         let w = match t.peek() {
             None | Some(Tok::Semi) => break,
             Some(Tok::Word(w)) => w.clone(),
+            Some(Tok::Path(_)) => {
+                return Err(format!(
+                    "a [path] comes right after path:N, before the shape: unexpected \"{}\"",
+                    t.rest()
+                ))
+            }
             Some(_) => return Err(format!("unexpected \"{}\"", t.rest())),
         };
         if let Some(p) = w.strip_prefix('¶') {
@@ -799,7 +999,9 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
                 let (a, b) = p.split_once('-').unwrap_or((p, p));
                 let num = |v: &str| -> Result<u32, String> {
                     if v.is_empty() || v.len() > 9 || !v.bytes().all(|b| b.is_ascii_digit()) {
-                        return Err(format!("{w}: ¶ takes numbers from 1"));
+                        return Err(format!(
+                            "{w}: a paragraph is ¶2, a range ¶2-4, or ¶bg (the box's background)"
+                        ));
                     }
                     v.parse().map_err(|_| format!("{w}: too large"))
                 };
@@ -824,6 +1026,13 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
                 "none" => None,
                 _ => return Err(format!("{w}: sets=visible, hidden or none")),
             });
+        } else if w.starts_with('#') {
+            return Err(format!(
+                "{w}: one shape per effect (add another with `with:` for a second shape)"
+            ));
+        } else if let Some(m) = misplaced(&w, &e.name) {
+            // Never a word the text accepts: a valid duration answers None.
+            return Err(m);
         } else if w == "indefinite" || w.ends_with('s') {
             if dur.is_some() {
                 return Err(format!("{w}: one duration"));
@@ -876,15 +1085,22 @@ fn raw_class_is_none(e: &Effect) -> bool {
 }
 
 /// Effects separated by `;`, then nothing.
-fn effects_line(t: &mut Toks, default: Trigger) -> Result<Vec<Effect>, String> {
+fn effects_line(
+    t: &mut Toks,
+    default: Trigger,
+    within: &mut Within,
+) -> Result<Vec<Effect>, String> {
     let mut out = Vec::new();
+    *within = Within::Effect;
     let (tr, d) = lead(t, default)?;
-    out.push(effect_text(t, tr, d)?);
+    out.push(effect_text(t, tr, d, within)?);
     while let Some(Tok::Semi) = t.peek() {
         t.next();
+        *within = Within::Effect;
         let (tr, d) = lead(t, Trigger::With)?;
-        out.push(effect_text(t, tr, d)?);
+        out.push(effect_text(t, tr, d, within)?);
     }
+    *within = Within::Line;
     if t.peek().is_some() {
         return Err(format!("unexpected \"{}\"", t.rest()));
     }
@@ -1020,6 +1236,16 @@ fn parse_transition(t: &mut Toks) -> Result<Transition, String> {
 /// would have to guess: each error names the line and the reason. Names in
 /// quotes are labels only; ids carry the meaning.
 pub fn parse_text(text: &str) -> Result<Timeline, String> {
+    parse_text_within(text).map_err(|(m, _)| m)
+}
+
+/// `parse_text`, a refusal with what it was about.
+pub fn parse_text_within(text: &str) -> Result<Timeline, (String, Within)> {
+    let mut within = Within::Line;
+    parse_lines(text, &mut within).map_err(|m| (m, within))
+}
+
+fn parse_lines(text: &str, within: &mut Within) -> Result<Timeline, String> {
     let mut tl = Timeline::default();
     let mut keeps: Vec<(usize, usize, Effect)> = Vec::new();
     let mut step_seen: HashSet<usize> = HashSet::new();
@@ -1028,6 +1254,7 @@ pub fn parse_text(text: &str) -> Result<Timeline, String> {
     let mut triggers_started = false;
     for (n, line) in text.lines().enumerate() {
         let at = |e: String| format!("line {}: {e}", n + 1);
+        *within = Within::Line;
         let line = line.trim();
         // Empty, or derived (`= after click 2: …`, what emphasis holds):
         // nothing to read back.
@@ -1086,8 +1313,10 @@ pub fn parse_text(text: &str) -> Result<Timeline, String> {
             if !keep_seen.insert((k, i)) {
                 return Err(at(format!("keep {k}.{i} twice")));
             }
+            *within = Within::Effect;
             let (tr, d) = lead(&mut t, Trigger::Click).map_err(at)?;
-            let mut e = effect_text(&mut t, tr, d).map_err(at)?;
+            let mut e = effect_text(&mut t, tr, d, within).map_err(at)?;
+            *within = Within::Line;
             e.keep = true;
             if t.peek().is_some() {
                 return Err(at(format!("unexpected \"{}\"", t.rest())));
@@ -1106,7 +1335,7 @@ pub fn parse_text(text: &str) -> Result<Timeline, String> {
             if let Some(Tok::Quoted(_)) = t.peek() {
                 t.next();
             }
-            let mut effects = effects_line(&mut t, Trigger::Click).map_err(at)?;
+            let mut effects = effects_line(&mut t, Trigger::Click, within).map_err(at)?;
             lay_out(&mut effects);
             match tl.interactive.last_mut() {
                 Some(last) if last.trigger == id => last.clicks.push(effects),
@@ -1151,13 +1380,14 @@ pub fn parse_text(text: &str) -> Result<Timeline, String> {
                     }
                 )));
             }
-            let effects = effects_line(&mut t, default).map_err(at)?;
+            let effects = effects_line(&mut t, default, within).map_err(at)?;
             if tl.steps.len() <= k {
                 tl.steps.resize(k + 1, Vec::new());
             }
             tl.steps[k] = effects;
         }
     }
+    *within = Within::Line;
     keeps.sort_by_key(|(k, i, _)| (*k, *i));
     for (k, i, e) in keeps {
         if tl.steps.len() <= k {
