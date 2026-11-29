@@ -516,9 +516,15 @@ class Run:
                     found = []
                     # Code mode: one script may call several tools. A call's
                     # arguments run to the next tool call, not past it.
-                    hits = [m for m in re.finditer(r"tools\.([A-Za-z0-9_]+)\(", src) if m.group(1) != "update_plan"]
+                    # tools.<name>(…), or by a name in brackets: tools["<name>"](…) or a name
+                    # the script stored and loads again, tools[load("deck_read")](…).
+                    hits = [m for m in re.finditer(
+                        r"""tools(?:\.([A-Za-z0-9_]+)|\[\s*(?:load\(\s*)?["'`]([A-Za-z0-9_]+)["'`]\s*\)?\s*\])\(""", src)
+                        if (m.group(1) or m.group(2)) != "update_plan"]
                     for k, m in enumerate(hits):
-                        n = m.group(1)
+                        n = m.group(1) or m.group(2)
+                        if n in PLUGIN_TOOLS:
+                            n = "mcp__chimaera__" + n
                         rest = src[m.end(): hits[k + 1].start() if k + 1 < len(hits) else len(src)]
                         if n.startswith("mcp__chimaera__"):
                             found.append((n.replace("mcp__chimaera__", ""), rest, True))
@@ -2428,6 +2434,16 @@ def selftest():
     (d / "native.jsonl").write_text("\n".join(json.dumps(x) for x in native))
     r7 = Run(d)
     expect("7 arguments cut at the next call", ["builds" in c["args"] for c in r7.calls], [False, False, True])
+    # A name the script stored and loads again: tools[load("deck_edit")](…), or a quoted name in brackets.
+    d_ = Path(tempfile.mkdtemp(dir=root))
+    (d_ / "meta.json").write_text(json.dumps({"task": "b", "agent": "codex", "run": 1, "turns": [{"prompt": "p"}]}))
+    script_ = ('const r=await tools[load("check_deck")]({path:"x.pptx"});\n'
+               'text(await tools["mcp__chimaera__deck_edit"]({path:"x.pptx",ops:[{op:"set_box",shape:"259/18"}]}));\n'
+               'text(await tools.exec_command({cmd:"ls"}));')
+    (d_ / "native.jsonl").write_text("\n".join(json.dumps(x) for x in [
+        {"type": "event_msg", "payload": {"type": "task_started"}},
+        {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec", "call_id": "c1", "input": script_}}]))
+    expect("7 tools[load(…)] and tools[\"…\"] are calls", [c["tool"] for c in Run(d_).calls], ["check_deck", "deck_edit", "shell"])
     expect("7 no journal: not attributable", [r7.edit_status(c) for c in r7.used("deck_edit")], ["unknown"])
     expect("7 no journal: no edit counted", len(r7.edits()), 0)
     journal = [{"ev": {"type": "tool_call", "id": "j1", "title": "chimaera.deck_read"}},
