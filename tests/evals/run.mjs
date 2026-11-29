@@ -323,18 +323,27 @@ async function inspect(tool, args) {
 const sha = (x) => createHash('sha256').update(typeof x === 'string' ? x : JSON.stringify(x)).digest('hex');
 async function textsGiven() {
   const out = { tools: null, instructions: null, guide: null, skill: null };
+  const raw = {};
   try {
     const listed = (await rpc('tools/list', {})).tools ?? [];
     const mine = listed.filter((t) => PLUGIN_TOOL_NAMES.includes(t.name))
       .map((t) => ({ name: t.name, description: t.description })).sort((a, b) => a.name.localeCompare(b.name));
     out.tools = mine.length ? sha(mine) : null;
+    raw.tools = mine;
     out.deck_edit = mine.find((t) => t.name === 'deck_edit') ? sha(mine.find((t) => t.name === 'deck_edit').description) : null;
   } catch (err) { out.tools_error = String(err.message ?? err); }
   try {
     const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'evals', version: '0' } });
-    out.instructions = typeof init.instructions === 'string' ? sha(init.instructions) : null;
+    // The host's own text names the inspecting session ("You are session s-…"):
+    // per invocation, so it is put back to a placeholder before the hash.
+    raw.instructions = typeof init.instructions === 'string' ? init.instructions.replace(/\bsession s-[0-9a-f]+\b/g, 'session s-<id>') : null;
+    out.instructions = raw.instructions === null ? null : sha(raw.instructions);
   } catch (err) { out.instructions_error = String(err.message ?? err); }
-  try { out.guide = sha(await inspect('deck_guide', {})); } catch (err) { out.guide_error = String(err.message ?? err); }
+  // deck_guide names its helpers by their real path, which holds this daemon's
+  // throwaway home and the workspace's cache folder: both differ per invocation,
+  // so they are put back to placeholders before the hash, or no two invocations
+  // could share one.
+  try { raw.guide = guideStable(await inspect('deck_guide', {})); out.guide = sha(raw.guide); } catch (err) { out.guide_error = String(err.message ?? err); }
   // --skill tree: this checkout's skill; installed: whatever the machine has, not read here.
   // tree: the decks skill of this checkout; bundled: every skill of its agent bundle, by their SKILL.md files.
   const skillText = (name) => readFileSync(join(REPO, 'agent/skills', name, 'SKILL.md'), 'utf8');
@@ -342,7 +351,15 @@ async function textsGiven() {
     : SKILL === 'bundled' ? sha(readdirSync(join(REPO, 'agent/skills')).sort().map((n) => `${n}\n${skillText(n)}`).join('\n'))
       : 'installed (not hashed)';
   out.sha = sha([out.tools, out.instructions, out.guide, out.skill]);
+  // The texts themselves, beside the runs, so a hash can be read back.
+  mkdirSync(OUT, { recursive: true });
+  writeFileSync(join(OUT, `texts-${out.sha.slice(0, 10)}.json`), JSON.stringify(raw, null, 1));
   return out;
+}
+function guideStable(text, home = HOME) {
+  let t = text;
+  for (const h of new Set([home, (() => { try { return realpathSync(home); } catch { return home; } })()])) t = t.replaceAll(h, '<home>');
+  return t.replace(/\/cache\/plugins\/pptx\/w-[0-9a-f]+\//g, '/cache/plugins/pptx/w-<workspace>/');
 }
 const PLUGIN_TOOL_NAMES = ['deck_read', 'deck_edit', 'render_slides', 'check_deck', 'deck_themes', 'deck_guide', 'deck_icons'];
 let TEXTS = null;
@@ -750,7 +767,7 @@ try {
   await startInspector();
   await warmPlugin();
   TEXTS = await textsGiven();
-  log(`texts ${TEXTS.sha.slice(0, 10)}`);
+  log(`texts ${TEXTS.sha.slice(0, 10)} (tools ${String(TEXTS.tools).slice(0, 8)}, instructions ${String(TEXTS.instructions).slice(0, 8)}, guide ${String(TEXTS.guide).slice(0, 8)}, skill ${String(TEXTS.skill).slice(0, 8)})`);
   if (INSPECT) {
     for (const f of readdirSync(resolve(INSPECT)).filter((x) => x.endsWith('.pptx') && !x.startsWith('~$')).sort()) {
       const to = join(OUT, f.replace(/\.pptx$/, ''));
