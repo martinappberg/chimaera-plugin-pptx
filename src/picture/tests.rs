@@ -1428,12 +1428,7 @@ fn snap(pkg: &Pkg) -> crate::snapshot::Snapshot {
 }
 
 /// `ops` applied to the file as it is now, the agent having seen `seen`.
-fn since(
-    pkg: &mut Pkg,
-    f: &Fake,
-    seen: &crate::snapshot::Snapshot,
-    ops: Value,
-) -> Applied {
+fn since(pkg: &mut Pkg, f: &Fake, seen: &crate::snapshot::Snapshot, ops: Value) -> Applied {
     let now = snap(pkg);
     let mut cx = Cx::new(pkg, f, 7);
     edit::apply(&mut cx, ops.as_array().unwrap(), Some((seen, &now))).unwrap()

@@ -1177,7 +1177,8 @@ fn morph_from_through_apply_then_the_copy_changed_by_at_one() {
     };
     assert_eq!(d.made, Some(Made::Slide(260)));
     assert!(
-        d.line.contains("(morph by-object 1.2s): renamed on both slides to pair #4 \"!!Label\""),
+        d.line
+            .contains("(morph by-object 1.2s): renamed on both slides to pair #4 \"!!Label\""),
         "{}",
         d.line
     );
@@ -1192,15 +1193,22 @@ fn morph_from_through_apply_then_the_copy_changed_by_at_one() {
     // Every shape pairs, the listed one by its !! name on both slides.
     let p = crate::read::morph_pairs(src, copy);
     assert!(p.arrive.is_empty() && p.leave.is_empty(), "{p:?}");
-    assert_eq!(p.pairs.len(), src.shapes.iter().filter(|s| s.group.is_none()).count());
-    let at = |s: &crate::pptx::Slide, id: u32| s.shapes.iter().find(|x| x.id == id).unwrap().clone();
+    assert_eq!(
+        p.pairs.len(),
+        src.shapes.iter().filter(|s| s.group.is_none()).count()
+    );
+    let at =
+        |s: &crate::pptx::Slide, id: u32| s.shapes.iter().find(|x| x.id == id).unwrap().clone();
     let (a, b) = (at(src, 4), at(copy, 4));
     assert_eq!((a.name.as_str(), b.name.as_str()), ("!!Label", "!!Label"));
     assert!(p.pairs.iter().any(|(i, j, r)| src.shapes[*i].id == 4
         && copy.shapes[*j].id == 4
         && *r == Some(crate::read::Rule::Bang)));
     // The copy's shape moved and retexted; the source's is as it was.
-    assert_eq!((a.text(), b.text()), ("Alpha".to_string(), "Beta".to_string()));
+    assert_eq!(
+        (a.text(), b.text()),
+        ("Alpha".to_string(), "Beta".to_string())
+    );
     let (ra, rb) = (a.rect.unwrap(), b.rect.unwrap());
     assert_eq!((rb.x, rb.y), (5 * 914_400, 2 * 914_400));
     assert_eq!((rb.w, rb.h), (ra.w, ra.h));

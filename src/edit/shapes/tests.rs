@@ -552,7 +552,14 @@ fn delete_a_group_takes_its_children() {
 
 /// A slide's effects as what they do and to what (triggers and starts
 /// shift when a click's first effect goes, so they are left out).
-type Eff = (Option<String>, i64, i64, String, Option<crate::timing::Target>, Option<i64>);
+type Eff = (
+    Option<String>,
+    i64,
+    i64,
+    String,
+    Option<crate::timing::Target>,
+    Option<i64>,
+);
 
 fn effects(deck: &Deck, slide: u32) -> Vec<Eff> {
     deck.slides
@@ -603,7 +610,9 @@ fn delete_an_animated_shape_goes_through_the_timeline_writer() {
     let deck = pkg.deck().unwrap();
     let sid = deck.slides[0].id;
     let before = effects(&deck, sid);
-    assert!(before.iter().any(|e| e.4.as_ref().is_some_and(|t| t.spid() == "3")));
+    assert!(before
+        .iter()
+        .any(|e| e.4.as_ref().is_some_and(|t| t.spid() == "3")));
     let d = run(
         &mut pkg,
         &json!({"op": "delete_shape", "shape": format!("{sid}/3")}),

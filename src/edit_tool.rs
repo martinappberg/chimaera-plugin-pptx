@@ -2244,9 +2244,7 @@ mod tests {
             Ok(Prep::Ready(ready))
         }
         fn remember_job(&self, job: &str, path: &str) {
-            self.remembered
-                .borrow_mut()
-                .push((job.into(), path.into()));
+            self.remembered.borrow_mut().push((job.into(), path.into()));
         }
     }
 
@@ -3003,7 +3001,6 @@ mod tests {
         assert!(schema().to_string().len() <= SCHEMA_MAX);
     }
 
-
     // ---- the real operations through the tool ----
 
     const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\"><rect width=\"400\" height=\"300\" fill=\"#c00\"/></svg>";
@@ -3088,7 +3085,10 @@ mod tests {
         let args = json!({"path": PATH, "ops": [add_svg("figs/plot.svg", 1.0)]});
         assert_eq!(job_of(real(&f, &args)), "job-1");
         let t = ok(real(&f, &args));
-        assert!(t.starts_with("PowerPoint has talk.pptx open: 1 change is queued"), "{t}");
+        assert!(
+            t.starts_with("PowerPoint has talk.pptx open: 1 change is queued"),
+            "{t}"
+        );
         // While PowerPoint has it, the SVG is saved again: its PNG is made
         // anew when the queued edit replays.
         let newer = SVG.replace("#c00", "#0c0");
@@ -3161,13 +3161,27 @@ mod tests {
         // The answer names every new id.
         let added = deck.slides.iter().find(|s| s.id == 257).unwrap();
         let l1 = line_of(&t, 1);
-        assert!(l1.starts_with("  1 add_slide: slide 257 added at position 2"), "{l1}");
+        assert!(
+            l1.starts_with("  1 add_slide: slide 257 added at position 2"),
+            "{l1}"
+        );
         for sh in &added.shapes {
             assert!(l1.contains(&format!("#{} ", sh.id)), "{l1}");
         }
-        assert!(line_of(&t, 2).starts_with("  2 morph_from: slide 258 added at position 2, a Morph copy of slide 256"), "{t}");
-        assert!(line_of(&t, 3).contains("slide 256 #2 \"Pic\": picture replaced"), "{t}");
-        assert!(line_of(&t, 4).starts_with("  4 delete_shape: slide 258 #5 \"Group\" deleted"), "{t}");
+        assert!(
+            line_of(&t, 2).starts_with(
+                "  2 morph_from: slide 258 added at position 2, a Morph copy of slide 256"
+            ),
+            "{t}"
+        );
+        assert!(
+            line_of(&t, 3).contains("slide 256 #2 \"Pic\": picture replaced"),
+            "{t}"
+        );
+        assert!(
+            line_of(&t, 4).starts_with("  4 delete_shape: slide 258 #5 \"Group\" deleted"),
+            "{t}"
+        );
         // The copy is a Morph slide without the group or its effects; the
         // source keeps both.
         let (src, copy) = (&deck.slides[0], &deck.slides[1]);
@@ -3217,7 +3231,11 @@ mod tests {
         let deck = file_deck(&f);
         let s = deck.slides.iter().find(|s| s.id == 257).unwrap();
         assert_eq!(printed, read::timeline_lines(s));
-        let paras: Vec<_> = s.timeline.effects().map(|(_, e)| e.target.clone()).collect();
+        let paras: Vec<_> = s
+            .timeline
+            .effects()
+            .map(|(_, e)| e.target.clone())
+            .collect();
         let b = body.to_string();
         assert_eq!(
             paras,
@@ -3238,7 +3256,9 @@ mod tests {
         assert!(t.starts_with("Undone: all "), "{t}");
         assert_eq!(
             f.parts(PATH),
-            unzip(&corpus("objects")).into_iter().collect::<BTreeMap<_, _>>()
+            unzip(&corpus("objects"))
+                .into_iter()
+                .collect::<BTreeMap<_, _>>()
         );
     }
 
@@ -3247,7 +3267,11 @@ mod tests {
         let f = Fake::new();
         f.deck();
         read_deck(&f, PATH);
-        f.person(SLIDE, "<a:t>First point</a:t>", "<a:t>The person's point</a:t>");
+        f.person(
+            SLIDE,
+            "<a:t>First point</a:t>",
+            "<a:t>The person's point</a:t>",
+        );
         let t = ok(real(
             &f,
             &json!({"path": PATH, "ops": [
@@ -3264,7 +3288,10 @@ mod tests {
         );
         let xml = f.part(SLIDE);
         assert!(xml.contains("The person's point"), "{xml}");
-        assert!(xml.contains("Agent title") && !xml.contains("Agent body"), "{xml}");
+        assert!(
+            xml.contains("Agent title") && !xml.contains("Agent body"),
+            "{xml}"
+        );
         let deck = file_deck(&f);
         assert_eq!(deck.slides.len(), 5);
         assert_eq!(deck.slides[4].title().as_deref(), Some("New"));
