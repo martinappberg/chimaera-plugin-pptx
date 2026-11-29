@@ -999,3 +999,147 @@ fn a_call_out_of_time_is_refused_in_words_and_changes_nothing() {
         "{err}"
     );
 }
+
+// ---- formatting and appending ----
+
+#[test]
+fn format_text_stands_down_when_a_person_changed_the_text_or_its_look() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    let part = part_of(&pkg, 256);
+    // A person inserts a paragraph: paragraph 2 is another one now.
+    edit_part(
+        &mut pkg,
+        &part,
+        "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Second point</a:t>",
+        "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Inserted</a:t></a:r></a:p><a:p><a:r><a:rPr sz=\"2800\"/><a:t>Second point</a:t>",
+    );
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "format_text", "shape": "256/3", "paras": 2, "bold": true}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(
+        left(&a, 0).contains("its text changed since your last look"),
+        "{}",
+        left(&a, 0)
+    );
+    // A person gives a paragraph bullets: the look changed.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    edit_part(
+        &mut pkg,
+        &part,
+        "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Third",
+        "<a:p><a:pPr><a:buNone/></a:pPr><a:r><a:rPr sz=\"2800\"/><a:t>Third",
+    );
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "format_text", "shape": "256/3", "bullets": "•"}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(
+        left(&a, 0).contains("its text formatting changed"),
+        "{}",
+        left(&a, 0)
+    );
+    // A shape the agent never saw.
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "format_text", "shape": "256/99", "bold": true}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(
+        left(&a, 0).contains("not in what you last read"),
+        "{}",
+        left(&a, 0)
+    );
+}
+
+#[test]
+fn an_append_stands_beside_a_persons_change_to_other_paragraphs() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    let part = part_of(&pkg, 256);
+    edit_part(&mut pkg, &part, "Second point", "Second point (12 °C)");
+    let a = agent(
+        &mut pkg,
+        json!([
+            {"op": "set_text", "shape": "256/3", "para": 4, "text": "Fourth point"},
+            {"op": "set_text", "shape": "256/3", "para": 1, "insert": true, "text": "Lead", "from": "First point"},
+        ]),
+        &seen,
+    )
+    .unwrap();
+    ran(&a, 0);
+    ran(&a, 1);
+    let deck = pkg.deck().unwrap();
+    assert_eq!(
+        deck.slides[0].shape(3).unwrap().text(),
+        "Lead\nFirst point\nSecond point (12 °C)\nThird point\nFourth point"
+    );
+    // A `from` that no longer holds: left out, saying what is there.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    edit_part(&mut pkg, &part, "Third point", "Third (edited)");
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 3, "insert": true, "text": "x", "from": "Third point"}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(left(&a, 0).contains("Third (edited)"), "{}", left(&a, 0));
+    // Replacing a paragraph is still guarded by the whole text.
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 1, "text": "x"}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(left(&a, 0).contains("its text changed"), "{}", left(&a, 0));
+}
+
+#[test]
+fn the_change_report_names_the_paragraph_and_quotes_it_whole() {
+    let pkg0 = pkg_of(&theme_sample("academic"));
+    let seen = snap(&pkg0);
+    let mut pkg = pkg_of(&theme_sample("academic"));
+    let part = part_of(&pkg, 259);
+    edit_part(
+        &mut pkg,
+        &part,
+        "No delay in the flc-3 mutant: FLC is required",
+        "No delay in the flc-3 mutant at 10 °C: FLC is required for the cool-night response",
+    );
+    let lines = snapshot::changes(&seen, &snap(&pkg));
+    assert_eq!(
+        lines,
+        ["slide 259 #3 \"Text Placeholder 2\" ¶3 changed: now \"No delay in the flc-3 mutant at 10 °C: FLC is required for the cool-night response\""]
+    );
+    // Without paragraph hashes (an older look): the two texts around the
+    // first difference.
+    let mut old = seen.clone();
+    for s in old.slides.iter_mut() {
+        for x in s.shapes.iter_mut() {
+            x.para_hashes = None;
+        }
+    }
+    let lines = snapshot::changes(&old, &snap(&pkg));
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].starts_with("slide 259 #3 \"Text Placeholder 2\" text \""),
+        "{}",
+        lines[0]
+    );
+}
+
+fn theme_sample(name: &str) -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/themes/out/{name}-sample.pptx",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}

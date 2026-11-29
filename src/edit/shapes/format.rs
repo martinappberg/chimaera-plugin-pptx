@@ -419,64 +419,55 @@ pub(crate) fn colour_arg(c: &str) -> Option<Colour> {
 /// A `paras` argument: a number, `"2-4"`, or a list of either (1-based);
 /// None: every paragraph.
 pub(crate) fn paras_pick(a: &Value, count: usize, me: &str) -> Result<Vec<usize>, Fail> {
-    let bad = || {
-        Fail::Bad("paras: a paragraph number (from 1), a range \"2-4\", or a list of them".into())
-    };
-    let mut out: Vec<usize> = Vec::new();
-    let mut add = |n: usize, out: &mut Vec<usize>| -> Result<(), Fail> {
-        if n == 0 {
-            return Err(bad());
-        }
-        if n > count {
-            return Err(Fail::Gone(format!(
-                "{me} has {count} paragraph{}, no ¶{n}",
-                if count == 1 { "" } else { "s" }
-            )));
-        }
-        if !out.contains(&(n - 1)) {
-            if out.len() >= PARAS_ARG_MAX {
-                return Err(bad());
-            }
-            out.push(n - 1);
-        }
-        Ok(())
-    };
-    let one = |v: &Value,
-               out: &mut Vec<usize>,
-               add: &mut dyn FnMut(usize, &mut Vec<usize>) -> Result<(), Fail>|
-     -> Result<(), Fail> {
-        if let Some(n) = v.as_u64() {
-            return add(n as usize, out);
-        }
-        let s = v.as_str().ok_or_else(bad)?.trim();
-        let (lo, hi) = match s.split_once('-') {
-            Some((a, b)) => (a.trim(), b.trim()),
-            None => (s, s),
-        };
-        let lo: usize = lo.trim_start_matches('¶').parse().map_err(|_| bad())?;
-        let hi: usize = hi.trim_start_matches('¶').parse().map_err(|_| bad())?;
-        if lo == 0 || hi < lo || hi - lo > PARAS_ARG_MAX {
-            return Err(bad());
-        }
-        for n in lo..=hi {
-            add(n, out)?;
-        }
-        Ok(())
-    };
+    let mut nums: Vec<usize> = Vec::new();
     match &a["paras"] {
         Value::Null => return Ok((0..count).collect()),
         Value::Array(list) => {
             if list.is_empty() || list.len() > PARAS_ARG_MAX {
-                return Err(bad());
+                return Err(paras_bad());
             }
             for v in list {
-                one(v, &mut out, &mut add)?;
+                paras_one(v, &mut nums)?;
             }
         }
-        v => one(v, &mut out, &mut add)?,
+        v => paras_one(v, &mut nums)?,
     }
-    out.sort_unstable();
-    Ok(out)
+    nums.sort_unstable();
+    nums.dedup();
+    if let Some(n) = nums.iter().find(|n| **n > count) {
+        return Err(Fail::Gone(format!(
+            "{me} has {count} paragraph{}, no ¶{n}",
+            if count == 1 { "" } else { "s" }
+        )));
+    }
+    Ok(nums.into_iter().map(|n| n - 1).collect())
+}
+
+fn paras_bad() -> Fail {
+    Fail::Bad("paras: a paragraph number (from 1), a range \"2-4\", or a list of them".into())
+}
+
+/// One entry of `paras` (1-based numbers added to `out`).
+fn paras_one(v: &Value, out: &mut Vec<usize>) -> Result<(), Fail> {
+    let (lo, hi) = match v.as_u64() {
+        Some(n) => (n as usize, n as usize),
+        None => {
+            let s = v.as_str().ok_or_else(paras_bad)?.trim();
+            let (lo, hi) = s.split_once('-').unwrap_or((s, s));
+            let num = |t: &str| {
+                t.trim()
+                    .trim_start_matches('¶')
+                    .parse::<usize>()
+                    .map_err(|_| paras_bad())
+            };
+            (num(lo)?, num(hi)?)
+        }
+    };
+    if lo == 0 || hi < lo || hi - lo >= PARAS_ARG_MAX || out.len() + (hi - lo) >= PARAS_ARG_MAX {
+        return Err(paras_bad());
+    }
+    out.extend(lo..=hi);
+    Ok(())
 }
 
 // ---- editing one element ----
@@ -629,6 +620,7 @@ fn ppr_splices(xml: &str, p: Node, a: &str, f: &Fmt, res: Resolved) -> Vec<Splic
         None => {}
         Some(Bullets::None) => {
             drop.extend(BULLET_KINDS);
+            drop.extend(BULLET_LOOK);
             add.push(("buNone", format!("<{a}buNone/>")));
             // Text that hung from a bullet starts at the margin again, as
             // PowerPoint's Bullets button leaves it.

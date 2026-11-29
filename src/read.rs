@@ -1830,25 +1830,3 @@ mod tests {
         assert_eq!(path_words(0.0001, 0.0), "ends where it is laid out");
     }
 }
-
-#[cfg(test)]
-mod para_probe {
-    use super::*;
-    use crate::{pptx, zip};
-    #[test]
-    #[ignore]
-    fn probe_para_lines() {
-        for f in [
-            "tests/fixtures/timing/decks/paragraphs.pptx",
-            "themes/out/academic-sample.pptx",
-        ] {
-            let bytes = std::fs::read(format!("{}/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
-            let z = zip::Zip::open(&bytes).unwrap();
-            let d = pptx::read(&z, &bytes).unwrap();
-            for s in d.slides.iter().take(4) {
-                println!("--- {f} slide {}", s.id);
-                println!("{}", inventory(s).join("\n"));
-            }
-        }
-    }
-}
