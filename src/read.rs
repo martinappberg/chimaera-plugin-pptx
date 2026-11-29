@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use crate::color;
 use crate::pptx::{Deck, Shape, Slide, EMU_IN};
-use crate::timing::{self, Target, Timeline};
+use crate::timing::{self, morph, Target, Timeline};
 
 /// Every tool answer stays under this (the host's cap is 256 KiB).
 pub const ANSWER_MAX: usize = 96 << 10;
@@ -716,9 +716,6 @@ fn step_name(k: usize) -> String {
 /// When (a step, or a click on a shape), which paragraphs, the background.
 type When = (String, Option<(u32, u32)>, bool);
 
-/// Whether Morph pairs two shapes by a rule.
-type Matches = dyn Fn(&Shape, &Shape) -> bool;
-
 /// When a shape appears, leaves, moves or is emphasised:
 /// `appears click 1 ¶1-3, click 2 ¶4; leaves click 3`.
 pub fn events(tl: &Timeline, id: u32) -> String {
@@ -923,70 +920,58 @@ pub fn inventory(slide: &Slide) -> Vec<String> {
     out
 }
 
-/// How Morph pairs a shape on this slide with one on the slide before.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Rule {
-    /// Both named the same, starting with `!!`: paired whatever their kind.
-    Bang,
-    SameName,
-    /// Same kind and same text: Morph likely pairs them.
-    SameText,
-}
+/// One side of a Morph pair: the shape's place in its slide's `shapes`
+/// when the slide lists it there, and its id as written.
+pub type Who = (Option<usize>, String);
 
+/// Morph's pairs between the slide shown before and this one: the timing
+/// contract's R34 (`timing::morph`), the rule Chimaera's viewer plays.
 #[derive(Debug, Default)]
 pub struct Pairing {
-    /// (index on the slide before, index on this slide, rule).
-    pub pairs: Vec<(usize, usize, Option<Rule>)>,
+    /// (on the slide before, on this slide, the pass that paired them), in
+    /// this slide's draw order.
+    pub pairs: Vec<(Who, Who, morph::Rule)>,
     /// Shapes that arrive (this slide) and leave (the slide before).
-    pub arrive: Vec<usize>,
-    pub leave: Vec<usize>,
+    pub arrive: Vec<Who>,
+    pub leave: Vec<Who>,
+    /// Either slide's shapes weren't read (R34's caps): no pairs.
+    pub approximate: Option<&'static str>,
 }
 
-/// Morph's pairs, top-level shapes only: `!!` names first, then the same
-/// name and kind, then the same kind and text (likely).
-pub fn morph_pairs(prev: &Slide, cur: &Slide) -> Pairing {
-    let top = |s: &Slide| -> Vec<usize> {
-        s.shapes
-            .iter()
-            .enumerate()
-            .filter(|(_, sh)| sh.group.is_none())
-            .map(|(i, _)| i)
-            .collect()
+/// The listed shape a Morph shape is: the top-level shape whose element
+/// starts where its does, else the first top-level one with its id.
+fn who(slide: &Slide, i: usize) -> Who {
+    let Some(m) = slide.morph.shapes.get(i) else {
+        return (None, String::new());
     };
-    let (pv, cv) = (top(prev), top(cur));
-    let mut used_p = vec![false; prev.shapes.len()];
-    let mut used_c = vec![false; cur.shapes.len()];
-    let mut out = Pairing::default();
-    let rules: [(Rule, &Matches); 3] = [
-        (Rule::Bang, &|a, b| {
-            a.name.starts_with("!!") && a.name == b.name
-        }),
-        (Rule::SameName, &|a, b| {
-            !a.name.is_empty() && a.name == b.name && a.morph_kind() == b.morph_kind()
-        }),
-        (Rule::SameText, &|a, b| {
-            a.has_text() && a.morph_kind() == b.morph_kind() && a.text() == b.text()
-        }),
-    ];
-    for (rule, f) in rules {
-        for &c in &cv {
-            if used_c[c] {
-                continue;
-            }
-            if let Some(&p) = pv
-                .iter()
-                .find(|&&p| !used_p[p] && f(&prev.shapes[p], &cur.shapes[c]))
-            {
-                used_p[p] = true;
-                used_c[c] = true;
-                out.pairs.push((p, c, Some(rule)));
-            }
-        }
+    let top = slide
+        .shapes
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.group.is_none());
+    let k = top
+        .clone()
+        .find(|(_, s)| s.at == m.at)
+        .or_else(|| top.clone().find(|(_, s)| s.id.to_string() == m.id))
+        .map(|(k, _)| k);
+    (k, m.id.clone())
+}
+
+/// R34's pairs, top-level shapes only: `!!` names first, then the same
+/// kind, content and look, then the same kind and content; the least total
+/// squared distance between centres within each.
+pub fn morph_pairs(prev: &Slide, cur: &Slide) -> Pairing {
+    let p = morph::pairs(&prev.morph, &cur.morph);
+    Pairing {
+        pairs: p
+            .pairs
+            .iter()
+            .map(|(a, b, r)| (who(prev, *a), who(cur, *b), *r))
+            .collect(),
+        arrive: p.arrive.iter().map(|i| who(cur, *i)).collect(),
+        leave: p.leave.iter().map(|i| who(prev, *i)).collect(),
+        approximate: p.approximate,
     }
-    out.pairs.sort_by_key(|(_, c, _)| *c);
-    out.arrive = cv.into_iter().filter(|c| !used_c[*c]).collect();
-    out.leave = pv.into_iter().filter(|p| !used_p[*p]).collect();
-    out
 }
 
 const TINY: i64 = (0.05 * EMU_IN) as i64;
@@ -1045,21 +1030,51 @@ pub fn morph_lines(prev: &Slide, cur: &Slide) -> Vec<String> {
         "  morph from slide {} (position {}): pairs, back to front",
         prev.id, prev.n
     )];
-    for (a, b, rule) in p.pairs.iter().take(SHAPES_MAX) {
-        let (sa, sb) = (&prev.shapes[*a], &cur.shapes[*b]);
-        let why = match rule {
-            Some(Rule::Bang) => " (!! name)",
-            Some(Rule::SameText) => " (same text: likely)",
-            _ => "",
+    if let Some(why) = p.approximate {
+        let (whose, refused) = match prev.morph.refused {
+            Some(r) => (prev, r),
+            None => (cur, why),
         };
-        let mut ch = changes(sa, sb);
-        if sa.what() != sb.what() {
-            ch.push(format!("{} → {}", sa.what(), sb.what()));
+        let reason = match refused {
+            "part-too-large" => "its XML is over 4 MiB",
+            "too-many-shapes" => "it has more than 500 shapes",
+            _ => "its XML can't be read",
+        };
+        out.push(format!(
+            "    none: slide {}'s shapes aren't compared ({reason}), so Chimaera's viewer plays this Morph as a fade",
+            whose.id
+        ));
+        return out;
+    }
+    let name = |s: &Slide, l: &[String], w: &Who| match w.0 {
+        Some(i) => named(s, l, i),
+        None => format!("#{}", plain_or_quoted(&excerpt(&w.1, 12))),
+    };
+    for (a, b, rule) in p.pairs.iter().take(SHAPES_MAX) {
+        let why = if *rule == morph::Rule::Name {
+            " (!! name)"
+        } else {
+            ""
+        };
+        let mut ch = Vec::new();
+        if let (Some(sa), Some(sb)) = (
+            a.0.and_then(|i| prev.shapes.get(i)),
+            b.0.and_then(|i| cur.shapes.get(i)),
+        ) {
+            ch = changes(sa, sb);
+            if sa.what() != sb.what() {
+                ch.push(format!("{} → {}", sa.what(), sb.what()));
+            }
+        }
+        // Paired by kind and content alone: its fill, outline, text colour
+        // or another part of its look differs.
+        if *rule == morph::Rule::Kind {
+            ch.push("its look changes".into());
         }
         out.push(format!(
             "    {} ← {}{why}: {}",
-            named(cur, &cl, *b),
-            named(prev, &pl, *a),
+            name(cur, &cl, b),
+            name(prev, &pl, a),
             if ch.is_empty() {
                 "unchanged".to_string()
             } else {
@@ -1073,7 +1088,7 @@ pub fn morph_lines(prev: &Slide, cur: &Slide) -> Vec<String> {
             p.arrive
                 .iter()
                 .take(SHAPES_MAX)
-                .map(|i| named(cur, &cl, *i))
+                .map(|w| name(cur, &cl, w))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -1084,7 +1099,7 @@ pub fn morph_lines(prev: &Slide, cur: &Slide) -> Vec<String> {
             p.leave
                 .iter()
                 .take(SHAPES_MAX)
-                .map(|i| named(prev, &pl, *i))
+                .map(|w| name(prev, &pl, w))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -1321,46 +1336,78 @@ mod tests {
     }
 
     #[test]
-    fn morph_pairs_by_bang_name_then_name_then_text() {
+    /// `deck_read` names R34's pairs, the ones the `morph` golden carries:
+    /// `!!` names, then the same look; other words never pair, whatever
+    /// the names (PowerPoint's films disprove pairing by plain name).
+    fn morph_pairs_are_the_contracts() {
         let d = corpus("morph");
         let p = morph_pairs(&d.slides[0], &d.slides[1]);
-        let names = |s: &Slide, i: usize| s.shapes[i].name.clone();
-        let got: Vec<(String, Option<Rule>)> = p
+        assert_eq!(p.approximate, None);
+        let name = |s: &Slide, w: &Who| w.0.map(|i| s.shapes[i].name.clone());
+        let got: Vec<(Option<String>, Option<String>, morph::Rule)> = p
             .pairs
             .iter()
-            .map(|(_, c, r)| (names(&d.slides[1], *c), *r))
+            .map(|(a, c, r)| (name(&d.slides[0], a), name(&d.slides[1], c), *r))
             .collect();
-        assert!(
-            got.contains(&("!!Hero".into(), Some(Rule::Bang))),
-            "{got:?}"
+        let pair = |n: &str, r| (Some(n.to_string()), Some(n.to_string()), r);
+        assert_eq!(
+            got,
+            vec![
+                pair("Box", morph::Rule::Look),
+                pair("Dot", morph::Rule::Look),
+                pair("!!Hero", morph::Rule::Name),
+            ]
         );
-        assert!(
-            got.contains(&("Box".into(), Some(Rule::SameName))),
-            "{got:?}"
+        // `Label`'s words change ("Alpha" → "Alpha beta"): it leaves and
+        // arrives, as PowerPoint's film shows a text box of other words.
+        let names = |s: &Slide, l: &[Who]| -> Vec<Option<String>> {
+            l.iter().map(|w| name(s, w)).collect()
+        };
+        assert_eq!(
+            names(&d.slides[1], &p.arrive),
+            [Some("Label".into()), Some("Arrives".into())]
         );
-        assert!(
-            got.contains(&("Label".into(), Some(Rule::SameName))),
-            "{got:?}"
+        assert_eq!(
+            names(&d.slides[0], &p.leave),
+            [Some("Label".into()), Some("Leaves".into())]
         );
-        assert_eq!(p.arrive.len(), 1);
-        assert_eq!(names(&d.slides[1], p.arrive[0]), "Arrives");
-        assert_eq!(names(&d.slides[0], p.leave[0]), "Leaves");
         let lines = morph_lines(&d.slides[0], &d.slides[1]).join("\n");
-        assert!(lines.contains("rotated 0° → 45°"), "{lines}");
-        assert!(lines.contains("text \"Alpha\" → \"Alpha beta\""), "{lines}");
         assert!(
             lines.contains("shape:ellipse") || lines.contains("text:ellipse"),
             "{lines}"
         );
         assert!(lines.contains("moved "), "{lines}");
-        // Same kind and text, different names: likely.
-        // Morph by word (slides 3, 4): same name, the text changes.
+        assert!(lines.contains("arrive (fade in): #4 \"Label\""), "{lines}");
+        // Morph by word (slides 3, 4): the words change, so `Label` leaves
+        // and arrives under the same name and id.
         let p = morph_pairs(&d.slides[2], &d.slides[3]);
-        assert_eq!(p.pairs[0].2, Some(Rule::SameName));
-        let mut b = d.slides[2].clone();
-        b.shapes[0].name = "Renamed".into();
-        let p = morph_pairs(&d.slides[2], &b);
-        assert_eq!(p.pairs[0].2, Some(Rule::SameText));
+        assert!(p.pairs.is_empty(), "{p:?}");
+        assert_eq!((p.leave.len(), p.arrive.len()), (1, 1));
+        // A slide against itself: every shape pairs by its look.
+        let p = morph_pairs(&d.slides[1], &d.slides[1]);
+        assert!(
+            p.pairs.len() == 5
+                && p.pairs
+                    .iter()
+                    .all(|(a, b, r)| a == b && *r == morph::Rule::Look
+                        || a == b && *r == morph::Rule::Name),
+            "{p:?}"
+        );
+    }
+
+    /// Past R34's caps nothing pairs, and the answer says why.
+    #[test]
+    fn a_morph_past_its_caps_says_it_fades() {
+        let d = corpus("morph");
+        let mut prev = d.slides[0].clone();
+        prev.morph = morph::Shapes::refused("too-many-shapes");
+        let lines = morph_lines(&prev, &d.slides[1]).join("\n");
+        assert!(
+            lines
+                .contains("none: slide 256's shapes aren't compared (it has more than 500 shapes)"),
+            "{lines}"
+        );
+        assert!(!lines.contains("arrive"), "{lines}");
     }
 
     #[test]
@@ -1493,18 +1540,26 @@ mod tests {
 
     #[test]
     fn a_shape_without_a_preset_geometry_morphs_as_a_rectangle() {
-        let d = corpus("morph");
-        let mut prev = d.slides[0].clone();
-        let cur = d.slides[1].clone();
-        let b = prev.shapes.iter_mut().find(|s| s.name == "Box").unwrap();
-        b.geom = None;
-        let p = morph_pairs(&prev, &cur);
-        assert!(
-            p.pairs
-                .iter()
-                .any(|(_, c, r)| cur.shapes[*c].name == "Box" && *r == Some(Rule::SameName)),
-            "{p:?}"
+        let sp = |id: u32, geom: &str| {
+            format!(
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="S{id}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="10" cy="10"/></a:xfrm>{geom}</p:spPr></p:sp>"#
+            )
+        };
+        let sld = |body: String| {
+            format!(
+                r#"<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree>{body}</p:spTree></p:cSld></p:sld>"#
+            )
+        };
+        let none = HashMap::new();
+        let prev = morph::Shapes::of_text(&sld(sp(2, "")), &none);
+        let rect = morph::Shapes::of_text(&sld(sp(3, r#"<a:prstGeom prst="rect"/>"#)), &none);
+        let oval = morph::Shapes::of_text(&sld(sp(3, r#"<a:prstGeom prst="ellipse"/>"#)), &none);
+        // The same kind, another look (its source differs): paired by kind.
+        assert_eq!(
+            morph::pairs(&prev, &rect).pairs,
+            vec![(0, 0, morph::Rule::Kind)]
         );
+        assert!(morph::pairs(&prev, &oval).pairs.is_empty());
     }
 
     #[test]

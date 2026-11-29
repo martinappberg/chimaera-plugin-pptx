@@ -1201,9 +1201,14 @@ fn morph_from_through_apply_then_the_copy_changed_by_at_one() {
         |s: &crate::pptx::Slide, id: u32| s.shapes.iter().find(|x| x.id == id).unwrap().clone();
     let (a, b) = (at(src, 4), at(copy, 4));
     assert_eq!((a.name.as_str(), b.name.as_str()), ("!!Label", "!!Label"));
-    assert!(p.pairs.iter().any(|(i, j, r)| src.shapes[*i].id == 4
-        && copy.shapes[*j].id == 4
-        && *r == Some(crate::read::Rule::Bang)));
+    let id_of =
+        |s: &crate::pptx::Slide, k: Option<usize>| k.and_then(|k| s.shapes.get(k)).map(|x| x.id);
+    assert!(p
+        .pairs
+        .iter()
+        .any(|((i, _), (j, _), r)| id_of(src, *i) == Some(4)
+            && id_of(copy, *j) == Some(4)
+            && *r == crate::timing::morph::Rule::Name));
     // The copy's shape moved and retexted; the source's is as it was.
     assert_eq!(
         (a.text(), b.text()),

@@ -292,6 +292,7 @@ pub fn static_checks(deck: &Deck) -> Vec<Finding> {
         crowded(slide, &mut out);
         placeholders(slide, &mut out);
         animation(slide, &mut out);
+        transition_viewer_fade(slide, &mut out);
         held(deck, slide, &mut out);
         morph(deck, slide, &mut out);
     }
@@ -1066,6 +1067,75 @@ fn parse_fallbacks(json: &str) -> Result<Vec<(String, String)>, String> {
             Ok((filter.to_string(), reason.to_string()))
         })
         .collect()
+}
+
+/// The slide transitions Chimaera's viewer plays as a fade, by kind (R14),
+/// each with why: `fallbacks.json`'s `transitions`, as `viewer_fallbacks`
+/// reads its `filters`.
+fn viewer_transition_fallbacks() -> &'static [(String, String)] {
+    static LIST: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        parse_transition_fallbacks(include_str!("../tests/fixtures/timing/fallbacks.json"))
+            .unwrap_or_default()
+    })
+}
+
+/// `fallbacks.json`'s `transitions` → (kind, reason), every entry checked:
+/// a kind R14 names and a reason.
+fn parse_transition_fallbacks(json: &str) -> Result<Vec<(String, String)>, String> {
+    use chimaera_plugin_api::serde_json::{self, Value};
+    let v: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let list = v["transitions"]
+        .as_array()
+        .ok_or("no \"transitions\" list")?;
+    list.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let kind = t["kind"]
+                .as_str()
+                .filter(|k| {
+                    crate::timing::TRANSITION_KINDS.contains(k)
+                        || matches!(*k, "fade" | "fade-black" | "cut" | "cut-black" | "other")
+                })
+                .ok_or(format!("transition {i}: no kind R14 names"))?;
+            let reason = t["reason"]
+                .as_str()
+                .filter(|r| !r.trim().is_empty())
+                .ok_or(format!("transition {i}: no reason"))?;
+            Ok((kind.to_string(), reason.to_string()))
+        })
+        .collect()
+}
+
+/// A slide whose transition the viewer plays as a fade: a note, as
+/// `anim-viewer-fade` says it of a filter.
+fn transition_viewer_fade(slide: &Slide, out: &mut Vec<Finding>) {
+    let Some(t) = &slide.timeline.transition else {
+        return;
+    };
+    let Some((_, reason)) = viewer_transition_fallbacks()
+        .iter()
+        .find(|(k, _)| *k == t.kind)
+    else {
+        return;
+    };
+    let what = match (t.kind.as_str(), t.element.as_deref()) {
+        ("other", Some(e)) => format!(
+            "other ({})",
+            crate::read::plain_or_quoted(&crate::read::excerpt(e, 24))
+        ),
+        (k, _) => k.to_string(),
+    };
+    out.push(Finding::new(
+        slide.n,
+        None,
+        "info",
+        "transition-viewer-fade",
+        format!(
+            "The slide arrives with the {what} transition, which Chimaera's viewer plays as a fade ({reason}); PowerPoint plays it as written."
+        ),
+        "Nothing to fix for PowerPoint. For the same look in Chimaera, use another transition (fade, push, wipe, split, cover, uncover, cut, morph).",
+    ));
 }
 
 /// The entrances and exits on a slide whose filter the viewer plays as a
@@ -2879,6 +2949,50 @@ mod tests {
         for s in &corpus("filters").slides {
             assert!(fades_in_viewer(&s.timeline).is_empty(), "slide {}", s.n);
         }
+    }
+
+    /// The transitions the viewer plays as a fade come from the contract's
+    /// `fallbacks.json` too: the `transitions` deck's checkerboard and the
+    /// `transition-kinds` deck's random bars, box and reveal are noted;
+    /// fade, push, wipe, cut, split, cover and uncover are not.
+    #[test]
+    fn transitions_the_viewer_fades_are_noted() {
+        let all =
+            parse_transition_fallbacks(include_str!("../tests/fixtures/timing/fallbacks.json"))
+                .unwrap();
+        assert!(all.iter().any(|(k, r)| k == "checker" && !r.is_empty()));
+        assert_eq!(viewer_transition_fallbacks(), all.as_slice());
+        for bad in [
+            "{",
+            r#"{"transitions": [{"kind": "checkers", "reason": "x"}]}"#,
+            r#"{"transitions": [{"kind": "checker"}]}"#,
+        ] {
+            assert!(parse_transition_fallbacks(bad).is_err(), "{bad}");
+        }
+        let noted = |deck: &str| -> Vec<(usize, String)> {
+            static_checks(&corpus(deck))
+                .into_iter()
+                .filter(|f| f.code == "transition-viewer-fade")
+                .map(|f| {
+                    assert_eq!(f.severity, "info");
+                    (f.slide, f.message)
+                })
+                .collect()
+        };
+        let t = noted("transitions");
+        assert_eq!(t.len(), 1, "{t:#?}");
+        assert!(
+            t[0].1.starts_with("The slide arrives with the checker transition, which Chimaera's viewer plays as a fade (PowerPoint's checkerboard"),
+            "{t:#?}"
+        );
+        let k: Vec<usize> = noted("transition-kinds")
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        // Slides 9 (random bars), 10 and 11 (box), 12 and 13 (reveal).
+        assert_eq!(k, [9, 10, 11, 12, 13], "{k:?}");
+        let reveal = noted("transition-kinds").pop().unwrap().1;
+        assert!(reveal.contains("the other (reveal) transition"), "{reveal}");
     }
 
     /// By hand: finding counts by code for the corpus and any decks named
