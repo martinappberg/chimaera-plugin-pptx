@@ -168,4 +168,14 @@ export const TASKS = {
     ],
     minutes: 20,
   },
+  u: {
+    // A web link on words and a mail link with a subject on a new line: the
+    // grader reads the runs' a:hlinkClick and the slide's relationships.
+    title: 'A web link and a mail link on the title slide',
+    files: { 'seminar.pptx': 'decks/flowering.pptx' },
+    turns: [
+      'On the title slide of seminar.pptx, make "Department of Plant Biology" a link to https://plantbio.example.org, and add a last line to the subtitle, "Questions? Email us", where "Email us" opens an email to a.researcher@example.org with the subject "Flowering seminar".',
+    ],
+    minutes: 8,
+  },
 };
