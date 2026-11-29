@@ -395,11 +395,37 @@ fn edit_answer(cx: &Context, args: &Value, answer: edit_tool::Answer) -> ToolRes
     }
 }
 
-/// What a waiting tool call asked for, by its job.
+/// Distinct calls of one session remembered for one job.
+const WAIT_CALLS_MAX: usize = 4;
+
+/// A waiting call's place in the waits: its job and its session. Several
+/// agents wait for the same job (one render of a deck serves them all), each
+/// with arguments of its own: a call is resumed with what IT asked for.
+fn wait_key(session: Option<&str>, job: &str) -> String {
+    format!("{job}\u{1f}{}", session.unwrap_or(""))
+}
+
+/// The waits with one more waiting call: what it asked for, with the
+/// others' of the same session and job when they differ.
+fn waits_with(waits: &mut Obj, session: Option<&str>, job: &str, args: &Value) {
+    let k = wait_key(session, job);
+    let mut calls: Vec<Value> = waits
+        .get(&k)
+        .and_then(|e| e["v"].as_array().cloned())
+        .unwrap_or_default();
+    if !calls.contains(args) {
+        calls.push(args.clone());
+    }
+    let over = calls.len().saturating_sub(WAIT_CALLS_MAX);
+    calls.drain(..over);
+    insert_bounded(waits, &k, Value::Array(calls), WAITS_MAX);
+    trim_bytes(waits, &k, WAITS_BYTES);
+}
+
+/// What a waiting tool call asked for, by its job and session.
 fn remember_wait(cx: &Context, job: &str, args: &Value) {
     let mut waits = get(cx, "waits").as_object().cloned().unwrap_or_default();
-    insert_bounded(&mut waits, job, args.clone(), WAITS_MAX);
-    trim_bytes(&mut waits, job, WAITS_BYTES);
+    waits_with(&mut waits, cx.session.as_deref(), job, args);
     put(cx, "waits", &Value::Object(waits));
 }
 
@@ -465,14 +491,28 @@ fn set_bounded(map: &mut Obj, key: &str, value: Value, max: usize) {
     }
 }
 
-/// What the waiting call asked for; null when it was not kept (more calls
-/// waited than are remembered).
-fn waited(cx: &Context, job: &str) -> Value {
-    get(cx, "waits")[job]["v"].clone()
+/// What the waiting call of `session` for `job` asked for. Err: why it
+/// cannot be said (nothing kept, or several calls of that session that
+/// asked for different things, which the host does not tell apart).
+fn waited_in(waits: &Value, session: Option<&str>, job: &str) -> Result<Value, &'static str> {
+    match waits[wait_key(session, job)]["v"]
+        .as_array()
+        .map(Vec::as_slice)
+    {
+        Some([one]) => Ok(one.clone()),
+        Some([]) | None => Err(NOT_KEPT),
+        Some(_) => Err(SEVERAL),
+    }
+}
+
+fn waited(cx: &Context, job: &str) -> Result<Value, &'static str> {
+    waited_in(&get(cx, "waits"), cx.session.as_deref(), job)
 }
 
 const NOT_KEPT: &str =
     "that call could not be resumed (too many calls were waiting at once); call the tool again";
+const SEVERAL: &str =
+    "several calls of this session waited for the same job with different arguments, and which one this is cannot be told: call the tool again with your own arguments (what it waited for is ready now)";
 
 /// Decks a session's last render is remembered for.
 const VIEWED_MAX: usize = 16;
@@ -2431,6 +2471,7 @@ impl Plugin for Pptx {
                             .as_str()
                             .unwrap_or("")
                             .to_string();
+                        remember_wait(&cx, &job, &args);
                         ToolResult::wait(job, format!("{path} is large and is being copied to be read; call check_deck again in a moment."))
                     }
                     Err(e) => ToolResult::error(e),
@@ -2483,30 +2524,24 @@ impl Plugin for Pptx {
             return ToolResult::error("that job is no longer known; call the tool again");
         };
         // The call's own arguments: without them it would be answered as
-        // another call (a deck_read of two slides as the whole overview).
-        if waited(&cx, job).is_null() {
-            return ToolResult::error(NOT_KEPT);
-        }
+        // another call (one agent's slides shown to another, a deck_read of
+        // two slides as the whole overview, another call's edit written).
+        let args = match waited(&cx, job) {
+            Ok(a) => a,
+            Err(why) => return ToolResult::error(why),
+        };
         if name == "deck_edit" {
-            let args = waited(&cx, job);
             let answer = edit_tool::deck_edit(&edit_host(&cx), &args, &edit::apply);
             return edit_answer(&cx, &args, answer);
         }
         let result = match (name, kind.as_str()) {
-            ("render_slides", "frames") => {
-                let args = waited(&cx, job);
-                render_builds(&cx, &path, &args, true, started)
-            }
-            ("render_slides", "copy")
-                if builds::arg_text(&waited(&cx, job)["builds"]).is_some() =>
-            {
+            ("render_slides", "frames") => render_builds(&cx, &path, &args, true, started),
+            ("render_slides", "copy") if builds::arg_text(&args["builds"]).is_some() => {
                 note_copy(&cx, &path, job);
-                let args = waited(&cx, job);
                 render_builds(&cx, &path, &args, true, started)
             }
             ("deck_read", _) => {
                 note_copy(&cx, &path, job);
-                let args = waited(&cx, job);
                 deck_read(&cx, &path, &args)
             }
             ("check_deck", _) => {
@@ -2532,10 +2567,22 @@ impl Plugin for Pptx {
                     Some("rendering") if r["job"].is_string() && !finished => ToolResult::text(format!(
                         "{path}: LibreOffice is rendering it again with older options; call render_slides again in a few seconds."
                     )),
-                    _ => {
-                        let args = waited(&cx, job);
-                        answer(&cx, &path, &args)
+                    // The job this call waited for drew the file as it was
+                    // when it started (another agent's render, or the Slides
+                    // tab's). When the file is another one now, its pictures
+                    // are not of what the caller just wrote: drawn again.
+                    Some("done")
+                        if stamp(&cx, &path)
+                            .is_ok_and(|now| r["stamp"].as_str() != Some(now.as_str())) =>
+                    {
+                        match start_render(&cx, &path, "agent", false) {
+                            Ok(_) => ToolResult::text(format!(
+                                "{path} changed while LibreOffice drew it (someone wrote to it): it is being drawn again; call render_slides again in a few seconds."
+                            )),
+                            Err(e) => ToolResult::error(e),
+                        }
                     }
+                    _ => answer(&cx, &path, &args),
                 }
             }
         };
@@ -3084,6 +3131,70 @@ mod tests {
         );
         trim_bytes(&mut waits, "big", WAITS_BYTES);
         assert!(waits.len() == 1 && waits.contains_key("big"));
+    }
+
+    /// Several agents wait for one render, each for slides of its own: a
+    /// call is resumed with what its own session asked for. (0.3.0 kept one
+    /// entry per job, so every waiting call was answered with the last
+    /// waiter's arguments: an agent asked for its slides and was shown
+    /// another agent's.)
+    #[test]
+    fn a_waiting_call_is_resumed_with_its_own_arguments() {
+        let mut w = Obj::new();
+        waits_with(
+            &mut w,
+            Some("A"),
+            "j-1",
+            &json!({"path": "d.pptx", "slides": "id:257"}),
+        );
+        waits_with(
+            &mut w,
+            Some("B"),
+            "j-1",
+            &json!({"path": "d.pptx", "slides": "id:261"}),
+        );
+        waits_with(&mut w, None, "j-1", &json!({"path": "d.pptx"}));
+        let w = Value::Object(w);
+        assert_eq!(waited_in(&w, Some("A"), "j-1").unwrap()["slides"], "id:257");
+        assert_eq!(waited_in(&w, Some("B"), "j-1").unwrap()["slides"], "id:261");
+        assert!(waited_in(&w, None, "j-1").unwrap()["slides"].is_null());
+        assert_eq!(waited_in(&w, Some("C"), "j-1"), Err(NOT_KEPT));
+        assert_eq!(waited_in(&w, Some("A"), "j-2"), Err(NOT_KEPT));
+        // Two calls of ONE session (its subagents) with the same arguments
+        // are one; with different ones neither can be told from the other,
+        // and both are told to call again.
+        let mut w = w.as_object().cloned().unwrap();
+        waits_with(
+            &mut w,
+            Some("A"),
+            "j-1",
+            &json!({"path": "d.pptx", "slides": "id:257"}),
+        );
+        assert!(waited_in(&Value::Object(w.clone()), Some("A"), "j-1").is_ok());
+        waits_with(
+            &mut w,
+            Some("A"),
+            "j-1",
+            &json!({"path": "d.pptx", "slides": "id:258"}),
+        );
+        assert_eq!(
+            waited_in(&Value::Object(w.clone()), Some("A"), "j-1"),
+            Err(SEVERAL)
+        );
+        assert_eq!(
+            waited_in(&Value::Object(w.clone()), Some("B"), "j-1").unwrap()["slides"],
+            "id:261"
+        );
+        for i in 0..10 {
+            waits_with(&mut w, Some("A"), "j-1", &json!({"n": i}));
+        }
+        assert_eq!(
+            w[&wait_key(Some("A"), "j-1")]["v"]
+                .as_array()
+                .unwrap()
+                .len(),
+            WAIT_CALLS_MAX
+        );
     }
 
     #[test]
