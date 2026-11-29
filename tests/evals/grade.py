@@ -693,13 +693,17 @@ def task_j(r: Run):
     new = [i for i in ids if i not in b.ids()]
     after3 = len(new) == 1 and ids.index(new[0]) == ids.index(258) + 1
     checks.append(("one new slide, right after slide 3", after3, str(ids)))
-    checks.append(("slide 3 itself is unchanged", a.by_id(258) is not None and a.by_id(258).xml() == b.by_id(258).xml(), ""))
+    # morph_from's pair renames the paired shapes "!!<name>" on both slides: that is the one change slide 3 may get.
+    def unbang(x):
+        return re.sub(r'name="!!', 'name="', x)
+    checks.append(("slide 3 itself is unchanged (but for !! names that pair it)",
+                   a.by_id(258) is not None and unbang(a.by_id(258).xml()) == unbang(b.by_id(258).xml()), ""))
     if not new:
         return checks
     c = a.by_id(new[0])
     checks.append(("the copy has a Morph transition", "morph" in c.transition().lower(), c.transition()[:120]))
     orig = b.by_id(258).shape(7)
-    moved = next((x for x in c.shapes if x.name == orig.name and x.kind == "pic"), None)
+    moved = next((x for x in c.shapes if x.name.lstrip("!") == orig.name and x.kind == "pic"), None)
     box = moved.box if moved else None
     checks.append(("on the copy the plot (same name) moved right and grew",
                    box is not None and box[0] > orig.box[0] and box[2] * box[3] > orig.box[2] * orig.box[3], f"{orig.box} -> {box}"))
