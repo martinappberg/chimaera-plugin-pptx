@@ -3,9 +3,11 @@
 //! name, `a16:creationId`, z-order, group), their boxes and text resolved
 //! through slide → layout → master → theme (sizes, typefaces, colours), the
 //! background, speaker notes, the animation timeline (`timing`), and the
-//! fonts the deck embeds. Pure: it reads parts through `zip::Zip`, never the
-//! host.
+//! fonts the deck embeds. Pure: it reads parts through `Parts` (a
+//! `zip::Zip`, or an edit's package), never the host. `read_slide` reads one
+//! slide with its layout, master and theme alone, as `read` reads it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -18,6 +20,36 @@ use crate::zip::{Source, Zip};
 const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 /// At most this many slides are read (a check of a larger deck says so).
 pub const SLIDES_MAX: usize = 400;
+
+/// Where the reader finds a package's parts: a zip file, or an edit's
+/// package as it is now (`edit::Pkg`), so one slide can be read without
+/// writing the whole deck out first.
+pub trait Parts {
+    /// A part as UTF-8 text (at most `zip::PART_MAX` bytes).
+    fn text(&self, name: &str) -> Result<Cow<'_, str>, String>;
+    /// A part's size and CRC-32, when the package holds it.
+    fn stamp(&self, name: &str) -> Option<(u64, u32)>;
+    /// A part's size alone (no CRC to work out).
+    fn size(&self, name: &str) -> Option<u64> {
+        self.stamp(name).map(|(size, _)| size)
+    }
+}
+
+/// A zip file's parts.
+pub struct Zipped<'a> {
+    pub zip: &'a Zip,
+    pub src: &'a dyn Source,
+}
+
+impl Parts for Zipped<'_> {
+    fn text(&self, name: &str) -> Result<Cow<'_, str>, String> {
+        self.zip.read_text(self.src, name).map(Cow::Owned)
+    }
+
+    fn stamp(&self, name: &str) -> Option<(u64, u32)> {
+        self.zip.entry(name).map(|e| (e.size, e.crc))
+    }
+}
 
 /// EMU: 914,400 an inch, 12,700 a point.
 pub const EMU_PT: f64 = 12_700.0;
@@ -88,7 +120,7 @@ pub enum Kind {
     Group,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Run {
     pub text: String,
     /// Points.
@@ -100,18 +132,94 @@ pub struct Run {
     /// `tx1` when nothing sets one.
     pub clr: Option<Clr>,
     pub bold: bool,
+    pub italic: bool,
+    /// Underlined (any `u` but `none`).
+    pub underline: bool,
     /// Its colour is the shape's style's (`fontRef`) untouched: nothing on
     /// the run or in the shape's own list style sets one.
     pub themed: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Para {
     pub level: u32,
     pub runs: Vec<Run>,
     /// Its spacing in absolute units, resolved through the list styles:
     /// what grows with a held grow.
     pub spacing: Spacing,
+    /// Its bullet, resolved through the list styles (none when nothing
+    /// says one).
+    pub bullet: Bullet,
+    /// The bullet is set on the paragraph itself (`a:pPr`), not inherited.
+    pub bullet_own: bool,
+    /// An inherited bullet comes from the layout's or the master's
+    /// placeholder (not the shape's own list style, the master's text
+    /// styles or the presentation's defaults).
+    pub bullet_from_placeholder: bool,
+    /// Its alignment as written (`l`, `ctr`, `r`, `just`, …), resolved;
+    /// `l` when nothing says one.
+    pub align: String,
+    /// Its own `a:pPr` sets `marL` or `indent`.
+    pub own_indent: bool,
+    /// The paragraph itself sets its alignment, or a run of it bold,
+    /// italic or underline on: a look of its own, not its layout's.
+    pub own_look: bool,
+    /// The first line's indent resolved (`indent`, EMU; negative hangs).
+    pub indent: i64,
+}
+
+/// A paragraph's bullet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Bullet {
+    #[default]
+    None,
+    /// `a:buChar`: the character (bounded).
+    Char(String),
+    /// `a:buAutoNum`: its type (`arabicPeriod`, …).
+    Number(String),
+    /// `a:buBlip`: a picture.
+    Picture,
+}
+
+/// What a paragraph properties element (`a:pPr`, `a:lvl1pPr`) says of the
+/// paragraph's look, each optional: bullet and alignment.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParaProps {
+    pub bullet: Option<Bullet>,
+    pub algn: Option<String>,
+}
+
+impl ParaProps {
+    pub fn of(n: Node) -> ParaProps {
+        let bullet = n.children().filter(|c| c.is_element()).find_map(|c| {
+            Some(match c.tag_name().name() {
+                "buNone" => Bullet::None,
+                "buChar" => {
+                    Bullet::Char(c.attribute("char").unwrap_or("").chars().take(4).collect())
+                }
+                "buAutoNum" => Bullet::Number(
+                    c.attribute("type")
+                        .unwrap_or("arabicPeriod")
+                        .chars()
+                        .take(24)
+                        .collect(),
+                ),
+                "buBlip" => Bullet::Picture,
+                _ => return None,
+            })
+        });
+        ParaProps {
+            bullet,
+            algn: n.attribute("algn").map(|a| a.chars().take(12).collect()),
+        }
+    }
+
+    fn under(self, more: &ParaProps) -> ParaProps {
+        ParaProps {
+            bullet: self.bullet.or_else(|| more.bullet.clone()),
+            algn: self.algn.or_else(|| more.algn.clone()),
+        }
+    }
 }
 
 /// A paragraph's lengths that are absolute (not percentages): margin and
@@ -249,13 +357,20 @@ pub struct Shape {
 }
 
 /// A shape's parts that `deck_edit`'s snapshot guards: a table's cell
-/// texts, its text's run formatting, a picture's image and crop.
+/// texts, its text's run formatting, its paragraphs' properties, spacing
+/// and indents, a picture's image and crop.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Guard {
     /// A table's cell texts, hashed (a graphic frame holding `a:tbl`).
     pub cells: Option<u64>,
     /// Its text's run formatting, hashed (`format_digest`).
     pub format: Option<u64>,
+    /// Its paragraphs' own level, alignment and bullet, hashed
+    /// (`para_digest`).
+    pub paras: Option<u64>,
+    /// Its paragraphs' own line spacing, space before and after, left
+    /// margin and indent, hashed (`spacing_digest`).
+    pub spacing: Option<u64>,
     /// A picture's image part (`a:blip@r:embed`, resolved).
     pub image: Option<String>,
     /// That part's size and CRC-32 as the package lists them.
@@ -629,9 +744,9 @@ pub fn rels_name(part: &str) -> String {
 }
 
 /// id → (type suffix, resolved target).
-fn rels(zip: &Zip, src: &dyn Source, part: &str) -> HashMap<String, (String, String)> {
+fn rels(parts: &dyn Parts, part: &str) -> HashMap<String, (String, String)> {
     let mut out = HashMap::new();
-    let Ok(text) = zip.read_text(src, &rels_name(part)) else {
+    let Ok(text) = parts.text(&rels_name(part)) else {
         return out;
     };
     let Ok(doc) = Document::parse(&text) else {
@@ -655,8 +770,8 @@ fn rels(zip: &Zip, src: &dyn Source, part: &str) -> HashMap<String, (String, Str
 
 /// A part's relationships as Morph reads them (R34): id → target as
 /// written, external ones too; a repeated id keeps its last target.
-fn raw_rels(zip: &Zip, src: &dyn Source, part: &str) -> HashMap<String, String> {
-    let Ok(text) = zip.read_text(src, &rels_name(part)) else {
+fn raw_rels(parts: &dyn Parts, part: &str) -> HashMap<String, String> {
+    let Ok(text) = parts.text(&rels_name(part)) else {
         return HashMap::new();
     };
     let Ok(doc) = Document::parse(&text) else {
@@ -843,8 +958,12 @@ struct RunStyle {
     color: Option<Rgb>,
     clr: Option<Clr>,
     bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
     /// A level's paragraph spacing (list styles only).
     sp: Spacing,
+    /// A level's bullet and alignment (list styles only).
+    pp: ParaProps,
 }
 
 impl RunStyle {
@@ -860,7 +979,10 @@ impl RunStyle {
             color: colors.solid(n),
             clr: solid_clr(n),
             bold: n.attribute("b").map(|b| b == "1" || b == "true"),
+            italic: n.attribute("i").map(|b| b == "1" || b == "true"),
+            underline: n.attribute("u").map(|u| u != "none"),
             sp: Spacing::default(),
+            pp: ParaProps::default(),
         }
     }
 
@@ -871,7 +993,10 @@ impl RunStyle {
             color: self.color.or(more.color),
             clr: self.clr.or_else(|| more.clr.clone()),
             bold: self.bold.or(more.bold),
+            italic: self.italic.or(more.italic),
+            underline: self.underline.or(more.underline),
             sp: self.sp.under(&more.sp),
+            pp: self.pp.under(&more.pp),
         }
     }
 }
@@ -1046,6 +1171,7 @@ fn list_style(n: Option<Node>, colors: &Colors) -> ListStyle {
             .map(|d| RunStyle::from_rpr(d, colors))
             .unwrap_or_default();
         st.sp = Spacing::of(lvl);
+        st.pp = ParaProps::of(lvl);
         out.insert(level, st);
     }
     out
@@ -1053,8 +1179,9 @@ fn list_style(n: Option<Node>, colors: &Colors) -> ListStyle {
 
 // ---- shapes in a part ----
 
-/// A paragraph as declared: level, own spacing, runs with their own style.
-type RawPara = (u32, Spacing, Vec<(String, RunStyle)>);
+/// A paragraph as declared: level, own spacing, own bullet and alignment
+/// (and whether it sets its own indent), runs with their own style.
+type RawPara = (u32, Spacing, (ParaProps, bool), Vec<(String, RunStyle)>);
 
 /// A shape as a part declares it, before inheritance.
 #[derive(Debug, Clone)]
@@ -1351,8 +1478,13 @@ fn raw_shapes_in(
                         _ => {}
                     }
                 }
-                let sp = child(p, "pPr").map(Spacing::of).unwrap_or_default();
-                paras.push((level, sp, runs));
+                let ppr = child(p, "pPr");
+                let sp = ppr.map(Spacing::of).unwrap_or_default();
+                let pp = ppr.map(ParaProps::of).unwrap_or_default();
+                let own_indent = ppr.is_some_and(|x| {
+                    x.attribute("marL").is_some() || x.attribute("indent").is_some()
+                });
+                paras.push((level, sp, (pp, own_indent), runs));
             }
         }
         let sp_pr = child(n, "spPr");
@@ -1462,9 +1594,13 @@ fn guard_of(n: Node, elem: &str, frame: Option<&str>, body: Option<Node>) -> Gua
             }
             g.cells = Some(h.0);
             g.format = Some(format_digest(bodies().flat_map(|b| children(b, "p"))));
+            g.paras = Some(para_digest(bodies().flat_map(|b| children(b, "p"))));
+            g.spacing = Some(spacing_digest(bodies().flat_map(|b| children(b, "p"))));
         }
     } else if let Some(b) = body {
         g.format = Some(format_digest(children(b, "p")));
+        g.paras = Some(para_digest(children(b, "p")));
+        g.spacing = Some(spacing_digest(children(b, "p")));
     }
     if elem == "pic" {
         g.image = path(n, &["blipFill", "blip"])
@@ -1593,6 +1729,85 @@ fn format_digest<'a, 'i: 'a>(paras: impl Iterator<Item = Node<'a, 'i>>) -> u64 {
     h.0
 }
 
+/// The paragraphs' own properties `deck_edit` sets, as one number: level,
+/// alignment and bullet as each paragraph's `a:pPr` writes them; a level 0,
+/// a left alignment or an empty `a:pPr` written out is the same as none
+/// (PowerPoint's save drops an empty one). Spacing and indents are
+/// `spacing_digest`'s.
+fn para_digest<'a, 'i: 'a>(paras: impl Iterator<Item = Node<'a, 'i>>) -> u64 {
+    let mut h = Fnv::new();
+    for p in paras {
+        h.byte(b'\n');
+        let Some(ppr) = child(p, "pPr") else {
+            continue;
+        };
+        if let Some(l) = ppr.attribute("lvl").filter(|l| *l != "0") {
+            h.str("lvl=");
+            h.str(l);
+            h.byte(0);
+        }
+        if let Some(a) = ppr.attribute("algn").filter(|a| *a != "l") {
+            h.str("algn=");
+            h.str(a);
+            h.byte(0);
+        }
+        match ParaProps::of(ppr).bullet {
+            None => {}
+            Some(Bullet::None) => h.str("buNone"),
+            Some(Bullet::Char(c)) => {
+                h.str("buChar=");
+                h.str(&c);
+            }
+            Some(Bullet::Number(t)) => {
+                h.str("buAutoNum=");
+                h.str(&t);
+            }
+            Some(Bullet::Picture) => h.str("buBlip"),
+        }
+    }
+    h.0
+}
+
+/// The paragraphs' own spacing and indents, as one number: `lnSpc`,
+/// `spcBef` and `spcAft` as unit and value (`spcPct` or `spcPts`), `marL`
+/// and `indent` as each paragraph's `a:pPr` writes them. A value is kept as
+/// written (an explicit 0 can override an inherited indent), and a spacing
+/// element without a readable value is none. Kept apart from `para_digest`
+/// so a snapshot stored before it lacks the field rather than differing.
+fn spacing_digest<'a, 'i: 'a>(paras: impl Iterator<Item = Node<'a, 'i>>) -> u64 {
+    let mut h = Fnv::new();
+    for p in paras {
+        h.byte(b'\n');
+        let Some(ppr) = child(p, "pPr") else {
+            continue;
+        };
+        for k in ["marL", "indent"] {
+            if let Some(v) = ppr.attribute(k) {
+                h.str(k);
+                h.byte(b'=');
+                h.str(v.trim());
+                h.byte(0);
+            }
+        }
+        for k in ["lnSpc", "spcBef", "spcAft"] {
+            let Some(s) = child(ppr, k) else {
+                continue;
+            };
+            for unit in ["spcPct", "spcPts"] {
+                if let Some(v) = child(s, unit).and_then(|u| u.attribute("val")) {
+                    h.str(k);
+                    h.byte(b'=');
+                    h.str(unit);
+                    h.byte(b':');
+                    h.str(v.trim());
+                    h.byte(0);
+                }
+            }
+        }
+    }
+    h.0
+}
+
 /// A part's own background colour, if it says one.
 fn background(csld: Node, colors: &Colors) -> Option<Option<Rgb>> {
     let bg = child(csld, "bg")?;
@@ -1686,8 +1901,108 @@ struct Master {
 
 /// Everything read from the package, shared by its slides.
 pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
+    read_in(&Zipped { zip, src }, None)
+}
+
+/// One slide (by `p:sldId@id`) as `read` reads it, with its layout,
+/// master, theme and the presentation's text defaults, and nothing of the
+/// other slides: an edit asks this after each change instead of reading
+/// the whole deck again. Its Morph shapes are always read (`read` keeps
+/// them only where a Morph compares them). None: no such slide among the
+/// first `SLIDES_MAX`.
+pub fn read_slide(parts: &dyn Parts, id: u32) -> Result<Option<Slide>, String> {
+    Ok(read_in(parts, Some(id))?.slides.pop())
+}
+
+/// The slides `ppt/presentation.xml` lists, as `read` takes them: id and
+/// part, in the show's order (all of them; `read` reads `SLIDES_MAX`).
+pub fn slide_parts(parts: &dyn Parts) -> Result<Vec<(u32, String)>, String> {
     let pres_part = "ppt/presentation.xml";
-    let pres_text = zip.read_text(src, pres_part)?;
+    let pres_text = parts.text(pres_part)?;
+    let pres = Document::parse(&pres_text).map_err(|e| format!("presentation.xml: {e}"))?;
+    Ok(listed_slides(parts, pres.root_element()))
+}
+
+fn listed_slides(parts: &dyn Parts, root: Node) -> Vec<(u32, String)> {
+    let pres_rels = rels(parts, "ppt/presentation.xml");
+    child(root, "sldIdLst")
+        .map(|l| {
+            children(l, "sldId")
+                .filter_map(|s| {
+                    let id = s.attribute("id").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let part = pres_rels.get(s.attribute((NS_R, "id"))?)?.1.clone();
+                    Some((id, part))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What Morph needs of one slide, as `read` gives it: whether it is
+/// hidden, whether its transition is Morph, and its shapes as Morph
+/// compares them (always read). None when `read` would fail on it.
+pub struct MorphLook {
+    pub hidden: bool,
+    pub morph: bool,
+    pub shapes: timing::morph::Shapes,
+}
+
+/// `MorphLook` of the slide part `slide_part`, from its XML and
+/// relationships alone (no layout, master or theme is read).
+pub fn morph_look(parts: &dyn Parts, slide_part: &str) -> Option<MorphLook> {
+    let srels = rels(parts, slide_part);
+    let too_large = parts
+        .size(slide_part)
+        .is_some_and(|size| size > timing::PART_MAX as u64);
+    let laid_out = rel_of_kind(&srels, "slideLayout").is_some();
+    if too_large {
+        // `read`'s unread slide: shown, no transition.
+        return Some(MorphLook {
+            hidden: false,
+            morph: false,
+            shapes: timing::morph::Shapes::refused("part-too-large"),
+        });
+    }
+    let text = match parts.text(slide_part) {
+        Ok(t) => t,
+        Err(_) if !laid_out => {
+            return Some(MorphLook {
+                hidden: false,
+                morph: false,
+                shapes: timing::morph::Shapes::refused("unreadable"),
+            })
+        }
+        Err(_) => return None,
+    };
+    let doc = match Document::parse(&text) {
+        Ok(d) => d,
+        Err(_) if !laid_out => {
+            return Some(MorphLook {
+                hidden: false,
+                morph: false,
+                shapes: timing::morph::Shapes::refused("unreadable"),
+            })
+        }
+        Err(_) => return None,
+    };
+    let root = doc.root_element();
+    let hidden = matches!(root.attribute("show"), Some("0" | "false"));
+    // A slide without a layout is unread: no timeline, so no Morph.
+    let morph = laid_out
+        && timing::parse_sized(root, text.len())
+            .transition
+            .is_some_and(|t| t.kind == "morph");
+    Some(MorphLook {
+        hidden,
+        morph,
+        shapes: timing::morph::Shapes::of(root, &text, &raw_rels(parts, slide_part)),
+    })
+}
+
+/// `read`, of every slide or of slide `only`.
+fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
+    let pres_part = "ppt/presentation.xml";
+    let pres_text = parts.text(pres_part)?;
     let pres = Document::parse(&pres_text).map_err(|e| format!("presentation.xml: {e}"))?;
     let root = pres.root_element();
     let (w, h) = child(root, "sldSz")
@@ -1706,24 +2021,13 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let pres_rels = rels(zip, src, pres_part);
     let empty_theme = Theme::default();
     let default_colors = Colors {
         theme: &empty_theme,
         map: ClrMap::new(),
     };
     let defaults = list_style(child(root, "defaultTextStyle"), &default_colors);
-    let slide_parts: Vec<(u32, String)> = child(root, "sldIdLst")
-        .map(|l| {
-            children(l, "sldId")
-                .filter_map(|s| {
-                    let id = s.attribute("id").and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let part = pres_rels.get(s.attribute((NS_R, "id"))?)?.1.clone();
-                    Some((id, part))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let slide_parts = listed_slides(parts, root);
 
     let mut themes: HashMap<String, Theme> = HashMap::new();
     let mut masters: HashMap<String, Master> = HashMap::new();
@@ -1736,8 +2040,18 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
         ..Deck::default()
     };
 
+    // Morph's shapes are let go as the deck is read; one slide read alone
+    // keeps its own.
+    let release = |slides: &mut Vec<Slide>| {
+        if only.is_none() {
+            release_morph(slides)
+        }
+    };
     for (i, (slide_id, slide_part)) in slide_parts.iter().take(SLIDES_MAX).enumerate() {
-        let srels = rels(zip, src, slide_part);
+        if only.is_some_and(|o| o != *slide_id) {
+            continue;
+        }
+        let srels = rels(parts, slide_part);
         // A slide that can't be read keeps its place: positions are the
         // show's order everywhere.
         let unread = |why: &str| Slide {
@@ -1748,11 +2062,9 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             ..Slide::default()
         };
         // R21: a part over 4 MiB isn't handed to the XML parser.
-        let too_large = zip
-            .entries
-            .iter()
-            .find(|e| e.name == *slide_part)
-            .is_some_and(|e| e.size > timing::PART_MAX as u64);
+        let too_large = parts
+            .size(slide_part)
+            .is_some_and(|size| size > timing::PART_MAX as u64);
         let Some(layout_part) = rel_of_kind(&srels, "slideLayout") else {
             let mut s = unread("it has no layout");
             // Morph reads the slide's shapes all the same (R34), and skips
@@ -1763,17 +2075,16 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 "unreadable"
             });
             if !too_large {
-                if let Ok(t) = zip.read_text(src, slide_part) {
+                if let Ok(t) = parts.text(slide_part) {
                     if let Ok(doc) = Document::parse(&t) {
                         let root = doc.root_element();
                         s.hidden = matches!(root.attribute("show"), Some("0" | "false"));
-                        s.morph =
-                            timing::morph::Shapes::of(root, &t, &raw_rels(zip, src, slide_part));
+                        s.morph = timing::morph::Shapes::of(root, &t, &raw_rels(parts, slide_part));
                     }
                 }
             }
             deck.slides.push(s);
-            release_morph(&mut deck.slides);
+            release(&mut deck.slides);
             continue;
         };
         if too_large {
@@ -1781,24 +2092,25 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             s.timeline.skipped = Some("part-too-large");
             s.morph = timing::morph::Shapes::refused("part-too-large");
             deck.slides.push(s);
-            release_morph(&mut deck.slides);
+            release(&mut deck.slides);
             continue;
         }
         if !layouts.contains_key(&layout_part) {
-            let lrels = rels(zip, src, &layout_part);
+            let lrels = rels(parts, &layout_part);
             let master_part = rel_of_kind(&lrels, "slideMaster").unwrap_or_default();
             if !masters.contains_key(&master_part) {
-                let mrels = rels(zip, src, &master_part);
+                let mrels = rels(parts, &master_part);
                 let theme_part = rel_of_kind(&mrels, "theme").unwrap_or_default();
                 let theme = themes
                     .entry(theme_part.clone())
                     .or_insert_with(|| {
-                        zip.read_text(src, &theme_part)
+                        parts
+                            .text(&theme_part)
                             .map(|t| parse_theme(&t))
                             .unwrap_or_default()
                     })
                     .clone();
-                let mtext = zip.read_text(src, &master_part)?;
+                let mtext = parts.text(&master_part)?;
                 let mdoc = Document::parse(&mtext).map_err(|e| format!("{master_part}: {e}"))?;
                 let map = child(mdoc.root_element(), "clrMap")
                     .map(clr_map)
@@ -1827,18 +2139,17 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 );
             }
             let m = &masters[&master_part];
-            let theme_part =
-                rel_of_kind(&rels(zip, src, &master_part), "theme").unwrap_or_default();
+            let theme_part = rel_of_kind(&rels(parts, &master_part), "theme").unwrap_or_default();
             let colors = Colors {
                 theme: themes.get(&theme_part).unwrap_or(&empty_theme),
                 map: m.map.clone(),
             };
-            let ltext = zip.read_text(src, &layout_part)?;
+            let ltext = parts.text(&layout_part)?;
             layouts.insert(layout_part.clone(), (master_part, part(&ltext, &colors)?));
         }
         let (master_part, layout) = &layouts[&layout_part];
         let master = &masters[master_part];
-        let theme_part = rel_of_kind(&rels(zip, src, master_part), "theme").unwrap_or_default();
+        let theme_part = rel_of_kind(&rels(parts, master_part), "theme").unwrap_or_default();
         let theme = themes.get(&theme_part).unwrap_or(&empty_theme);
         let base_map = layout
             .map
@@ -1849,15 +2160,15 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             theme,
             map: base_map,
         };
-        let stext = zip.read_text(src, slide_part)?;
+        let stext = parts.text(slide_part)?;
         let sdoc = Document::parse(&stext).map_err(|e| format!("{slide_part}: {e}"))?;
         let hidden = matches!(sdoc.root_element().attribute("show"), Some("0" | "false"));
         let timeline = timing::parse_sized(sdoc.root_element(), stext.len());
         let morph =
-            timing::morph::Shapes::of(sdoc.root_element(), &stext, &raw_rels(zip, src, slide_part));
+            timing::morph::Shapes::of(sdoc.root_element(), &stext, &raw_rels(parts, slide_part));
         let slide_cid = slide_creation_id(sdoc.root_element());
         let (notes, notes_hash) = rel_of_kind(&srels, "notesSlide")
-            .map(|p| notes_text(zip, src, &p))
+            .map(|p| notes_text(parts, &p))
             .unwrap_or_else(|| (String::new(), crate::snapshot::hash("")));
         let slide = part(&stext, &colors)?;
         let colors = Colors {
@@ -1915,7 +2226,7 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 Some("title" | "ctrTitle")
             );
             let mut paras = Vec::new();
-            for (level, own_sp, runs) in &s.paras {
+            for (level, own_sp, (own_pp, own_indent), runs) in &s.paras {
                 let lvl = level + 1;
                 let mut chain = RunStyle::default();
                 if let Some(st) = s.lst.get(&lvl) {
@@ -1947,7 +2258,11 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                     .lst
                     .get(&lvl)
                     .is_some_and(|st| st.color.is_some() || st.clr.is_some());
-                let runs = runs
+                let own_look = own_pp.algn.is_some()
+                    || runs.iter().any(|(_, r)| {
+                        r.bold == Some(true) || r.italic == Some(true) || r.underline == Some(true)
+                    });
+                let runs: Vec<Run> = runs
                     .iter()
                     .map(|(text, own)| {
                         // The style's text colour, and one of the theme's.
@@ -1981,14 +2296,33 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                                 })
                             }),
                             bold: st.bold.unwrap_or(false),
+                            italic: st.italic.unwrap_or(false),
+                            underline: st.underline.unwrap_or(false),
                             themed,
                         }
                     })
                     .collect();
+                let pp = own_pp.clone().under(&chain.pp);
+                let spacing = own_sp.under(&chain.sp);
+                // Where an inherited bullet comes from: the first list
+                // style of the chain's order that says one.
+                let says = |ls: Option<&ListStyle>| {
+                    ls.and_then(|l| l.get(&lvl))
+                        .is_some_and(|st| st.pp.bullet.is_some())
+                };
+                let bullet_from_placeholder =
+                    !says(Some(&s.lst)) && (says(lay.map(|l| &l.lst)) || says(mas.map(|m| &m.lst)));
                 paras.push(Para {
                     level: *level,
                     runs,
-                    spacing: own_sp.under(&chain.sp),
+                    spacing,
+                    bullet: pp.bullet.unwrap_or_default(),
+                    bullet_own: own_pp.bullet.is_some(),
+                    bullet_from_placeholder,
+                    align: pp.algn.unwrap_or_else(|| "l".into()),
+                    own_indent: *own_indent,
+                    own_look,
+                    indent: spacing.indent.unwrap_or(0),
                 });
             }
             // The paint: its own, else its layout's or master's placeholder's;
@@ -2072,7 +2406,7 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                     // The blip's relationship id → the part, and its stamp.
                     if let Some(rid) = g.image.take() {
                         if let Some((_, part)) = srels.get(&rid) {
-                            g.image_stamp = zip.entry(part).map(|e| (e.size, e.crc));
+                            g.image_stamp = parts.stamp(part);
                             g.image = Some(part.clone());
                         }
                     }
@@ -2104,10 +2438,15 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             states_cache: std::sync::OnceLock::new(),
             morph,
         });
-        release_morph(&mut deck.slides);
+        release(&mut deck.slides);
     }
     // The last slide shown is no slide's "shown before" past the end.
-    if let Some(j) = deck.slides.iter().rposition(|s| !s.hidden) {
+    if let Some(j) = deck
+        .slides
+        .iter()
+        .rposition(|s| !s.hidden)
+        .filter(|_| only.is_none())
+    {
         if !morph_needed(&deck.slides, j) {
             if let Some(s) = deck.slides.get_mut(j) {
                 s.morph = timing::morph::Shapes::default();
@@ -2172,9 +2511,9 @@ fn release_morph(slides: &mut [Slide]) {
 
 /// The speaker notes: the notes slide's body placeholder, paragraph by
 /// paragraph, capped at `NOTES_MAX` characters; and the whole text's hash.
-fn notes_text(zip: &Zip, src: &dyn Source, part: &str) -> (String, u64) {
+fn notes_text(parts: &dyn Parts, part: &str) -> (String, u64) {
     let none = || (String::new(), crate::snapshot::hash(""));
-    let Ok(text) = zip.read_text(src, part) else {
+    let Ok(text) = parts.text(part) else {
         return none();
     };
     let Ok(doc) = Document::parse(&text) else {

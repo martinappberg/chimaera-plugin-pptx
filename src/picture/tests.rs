@@ -1562,3 +1562,57 @@ fn z_order_and_morph_from_need_no_look_check() {
     .unwrap();
     assert_eq!(a.done(), 2);
 }
+
+// ---- a Morph pair a new picture breaks ----
+
+#[test]
+fn a_new_picture_on_a_morph_copy_says_it_fades_unless_paired() {
+    let f = files();
+    let mut pkg = pkg_of(&corpus("morph-pairs"));
+    let src = edit::slide_list(&pkg).unwrap()[4].id;
+    let a = run(
+        &mut pkg,
+        &f,
+        json!([
+            {"op": "morph_from", "slide": src},
+            {"op": "replace_picture", "shape": "@1/2", "file": "figs/same.png"},
+        ]),
+    )
+    .unwrap();
+    let copy = match done(&a, 0).made {
+        Some(edit::Made::Slide(id)) => id,
+        ref m => panic!("{m:?}"),
+    };
+    let notes: Vec<&String> = done(&a, 1)
+        .notes
+        .iter()
+        .filter(|n| n.contains("Morph"))
+        .collect();
+    // The copy's picture paired with the source (slide 5) and with slide 6,
+    // a Morph from the copy now, by the same image: both pairs break.
+    let next = edit::slide_list(&pkg).unwrap()[6].id;
+    let say = |with: u32| {
+        format!(
+            "across the Morph with slide {with}, #2 no longer pairs (its picture changed): it fades. To morph it, give it and its partner the same !! name: {{\"op\": \"rename\", \"shape\": \"{copy}/2\", \"to\": \"!!p1\"}} on both slides"
+        )
+    };
+    assert_eq!(notes, vec![&say(src), &say(next)]);
+
+    let mut pkg = pkg_of(&corpus("morph-pairs"));
+    let a = run(
+        &mut pkg,
+        &f,
+        json!([
+            {"op": "morph_from", "slide": src, "pair": [2]},
+            {"op": "replace_picture", "shape": "@1/2", "file": "figs/same.png"},
+        ]),
+    )
+    .unwrap();
+    // Paired by its !! name (a !! shape pairs by its name only): the new
+    // picture keeps that pair, and no note.
+    assert!(
+        done(&a, 1).notes.iter().all(|n| !n.contains("Morph")),
+        "{:?}",
+        done(&a, 1).notes
+    );
+}

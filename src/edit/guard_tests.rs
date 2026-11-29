@@ -155,12 +155,14 @@ fn a_timeline_with_a_transition_line_touches_the_transition() {
         &cx,
         "set_timeline",
         &json!({"slide": id, "timeline": "1 click: fade-in #2 0.5s"}),
+        &seen,
     );
     assert_eq!(t, vec![Touch::Effects(id)]);
     let t = touches(
         &cx,
         "set_timeline",
         &json!({"slide": id, "timeline": "  Transition: none\n1 click: fade-in #2 0.5s"}),
+        &seen,
     );
     assert_eq!(t, vec![Touch::Effects(id), Touch::Transition(id)]);
 }
@@ -452,8 +454,14 @@ fn a_word_the_person_made_bold_is_kept() {
         "<a:t>one two</a:t></a:r>",
         &format!("<a:t>one </a:t></a:r><a:r>{bold}<a:t>two</a:t></a:r>"),
     );
-    // Not a line of the change block: only a reason to keep the text.
-    assert!(snapshot::changes(&seen, &snap(&pkg)).is_empty());
+    // One line of the change block, and a reason to keep the text.
+    let all = snapshot::changes(&seen, &snap(&pkg));
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(
+        all[0].starts_with(&format!("slide {id} #{shape} "))
+            && all[0].ends_with(" text formatting changed (bullets, level, alignment, spacing or the look of its runs): deck_read shows it"),
+        "{all:?}"
+    );
     let a = agent(
         &mut pkg,
         json!([{"op": "set_text", "shape": format!("{id}/{shape}"), "text": "mine"}]),
@@ -765,7 +773,10 @@ fn the_model_is_built_again_after_a_restore() {
         .unwrap();
     let a = xml.replacen("</p:spTree>", WRAPPED, 1);
     cx.pkg.set(&part, a.into_bytes()).unwrap();
-    assert!(cx.model().unwrap().slides[0]
+    assert!(cx
+        .slide_model(id)
+        .unwrap()
+        .unwrap()
         .shapes
         .iter()
         .any(|s| s.id == 50));
@@ -773,7 +784,10 @@ fn the_model_is_built_again_after_a_restore() {
     // The next one changes it as often, to something else: same `gen`.
     cx.pkg.set(&part, xml.clone().into_bytes()).unwrap();
     cx.pkg.set(&part, xml.into_bytes()).unwrap();
-    assert!(!cx.model().unwrap().slides[0]
+    assert!(!cx
+        .slide_model(id)
+        .unwrap()
+        .unwrap()
         .shapes
         .iter()
         .any(|s| s.id == 50));
@@ -975,6 +989,194 @@ fn c15_a_large_slide_edited_64_and_64_times() {
     }
 }
 
+/// R9: a deck of 100 slides, 40 of them a slide of 64 text shapes, and a
+/// Morph copy of that slide; 64 `format_text` (bullets, so the inherited
+/// indents are read, and the "now" words) and 64 `set_text` (a format
+/// property, and a Morph pair each breaks) on the copy, each batch in one
+/// `apply`, timed. `cargo test --release r9_ -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn r9_a_morph_copy_formatted_and_reworded_64_and_64_times_on_a_large_deck() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let a = slide_list(&pkg).unwrap()[0].id;
+    let part = part_of(&pkg, a);
+    let mut many = String::new();
+    for k in 1000..1064u32 {
+        many.push_str(&format!(
+            "<p:sp><p:nvSpPr><p:cNvPr id=\"{k}\" name=\"Box {k}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"914400\" cy=\"457200\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr wrap=\"square\"/><a:lstStyle/><a:p><a:r><a:rPr lang=\"en-US\" dirty=\"0\"/><a:t>Shape number {k}, some words</a:t></a:r></a:p><a:p><a:r><a:rPr lang=\"en-US\" b=\"1\"/><a:t>A second paragraph</a:t></a:r></a:p></p:txBody></p:sp>",
+            (k as u64 % 8) * 1_000_000,
+            (k as u64 / 8 % 8) * 600_000
+        ));
+    }
+    edit_part(
+        &mut pkg,
+        &part,
+        "</p:spTree>",
+        &format!("{many}</p:spTree>"),
+    );
+    let made = plain(&mut pkg, json!([{"op": "morph_from", "slide": a}]));
+    let b = match ran(&made, 0).made {
+        Some(Made::Slide(id)) => id,
+        ref m => panic!("{m:?}"),
+    };
+    // 39 more copies of the large slide, then the deck's other slides
+    // copied to 100 slides, each after the last.
+    let mut k = 0;
+    while slide_list(&pkg).unwrap().len() < 100 {
+        let list = slide_list(&pkg).unwrap();
+        let last = list.last().unwrap().id;
+        let from = if k < 39 {
+            a
+        } else {
+            list[2 + k % (list.len() - 2)].id
+        };
+        plain(
+            &mut pkg,
+            json!([{"op": "duplicate_slide", "slide": from, "after": last}]),
+        );
+        k += 1;
+    }
+    let deck = pkg.deck().unwrap();
+    let shapes: usize = deck.slides.iter().map(|s| s.shapes.len()).sum();
+    let mut fmt = Vec::new();
+    let mut set = Vec::new();
+    for i in 0..64u32 {
+        fmt.push(json!({"op": "format_text", "shape": format!("{b}/{}", 1000 + i), "bullets": "•", "bold": i % 2 == 0}));
+        set.push(json!({"op": "set_text", "shape": format!("{b}/{}", 1000 + i), "text": format!("new words {i}"), "italic": true}));
+    }
+    for (ops, what) in [(&fmt, "format_text"), (&set, "set_text")] {
+        let mut p = pkg.clone();
+        let t = std::time::Instant::now();
+        let mut cx = Cx::new(&mut p, &NoFiles, 7);
+        let done = apply(&mut cx, ops, None).unwrap();
+        let ms = t.elapsed().as_millis();
+        assert_eq!(done.done(), 64);
+        for i in 0..64 {
+            let d = ran(&done, i);
+            assert!(d.line.contains("now ") || what == "set_text", "{}", d.line);
+            if what == "set_text" {
+                assert!(
+                    d.notes.iter().any(|n| n.contains("Morph")),
+                    "{} {:?}",
+                    d.line,
+                    d.notes
+                );
+            }
+        }
+        println!(
+            "{} slides, {shapes} shapes: 64 {what} on the Morph copy: {ms} ms",
+            deck.slides.len()
+        );
+    }
+}
+
+/// R9: one slide read alone (`pptx::read_slide` from the zip, and
+/// `Pkg::slide` from an edit's parts) is the whole deck read's slide,
+/// shape for shape and paragraph for paragraph; and `morph_look` says
+/// what that slide says to Morph. Every corpus deck, every theme sample,
+/// before and after an edit.
+#[test]
+fn one_slide_read_alone_is_the_deck_reads_slide() {
+    let mut decks: Vec<(String, Vec<u8>)> = Vec::new();
+    for dir in ["tests/fixtures/timing/decks", "themes/out"] {
+        let at = format!("{}/{dir}", env!("CARGO_MANIFEST_DIR"));
+        let mut names: Vec<String> = std::fs::read_dir(&at)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| {
+                n.ends_with(".pptx") && (dir != "themes/out" || n.ends_with("-sample.pptx"))
+            })
+            .collect();
+        names.sort();
+        for n in names {
+            decks.push((n.clone(), std::fs::read(format!("{at}/{n}")).unwrap()));
+        }
+    }
+    assert!(decks.len() > 25, "{}", decks.len());
+    // Morph's shapes are kept by the deck read only where a Morph compares
+    // them; read alone they always are.
+    // The palette's maps are compared as maps (a `HashMap` prints in no
+    // fixed order), each shape on its own, then the rest.
+    let same = |what: &str, deck: &pptx::Slide, one: &pptx::Slide| {
+        assert_eq!(deck.palette, one.palette, "{what}");
+        assert_eq!(deck.shapes.len(), one.shapes.len(), "{what}");
+        for (a, b) in deck.shapes.iter().zip(&one.shapes) {
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "{what} #{}", a.id);
+        }
+        let mut one = one.clone();
+        one.palette = deck.palette.clone();
+        one.shapes = deck.shapes.clone();
+        if deck.morph == timing::morph::Shapes::default() {
+            one.morph = timing::morph::Shapes::default();
+        }
+        assert_eq!(format!("{deck:?}"), format!("{one:?}"), "{what}");
+    };
+    let mut slides = 0;
+    let mut edits = 0;
+    for (name, bytes) in &decks {
+        let z = zip::Zip::open(bytes).unwrap();
+        let parts = pptx::Zipped {
+            zip: &z,
+            src: bytes,
+        };
+        let deck = pptx::read(&z, bytes).unwrap();
+        let mut pkg = pkg_of(bytes);
+        for round in 0..2 {
+            let pdeck = pkg.deck().unwrap();
+            let list = pptx::slide_parts(&pkg).unwrap();
+            for (k, s) in pdeck.slides.iter().enumerate() {
+                let what = format!("{name} round {round} slide {}", s.id);
+                if round == 0 {
+                    let one = pptx::read_slide(&parts, s.id).unwrap().unwrap();
+                    same(&what, &deck.slides[k], &one);
+                }
+                same(&what, s, &pkg.slide(s.id).unwrap().unwrap());
+                let look = pptx::morph_look(&pkg, &list[k].1).unwrap();
+                assert_eq!(look.hidden, s.hidden, "{what}");
+                assert_eq!(
+                    look.morph,
+                    s.timeline
+                        .transition
+                        .as_ref()
+                        .is_some_and(|t| t.kind == "morph"),
+                    "{what}"
+                );
+                if s.morph != timing::morph::Shapes::default() {
+                    assert_eq!(look.shapes, s.morph, "{what}");
+                }
+                slides += 1;
+            }
+            // An edit: the first shape with text on each slide reworded.
+            let mut ops = Vec::new();
+            for s in &pdeck.slides {
+                if let Some(sh) = s
+                    .shapes
+                    .iter()
+                    .find(|x| x.has_text() && x.group.is_none() && x.elem == "sp")
+                {
+                    ops.push(json!({"op": "set_text", "shape": format!("{}/{}", s.id, sh.id), "text": "Changed words"}));
+                }
+            }
+            // One at a time: a shape set_text refuses (a repeated id) is
+            // left as it is.
+            for op in ops {
+                let mut p = pkg.clone();
+                let mut cx = Cx::new(&mut p, &NoFiles, 7);
+                if apply(&mut cx, &[op], None).is_ok() {
+                    pkg = p;
+                    edits += 1;
+                }
+            }
+        }
+        assert_eq!(
+            pptx::read_slide(&parts, u32::MAX).unwrap().map(|s| s.id),
+            None
+        );
+    }
+    assert!(edits > 200, "{edits}");
+    println!("{} decks, {slides} slides, {edits} edits", decks.len());
+}
+
 #[test]
 fn a_call_out_of_time_is_refused_in_words_and_changes_nothing() {
     let bytes = crate::edit::testkit::corpus("paragraphs");
@@ -998,4 +1200,419 @@ fn a_call_out_of_time_is_refused_in_words_and_changes_nothing() {
         err.contains("ran out of time after 1 of 2 operations") && err.contains("send fewer"),
         "{err}"
     );
+}
+
+// ---- formatting and appending ----
+
+#[test]
+fn format_text_stands_down_when_a_person_changed_the_text_or_its_look() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    let part = part_of(&pkg, 256);
+    // A person inserts a paragraph: paragraph 2 is another one now.
+    edit_part(
+        &mut pkg,
+        &part,
+        "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Second point</a:t>",
+        "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Inserted</a:t></a:r></a:p><a:p><a:r><a:rPr sz=\"2800\"/><a:t>Second point</a:t>",
+    );
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "format_text", "shape": "256/3", "paras": 2, "bold": true}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(
+        left(&a, 0).contains("its text changed since your last look"),
+        "{}",
+        left(&a, 0)
+    );
+    // A person gives a paragraph bullets: the look changed.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    edit_part(
+        &mut pkg,
+        &part,
+        "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Third",
+        "<a:p><a:pPr><a:buNone/></a:pPr><a:r><a:rPr sz=\"2800\"/><a:t>Third",
+    );
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "format_text", "shape": "256/3", "bullets": "•"}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(
+        left(&a, 0).contains("its text formatting changed"),
+        "{}",
+        left(&a, 0)
+    );
+    // A shape the agent never saw.
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "format_text", "shape": "256/99", "bold": true}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(
+        left(&a, 0).contains("not in what you last read"),
+        "{}",
+        left(&a, 0)
+    );
+}
+
+#[test]
+fn an_append_stands_beside_a_persons_change_to_other_paragraphs() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    let part = part_of(&pkg, 256);
+    edit_part(&mut pkg, &part, "Second point", "Second point (12 °C)");
+    let a = agent(
+        &mut pkg,
+        json!([
+            {"op": "set_text", "shape": "256/3", "para": 4, "text": "Fourth point"},
+            {"op": "set_text", "shape": "256/3", "para": 1, "insert": true, "text": "Lead", "from": "First point"},
+        ]),
+        &seen,
+    )
+    .unwrap();
+    ran(&a, 0);
+    ran(&a, 1);
+    let deck = pkg.deck().unwrap();
+    assert_eq!(
+        deck.slides[0].shape(3).unwrap().text(),
+        "Lead\nFirst point\nSecond point (12 °C)\nThird point\nFourth point"
+    );
+    // A `from` that no longer holds: left out, saying what is there.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    edit_part(&mut pkg, &part, "Third point", "Third (edited)");
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 3, "insert": true, "text": "x", "from": "Third point"}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(left(&a, 0).contains("Third (edited)"), "{}", left(&a, 0));
+    // Replacing a paragraph is still guarded by the whole text.
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 1, "text": "x"}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(left(&a, 0).contains("its text changed"), "{}", left(&a, 0));
+}
+
+fn body_text(pkg: &Pkg) -> String {
+    let deck = pkg.deck().unwrap();
+    deck.slides[0].shape(3).unwrap().text()
+}
+
+const SECOND: &str = "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Second point</a:t></a:r></a:p>";
+
+#[test]
+fn an_insert_or_a_paragraph_set_by_number_is_checked_in_text_a_person_changed() {
+    let part = {
+        let pkg = pkg_of(&corpus("paragraphs"));
+        part_of(&pkg, 256)
+    };
+    // (a) The person merges ¶2 and ¶3: the agent's insert before ¶3 would
+    // land inside the merged paragraph's place.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    edit_part(
+        &mut pkg,
+        &part,
+        "Second point</a:t></a:r></a:p><a:p><a:r><a:rPr sz=\"2800\"/><a:t>Third point",
+        "Second point and third",
+    );
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 3, "insert": true, "text": "New"}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(left(&a, 0).contains("its text changed"), "{}", left(&a, 0));
+    assert_eq!(body_text(&pkg), "First point\nSecond point and third");
+    // (b) The person deletes ¶2: the agent's ¶3 is no longer one past the
+    // last, and is not appended beside the old third line.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    edit_part(&mut pkg, &part, SECOND, "");
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 3, "text": "New third"}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(left(&a, 0).contains("its text changed"), "{}", left(&a, 0));
+    // With `from`, the paragraph count says it.
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 3, "text": "New third", "from": "Third point"}]),
+        &seen,
+    )
+    .unwrap();
+    assert_eq!(
+        left(&a, 0),
+        "slide 256 #3: it has 2 paragraphs now, you saw 3, so ¶3 is no paragraph to set: deck_read, then send it again"
+    );
+    assert_eq!(body_text(&pkg), "First point\nThird point");
+    // A `from` that names the paragraph there now still lands.
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 2, "text": "Last", "from": "Third point"}]),
+        &seen,
+    )
+    .unwrap();
+    ran(&a, 0);
+    assert_eq!(body_text(&pkg), "First point\nLast");
+}
+
+#[test]
+fn an_honest_append_lands_after_the_last_paragraph_now() {
+    let part = {
+        let pkg = pkg_of(&corpus("paragraphs"));
+        part_of(&pkg, 256)
+    };
+    // The person deleted ¶2: the agent's append after the third it saw
+    // still lands, at the end.
+    for op in [
+        json!({"op": "set_text", "shape": "256/3", "para": 4, "text": "Fourth"}),
+        json!({"op": "set_text", "shape": "256/3", "para": 4, "insert": true, "text": "Fourth"}),
+        json!({"op": "set_text", "shape": "256/3", "para": 4, "insert": true, "text": "Fourth", "from": "Third point"}),
+    ] {
+        let mut pkg = pkg_of(&corpus("paragraphs"));
+        let seen = snap(&pkg);
+        edit_part(&mut pkg, &part, SECOND, "");
+        let a = agent(&mut pkg, json!([op.clone()]), &seen).unwrap();
+        assert!(
+            ran(&a, 0).line.contains("¶3 appended (3 paragraphs now)"),
+            "{op}: {}",
+            ran(&a, 0).line
+        );
+        assert_eq!(body_text(&pkg), "First point\nThird point\nFourth", "{op}");
+    }
+    // The person added a paragraph at the end: the agent's append goes
+    // after it, not before it.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    edit_part(
+        &mut pkg,
+        &part,
+        "Third point</a:t></a:r></a:p>",
+        "Third point</a:t></a:r></a:p><a:p><a:r><a:rPr sz=\"2800\"/><a:t>Theirs</a:t></a:r></a:p>",
+    );
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 4, "insert": true, "text": "Mine"}]),
+        &seen,
+    )
+    .unwrap();
+    ran(&a, 0);
+    assert_eq!(
+        body_text(&pkg),
+        "First point\nSecond point\nThird point\nTheirs\nMine"
+    );
+    // A snapshot that counts no paragraphs (an older build's): no append,
+    // the text must be as seen.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = as_old(&snap(&pkg));
+    edit_part(&mut pkg, &part, SECOND, "");
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 4, "insert": true, "text": "x"}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(left(&a, 0).contains("its text changed"), "{}", left(&a, 0));
+}
+
+#[test]
+fn the_change_report_names_the_paragraph_and_quotes_it_whole() {
+    let pkg0 = pkg_of(&theme_sample("academic"));
+    let seen = snap(&pkg0);
+    let mut pkg = pkg_of(&theme_sample("academic"));
+    let part = part_of(&pkg, 259);
+    edit_part(
+        &mut pkg,
+        &part,
+        "No delay in the flc-3 mutant: FLC is required",
+        "No delay in the flc-3 mutant at 10 °C: FLC is required for the cool-night response",
+    );
+    let lines = snapshot::changes(&seen, &snap(&pkg));
+    assert_eq!(
+        lines,
+        ["slide 259 #3 \"Text Placeholder 2\" ¶3 changed: now \"No delay in the flc-3 mutant at 10 °C: FLC is required for the cool-night response\""]
+    );
+    // Without paragraph hashes (an older look): the two texts around the
+    // first difference.
+    let mut old = seen.clone();
+    for s in old.slides.iter_mut() {
+        for x in s.shapes.iter_mut() {
+            x.para_hashes = None;
+        }
+    }
+    let lines = snapshot::changes(&old, &snap(&pkg));
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].starts_with("slide 259 #3 \"Text Placeholder 2\" text \""),
+        "{}",
+        lines[0]
+    );
+}
+
+#[test]
+fn one_inserted_or_removed_paragraph_is_one_line() {
+    let before = snap(&pkg_of(&theme_sample("academic")));
+    let mut pkg = pkg_of(&theme_sample("academic"));
+    plain(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "259/3", "para": 2, "insert": true, "text": "A new second point"}]),
+    );
+    let after = snap(&pkg);
+    let who = "slide 259 #3 \"Text Placeholder 2\"";
+    assert_eq!(
+        snapshot::changes(&before, &after),
+        [format!("{who} ¶2 added: \"A new second point\"")]
+    );
+    assert_eq!(
+        snapshot::changes(&after, &before),
+        [format!("{who} ¶2 removed")]
+    );
+    // ¶2 reworded and a paragraph inserted after it: the middle only.
+    let mut q = pkg_of(&theme_sample("academic"));
+    plain(
+        &mut q,
+        json!([{"op": "set_text", "shape": "259/3", "para": 2, "text": "Reworded"},
+               {"op": "set_text", "shape": "259/3", "para": 3, "insert": true, "text": "Inserted"}]),
+    );
+    assert_eq!(
+        snapshot::changes(&before, &snap(&q)),
+        [
+            format!("{who} ¶2 changed: now \"Reworded\""),
+            format!("{who} ¶3 added: \"Inserted\"")
+        ]
+    );
+}
+
+#[test]
+fn a_formatting_change_is_one_line_naming_the_shape() {
+    let before = snap(&pkg_of(&theme_sample("academic")));
+    let line = "slide 259 #3 \"Text Placeholder 2\" text formatting changed (bullets, level, alignment, spacing or the look of its runs): deck_read shows it";
+    for op in [
+        json!({"op": "format_text", "shape": "259/3", "paras": 2, "bold": true}),
+        json!({"op": "format_text", "shape": "259/3", "paras": 2, "align": "center"}),
+        json!({"op": "format_text", "shape": "259/3", "paras": 2, "line_spacing": 1.5}),
+        json!({"op": "format_text", "shape": "259/3", "paras": 2, "space_before": 12}),
+    ] {
+        let mut pkg = pkg_of(&theme_sample("academic"));
+        plain(&mut pkg, json!([op.clone()]));
+        assert_eq!(snapshot::changes(&before, &snap(&pkg)), [line], "{op}");
+    }
+    // A text change says the text, not the formatting too.
+    let mut pkg = pkg_of(&theme_sample("academic"));
+    plain(
+        &mut pkg,
+        json!([{"op": "format_text", "shape": "259/3", "paras": 2, "bold": true},
+               {"op": "set_text", "shape": "259/3", "para": 3, "text": "Other"}]),
+    );
+    let all = snapshot::changes(&before, &snap(&pkg));
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].contains("¶3 changed"), "{all:?}");
+}
+
+#[test]
+fn a_persons_spacing_and_indents_are_guarded() {
+    let part = |pkg: &Pkg| part_of(pkg, 256);
+    // Line spacing on ¶3: the agent's line spacing stands down.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    let p = part(&pkg);
+    edit_part(
+        &mut pkg,
+        &p,
+        "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Third",
+        "<a:p><a:pPr><a:lnSpc><a:spcPct val=\"150000\"/></a:lnSpc></a:pPr><a:r><a:rPr sz=\"2800\"/><a:t>Third",
+    );
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "format_text", "shape": "256/3", "paras": 3, "line_spacing": 1.2}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(
+        left(&a, 0).contains("its text formatting changed"),
+        "{}",
+        left(&a, 0)
+    );
+    // A look stored before the field: no change, no conflict.
+    let mut old = seen.clone();
+    let now = snap(&pkg);
+    for s in old.slides.iter_mut() {
+        for x in s.shapes.iter_mut() {
+            assert!(x.spacing.is_some());
+            x.spacing = None;
+        }
+    }
+    assert!(snapshot::changes(&old, &now).is_empty());
+    for t in every_touch(&old) {
+        assert_eq!(conflict(&old, &now, &t), None, "{t:?}");
+    }
+    // A custom hang on ¶3: the agent's "no bullets" stands down.
+    for to in [" marL=\"457200\" indent=\"-228600\"", " indent=\"0\""] {
+        let mut pkg = pkg_of(&corpus("paragraphs"));
+        let seen = snap(&pkg);
+        let p = part(&pkg);
+        edit_part(
+            &mut pkg,
+            &p,
+            "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Third",
+            &format!("<a:p><a:pPr{to}/><a:r><a:rPr sz=\"2800\"/><a:t>Third"),
+        );
+        let a = agent(
+            &mut pkg,
+            json!([{"op": "format_text", "shape": "256/3", "bullets": "none"}]),
+            &seen,
+        )
+        .unwrap();
+        assert!(
+            left(&a, 0).contains("its text formatting changed"),
+            "{to}: {}",
+            left(&a, 0)
+        );
+    }
+    // Space before and after as PowerPoint writes them, and the agent's
+    // own equal spacing: one digest.
+    let mut a = pkg_of(&corpus("paragraphs"));
+    let p = part(&a);
+    edit_part(
+        &mut a,
+        &p,
+        "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Third",
+        "<a:p><a:pPr><a:spcBef><a:spcPts val=\"1200\"/></a:spcBef><a:spcAft><a:spcPts val=\"600\"/></a:spcAft></a:pPr><a:r><a:rPr sz=\"2800\"/><a:t>Third",
+    );
+    let mut b = pkg_of(&corpus("paragraphs"));
+    plain(
+        &mut b,
+        json!([{"op": "format_text", "shape": "256/3", "paras": 3, "space_before": 12, "space_after": 6}]),
+    );
+    let (sa, sb) = (snap(&a), snap(&b));
+    assert_eq!(
+        sa.slides[0].shapes[1].spacing,
+        sb.slides[0].shapes[1].spacing
+    );
+    assert_ne!(
+        sa.slides[0].shapes[1].spacing,
+        snap(&pkg_of(&corpus("paragraphs"))).slides[0].shapes[1].spacing
+    );
+}
+
+fn theme_sample(name: &str) -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/themes/out/{name}-sample.pptx",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
 }

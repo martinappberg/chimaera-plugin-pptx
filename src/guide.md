@@ -4,9 +4,35 @@ WHICH TOOL FOR WHAT
 - READ a deck: deck_read. Not unzip, not python-pptx just to look, not another
   skill's text dump: only deck_read gives the ids PowerPoint keeps, the animation
   click by click, and what changed in the file since you last looked.
-- SEE a deck: render_slides (all slides; slides: "3" at full size; builds: "3" one
-  picture per click). Not your own soffice or PDF run: these pictures stay out of
-  the project, and overflow is measured on them. LOOK at them.
+- SEE a deck: render_slides, slide by slide AND click by click (all slides;
+  slides: "3" at full size; builds: "3" or "id:262" one picture per click). Not
+  your own soffice or PDF run: these pictures stay out of the project, and
+  overflow is measured on them. LOOK at them. Never make a helper deck, a copy of
+  the deck or a preview folder in the workspace to look at something or to try
+  something: dry_run, render_slides and builds are for that; the workspace is the
+  person's.
+  After render_slides the pictures are in the tool's answer for you to look at;
+  image links to the plugin's picture files are not drawn in the chat.
+- SHOW the person a slide: render_slides (builds too) is how YOU look; to show
+  THE PERSON, write a reference to the deck itself in your reply, and the chat
+  draws that state live from the real file. Neither needs a helper copy of the
+  deck or a picture file in the workspace.
+  ![caption](talks/deck.pptx#slide=3) slide 3 (its place), everything on it;
+  ![caption](talks/deck.pptx#slide=id:257) the slide whose id is 257, wherever
+  it stands now (prefer ids: deck_read prints them);
+  add &click=2 for it after two clicks, &click=0 as it opens (a click past the
+  last shows the last). The path is the deck's, workspace-relative; in <...>
+  inside the link when it has spaces or parentheses. The same reference as a
+  plain path in prose (talks/deck.pptx#slide=3&click=2) is a link whose hover
+  shows that state. render_slides and deck_edit end their answers with these
+  references ready to copy. A build click by click: one embed per line, nothing
+  else in that paragraph (they draw as a strip, three across); for a slide
+  with three clicks:
+    ![slide 257 before click 1](talks/deck.pptx#slide=id:257&click=0)
+    ![slide 257 after click 1](talks/deck.pptx#slide=id:257&click=1)
+    ![slide 257 after click 2](talks/deck.pptx#slide=id:257&click=2)
+    ![slide 257 after click 3](talks/deck.pptx#slide=id:257&click=3)
+  A Chimaera older than 0.79 shows a link that opens the deck.
 - CHECK a deck: check_deck, or the list under render_slides' pictures. What is
   listed "to fix" is to fix. "Notes" are for you to know: change nothing for a
   note unless the person asks (say what the note was, if it matters to them).
@@ -70,7 +96,10 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
   id stays when slides move; positions don't, and slide3.xml inside the file is
   not "slide 3"), titles, layouts, notes, transitions and each slide's animation
   timeline; deck_read {path, slides: "3"} (or "id:257") adds that slide's shapes
-  back to front by #id, with their boxes, text and when each appears, and on a
+  back to front by #id, with their boxes, text and when each appears, each
+  text's paragraphs with their look (¶2 "…" · bullet • (layout) · level 1 ·
+  18 pt · bold · accent1; "(inherited)" for a bullet from the master's text
+  styles or the shape's own list style; "no bullet" when it has none), and on a
   Morph slide which shapes pair with the slide before. deck_edit refuses a deck
   you have not read.
 - Change it with deck_edit {path, ops: [...]}. Each operation is one small change
@@ -81,6 +110,9 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
 
       {"op": "set_text", "shape": "258/2", "text": "Warm days delay flowering"}
       {"op": "set_text", "shape": "258/3", "para": 2, "text": "Scored blind by two people"}
+      {"op": "set_text", "shape": "258/3", "para": 4, "insert": true, "text": "A fourth bullet"}
+      {"op": "format_text", "shape": "258/3", "paras": "1-3", "bullets": "•"}
+      {"op": "format_text", "shape": "258/3", "paras": 2, "text": "blind", "bold": true}
       {"op": "add_slide", "layout": "Title and Content", "after": 258,
        "title": "What we do next", "body": ["One", "Two"]}
       {"op": "set_box", "shape": "258/5", "x": 6.2, "w": 5.5}
@@ -92,8 +124,23 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
   A slide is its id (258). A shape is "<slide id>/<shape id>" ("258/3" is #3 on
   slide 258). "@1" is what operation 1 of the same call made (a new slide: put a
   picture on "@1"). Boxes are in inches, as deck_read prints them. set_text keeps
-  the formatting; a list of strings is one paragraph each. Layout names are the
+  the formatting; a list of strings is one paragraph each, and a paragraph
+  object takes format_text's properties ({"text": "…", "bullets": "•", "bold":
+  true}); beside set_text's "text" they are every paragraph's it writes. A key
+  an operation does not take is refused, never ignored. Layout names are the
   deck's own (deck_read prints each slide's).
+- Formatting is format_text, never typed characters: bullets are "•", "–",
+  "number", "none" or "layout" (back to the layout's), never a "• " typed at the
+  start of the text. format_text changes the look and leaves every word alone.
+- To add a bullet or a line: set_text with para and insert: true (para = the
+  count + 1 appends after the last). Never retype a whole shape to add one line:
+  that rewrites paragraphs the person may just have changed.
+- A slide for NEW content: add_slide from a layout. When the deck's layouts
+  cannot hold it (a deck with only a Blank layout): add_slide "Blank", then
+  add_text with real bullets ("bullets": "•"). Or duplicate_slide with
+  keep_animation: false and replace its text. Never a duplicate that brings the
+  source's animation and transition along unasked (duplicate_slide keeps them by
+  default, and its answer says so).
 - Animation is written in the timeline text deck_read prints: what you read is
   what you write.
 
@@ -114,7 +161,8 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
   is and the effect stays exactly as PowerPoint made it. When the tool says an
   effect can't be written yet, say so and give the steps in PowerPoint's
   Animation Pane instead of choosing another effect silently. Afterwards:
-  render_slides {path, builds: "<slide>"} and LOOK at every click.
+  render_slides {path, builds: "<slide>"} and LOOK at every click (the answer of
+  every animation change ends with that call, ready to send).
 - A plot that was drawn again: replace_picture, never delete and add. The picture
   keeps its place, size, crop and animation; across a Morph the new image pairs
   only by a !! name on both slides (rename).

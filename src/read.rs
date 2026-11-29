@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use crate::color;
-use crate::pptx::{Deck, Shape, Slide, EMU_IN};
+use crate::pptx::{Bullet, Deck, Para, Shape, Slide, EMU_IN};
 use crate::timing::{self, morph, Target, Timeline};
 
 /// Every tool answer stays under this (the host's cap is 256 KiB).
@@ -861,6 +861,151 @@ fn path_words(x: f64, y: f64) -> String {
 
 /// Shape lines listed per slide.
 pub const SHAPES_MAX: usize = 200;
+/// Paragraph lines listed per shape, and per slide.
+pub const PARA_LINES_MAX: usize = 12;
+pub const SLIDE_PARA_LINES_MAX: usize = 60;
+/// A paragraph line quotes this many characters of its text.
+pub const PARA_TEXT_MAX: usize = 160;
+
+/// A paragraph's bullet in words: `no bullet`, `bullet •`, `numbered`,
+/// with `(layout)` when it is inherited from the layout's or master's
+/// placeholder, `(inherited)` when it comes from elsewhere (the shape's
+/// own list style, the master's text styles, the presentation's defaults).
+pub fn bullet_words(p: &Para) -> String {
+    let w = match &p.bullet {
+        Bullet::None => return "no bullet".into(),
+        Bullet::Char(c) => format!("bullet {}", plain_or_quoted_char(c)),
+        Bullet::Number(t) if t == "arabicPeriod" => "numbered".into(),
+        Bullet::Number(t) => format!("numbered {}", plain_or_quoted(t)),
+        Bullet::Picture => "picture bullet".into(),
+    };
+    if p.bullet_own {
+        w
+    } else if p.bullet_from_placeholder {
+        format!("{w} (layout)")
+    } else {
+        format!("{w} (inherited)")
+    }
+}
+
+/// A bullet character as it is when it is one printable character, else
+/// quoted.
+fn plain_or_quoted_char(c: &str) -> String {
+    let mut it = c.chars();
+    match (it.next(), it.next()) {
+        (Some(ch), None) if !ch.is_control() && !ch.is_whitespace() && ch != '"' => c.to_string(),
+        _ => quote(c),
+    }
+}
+
+/// One property of a paragraph's runs: the value when they agree, else
+/// `mixed`; None when it has no runs.
+fn agreed<T: PartialEq>(p: &Para, f: impl Fn(&crate::pptx::Run) -> T) -> Option<Result<T, ()>> {
+    let mut it = p.runs.iter().filter(|r| r.text != "\n");
+    let first = f(it.next()?);
+    if it.all(|r| f(r) == first) {
+        Some(Ok(first))
+    } else {
+        Some(Err(()))
+    }
+}
+
+/// A run's colour in words: a theme colour's name, else `#RRGGBB`.
+fn run_colour(r: &crate::pptx::Run) -> String {
+    match &r.clr {
+        Some(c) if c.ty == "schemeClr" && c.mods.is_empty() => {
+            plain_or_quoted(c.attr("val").unwrap_or("?"))
+        }
+        _ => match r.color {
+            Some(c) => format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2),
+            None => "?".into(),
+        },
+    }
+}
+
+/// What a paragraph looks like, in `deck_read`'s words: bullet, level
+/// (when not the first), alignment (when not left), size, bold, italic,
+/// underline (when on), colour; `mixed` where its runs differ.
+pub fn para_words(p: &Para) -> String {
+    let mut w = vec![bullet_words(p)];
+    if p.level > 0 {
+        w.push(format!("level {}", p.level));
+    }
+    match p.align.as_str() {
+        "l" => {}
+        "ctr" => w.push("center".into()),
+        "r" => w.push("right".into()),
+        "just" => w.push("justify".into()),
+        a => w.push(format!("align {}", plain_or_quoted(a))),
+    }
+    match agreed(p, |r| (r.size * 10.0).round() as i64) {
+        Some(Ok(sz)) => w.push(format!("{} pt", trim_num(sz as f64 / 10.0, 1))),
+        Some(Err(())) => w.push("size mixed".into()),
+        None => {}
+    }
+    for (name, f) in [
+        (
+            "bold",
+            (|r: &crate::pptx::Run| r.bold) as fn(&crate::pptx::Run) -> bool,
+        ),
+        ("italic", |r| r.italic),
+        ("underline", |r| r.underline),
+    ] {
+        match agreed(p, f) {
+            Some(Ok(true)) => w.push(name.into()),
+            Some(Err(())) => w.push(format!("{name} mixed")),
+            _ => {}
+        }
+    }
+    match agreed(p, run_colour) {
+        Some(Ok(c)) => w.push(c),
+        Some(Err(())) => w.push("colour mixed".into()),
+        None => {}
+    }
+    w.join(" · ")
+}
+
+/// A paragraph worth a line of its own: one that sets its bullet or its
+/// alignment, is not on the first level, or has a run it makes bold,
+/// italic or underlined.
+fn para_says_more(p: &Para) -> bool {
+    p.bullet_own || p.level > 0 || p.own_look
+}
+
+/// A body-like placeholder: where whether its text has bullets matters.
+fn body_like(s: &Shape) -> bool {
+    matches!(s.ph.as_deref(), Some("body" | "obj" | "subTitle"))
+}
+
+/// `    ¶2 "text" · bullet • (layout) · level 1 · 18 pt · bold · accent1`,
+/// one per paragraph of a text shape that has more than one, or one worth
+/// saying more of; `room` is the slide's lines left.
+pub fn para_lines(s: &Shape, room: &mut usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if s.paras.is_empty() || (s.paras.len() == 1 && !para_says_more(&s.paras[0])) {
+        return out;
+    }
+    let pad = "  ".repeat(s.depth.min(8) as usize + 2);
+    for (i, p) in s.paras.iter().enumerate() {
+        if *room == 0 || i >= PARA_LINES_MAX {
+            let left = s.paras.len() - i;
+            out.push(format!(
+                "{pad}… and {left} more paragraph{}",
+                if left == 1 { "" } else { "s" }
+            ));
+            break;
+        }
+        *room -= 1;
+        let text = p.text();
+        let t = if text.trim().is_empty() {
+            "(empty)".to_string()
+        } else {
+            timing::quote(&excerpt(&text, PARA_TEXT_MAX))
+        };
+        out.push(format!("{pad}¶{} {t} · {}", i + 1, para_words(p)));
+    }
+    out
+}
 
 /// Objects of one group listed before the rest are summed up.
 pub const GROUP_SHOWN: usize = 24;
@@ -876,8 +1021,13 @@ pub fn inventory(slide: &Slide) -> Vec<String> {
 /// figure does not push the slide's other shapes off the list.
 pub fn inventory_of(slide: &Slide, open: Option<u32>) -> Vec<String> {
     let labels = labels(slide);
-    let line = |i: usize| -> String {
-        let s = &slide.shapes[i];
+    // Paragraph lines left on this slide (`para_lines`).
+    let mut room = SLIDE_PARA_LINES_MAX;
+    // A shape's line, and the lines of its paragraphs under it.
+    let mut line = |i: usize| -> (String, Vec<String>) {
+        let Some(s) = slide.shapes.get(i) else {
+            return (String::new(), Vec::new());
+        };
         let mut l = format!(
             "{}{} {}",
             "  ".repeat(s.depth.min(8) as usize + 1),
@@ -895,6 +1045,16 @@ pub fn inventory_of(slide: &Slide, open: Option<u32>) -> Vec<String> {
         if s.has_text() {
             l.push(' ');
             l.push_str(&quote(&excerpt(&s.text(), TEXT_MAX)));
+        }
+        let paras = if s.has_text() {
+            para_lines(s, &mut room)
+        } else {
+            Vec::new()
+        };
+        if paras.is_empty() && body_like(s) && s.has_text() {
+            if let Some(p) = s.paras.first() {
+                l.push_str(&format!(" · {}", bullet_words(p)));
+            }
         }
         if let Some(icon) = &s.icon {
             l.push_str(&format!(" icon:{icon}"));
@@ -916,13 +1076,13 @@ pub fn inventory_of(slide: &Slide, open: Option<u32>) -> Vec<String> {
             l.push_str(" — ");
             l.push_str(&excerpt(&ev, 300));
         }
-        l
+        (l, paras)
     };
     // The index after a group's last descendant.
     let end_of = |i: usize| -> usize {
-        let d = slide.shapes[i].depth;
+        let d = slide.shapes.get(i).map_or(0, |s| s.depth);
         (i + 1..slide.shapes.len())
-            .find(|j| slide.shapes[*j].depth <= d)
+            .find(|j| slide.shapes.get(*j).is_some_and(|s| s.depth <= d))
             .unwrap_or(slide.shapes.len())
     };
     // The group asked for is listed whole, and so is every group around it
@@ -935,10 +1095,17 @@ pub fn inventory_of(slide: &Slide, open: Option<u32>) -> Vec<String> {
     });
     let mut out = Vec::new();
     let mut listed = 0usize;
+    // Shape lines written: paragraph lines have their own bound (`room`).
+    let mut shape_lines = 0usize;
     let mut i = 0usize;
-    while i < slide.shapes.len() && out.len() < SHAPES_MAX {
-        let s = &slide.shapes[i];
-        out.push(line(i));
+    while shape_lines < SHAPES_MAX {
+        let Some(s) = slide.shapes.get(i) else {
+            break;
+        };
+        let (l, paras) = line(i);
+        out.push(l);
+        out.extend(paras);
+        shape_lines += 1;
         listed += 1;
         let end = if s.elem == "grpSp" { end_of(i) } else { i + 1 };
         let inside = end - i - 1;
@@ -947,15 +1114,16 @@ pub fn inventory_of(slide: &Slide, open: Option<u32>) -> Vec<String> {
             let indent = "  ".repeat(s.depth.min(8) as usize + 2);
             let mut shown = 0usize;
             let mut j = i + 1;
-            while j < end {
-                let c = &slide.shapes[j];
+            while let Some(c) = slide.shapes.get(j).filter(|_| j < end) {
                 let c_end = if c.elem == "grpSp" { end_of(j) } else { j + 1 };
                 if shown < GROUP_SHOWN {
-                    let mut l = line(j);
+                    let (mut l, paras) = line(j);
                     if c_end - j > 1 {
                         l.push_str(&format!(" ({} objects inside)", c_end - j - 1));
                     }
                     out.push(l);
+                    out.extend(paras);
+                    shape_lines += 1;
                     shown += 1;
                 }
                 j = c_end;
@@ -964,6 +1132,7 @@ pub fn inventory_of(slide: &Slide, open: Option<u32>) -> Vec<String> {
                 "{indent}… #{} holds {inside} objects; its first {shown} direct ones are listed. Add \"group\": {} to list them all.",
                 s.id, s.id
             ));
+            shape_lines += 1;
             listed += inside;
             i = end;
             continue;

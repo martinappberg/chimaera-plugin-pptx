@@ -6,6 +6,7 @@ use std::ops::Range;
 use chimaera_plugin_api::serde_json::Value;
 use roxmltree::Node;
 
+use super::format::{self, Fmt};
 use super::{
     content_end, drop_attr, drop_unused_rels, kid, kids, node_at, ns_prefix, parse, prefix,
     set_attr, splice, start_tag, store, target, what, who, Cx, Done, Fail, Splice, NS_A, NS_P,
@@ -16,6 +17,9 @@ use crate::timing;
 
 /// Paragraphs one text may have.
 pub(crate) const PARAS_MAX: usize = 1_000;
+/// The most paragraphs a text edited here has: no paragraph number is
+/// past it (and none wraps on a 32-bit target).
+pub(crate) const PARA_NUM_MAX: usize = PARAS_MAX * 10;
 /// The deepest list level (`a:pPr@lvl` is 0 to 8).
 pub(crate) const LEVEL_MAX: u64 = 8;
 
@@ -25,6 +29,9 @@ pub(crate) const LEVEL_MAX: u64 = 8;
 pub(crate) struct NewPara {
     pub text: String,
     pub level: Option<u32>,
+    /// The paragraph's own formatting (`bullets`, `align`, `bold`, …;
+    /// its level is `level`).
+    pub fmt: Fmt,
 }
 
 /// A text argument: a string (`\n` separates paragraphs) or a list of
@@ -32,27 +39,29 @@ pub(crate) struct NewPara {
 pub(crate) fn paras_arg(a: &Value, key: &str) -> Result<Vec<NewPara>, Fail> {
     let mut out = Vec::new();
     let mut bytes = 0usize;
-    let mut push = |text: &str, level: Option<u32>, out: &mut Vec<NewPara>| -> Result<(), Fail> {
-        bytes += text.len();
-        if bytes > TEXT_MAX {
-            return Err(Fail::Bad(format!(
-                "{key}: over {} KiB of text",
-                TEXT_MAX >> 10
-            )));
-        }
-        for line in text.split('\n') {
-            if out.len() >= PARAS_MAX {
-                return Err(Fail::Bad(format!("{key}: over {PARAS_MAX} paragraphs")));
+    let mut push =
+        |text: &str, level: Option<u32>, fmt: &Fmt, out: &mut Vec<NewPara>| -> Result<(), Fail> {
+            bytes += text.len();
+            if bytes > TEXT_MAX {
+                return Err(Fail::Bad(format!(
+                    "{key}: over {} KiB of text",
+                    TEXT_MAX >> 10
+                )));
             }
-            out.push(NewPara {
-                text: line.strip_suffix('\r').unwrap_or(line).to_string(),
-                level,
-            });
-        }
-        Ok(())
-    };
+            for line in text.split('\n') {
+                if out.len() >= PARAS_MAX {
+                    return Err(Fail::Bad(format!("{key}: over {PARAS_MAX} paragraphs")));
+                }
+                out.push(NewPara {
+                    text: line.strip_suffix('\r').unwrap_or(line).to_string(),
+                    level,
+                    fmt: fmt.clone(),
+                });
+            }
+            Ok(())
+        };
     match &a[key] {
-        Value::String(s) => push(s, None, &mut out)?,
+        Value::String(s) => push(s, None, &Fmt::default(), &mut out)?,
         Value::Array(list) => {
             if list.is_empty() {
                 return Err(Fail::Bad(format!(
@@ -64,7 +73,7 @@ pub(crate) fn paras_arg(a: &Value, key: &str) -> Result<Vec<NewPara>, Fail> {
             }
             for p in list {
                 match p {
-                    Value::String(s) => push(s, None, &mut out)?,
+                    Value::String(s) => push(s, None, &Fmt::default(), &mut out)?,
                     Value::Object(_) => {
                         let text = p["text"].as_str().ok_or_else(|| {
                             Fail::Bad(format!(
@@ -77,7 +86,9 @@ pub(crate) fn paras_arg(a: &Value, key: &str) -> Result<Vec<NewPara>, Fail> {
                                 Fail::Bad(format!("{key}: level is 0 (first level) to {LEVEL_MAX}"))
                             })? as u32),
                         };
-                        push(text, level, &mut out)?;
+                        let mut fmt = Fmt::of(p, key)?;
+                        fmt.level = None;
+                        push(text, level, &fmt, &mut out)?;
                     }
                     _ => {
                         return Err(Fail::Bad(format!(
@@ -105,6 +116,10 @@ struct OldPara {
     /// the `a:endParaRPr`'s turned into one.
     rpr: Option<String>,
     end_para: Option<Range<usize>>,
+    /// `rpr` and the `a:endParaRPr` without a hyperlink: what a NEW
+    /// paragraph written from this one takes (its look, never its link).
+    rpr_plain: Option<String>,
+    end_plain: Option<String>,
     fields: Vec<String>,
     breaks: usize,
     text: String,
@@ -131,16 +146,22 @@ fn old_para(xml: &str, p: Node) -> OldPara {
         .filter(|t| !t.ends_with("/>"))
         .map(str::to_string);
     let end = kid(p, NS_A, "endParaRPr");
-    let first_rpr = p
+    let first = p
         .children()
         .filter(|c| c.has_tag_name((NS_A, "r")) || c.has_tag_name((NS_A, "fld")))
-        .find_map(|r| kid(r, NS_A, "rPr"))
-        .and_then(|r| xml.get(r.range()))
-        .map(str::to_string);
+        .find_map(|r| kid(r, NS_A, "rPr"));
+    let first_rpr = first.and_then(|r| xml.get(r.range())).map(str::to_string);
     let rpr = first_rpr.or_else(|| {
         end.and_then(|e| xml.get(e.range()))
             .map(|e| rename_el(e, "endParaRPr", "rPr", &a))
     });
+    let end_plain = end.and_then(|e| without_links(xml, e));
+    let rpr_plain = match first {
+        Some(r) => without_links(xml, r),
+        None => end_plain
+            .as_deref()
+            .map(|e| rename_el(e, "endParaRPr", "rPr", &a)),
+    };
     let mut text = String::new();
     let mut fields = Vec::new();
     let mut breaks = 0;
@@ -166,10 +187,36 @@ fn old_para(xml: &str, p: Node) -> OldPara {
         open,
         rpr,
         end_para: end.map(|e| e.range()),
+        rpr_plain,
+        end_plain,
         fields,
         breaks,
         text,
     }
+}
+
+/// Run properties `el` (`a:rPr`, `a:endParaRPr`) as written, without their
+/// `a:hlinkClick` and `a:hlinkMouseOver`.
+fn without_links(xml: &str, el: Node) -> Option<String> {
+    let r = el.range();
+    let whole = xml.get(r.clone())?;
+    let cuts: Vec<Splice> = el
+        .children()
+        .filter(|c| {
+            c.has_tag_name((NS_A, "hlinkClick")) || c.has_tag_name((NS_A, "hlinkMouseOver"))
+        })
+        .map(|c| {
+            let at = c.range();
+            Splice::new(
+                at.start.saturating_sub(r.start)..at.end.saturating_sub(r.start),
+                "",
+            )
+        })
+        .collect();
+    if cuts.is_empty() {
+        return Some(whole.to_string());
+    }
+    splice(whole, cuts).ok()
 }
 
 /// `old`'s `a:pPr` with the level set (0 drops `lvl`).
@@ -209,8 +256,15 @@ fn ppr_with(xml: &str, p: Node, a: &str, level: Option<u32>) -> String {
 
 /// A paragraph written from its model paragraph: its start tag, `a:pPr`
 /// (level set when given), one run with the model's run properties, its
-/// `a:endParaRPr`.
-fn para_xml(xml: &str, model: Option<(&OldPara, Node)>, a: &str, new: &NewPara) -> String {
+/// `a:endParaRPr`. `fresh`: a new paragraph, not the model replaced: it
+/// takes the model's look without its hyperlink.
+fn para_xml(
+    xml: &str,
+    model: Option<(&OldPara, Node)>,
+    a: &str,
+    new: &NewPara,
+    fresh: bool,
+) -> String {
     let open = model
         .and_then(|(m, _)| m.open.clone())
         .unwrap_or_else(|| format!("<{a}p>"));
@@ -221,11 +275,25 @@ fn para_xml(xml: &str, model: Option<(&OldPara, Node)>, a: &str, new: &NewPara) 
             _ => String::new(),
         },
     };
-    let rpr = model.and_then(|(m, _)| m.rpr.clone()).unwrap_or_default();
-    let end = model
-        .and_then(|(m, _)| m.end_para.clone())
-        .and_then(|r| xml.get(r))
-        .map(str::to_string);
+    let rpr = model
+        .and_then(|(m, _)| {
+            if fresh {
+                m.rpr_plain.clone()
+            } else {
+                m.rpr.clone()
+            }
+        })
+        .unwrap_or_default();
+    let end = model.and_then(|(m, _)| {
+        if fresh {
+            m.end_plain.clone()
+        } else {
+            m.end_para
+                .clone()
+                .and_then(|r| xml.get(r))
+                .map(str::to_string)
+        }
+    });
     let mut s = open;
     s.push_str(&ppr);
     if new.text.is_empty() {
@@ -260,38 +328,58 @@ enum Body<'a, 'i> {
     },
 }
 
-/// `set_text {shape, text, para?, from?, cell?}`.
+/// `set_text {shape, text, para?, insert?, from?, cell?}` and `format_text`'s
+/// properties: those at the top are each written paragraph's, under the
+/// paragraph object's own (as `add_text`'s are).
 pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
-    let paras = paras_arg(a, "text")?;
+    let mut paras = paras_arg(a, "text")?;
+    let wide = Fmt::of(a, "set_text")?;
+    if !wide.is_empty() {
+        // A level is written with the paragraph (`para_xml`), as a
+        // paragraph object's is.
+        let rest = Fmt {
+            level: None,
+            ..wide.clone()
+        };
+        for p in &mut paras {
+            p.level = p.level.or(wide.level);
+            p.fmt = p.fmt.or(&rest);
+        }
+    }
     let para = match &a["para"] {
         Value::Null => None,
         v => Some(
             v.as_u64()
                 .filter(|n| *n >= 1)
-                .ok_or_else(|| Fail::Bad("para: give a paragraph number, from 1".into()))?
-                as usize,
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n <= PARA_NUM_MAX)
+                .ok_or_else(|| {
+                    Fail::Bad(format!(
+                        "para: give a paragraph number, from 1 (at most {PARA_NUM_MAX})"
+                    ))
+                })?,
         ),
     };
-    if para.is_some() && paras.len() != 1 {
+    let insert = match &a["insert"] {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => return Err(Fail::Bad("insert: true or false".into())),
+    };
+    if insert && para.is_none() {
         return Err(Fail::Bad(
-            "with `para`, give one paragraph of text (no \\n)".into(),
+            "insert: give `para`, the paragraph the new ones go before (its count + 1 appends after the last)".into(),
+        ));
+    }
+    if para.is_some() && !insert && paras.len() != 1 {
+        return Err(Fail::Bad(
+            "with `para`, give one paragraph of text (no \\n); to add paragraphs there, add \"insert\": true".into(),
         ));
     }
     let from = match &a["from"] {
         Value::Null => None,
         _ => Some(crate::edit::text_arg(a, "from")?),
     };
-    let cell = match &a["cell"] {
-        Value::Null => None,
-        Value::Array(rc) if rc.len() == 2 => {
-            let n = |v: &Value| v.as_u64().filter(|n| *n >= 1).map(|n| n as usize);
-            match (rc.first().and_then(n), rc.get(1).and_then(n)) {
-                (Some(r), Some(c)) => Some((r, c)),
-                _ => return Err(Fail::Bad("cell: give [row, column], from 1".into())),
-            }
-        }
-        _ => return Err(Fail::Bad("cell: give [row, column], from 1".into())),
-    };
+    let cell = format::cell_arg(a)?;
     let t = target(cx, a)?;
     let s = &t.s;
     let xml = &t.xml;
@@ -404,11 +492,31 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
         Body::Has(b) => kids(*b, NS_A, "p").map(|p| (old_para(xml, p), p)).collect(),
         Body::Missing { .. } => Vec::new(),
     };
-    if olds.len() > PARAS_MAX * 10 {
+    if olds.len() > PARA_NUM_MAX {
         return Err(Fail::Bad(format!("{me}: too many paragraphs to edit here")));
+    }
+    // `para` one past the last, one paragraph: an append, as with insert.
+    let insert = insert || para.is_some_and(|n| n == olds.len() + 1 && !olds.is_empty());
+    if let (true, Some(n)) = (insert, para) {
+        if n > olds.len() + 1 {
+            return Err(Fail::Gone(format!(
+                "{me} has {} paragraph{}: insert at ¶1 to ¶{} (¶{} appends after the last)",
+                olds.len(),
+                if olds.len() == 1 { "" } else { "s" },
+                olds.len() + 1,
+                olds.len() + 1
+            )));
+        }
     }
     // `from`: the text the agent read, whitespace at the ends aside.
     let now: String = match para {
+        // An insert's `from` is the paragraph it goes before, or after
+        // when it appends.
+        Some(n) if insert => olds
+            .get(n - 1)
+            .or(olds.last())
+            .map(|(o, _)| o.text.clone())
+            .unwrap_or_default(),
         Some(n) => olds
             .get(n - 1)
             .map(|(o, _)| o.text.clone())
@@ -439,9 +547,52 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
             )));
         }
     }
+    // A text body that is one empty paragraph (an empty placeholder) is
+    // empty: what is inserted or appended there replaces that paragraph
+    // instead of leaving it empty beside the new text.
+    let fill = insert
+        && olds.len() == 1
+        && olds
+            .first()
+            .is_some_and(|(o, _)| o.text.is_empty() && o.fields.is_empty());
+    let old_count = if fill { 0 } else { olds.len() };
+    let at_para = para.map(|n| if fill { 1 } else { n });
     let mut splices = Vec::new();
     let mut replaced: Vec<&OldPara> = Vec::new();
     match (&body, para) {
+        (Body::Has(_), Some(_)) if fill => {
+            if let Some((o, pn)) = olds.first() {
+                let ps: String = paras
+                    .iter()
+                    .map(|p| para_xml(xml, Some((o, *pn)), &a_pre, p, true))
+                    .collect();
+                splices.push(Splice::new(o.range.clone(), ps));
+                replaced.push(o);
+            }
+        }
+        (Body::Has(b), Some(n)) if insert => {
+            // Each new paragraph is written from the one it follows (the
+            // first one when it goes first); the others stay byte for byte.
+            let model = if n >= 2 {
+                olds.get(n - 2)
+            } else {
+                olds.first()
+            }
+            .map(|(o, p)| (o, *p));
+            let at = match olds.get(n - 1) {
+                Some((o, _)) => o.range.start,
+                None => match olds.last() {
+                    Some((o, _)) => o.range.end,
+                    None => content_end(xml, *b)
+                        .ok_or_else(|| Fail::Bad(format!("{me}: its text body is empty-tagged")))?,
+                },
+            };
+            let ps: String = paras
+                .iter()
+                .map(|p| para_xml(xml, model, &a_pre, p, true))
+                .collect();
+            splices.push(Splice::insert(at, ps));
+        }
         (Body::Has(_), Some(n)) => {
             let (o, pn) = olds
                 .get(n - 1)
@@ -451,7 +602,7 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
                 .ok_or_else(|| Fail::Bad("give one paragraph".into()))?;
             splices.push(Splice::new(
                 o.range.clone(),
-                para_xml(xml, Some((o, *pn)), &a_pre, new),
+                para_xml(xml, Some((o, *pn)), &a_pre, new, false),
             ));
             replaced.push(o);
         }
@@ -461,7 +612,7 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
                     Some((o, pn)) => {
                         splices.push(Splice::new(
                             o.range.clone(),
-                            para_xml(xml, Some((o, *pn)), &a_pre, new),
+                            para_xml(xml, Some((o, *pn)), &a_pre, new, false),
                         ));
                     }
                     None => {
@@ -472,7 +623,7 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
                                 Fail::Bad(format!("{me}: its text body is empty-tagged"))
                             })?,
                         };
-                        splices.push(Splice::insert(at, para_xml(xml, last, &a_pre, new)));
+                        splices.push(Splice::insert(at, para_xml(xml, last, &a_pre, new, true)));
                     }
                 }
             }
@@ -487,7 +638,7 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
         (Body::Missing { at, body_pr, p_el }, None) => {
             let ps: String = paras
                 .iter()
-                .map(|p| para_xml(xml, None, &a_pre, p))
+                .map(|p| para_xml(xml, None, &a_pre, p, true))
                 .collect();
             let body_pr = body_pr.replace("a:", &a_pre);
             let lst = format!("<{a_pre}lstStyle/>");
@@ -526,15 +677,43 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
         ));
     }
     let count = match para {
+        Some(_) if insert => old_count + paras.len(),
         Some(_) => olds.len(),
         None => paras.len(),
     };
     let mut timelines = Vec::new();
+    if let (true, false, Some(n), None) = (insert, fill, para, cell) {
+        if let Some(note) = shifted_targets(
+            doc.root_element(),
+            xml.len(),
+            s.id,
+            n as u32 - 1,
+            paras.len() as u32,
+        ) {
+            notes.push(note);
+            timelines.push(t.r.slide);
+        }
+    }
     if cell.is_none() && para.is_none() && count < olds.len() {
         // The slide's timing is the old XML's: set_text changes no timing.
         if let Some(note) = lost_targets(doc.root_element(), xml.len(), s.id, count as u32) {
             notes.push(note);
             timelines.push(t.r.slide);
+        }
+    }
+    // Paragraphs added after the last one (0-based, as the text is now):
+    // a build that plays the shape by paragraph leaves them out.
+    let appended = match (at_para, cell) {
+        (Some(n), None) if insert && n > old_count => Some(n - 1..n - 1 + paras.len()),
+        (None, None) if count > olds.len() => Some(olds.len()..count),
+        _ => None,
+    };
+    if let Some(new) = appended {
+        if let Some(note) = unbuilt(doc.root_element(), xml.len(), t.r.slide, &me, s.id, new) {
+            notes.push(note);
+            if !timelines.contains(&t.r.slide) {
+                timelines.push(t.r.slide);
+            }
         }
     }
     // Relationships only a replaced run used (a hyperlink): looked for
@@ -543,8 +722,28 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
         .descendants()
         .flat_map(|n| n.attributes())
         .any(|at| at.namespace() == Some(crate::edit::NS_R) && !at.value().is_empty());
+    drop(olds);
     drop(doc);
-    let line = match (para, cell) {
+    let added = |n: usize| {
+        let k = paras.len();
+        let which = if k == 1 {
+            format!("¶{n}")
+        } else {
+            format!("¶{n}-{}", n + k - 1)
+        };
+        let how = if n > old_count {
+            "appended"
+        } else {
+            "inserted"
+        };
+        format!(
+            "{which} {how} ({count} paragraph{} now)",
+            if count == 1 { "" } else { "s" }
+        )
+    };
+    let line = match (at_para, cell) {
+        (Some(n), Some(_)) if insert => format!("{me}: {what_set} {}", added(n)),
+        (Some(n), None) if insert => format!("{me}: {}", added(n)),
         (Some(n), Some(_)) => format!("{me}: {what_set} ¶{n} set"),
         (Some(n), None) => format!("{me}: ¶{n} set"),
         (None, Some(_)) => format!(
@@ -556,17 +755,179 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
             if count == 1 { "" } else { "s" }
         ),
     };
+    // A Morph this shape (or, for a group's member, its top-level group)
+    // paired across before its words change. A table cell gets none: R34
+    // gives a `p:graphicFrame` empty content, so tables pair whatever their
+    // cells say (`m6` 3) and a cell's words never change a pair.
+    let (watch, what) = match cell {
+        None => match super::morph_whose(cx, t.r.slide, s, "words") {
+            Some((id, name, what)) => (super::morph_watch(cx, t.r.slide, id, &name), what),
+            None => (None, String::new()),
+        },
+        Some(_) => (None, String::new()),
+    };
     // A hyperlink only a replaced run had: its relationship goes.
     if had_refs {
         drop_unused_rels(cx, &t.slide.part, &t.xml, &new_xml)?;
     }
     store(cx, &t, new_xml)?;
+    // The paragraphs' own formatting, on what was just written.
+    let first = match at_para {
+        Some(n) => n - 1,
+        None => 0,
+    };
+    let which: Vec<(usize, Fmt)> = paras
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.fmt.is_empty())
+        .map(|(i, p)| (first + i, p.fmt.clone()))
+        .collect();
+    let mut line = line;
+    if !which.is_empty() {
+        let r = crate::edit::ShapeRef {
+            name: None,
+            cid: None,
+            ..t.r.clone()
+        };
+        format::apply(cx, &r, cell, &which, None)?;
+        if cell.is_none() {
+            let picked: Vec<usize> = which.iter().map(|(i, _)| *i).collect();
+            if let Some(w) = format::now_words(cx, &r, &picked) {
+                line.push_str(&format!("; {w}"));
+            }
+        }
+    }
+    notes.extend(super::morph_notes(cx, watch, &what));
     Ok(Done {
         line,
         notes,
         timelines,
         ..Done::default()
     })
+}
+
+/// Effects on paragraphs of shape `id` at or past `from` (0-based) when
+/// `k` paragraphs were put before them: the note that they now play on
+/// other paragraphs.
+fn shifted_targets(
+    root: roxmltree::Node,
+    size: usize,
+    id: u32,
+    from: u32,
+    k: u32,
+) -> Option<String> {
+    let tl = timing::parse_sized(root, size);
+    let spid = id.to_string();
+    let mut lo = u32::MAX;
+    let mut hi = 0u32;
+    for (_, e) in tl.effects() {
+        if let Some(timing::Target::Paras(sid, st, end)) = &e.target {
+            if *sid == spid && *end >= from {
+                lo = lo.min((*st).max(from));
+                hi = hi.max(*end);
+            }
+        }
+    }
+    if lo == u32::MAX {
+        return None;
+    }
+    let (lo, hi) = (lo.saturating_add(1), hi.saturating_add(1));
+    let paras = if lo == hi {
+        format!("¶{lo}")
+    } else {
+        format!("¶{lo}-{hi}")
+    };
+    Some(format!(
+        "effects on {paras} now play on the paragraphs there now ({k} new one{} pushed the old ones down): set_timeline to fix",
+        if k == 1 { "" } else { "s" }
+    ))
+}
+
+/// An effect text the note offers, in characters at most.
+const EFFECT_SAID_MAX: usize = 160;
+
+/// Paragraphs `new` (0-based, numbered as the text is now) of shape `id`
+/// that no effect plays, when the slide's build plays that shape by
+/// paragraph: the note that they show from the start, and the `add_effect`
+/// that builds them too (like the shape's last paragraph entrance).
+fn unbuilt(
+    root: roxmltree::Node,
+    size: usize,
+    slide: u32,
+    me: &str,
+    id: u32,
+    new: Range<usize>,
+) -> Option<String> {
+    let tl = timing::parse_sized(root, size);
+    let spid = id.to_string();
+    // `effect_items` lists each step's effects in order, a `» click`
+    // marker before each step after the first.
+    let items = timing::effect_items(&tl);
+    let mut i = 0usize;
+    let mut built: Vec<(usize, usize)> = Vec::new();
+    let mut model: Option<&str> = None;
+    for (k, step) in tl.steps.iter().enumerate() {
+        if k > 0 {
+            i += 1;
+        }
+        for e in step {
+            let item = items.get(i).map(String::as_str);
+            i += 1;
+            if let Some(timing::Target::Paras(sid, st, end)) = &e.target {
+                if *sid == spid {
+                    built.push((*st as usize, *end as usize));
+                    if !e.as_keep() && e.class_str() == "entr" && item.is_some() {
+                        model = item;
+                    }
+                }
+            }
+        }
+    }
+    if built.is_empty() {
+        return None;
+    }
+    let out: Vec<usize> = new
+        .filter(|p| !built.iter().any(|(a, b)| a <= p && p <= b))
+        .collect();
+    let (lo, hi) = (out.first()? + 1, out.last()? + 1);
+    let effect = model
+        .and_then(|m| with_para(m, id, lo))
+        .filter(|m| m.chars().count() <= EFFECT_SAID_MAX)
+        .unwrap_or_else(|| format!("click: fade-in #{id} ¶{lo}"));
+    let call = format!(
+        "add_effect {{\"slide\": {slide}, \"effect\": {}}}",
+        Value::String(effect)
+    );
+    Some(if lo == hi {
+        format!(
+            "{me} is built paragraph by paragraph, and the new ¶{lo} is in no effect of the build: it shows from the start. Add it to the build with {call}"
+        )
+    } else {
+        format!(
+            "{me} is built paragraph by paragraph, and the new ¶{lo}-{hi} are in no effect of the build: they show from the start. Add each to the build with an add_effect, like {call}"
+        )
+    })
+}
+
+/// An effect's text (`click: fade-in #5 ¶3`) on paragraph `n` of shape
+/// `id` instead.
+fn with_para(item: &str, id: u32, n: usize) -> Option<String> {
+    let key = format!("#{id} ¶");
+    let at = item.find(&key)? + key.len();
+    let head = item.get(..at)?;
+    let rest = item.get(at..)?;
+    let tail = rest.find(' ').and_then(|e| rest.get(e..)).unwrap_or("");
+    Some(format!("{head}{n}{tail}"))
+}
+
+/// How many paragraphs a shape's own text body has now (None: no shape,
+/// or no text body).
+pub(crate) fn para_count(cx: &Cx, r: &crate::edit::ShapeRef) -> Option<usize> {
+    let (at, xml) = cx.slide_xml(r.slide).ok()?;
+    let s = super::shape_at(&at.part, &xml, r).ok()?;
+    let doc = parse(&at.part, &xml).ok()?;
+    let node = node_at(&doc, &s.range)?;
+    Some(kids(kid(node, NS_P, "txBody")?, NS_A, "p").count())
 }
 
 /// Effects on paragraphs of shape `id` at or past `count` (0-based): the

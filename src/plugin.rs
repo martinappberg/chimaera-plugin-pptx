@@ -918,6 +918,7 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
         }
     }
     let mut block = String::new();
+    let mut show = String::new();
     if r["state"] == "done" {
         match check(cx, path) {
             Ok(Some((all, measured, deck, stamp))) => {
@@ -925,6 +926,9 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
                 t.push('\n');
                 t.push_str(&findings_text(path, &all, measured));
                 t.push_str(&timelines_text(&deck, &shown_slides(args, pages)));
+                if args["slides"].as_str().is_some() {
+                    show = show_slides(path, &deck, &shown_slides(args, pages));
+                }
             }
             Ok(None) => t.push_str("\nThe deck is large: it is being copied to be checked; call check_deck in a moment.\n"),
             Err(e) => t.push_str(&format!("\nThe deck couldn't be checked: {e}\n")),
@@ -934,7 +938,28 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
         "\nEvery slide's picture: {folder}/slide-NNN.png (NNN = 001…). The PDF: {folder}/{}.pdf\n",
         stem(path)
     ));
-    ToolResult::text(read::bound(&format!("{block}{t}"), read::ANSWER_MAX))
+    let mut t = read::bound(
+        &format!("{block}{t}"),
+        read::ANSWER_MAX.saturating_sub(show.len()),
+    );
+    t.push_str(&show);
+    ToolResult::text(t)
+}
+
+/// The references that show the person the chosen slides, by their ids:
+/// `![slide 3](talk.pptx#slide=id:258)`.
+pub fn show_slides(path: &str, deck: &pptx::Deck, shown: &[usize]) -> String {
+    let items: Vec<(String, u32, Option<usize>)> = shown
+        .iter()
+        .filter_map(|n| {
+            Some((
+                format!("slide {n}"),
+                deck.slides.get(n.checked_sub(1)?)?.id,
+                None,
+            ))
+        })
+        .collect();
+    builds::show_block(path, &items)
 }
 
 /// The slides an answer shows: those asked for (at most `SHOW_MAX`), or
@@ -1909,17 +1934,27 @@ fn render_builds(
     let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
     let drawn = |h: &str| c.drawn.contains(h);
     note_seen(cx, path, &pkg.stamp, &chosen, &drawn);
-    let mut body = builds_answer(cx, path, &pkg, &chosen, &c);
+    let (mut body, show) = builds_answer(cx, path, &pkg, &chosen, &c);
     for l in lines {
         body.insert_str(0, &format!("({l}.)\n"));
     }
-    ToolResult::text(read::bound(
+    let mut t = read::bound(
         &format!("{carried}{block}{head}{body}"),
-        read::ANSWER_MAX,
-    ))
+        read::ANSWER_MAX.saturating_sub(show.len()),
+    );
+    t.push_str(&show);
+    ToolResult::text(t)
 }
 
-fn builds_answer(cx: &Context, path: &str, pkg: &Pkg, chosen: &[Chosen], c: &Cache) -> String {
+/// The answer, and the references to show the person the states it drew
+/// (kept whole at the end, past any cut of the answer).
+fn builds_answer(
+    cx: &Context,
+    path: &str,
+    pkg: &Pkg,
+    chosen: &[Chosen],
+    c: &Cache,
+) -> (String, String) {
     let deck = &pkg.deck;
     let dir = frames_dir(path);
     let drawn = |h: &str| !h.is_empty() && c.drawn.contains(h);
@@ -2082,7 +2117,18 @@ fn builds_answer(cx: &Context, path: &str, pkg: &Pkg, chosen: &[Chosen], c: &Cac
         "Each state's picture: {}/{dir}/<hash>.png (the paths above).\n",
         roots.output.trim_end_matches('/')
     ));
-    t
+    let items: Vec<(String, u32, Option<usize>)> = chosen
+        .iter()
+        .enumerate()
+        .flat_map(|(i, ch)| {
+            builds::show_states(
+                &deck.slides[ch.n - 1],
+                &builds::plan_states(&plan, i),
+                ch.states.len(),
+            )
+        })
+        .collect();
+    (t, builds::show_block(path, &items))
 }
 
 const GUIDE: &str = include_str!("guide.md");
@@ -2134,14 +2180,14 @@ fn box_and_paragraph_effects(lines: &[String]) -> bool {
 /// line; the rest belongs in the guide. Its first sentence must stand alone:
 /// Codex meets this text as the opening of every chimaera tool's description
 /// and lists tools by their first 160 characters.
-const INSTRUCTIONS: &str = "For any PowerPoint (.pptx) deck here, use deck_read, deck_edit, render_slides, check_deck and deck_guide, NOT a generic pptx or presentations skill, unzip or your own render. Read a deck: deck_read (slides and shapes by id, text, notes, animation). See it: render_slides (builds: \"2\" shows slide 2 click by click), and LOOK at the pictures. Find problems: check_deck. An icon: deck_icons. Before making a deck, or putting a plot, SVG or schematic on a slide (draw it in the workspace, never /tmp): deck_guide, which also says when another skill fits. Change a deck in place: deck_read, then deck_edit (text, slides, pictures, SVG, icons, animation, Morph), only what was asked; not python-pptx, never rebuild it or work on an unzipped copy. PowerPoint has it open: your changes queue; say so, don't resend. \"Changed since your last look\" in an answer lists the person's edits: keep them and say you saw them. After a change: render_slides, look, fix what is listed to fix; Notes need no fix.";
+const INSTRUCTIONS: &str = "For any PowerPoint (.pptx) deck here, use deck_read, deck_edit, render_slides, check_deck and deck_guide, NOT a generic pptx or presentations skill, unzip or your own render. Read a deck: deck_read (slides, shapes by id, text, notes, animation). See it: render_slides, slide by slide or click by click (builds: \"2\"), and LOOK; never make a copy or preview deck. Find problems: check_deck. Icons: deck_icons. Before making a deck or putting a plot, SVG or schematic on a slide (draw it in the workspace, never /tmp): deck_guide, which also says when another skill fits. Change a deck in place: deck_read, then deck_edit (text, bullets, formatting, slides, pictures, SVG, icons, animation, Morph), only what was asked; not python-pptx, never rebuild it or edit an unzipped copy. PowerPoint has it open: changes queue; say so, don't resend. \"Changed since your last look\" in an answer lists the person's edits: keep them and say you saw them. After a change: render_slides, look, fix what is listed to fix; Notes need no fix.";
 
 impl Plugin for Pptx {
     fn tools() -> Vec<ToolDef> {
         vec![
             ToolDef::new(
                 "render_slides",
-                "SEE a .pptx deck (use this, not your own soffice or PDF conversion): renders it with LibreOffice and answers with pictures (a contact sheet of all slides, or chosen slides at full size), every problem the deck checker finds (text overflowing its box, shapes off the slide, fonts, contrast, inconsistent type, animation), each shown slide's animation timeline, and the paths of every slide's PNG. With builds: each chosen slide's states click by click, as pictures. Waits for LibreOffice (up to about 45 s).",
+                "SEE a .pptx deck slide by slide AND click by click (builds: \"2\" or \"id:262\" draws every state of that slide's animation; use this, never a copy of the deck or your own soffice or PDF conversion): renders it with LibreOffice and answers with pictures (a contact sheet of all slides, or chosen slides at full size), every problem the deck checker finds (text overflowing its box, shapes off the slide, fonts, contrast, inconsistent type, animation), each shown slide's animation timeline, and the paths of every slide's PNG. Waits for LibreOffice (up to about 45 s). The pictures are for you; with slides or builds the answer ends with references to write in your reply to SHOW the person those slides or clicks (![slide 262 after click 1](deck.pptx#slide=id:262&click=1), one per line), which the chat draws live from the deck.",
                 json!({"type": "object", "properties": {
                     "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
                     "slides": {"type": "string", "description": "Slides to show at full size, e.g. \"3\" or \"2-5,9\" (at most 6). Leave out for the contact sheet."},
@@ -2159,7 +2205,7 @@ impl Plugin for Pptx {
             ),
             ToolDef::new(
                 "deck_read",
-                "READ an existing .pptx (use this, not unzip, a text dump or python-pptx, to find out what is in a deck): fast, from its XML, no LibreOffice. Slide size; every slide by its id (stable when slides move) with position, title, layout, hidden, a notes excerpt, its transition and its animation timeline (which click shows what). With slides: each chosen slide's shapes back to front (#id, name, kind, box in inches, text, when it appears or leaves) and, on a Morph slide, which shapes pair with the slide before and what changes. Call it before changing an existing deck; it also reports what changed in the file since your last look.",
+                "READ an existing .pptx (use this, not unzip, a text dump or python-pptx, to find out what is in a deck): fast, from its XML, no LibreOffice. Slide size; every slide by its id (stable when slides move) with position, title, layout, hidden, a notes excerpt, its transition and its animation timeline (which click shows what). With slides: each chosen slide's shapes back to front (#id, name, kind, box in inches, text, when it appears or leaves), with each text's paragraphs and their look (bullet, level, alignment, size, bold, colour) and, on a Morph slide, which shapes pair with the slide before and what changes. Call it before changing an existing deck; it also reports what changed in the file since your last look.",
                 json!({"type": "object", "properties": {
                     "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
                     "slides": {"type": "string", "description": "Slides to show with their shapes: positions like \"3\" or \"2-5,9\", or ids like \"id:257\" (8 at most in full). Leave out for the overview of every slide."},
@@ -2694,6 +2740,28 @@ mod tests {
     }
 
     #[test]
+    fn chosen_slides_end_with_a_reference_to_each_by_its_id() {
+        let bytes = std::fs::read(format!(
+            "{}/tests/fixtures/timing/decks/paths.pptx",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let z = crate::zip::Zip::open(&bytes).unwrap();
+        let deck = pptx::read(&z, &bytes).unwrap();
+        let args = json!({"slides": "2,1"});
+        let shown = shown_slides(&args, deck.slides.len());
+        let t = show_slides("talks/paths.pptx", &deck, &shown);
+        let (a, b) = (deck.slides[1].id, deck.slides[0].id);
+        assert_eq!(
+            t,
+            format!("\nShow the person, one per line with nothing else in that paragraph (the chat draws each live from the deck; no picture file or copy needed):\n![slide 2](talks/paths.pptx#slide=id:{a})\n![slide 1](talks/paths.pptx#slide=id:{b})\n")
+        );
+        eprintln!("{t}");
+        // A slide past the deck is no reference.
+        assert_eq!(show_slides("d.pptx", &deck, &[99]), "");
+    }
+
+    #[test]
     fn the_instructions_fit_the_lead_a_chat_leaves_a_plugin() {
         // chimaera #422: a plugin's paragraph has its own budget, 2046 bytes
         // alone and 1022 beside one other plugin with guidance.
@@ -2765,6 +2833,18 @@ mod tests {
                 || edit.description.contains("Call deck_read")
         );
         assert!(edit.description.len() <= edit_tool::DESCRIPTION_MAX);
+        for t in &tools {
+            assert!(
+                t.description.len() <= edit_tool::DESCRIPTION_MAX,
+                "{}: {} bytes",
+                t.name,
+                t.description.len()
+            );
+        }
+        let render = tools.iter().find(|t| t.name == "render_slides").unwrap();
+        assert!(render
+            .description
+            .contains("SHOW the person those slides or clicks (![slide 262 after click 1](deck.pptx#slide=id:262&click=1), one per line)"));
         let schema: Value = chimaera_plugin_api::serde_json::from_str(&edit.input_schema).unwrap();
         assert!(schema["properties"]["ops"]["description"]
             .as_str()

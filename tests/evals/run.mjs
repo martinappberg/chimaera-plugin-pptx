@@ -26,8 +26,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 if (process.argv.includes('--help') || process.argv.includes('-h')) {
   // Before anything starts: --help runs no daemon and no agent.
   console.log(`node tests/evals/run.mjs [--agent claude|codex] [--tasks a,b,…] [--runs N] [--first N] [--label NAME]
-  [--model ID] [--skill installed|tree] [--dist DIR] [--out DIR] [--settle SECONDS] [--max-tools N] [--keep]
-  [--no-powerpoint] [--inspect DIR]
+  [--model ID] [--skill installed|tree|bundled] [--dist DIR] [--out DIR] [--settle SECONDS] [--max-tools N] [--keep]
+  [--no-powerpoint] [--inspect DIR] [--probe FILE.json] [--packs DIR|download]
 BILLED: every run starts a real agent session. Needs CHIMAERA_BIN. See tests/evals/README.md.`);
   process.exit(0);
 }
@@ -475,23 +475,32 @@ async function inspect(tool, args) {
 // meta.json (grade.py --table prints them): the plugin's tool descriptions and
 // its INSTRUCTIONS as the endpoint serves them, deck_guide's answer, and the
 // decks skill the workspace gets. The daemon loads the plugin once, at start, so
-// one invocation is one set of texts. Not yet run by a billed round: a field
-// that comes back null was not read, not empty.
+// one invocation is one set of texts. A field that comes back null was not
+// read, not empty.
 const sha = (x) => createHash('sha256').update(typeof x === 'string' ? x : JSON.stringify(x)).digest('hex');
 async function textsGiven() {
   const out = { tools: null, instructions: null, guide: null, skill: null };
+  const raw = {};
   try {
     const listed = (await rpc('tools/list', {})).tools ?? [];
     const mine = listed.filter((t) => PLUGIN_TOOL_NAMES.includes(t.name))
       .map((t) => ({ name: t.name, description: t.description })).sort((a, b) => a.name.localeCompare(b.name));
     out.tools = mine.length ? sha(mine) : null;
+    raw.tools = mine;
     out.deck_edit = mine.find((t) => t.name === 'deck_edit') ? sha(mine.find((t) => t.name === 'deck_edit').description) : null;
   } catch (err) { out.tools_error = String(err.message ?? err); }
   try {
     const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'evals', version: '0' } });
-    out.instructions = typeof init.instructions === 'string' ? sha(init.instructions) : null;
+    // The host's own text names the inspecting session ("You are session s-…"):
+    // per invocation, so it is put back to a placeholder before the hash.
+    raw.instructions = typeof init.instructions === 'string' ? init.instructions.replace(/\bsession s-[0-9a-f]+\b/g, 'session s-<id>') : null;
+    out.instructions = raw.instructions === null ? null : sha(raw.instructions);
   } catch (err) { out.instructions_error = String(err.message ?? err); }
-  try { out.guide = sha(await inspect('deck_guide', {})); } catch (err) { out.guide_error = String(err.message ?? err); }
+  // deck_guide names its helpers by their real path, which holds this daemon's
+  // throwaway home and the workspace's cache folder: both differ per invocation,
+  // so they are put back to placeholders before the hash, or no two invocations
+  // could share one.
+  try { raw.guide = guideStable(await inspect('deck_guide', {})); out.guide = sha(raw.guide); } catch (err) { out.guide_error = String(err.message ?? err); }
   // --skill tree: this checkout's skill; installed: whatever the machine has, not read here.
   // tree: the decks skill of this checkout; bundled: every skill of its agent bundle, by their SKILL.md files.
   const skillText = (name) => readFileSync(join(REPO, 'agent/skills', name, 'SKILL.md'), 'utf8');
@@ -499,15 +508,24 @@ async function textsGiven() {
     : SKILL === 'bundled' ? sha(readdirSync(join(REPO, 'agent/skills')).sort().map((n) => `${n}\n${skillText(n)}`).join('\n'))
       : 'installed (not hashed)';
   out.sha = sha([out.tools, out.instructions, out.guide, out.skill]);
+  // The texts themselves, beside the runs, so a hash can be read back.
+  mkdirSync(OUT, { recursive: true });
+  writeFileSync(join(OUT, `texts-${out.sha.slice(0, 10)}.json`), JSON.stringify(raw, null, 1));
   return out;
 }
-const PLUGIN_TOOL_NAMES = ['deck_read', 'deck_edit', 'render_slides', 'check_deck', 'deck_themes', 'deck_guide'];
+function guideStable(text, home = HOME) {
+  let t = text;
+  for (const h of new Set([home, (() => { try { return realpathSync(home); } catch { return home; } })()])) t = t.replaceAll(h, '<home>');
+  return t.replace(/\/cache\/plugins\/pptx\/w-[0-9a-f]+\//g, '/cache/plugins/pptx/w-<workspace>/');
+}
+const PLUGIN_TOOL_NAMES = ['deck_read', 'deck_edit', 'render_slides', 'check_deck', 'deck_themes', 'deck_guide', 'deck_icons'];
 let TEXTS = null;
 
-// A sha256 of every .pptx in the workspace, one line per moment (after each
-// tool call, and at the start, the person's edit and the release), so the
-// grader can require that every change of a deck came with a deck_edit that
-// wrote. Not yet run by a billed round.
+// A sha256 of every .pptx in the workspace, and the workspace's file list, one
+// line per moment (after each tool call, and at the start, before the first
+// prompt ("ready"), the person's edit and the release), so the grader can
+// require that every change of a deck came with a deck_edit that wrote, and see
+// a helper file that was made and removed again within a turn.
 function hashDecks(root, file, line) {
   const decks = {};
   try {
@@ -515,7 +533,41 @@ function hashDecks(root, file, line) {
       try { decks[f] = createHash('sha256').update(readFileSync(join(root, f))).digest('hex'); } catch { decks[f] = null; }
     }
   } catch { /* the workspace is gone */ }
-  appendFileSync(file, JSON.stringify({ ts: Date.now(), ...line, decks }) + '\n');
+  const { files, truncated } = listFiles(root);
+  appendFileSync(file, JSON.stringify({ ts: Date.now(), ...line, decks, files, ...(truncated ? { files_truncated: true } : {}) }) + '\n');
+}
+
+// Every file and folder in the workspace: relative paths, a folder with a
+// trailing "/", nothing left out (the grader's IGNORED_WORKSPACE_FILES decides
+// what never counts). Bounded, because it runs after every tool call: walked
+// breadth first, so the top level is listed before anything deep, at most
+// FILES_MAX_DEPTH levels down and FILES_MAX_ENTRIES entries per listing. A list
+// cut at the entry cap says so (`truncated`), and the grader cannot prove
+// "nothing made" from it. The depth limit is silent: a file deeper down is not
+// listed, but a folder the agent made to hold it is, at the depth it starts.
+const FILES_MAX_ENTRIES = 400;
+const FILES_MAX_DEPTH = 4;
+function listFiles(root) {
+  const out = [];
+  let truncated = false;
+  let level = [''];
+  for (let depth = 0; depth < FILES_MAX_DEPTH && level.length && !truncated; depth++) {
+    const nextLevel = [];
+    for (const rel of level) {
+      let names = [];
+      try { names = readdirSync(join(root, rel), { withFileTypes: true }); } catch { continue; }
+      names.sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
+      for (const e of names) {
+        if (out.length >= FILES_MAX_ENTRIES) { truncated = true; break; }
+        const r = rel ? `${rel}/${e.name}` : e.name;
+        out.push(e.isDirectory() ? `${r}/` : r);
+        if (e.isDirectory() && !e.isSymbolicLink()) nextLevel.push(r);
+      }
+      if (truncated) break;
+    }
+    level = nextLevel;
+  }
+  return { files: out.sort(), truncated };
 }
 
 // What the plugin says about a finished deck: rendered first (overflow is
@@ -642,6 +694,7 @@ async function runOne(taskId, n) {
     texts: TEXTS,
   };
   hashDecks(root, hashes, { at: 'start' });
+  meta.files = { start: listFiles(root).files };
 
   const ws = await api('POST', '/api/v1/workspaces', { root });
   await api('PUT', `/api/v1/workspaces/${ws.id}/plugins/pptx`, { on: true });
@@ -702,6 +755,9 @@ async function runOne(taskId, n) {
     meta.powerpoint = { deck: deckName, hold: ppt('hold', held) };
     if (!meta.powerpoint.hold.ok) { meta.status = `powerpoint: ${meta.powerpoint.hold.problem}`; ready = false; }
   }
+  // The baseline of the file checks, with "start": what the CLI's start (and
+  // PowerPoint's hold) put in the workspace before the agent is asked anything.
+  if (ready) hashDecks(root, hashes, { at: 'ready' });
 
   for (let t = 0; ready && t < task.turns.length; t++) {
     const turn = { prompt: sub(task.turns[t]), reply: '', started: Date.now() };
@@ -770,6 +826,15 @@ async function runOne(taskId, n) {
       }
       // A write may land in two steps: let it settle before the deck is read.
       await sleep(2000);
+    }
+    // The workspace after this turn: its file list, and each deck as the turn
+    // left it (turns/<n>/), for a task that grades a turn before the next one.
+    meta.files[`turn${t + 1}`] = listFiles(root).files;
+    if (task.turns.length > 1) {
+      mkdirSync(join(dir, 'turns', String(t + 1)), { recursive: true });
+      for (const f of readdirSync(root).filter((x) => x.endsWith('.pptx') && !x.startsWith('~$'))) {
+        cpSync(join(root, f), join(dir, 'turns', String(t + 1), f));
+      }
     }
     const between = task.between?.[t + 1];
     if (between) {
@@ -858,7 +923,7 @@ try {
   await startInspector();
   await warmPlugin();
   TEXTS = await textsGiven();
-  log(`texts ${TEXTS.sha.slice(0, 10)}`);
+  log(`texts ${TEXTS.sha.slice(0, 10)} (tools ${String(TEXTS.tools).slice(0, 8)}, instructions ${String(TEXTS.instructions).slice(0, 8)}, guide ${String(TEXTS.guide).slice(0, 8)}, skill ${String(TEXTS.skill).slice(0, 8)})`);
   if (INSPECT) {
     for (const f of readdirSync(resolve(INSPECT)).filter((x) => x.endsWith('.pptx') && !x.startsWith('~$')).sort()) {
       const to = join(OUT, f.replace(/\.pptx$/, ''));

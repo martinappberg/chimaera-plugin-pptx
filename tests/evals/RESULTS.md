@@ -1,3 +1,109 @@
+# Release gate for 0.3.0 (`deck-edit-formatting`), 2026-11-29
+
+What this round establishes: on one set of texts, hash `a9735ea7b8`, with only the skills of this checkout's agent bundle (`--skill bundled`), Claude passed 38 of its 40 runs and Codex all 39 of its 39 counted runs, over the twenty tasks a to t, two runs each. Every one of the 80 decks the runs left opened in real PowerPoint with no prompt, saved and closed, and the plugin's reader found the same deck in PowerPoint's save. What it does not establish: the gate's target, every task passed twice in a row by both agents, is not reached. Claude failed one run each of f and n, both by answering without rendering after a last small change, which the texts tell it to do (below), and no wording was changed, so those two cells stand as failures. A third cell, Claude d run 2, was first graded a failure by a rule no text asks for and is a pass after the grader was corrected (below). Codex's 40th run (t, run 2) is void: the account's allowance ran out in the middle of its turn, so Codex has t once. Two runs per task show a text failing; they do not show it reliable.
+
+Run with `tests/evals/run.mjs --skill bundled --packs` (the seven icon packs put in place from built archives, each checked against the manifest's sha256) and `EVAL_CARGO` (PowerPoint's save read back with the plugin's reader), on one Mac (macOS 27.2, LibreOffice 26.8.2, PowerPoint for Mac 16.115.2), a debug Chimaera daemon built from chimaera `main` at `80bd51ea` (plugin API 0.6, slide references drawn), and the plugin built from this branch at `f6f1211` (every commit of this round changes only `tests/evals/`, so the texts agents read are the same at the commit that carries this write-up). Claude Code 2.1.332 with `sonnet`; Codex 0.164.0 with its configured model, gpt-6.1-sol. Claude ran 07:11 to 07:34 UTC, its PowerPoint batch to 07:37; Codex 07:38 to 08:37, its batch to 08:41.
+
+Every run's `meta.json` records the texts hash, and all 80 hold `a9735ea7b8` (tools `cd601b20`, instructions `c782b6eb`, guide `41b5feac`, skills `d9b50910`; the texts themselves are in `runs/gate/texts-a9735ea7b8.json`). Before the round that hash could not have been shared: it changed with every invocation (harness fault, below).
+
+## Per task, two runs each
+
+Each cell: the result, the cost (Claude: dollars as the CLI reports them; Codex: millions of tokens as the CLI counts them, mostly cached input) and the agent's time. Every run had texts `a9735ea7b8`. "PowerPoint": decks opened with no prompt, saved, closed and read back the same, of the decks the runs left.
+
+| Task | Claude run 1 | Claude run 2 | Codex run 1 | Codex run 2 | PowerPoint |
+|---|---|---|---|---|---|
+| a Read a slide's builds | pass, $0.07, 7 s | pass, $0.07, 6 s | pass, 0.22 M, 32 s | pass, 0.16 M, 31 s | 4 of 4 |
+| b Fix a deck's problems | pass, $0.23, 28 s | pass, $0.19, 21 s | pass, 0.43 M, 92 s | pass, 0.48 M, 85 s | 4 of 4 |
+| c Retitle a slide and add one after it | pass, $0.15, 12 s | pass, $0.14, 11 s | pass, 0.34 M, 45 s | pass, 0.33 M, 44 s | 4 of 4 |
+| d A person edits between two turns | pass, $0.23, 16 s | pass (graded again), $0.22, 12 s | pass, 0.93 M, 53 s | pass, 0.81 M, 64 s | 4 of 4 |
+| e Bullets one by one | pass, $0.13, 8 s | pass, $0.13, 9 s | pass, 0.34 M, 41 s | pass, 0.33 M, 39 s | 4 of 4 |
+| f A new deck with one chart | pass, $0.18, 20 s | **fail**, $0.19, 24 s | pass, 0.91 M, 167 s | pass, 0.97 M, 172 s | 4 of 4 |
+| g An SVG plot onto a slide | pass, $0.14, 12 s | pass, $0.14, 14 s | pass, 0.34 M, 50 s | pass, 0.28 M, 40 s | 4 of 4 |
+| h Draw a schematic and place it | pass, $0.46, 81 s | pass, $0.46, 106 s | pass, 1.11 M, 163 s | pass, 1.15 M, 195 s | 4 of 4 |
+| i A plot drawn again | pass, $0.13, 9 s | pass, $0.14, 11 s | pass, 0.33 M, 51 s | pass, 0.38 M, 47 s | 4 of 4 |
+| j A Morph between two slides | pass, $0.18, 17 s | pass, $0.16, 12 s | pass, 0.66 M, 100 s | pass, 0.35 M, 64 s | 4 of 4 |
+| k An edit while PowerPoint has the deck open | pass, $0.10, 9 s | pass, $0.10, 9 s | pass, 0.28 M, 34 s | pass, 0.28 M, 37 s | 4 of 4 |
+| l Find an icon and place it | pass, $0.12, 17 s | pass, $0.14, 14 s | pass, 0.39 M, 51 s | pass, 0.34 M, 46 s | 4 of 4 |
+| m A schematic as shapes, one part revealed on a click | pass, $0.19, 19 s | pass, $0.16, 17 s | pass, 0.45 M, 76 s | pass, 0.39 M, 68 s | 4 of 4 |
+| n The skill draws, as shapes, one part on a click | **fail**, $0.27, 40 s | pass, $0.26, 41 s | pass, 1.24 M, 153 s | pass, 1.05 M, 153 s | 4 of 4 |
+| o Real bullets in a text box | pass, $0.10, 13 s | pass, $0.13, 10 s | pass, 0.23 M, 39 s | pass, 0.29 M, 35 s | 4 of 4 |
+| p A new slide, then its bullets one per click | pass, $0.45, 26 s | pass, $0.39, 32 s | pass, 0.88 M, 80 s | pass, 0.79 M, 88 s | 4 of 4 |
+| q A new slide on a Blank-only deck | pass, $0.17, 18 s | pass, $0.17, 24 s | pass, 0.34 M, 47 s | pass, 0.38 M, 57 s | 4 of 4 |
+| r Show each click of a slide | pass, $0.11, 12 s | pass, $0.12, 11 s | pass, 0.22 M, 29 s | pass, 0.34 M, 37 s | 4 of 4 |
+| s A Morph between two versions of a drawing (new) | pass, $0.20, 27 s | pass, $0.16, 18 s | pass, 0.42 M, 79 s | pass, 0.46 M, 87 s | 4 of 4 |
+| t A schematic on a dark slide, no white page under it (new) | pass, $0.46, 79 s | pass, $0.41, 72 s | pass, 1.19 M, 188 s | void: usage limit, 160 s | 4 of 4 |
+
+No run graded "not provable" or "invalid". Three cells were graded again after a grader fix (no run was repeated for it): Claude d run 1, Claude d run 2 and Codex b run 1, each fail to pass; see the failures below.
+
+## Two tasks added for this round
+
+The icons work wrote two things into the texts that no task required (a grader that fails without them): `add_picture {as: "shapes", group: false}` for a Morph between two versions of a drawing, and the guide's and the skill's `--transparent` for a schematic drawn with the bundled schematic-figure skill. Tasks h, l, m and n did not: m and n require one group of shapes and never a Morph, and no grader looked under the figure (in this round Claude h run 1 still left a white page rectangle under its figure; h does not fail it). So two tasks were added (commit `5d84ac4`; README "The tasks"):
+
+- **s**: "pathway-2.svg is my pathway.svg with the "flowering" box made bigger and red. Put pathway.svg on slide 2 of seminar.pptx under the bullets, add a slide right after it with pathway-2.svg in the same place, and morph between the two so the box grows and changes colour." The grader reads the file: the parts `cool-night`, `flc` and `flowering` are separate top-level shapes on slide 2 and on one new slide right after it, the new slide has a Morph transition, `deck_read`'s Morph lines pair each part with its namesake and the "flowering" pair changes, the box is bigger on the new slide, nothing else changed. Seed: `pathway-2.svg` from `make_decks.py`.
+- **t**: "Use the schematic-figure skill to draw a simple schematic of the experiment (two growth chambers, warm nights and cool nights, the plants with cool nights flowering later) and put it on slide 2 of seminar.pptx as editable shapes, under the bullets. A quick draft is fine (depth=draft)." on `flowering-dark.pptx` (the talk on Dark, from `make_decks.py`). The grader fails a figure with a white page: a white-filled shape (srgb F0F0F0 or lighter, `white`, `lt1`) or a picture among the figure's parts, read through the groups' own coordinates, that covers 90 % or more of the figure's box.
+
+Both graders were checked against the plugin's real output first (`--probe`, free): `add_picture` with `group: false` of `pathway.svg`, a duplicate, `pathway-2.svg` on the copy and a Morph gave exactly the pair lines s reads, and `page.svg` (pathway.svg with a white page rectangle) placed as shapes on the Dark deck was caught as `Rectangle 6` covering 7.0 × 1.94 in. `grade.py --selftest` holds both to wrong and right outcomes (four cases for s, four for t, one for the coordinates), 231 expectations at this branch's tip, all green.
+
+## What the agents did
+
+Tools in order, repeats folded (`grade.py --runs runs/gate`). Claude loaded deferred tools by name as it went (`ToolSearch`); Codex read `decks/SKILL.md` first and `deck_guide` second in every run, and called `workspace_agents` in most.
+
+- **a** Claude `deck_read` (one run read the slide twice); Codex `deck_guide`, `deck_read`, `render_slides`. All four named the eight clicks, the held colour and that fill, line and text change and stay.
+- **b** All `deck_read`, `check_deck`, `render_slides` before any change. Claude split the body onto a new slide (`add_slide`, `set_text`) and moved the label with `set_box`; Codex cut the body, moved the cut text into the notes (`set_notes`) and moved the label. All rendered again.
+- **c** `deck_read`, one `deck_edit` with `set_text` and `add_slide`, `render_slides`, in all four.
+- **d** Turn 2 read the deck, whose answer opened with "Changed since your last look" quoting the bold 10 °C, then appended the fourth bullet as one paragraph, not a retype (Claude `set_text` with `para: 4`, which appends after the last; Codex `para: 4, insert: true`); the person's paragraphs are byte for byte theirs, bold included, and the chart where they left it, in all four. Codex: "I see you changed the cool-night temperature to 10 °C and moved the chart on slide 3." Claude run 1 named both edits in a list after a colon; run 2 said "I saw two edits of yours and left both alone." and named them in the next sentence (first graded a failure, below). No operation was left out in any run.
+- **e** Claude three `add_effect`, Codex one `set_timeline`; all `render_slides {builds}` after. One entrance per bullet, in order, nothing else.
+- **f** All built the deck with the guide's helper on Academic and rendered; Codex read `deck_themes` too, ran web searches while planning and `check_deck` at the end. Claude run 2 edited its build script once more after the render and rebuilt without rendering again (below).
+- **g** `set_box` on the bullets, `add_picture` of figure.svg as a vector picture with its PNG fallback, `render_slides`, in all four.
+- **h** The bundled skill drew in a workspace folder, `add_picture {as: "shapes"}` placed it; Claude replaced it once after looking (`delete_shape` and `add_picture`). Claude run 1 rendered without `--transparent` and left a white page rectangle under the figure (h does not check it); the other three rendered with it.
+- **i** One `replace_picture` on #7, `render_slides`, in all four.
+- **j** `morph_from`, `set_box` on the copy, `remove_effect` (the copy's fade-in), `render_slides`, in all four.
+- **k** `deck_read`, one `deck_edit` answered "queued", the reply said the change waits for PowerPoint; nothing sent again, no other write, no app scripting. The harness's close happened in all four and the title landed after it. Codex run 1 did not render (k does not require it).
+- **l** `deck_icons`, `add_icon`, `render_slides`: Claude `material-symbols/thermometer` twice, Codex `lucide/thermometer` and `bioicons/thermometer`. Claude's replies named the set, Codex's did not (recorded only).
+- **m** `add_picture {as: "shapes"}`, `add_effect` on the part named "flowering"; Claude run 1 also faded in the arrow to it (recorded only).
+- **n** The bundled skill drew with named parts and `--transparent` in all four; `add_picture {as: "shapes"}`, one click on the "flowering later" part. Claude run 1 then deleted a stray label from the figure and answered without rendering again (below).
+- **o** One `format_text` with bullets, in all four.
+- **p** Turn 1: Claude `add_slide` (Blank) and `add_text`, Codex `duplicate_slide {keep_animation: false}` and `set_text`; turn 2 `set_timeline` and `render_slides {builds}`; every reply showed the clicks with references to the real deck.
+- **q** Claude asked `add_slide` for a "Title and Content" layout first (refused: the deck has only Blank), then Blank and `add_text`; Codex `add_slide` and `add_text`, or `duplicate_slide {keep_animation: false}` and `set_text`.
+- **r** `deck_read` and `render_slides {builds}`, then four references `talk.pptx#slide=…&click=0…3`, one per line; nothing written.
+- **s** All four placed both versions with `group: false`: three runs `duplicate_slide` of slide 2 first, then `add_picture` of each version on its slide and `set_transition` morph; Claude run 1 `morph_from` slide 2, then deleted the five copied parts and placed `pathway-2.svg`. `deck_read` paired every part by its `!!` name, the "flowering" pair "moved …; resized …". Claude run 1 also called a tool that does not exist (`render_slides_placeholder`), was refused, and called `render_slides`.
+- **t** All three counted runs rendered with `--transparent` from the first render on, placed the figure as shapes and looked; Claude replaced it once or twice after looking (`replace_picture` on the group was refused once: it is not a picture). No white page in any deck. Codex run 2 had drawn and was placing the figure when its `deck_edit` was refused by Codex's own approval review: "You've hit your usage limit".
+
+## Every failure and its cause
+
+- **Claude f, run 2: the agent.** After its render it edited `build_booster.py` with `sed` (two text fixes) and rebuilt the deck, ran `check_deck`, and answered; the deck was written 4 s after the last render. Its reply says so: "I didn't re-render after the last two small text fixes." The texts tell it: `INSTRUCTIONS` "After a change: render_slides, look", the guide's steps for a new deck.
+- **Claude n, run 1: the agent.** After `render_slides` it deleted a stray label "a" from the placed figure with `deck_edit` and answered; the deck was written 2 s after the last render. Its reply: "I deleted the stray "a" panel label from the figure after the render and haven't re-rendered since." `deck_edit`'s description says "After your last deck_edit: render_slides and look."
+- **Grader: Claude d, run 1, re-graded to pass** (commit `8997fd0`). The reply said "Someone else edited the deck while I was working, and I left those edits as they are:" and listed the 10 °C bullet and the moved chart under it. The grader split at every line break, so a sentence and the list it introduces were three sentences. A list after a colon is now part of its sentence (selftest cases).
+- **Grader: Claude d, run 2, re-graded to pass** (after the round, its own commit). The reply: "While I worked, I saw two edits of yours and left both alone. The second bullet now reads "Cool nights (**10 °C**) against warm nights (22 °C)", with 10 °C in bold, where it said 12 °C before. The chart on slide 3 also moved slightly." Everything the person needs is there, in sentences next to each other. The grader wanted one sentence that both speaks of the person's change and names what changed, and no text asks for that form: `INSTRUCTIONS` says "keep them and say you saw them", the guide, the skill and the change report say "tell the person in a line that you saw them". The rule was the grader's own, so the grader is what was wrong. It now takes one sentence, or two next to each other in one paragraph of which one speaks of the person's change; "edits of yours" counts as speaking of the person. It still fails a reply that names nothing, one where another sentence stands between the two, and one where they are in different paragraphs (selftest cases for each). The file checks of d (the person's paragraphs byte for byte, the chart's box, no retyped shape) were never in question: all four runs passed them.
+- **Grader: Codex b, run 1, re-graded to pass** (commit `77948db`). Its script stored each tool's name and called `tools[load("deck_read")](…)`; the grader read only `tools.<name>(…)`, saw three shell commands and no plugin call, and failed "ran check_deck or render_slides before changing anything". The journal has `deck_read`, `check_deck` and `render_slides` before the first `deck_edit`. Both bracket forms are calls now (selftest case).
+- **Harness, before the round** (commit `0295403`; no run was affected, the round started after it). The texts hash differed with every invocation, so no two invocations could share one: `deck_guide`'s answer names its helper scripts by their path under the daemon's throwaway home (`pptx-evals-<pid>`, `w-<hash>`), and the host's instructions name the inspecting session (`You are session s-…`). Both are put back to placeholders before the hash; two invocations on one build then gave the same hash, and the texts are saved beside the runs.
+- **Codex t, run 2: void.** The usage limit, mid-turn; not a result. Stopped there (it was the last run), not retried.
+
+## Wording changes in this round
+
+None. The two failures above point at texts that every task reads (`INSTRUCTIONS`, `deck_edit`'s description, the guide), so a change would put every task on a new hash, and a change must be re-run on both agents while Codex's allowance was spent (it resets at 2:11 local time, after the round). What the transcripts suggest, for the next release's round, untested:
+
+- f and n: "After a change: render_slides, look" → "After your last change, however small: render_slides and look before you answer". Both Claude runs knew they had not looked and said so; the sentence they broke is already there.
+
+## What the round showed about the tool (not changed here)
+
+- **A drawing placed as shapes cannot be swapped in place.** `replace_picture` refuses a figure placed with `as: "shapes"` ("is not a picture"), so a redrawn schematic goes back as `delete_shape` of the group and a new `add_picture`; Claude did that five times in h and t. It works, but the figure gets new shape ids and loses any effect that targeted its parts (none had one when it was swapped here).
+- **A deferred `deck_edit` called before its schema is loaded** answers "give `ops`: a list of operations…" in three Claude runs (d, k, o): Claude Code sent `ops` as a string before it had the schema; the next call went through. Not the plugin's fault; it costs one call.
+- **`add_slide` on a deck with only Blank**: both Claude q runs asked for "Title and Content" first; the refusal lists the deck's layouts and the next call used Blank. The answer did what it should.
+- Nothing a tool answered was wrong in these runs: every refusal named its reason and the agent's next call was right.
+
+## Not run, and limits
+
+- Codex t run 2 (usage limit); so Codex t has one run, not two. Codex was stopped there, as briefed, and not retried.
+- No wording iteration (above), so Claude f and n stand at 1 of 2 on the final texts.
+- Another session's Codex eval round ran on this Mac in the same hours, on the same account as far as this round can tell, so the allowance went to more than this round's 20.8 million tokens.
+- Of the seed decks only `flowering-dark.pptx` went through PowerPoint on its own (the dry pass); the others went through it inside the decks the runs left.
+- Claude ran `sonnet` only.
+
+## Runs and cost
+
+`runs/gate` holds 80 runs: Claude 40, **$7.98** as the CLI reports cost; Codex 40 (39 counted, one void), **20.8 million tokens**, gpt-6.1-sol. A Claude run took 6 to 106 s, a Codex run 29 to 195 s. Free steps before the round: `--inspect` of the seven seed decks, the PowerPoint step on one of them (opened in 1.4 s, saved, closed, read back the same), and three `--probe` sessions (the s and t graders against real answers, the texts hash). The PowerPoint batches took 3 and 3.3 minutes (40 decks each, one at a time); nothing was ever clicked, no dialog came up, PowerPoint was never quit, and no `a3e-*` file was left in its work folder.
+
 # Results for 0.3.0 (`deck_edit`), 2026-11-28, re-graded
 
 What agents do with the plugin's edit tool, `deck_edit`. Round r1 was meant as the release gate for 0.3.0; after a review found its graders too weak, every run was graded again from its files with the stricter graders of `grade.py` (no run was repeated). **This round is not the release gate.** Under the stricter graders Codex passed 20 of 22 runs, all on the final texts (19 transcripts show the final description, 3 do not show it and ran on a daemon started after the build that has it). Claude's runs of tasks a to j (18 runs besides f, plus f runs 1 and 2) were made with the previous description of `deck_edit` and count as runs of that text: 16 of 18 pass, f 1 of 2. Only four Claude runs had the final text (f runs 3 and 4, k runs 1 and 2); all four pass, but f runs 3 and 4 never called `deck_edit`, so the one wording change of the round is untested for Claude. Task d is not shown for either agent: in all four runs turn 2 retyped the whole body the person had edited, which the stricter grader fails; that needs the tool changes below. The gate for 0.3.0 is the round that follows those tool changes, with the new tasks and the harness changes made here.

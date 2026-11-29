@@ -2067,8 +2067,10 @@ mod tests {
                         clr: None,
                         bold: false,
                         themed: false,
+                        ..Run::default()
                     }],
                     spacing: Default::default(),
+                    ..Para::default()
                 })
                 .collect(),
             fill: None,

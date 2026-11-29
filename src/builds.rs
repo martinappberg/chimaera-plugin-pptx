@@ -166,6 +166,100 @@ pub fn label(slide: &Slide, k: usize, states: usize) -> String {
     format!("slide {} · {}", slide.id, frames::state_label(k, states))
 }
 
+/// The states of slide `i` an answer shows, at full size or on the sheet.
+pub fn plan_states(plan: &Plan, i: usize) -> Vec<usize> {
+    let mut ks: Vec<usize> = plan
+        .full
+        .iter()
+        .filter(|(si, _)| *si == i)
+        .map(|(_, k)| *k)
+        .chain(
+            plan.sheet
+                .iter()
+                .filter(|(si, _)| *si == i)
+                .flat_map(|(_, ks)| ks.iter().copied()),
+        )
+        .collect();
+    ks.sort_unstable();
+    ks.dedup();
+    ks
+}
+
+/// References one answer hands over for showing the person slides.
+pub const SHOW_MAX: usize = 12;
+
+/// A deck reference as a Markdown link destination: as given, inside `<…>`
+/// when it holds a space, a parenthesis or a control character (a bare
+/// destination ends there), with `<`, `>` and `\` escaped by a backslash.
+pub fn link_dest(target: &str) -> String {
+    let mut out = String::with_capacity(target.len() + 2);
+    for c in target.chars() {
+        if matches!(c, '<' | '>' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    if target
+        .chars()
+        .any(|c| matches!(c, ' ' | '(' | ')' | '<' | '>') || c.is_control())
+    {
+        format!("<{out}>")
+    } else {
+        out
+    }
+}
+
+/// `![caption](talk.pptx#slide=id:262&click=0)`: the chat draws that state
+/// of the slide live from the deck itself.
+pub fn show_embed(path: &str, caption: &str, id: u32, click: Option<usize>) -> String {
+    let click = click.map(|k| format!("&click={k}")).unwrap_or_default();
+    format!(
+        "![{caption}]({})",
+        link_dest(&format!("{path}#slide=id:{id}{click}"))
+    )
+}
+
+/// The ready-made references an answer ends with: one embed per line, at
+/// most `SHOW_MAX`. `items` are (caption, slide id, click).
+pub fn show_block(path: &str, items: &[(String, u32, Option<usize>)]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut t = String::from(
+        "\nShow the person, one per line with nothing else in that paragraph (the chat draws each live from the deck; no picture file or copy needed):\n",
+    );
+    for (caption, id, click) in items.iter().take(SHOW_MAX) {
+        t.push_str(&show_embed(path, caption, *id, *click));
+        t.push('\n');
+    }
+    if items.len() > SHOW_MAX {
+        t.push_str(&format!(
+            "(The first {SHOW_MAX} of {}; the rest in the same form.)\n",
+            items.len()
+        ));
+    }
+    t
+}
+
+/// The references for the states of one slide's builds an answer showed:
+/// `slide 262 before click 1` … with `click=k`; a slide of one state
+/// without a click.
+pub fn show_states(
+    slide: &Slide,
+    shown: &[usize],
+    states: usize,
+) -> Vec<(String, u32, Option<usize>)> {
+    let mut ks: Vec<usize> = shown.to_vec();
+    ks.sort_unstable();
+    ks.dedup();
+    ks.into_iter()
+        .map(|k| {
+            let caption = format!("slide {} {}", slide.id, frames::state_label(k, states));
+            (caption, slide.id, (states > 1).then_some(k))
+        })
+        .collect()
+}
+
 /// `after click 2`, `after clicks 2–3`, `before click 1 and after click 4`.
 pub fn when(ks: &[usize], states: usize) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -398,6 +492,82 @@ mod tests {
             drawn: (0..drawn).collect(),
             asked,
         }
+    }
+
+    #[test]
+    fn a_deck_path_is_a_link_destination_as_given_or_in_angle_brackets() {
+        assert_eq!(
+            link_dest("talks/deck.pptx#slide=id:262&click=0"),
+            "talks/deck.pptx#slide=id:262&click=0"
+        );
+        assert_eq!(
+            show_embed(
+                "my talks/deck (v2).pptx",
+                "slide 262 before click 1",
+                262,
+                Some(0)
+            ),
+            "![slide 262 before click 1](<my talks/deck (v2).pptx#slide=id:262&click=0>)"
+        );
+        assert_eq!(
+            show_embed("a(b).pptx", "slide 3", 258, None),
+            "![slide 3](<a(b).pptx#slide=id:258>)"
+        );
+        assert_eq!(link_dest("a<b>\\c.pptx"), "<a\\<b\\>\\\\c.pptx>");
+        assert_eq!(link_dest("a\\b.pptx"), "a\\\\b.pptx");
+    }
+
+    #[test]
+    fn a_build_answer_ends_with_a_reference_for_each_state_it_showed() {
+        let bytes = std::fs::read(format!(
+            "{}/tests/fixtures/timing/decks/paths.pptx",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let z = crate::zip::Zip::open(&bytes).unwrap();
+        let deck = crate::pptx::read(&z, &bytes).unwrap();
+        let slide = &deck.slides[1];
+        let n = slide.states().len();
+        assert!(n >= 3, "{n}");
+        // Every state fits at full size: each has its reference.
+        let p = plan(&[w(n, None)], 0);
+        let items = show_states(slide, &plan_states(&p, 0), n);
+        let t = show_block("talks/paths deck.pptx", &items);
+        let id = slide.id;
+        let mut want = String::from("\nShow the person, one per line with nothing else in that paragraph (the chat draws each live from the deck; no picture file or copy needed):\n");
+        want.push_str(&format!(
+            "![slide {id} before click 1](<talks/paths deck.pptx#slide=id:{id}&click=0>)\n"
+        ));
+        for k in 1..n {
+            want.push_str(&format!(
+                "![slide {id} after click {k}](<talks/paths deck.pptx#slide=id:{id}&click={k}>)\n"
+            ));
+        }
+        assert_eq!(t, want);
+        eprintln!("{t}");
+        // Only the states shown: `clicks` 1-2 shows those two.
+        let p = plan(&[w(n, Some((1, 2)))], 0);
+        let items = show_states(slide, &plan_states(&p, 0), n);
+        assert_eq!(
+            items.iter().map(|(_, _, k)| *k).collect::<Vec<_>>(),
+            [Some(1), Some(2)]
+        );
+        // A contact sheet's states count, and twelve lines at most.
+        let p = plan(&[w(20, None), w(20, None)], 0);
+        assert!(!p.sheet.is_empty());
+        let items: Vec<_> = (0..2)
+            .flat_map(|i| show_states(slide, &plan_states(&p, i), 20))
+            .collect();
+        assert_eq!(items.len(), 40);
+        let t = show_block("d.pptx", &items);
+        assert_eq!(t.lines().filter(|l| l.starts_with("![")).count(), SHOW_MAX);
+        assert!(
+            t.ends_with("(The first 12 of 40; the rest in the same form.)\n"),
+            "{t}"
+        );
+        // One state: no click.
+        assert_eq!(show_states(slide, &[0], 1)[0].2, None);
+        assert_eq!(show_block("d.pptx", &[]), "");
     }
 
     #[test]

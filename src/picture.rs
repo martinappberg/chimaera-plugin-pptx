@@ -1158,11 +1158,9 @@ fn holder(
         )));
     }
     s.alone(slide)?;
-    let deck = cx.model().map_err(Fail::Bad)?;
-    let m = deck
-        .slides
-        .iter()
-        .find(|x| x.id == slide)
+    let m = cx
+        .slide_model(slide)
+        .map_err(Fail::Bad)?
         .and_then(|x| x.shapes.iter().find(|y| y.id == s.id && y.name == s.name))
         .ok_or_else(|| Fail::Gone(format!("{who} is not in the deck")))?;
     if m.has_text() {
@@ -1617,6 +1615,16 @@ pub fn replace_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     };
     let added = room_for(cx.pkg, if new_svg { 2 } else { 1 })?;
 
+    // A Morph this picture (or, in a group, its top-level group: R34 pairs
+    // a group by its members' contents) paired across before its image
+    // changes.
+    let (watch, what) = match crate::edit::shapes::morph_whose(cx, r.slide, &s, "picture") {
+        Some((id, name, what)) => (
+            crate::edit::shapes::morph_watch(cx, r.slide, id, &name),
+            what,
+        ),
+        None => (None, String::new()),
+    };
     // Everything is checked: change the package.
     let x = Pfx::at(blip);
     let mut edits = Vec::new();
@@ -1728,9 +1736,9 @@ pub fn replace_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
 
     let mut notes: Vec<String> = orientation_note(&pic).into_iter().collect();
     let rect = cx
-        .model()
+        .slide_model(r.slide)
         .ok()
-        .and_then(|d| d.slides.iter().find(|x| x.id == r.slide))
+        .flatten()
         .and_then(|x| x.shapes.iter().find(|y| y.id == s.id && y.name == s.name))
         .and_then(|y| y.rect);
     if let Some(b) = rect.filter(|b| b.w > 0 && b.h > 0) {
@@ -1751,6 +1759,7 @@ pub fn replace_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
             notes.push(n);
         }
     }
+    notes.extend(crate::edit::shapes::morph_notes(cx, watch, &what));
     Ok(Done {
         line: format!(
             "{who}: picture replaced by {} ({}), {}",

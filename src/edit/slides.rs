@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use chimaera_plugin_api::serde_json::Value;
 use roxmltree::Node;
 
+use super::shapes::Fmt;
 use super::{
     add_rel, content_end, drop_attr, drop_override, drop_rel, parse, prefix, rel_target, rels,
     set_attr, shapes_at, slide_at, slide_list, splice, Bytes, Cx, Done, Fail, Made, Pkg, SlideAt,
@@ -52,9 +53,9 @@ fn rel_kind(short: &str) -> String {
 
 // ---- text ----
 
-/// Paragraphs to write: `(text, level)`.
+/// Paragraphs to write: `(text, level)`, and each one's own formatting.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Paras(Vec<(String, u32)>);
+pub struct Paras(Vec<(String, u32)>, Vec<Fmt>);
 
 impl Paras {
     pub fn count(&self) -> usize {
@@ -72,7 +73,7 @@ impl Paras {
             Some(l) => format!("<a:{el} lang=\"{}\" dirty=\"0\"/>", super::esc_attr(l)),
             None => format!("<a:{el} dirty=\"0\"/>"),
         };
-        if self.is_empty() {
+        if self.is_empty() && self.fmts().is_empty() {
             return "<a:p/>".into();
         }
         let mut s = String::new();
@@ -96,9 +97,23 @@ impl Paras {
     }
 }
 
+impl Paras {
+    /// The paragraphs (0-based) with formatting of their own.
+    pub(crate) fn fmts(&self) -> Vec<(usize, Fmt)> {
+        self.1
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !f.is_empty())
+            .map(|(i, f)| (i, f.clone()))
+            .collect()
+    }
+}
+
 /// A text argument: a string (`\n` separates paragraphs) or a list of
-/// paragraphs, each a string or `{"text", "level"}` (level 0–8).
+/// paragraphs, each a string or `{"text", "level", "bullets", …}` (level
+/// 0–8; the paragraph properties of `format_text`).
 pub fn paras_arg(v: &Value, key: &str) -> Result<Paras, Fail> {
+    let mut fmts: Vec<Fmt> = Vec::new();
     let mut out = Vec::new();
     let mut bytes = 0usize;
     let mut push = |t: &str, lvl: u32, out: &mut Vec<(String, u32)>| -> Result<(), Fail> {
@@ -140,7 +155,11 @@ pub fn paras_arg(v: &Value, key: &str) -> Result<Paras, Fail> {
                                 "{key}: one paragraph object holds one paragraph (no line breaks)"
                             )));
                         }
+                        let mut f = Fmt::of(p, key)?;
+                        f.level = None;
+                        fmts.resize(out.len(), Fmt::default());
                         push(t, lvl, &mut out)?;
+                        fmts.push(f);
                     }
                     _ => {
                         return Err(Fail::Bad(format!(
@@ -159,7 +178,8 @@ pub fn paras_arg(v: &Value, key: &str) -> Result<Paras, Fail> {
             )))
         }
     }
-    Ok(Paras(out))
+    fmts.resize(out.len(), Fmt::default());
+    Ok(Paras(out, fmts))
 }
 
 /// The deck's text language, for new runs.
@@ -660,8 +680,16 @@ pub fn add_slide(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     let lang = lang(cx.pkg);
     let mut sps = String::new();
     let mut made = Vec::new();
+    let mut formats: Vec<(u32, Vec<(usize, Fmt)>)> = Vec::new();
     for (i, ph) in phs.iter().enumerate() {
         let id = i as u32 + 2;
+        if let Some(f) = texts
+            .get(ph.index())
+            .map(Paras::fmts)
+            .filter(|f| !f.is_empty())
+        {
+            formats.push((id, f));
+        }
         let paras = texts.get(ph.index()).map(|t| t.xml(lang.as_deref()));
         sps.push_str(&ph_sp("p:", "a:", id, ph, false, paras.as_deref()));
         made.push((id, format!("{} {}", ph.base_name(false), id - 1)));
@@ -690,6 +718,20 @@ pub fn add_slide(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     if let Some(n) = notes.filter(|n| !n.is_empty()) {
         let d = notes::set(cx, &at, &n)?;
         line.push_str(&format!("; {}", d.what));
+    }
+    // The paragraphs' own formatting, on the placeholders just written.
+    for (sid, which) in &formats {
+        let r = super::ShapeRef {
+            slide: id,
+            id: *sid,
+            name: None,
+            cid: None,
+        };
+        super::shapes::format_apply(cx, &r, None, which, None)?;
+        let picked: Vec<usize> = which.iter().map(|(i, _)| *i).collect();
+        if let Some(w) = super::shapes::now_words(cx, &r, &picked) {
+            line.push_str(&format!("; #{sid} {w}"));
+        }
     }
     Ok(Done {
         line,
@@ -864,22 +906,162 @@ fn copy_ct_missing(pkg: &Pkg, part: &str) -> Result<bool, String> {
     Ok(content_type_of(pkg, part)?.is_none())
 }
 
-/// `duplicate_slide {slide, after?}`.
+/// A slide's animation as the timeline reader sees it: its words, and why
+/// its timing could not be read when it has one the reader skipped.
+struct Anim {
+    words: Option<String>,
+    /// `timing::skipped_reason`'s words, when the slide has a `p:timing`
+    /// (or is too large to tell) that the reader did not read.
+    unread: Option<&'static str>,
+}
+
+fn anim_of(xml: &str) -> Anim {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return Anim {
+            words: None,
+            unread: Some(timing::skipped_reason("unreadable")),
+        };
+    };
+    let tl = timing::parse_sized(doc.root_element(), xml.len());
+    let unread = tl
+        .skipped
+        .filter(|code| *code == "part-too-large" || !timing_spans(doc.root_element()).is_empty())
+        .map(timing::skipped_reason);
+    Anim {
+        words: animation_words(&tl),
+        unread,
+    }
+}
+
+/// The spans of the slide's own `p:timing`: the element, or the
+/// `mc:AlternateContent` that holds one in a branch.
+fn timing_spans(sld: Node) -> Vec<std::ops::Range<usize>> {
+    let is_timing =
+        |n: &Node| n.tag_name().name() == "timing" && n.tag_name().namespace() == Some(NS_P);
+    sld.children()
+        .filter(|c| c.is_element())
+        .filter(|c| {
+            is_timing(c)
+                || (c.tag_name().name() == "AlternateContent"
+                    && c.children()
+                        .filter(|b| b.is_element())
+                        .any(|b| b.children().any(|t| is_timing(&t))))
+        })
+        .map(|c| c.range())
+        .collect()
+}
+
+/// The slide's XML without its `p:timing`, by a splice.
+fn drop_timing(name: &str, xml: &str) -> Result<String, Fail> {
+    let doc = parse(name, xml).map_err(Fail::Bad)?;
+    let cuts = timing_spans(doc.root_element())
+        .into_iter()
+        .map(|r| Splice::new(r, ""))
+        .collect();
+    splice(xml, cuts).map_err(Fail::Bad)
+}
+
+/// A slide's animation and transition in words: `its animation (3 clicks)
+/// and its fade transition`; None when it has neither.
+fn animation_words(tl: &timing::Timeline) -> Option<String> {
+    let anim = tl.is_animated().then(|| {
+        let main = tl.steps.iter().any(|s| !s.is_empty());
+        let shape = !tl.interactive.is_empty();
+        let n = tl.clicks();
+        match (main, n, shape) {
+            (false, _, true) => "its animation (a shape on it plays it when clicked)".to_string(),
+            (_, 0, false) => "its animation (no clicks: it plays by itself)".to_string(),
+            (_, 0, true) => {
+                "its animation (no clicks: it plays by itself, and a shape on it plays more when clicked)"
+                    .to_string()
+            }
+            (_, 1, false) => "its animation (1 click)".to_string(),
+            (_, 1, true) => {
+                "its animation (1 click, and a shape on it plays more when clicked)".to_string()
+            }
+            (_, n, false) => format!("its animation ({n} clicks)"),
+            (_, n, true) => {
+                format!("its animation ({n} clicks, and a shape on it plays more when clicked)")
+            }
+        }
+    });
+    let trans = tl
+        .transition
+        .as_ref()
+        .filter(|t| t.kind != "none")
+        .map(|t| {
+            let kind = t.element.as_deref().unwrap_or(&t.kind);
+            format!("its {} transition", crate::read::plain_or_quoted(kind))
+        });
+    match (anim, trans) {
+        (Some(a), Some(t)) => Some(format!("{a} and {t}")),
+        (Some(a), None) => Some(a),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    }
+}
+
+/// `duplicate_slide {slide, after?, keep_animation?}`.
 pub fn duplicate_slide(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     let src = cx.slide_arg(a, "slide")?;
     slide_at(cx.pkg, src)?;
+    let keep = match &a["keep_animation"] {
+        Value::Null => true,
+        Value::Bool(b) => *b,
+        _ => return Err(Fail::Bad("keep_animation: true or false".into())),
+    };
     let w = where_arg(cx, a, "after", Some(Where::After(src)))?;
-    let (id, said) = duplicate(cx, src, w, None)?;
+    let (at, sxml) = cx.slide_xml(src)?;
+    let Anim {
+        words: anim,
+        unread,
+    } = anim_of(&sxml);
+    // Without animation: the copy's XML with no transition (the timeline
+    // writer) and no `p:timing` at all (a splice: the timeline writer keeps
+    // on-shape-click sequences, and a timing it could not read is gone too).
+    let copy_xml = match (anim.is_some() || unread.is_some(), keep) {
+        (true, false) => {
+            let x = crate::timing_write::set_transition(&sxml, "none", None)?.xml;
+            Some(drop_timing(&at.part, &x)?)
+        }
+        _ => None,
+    };
+    let (id, said) = duplicate(cx, src, w, copy_xml)?;
     let mut line = format!(
         "slide {id} added at position {}, a copy of slide {src}",
         position(cx.pkg, id)?
     );
+    match (&anim, keep) {
+        (Some(an), true) => line.push_str(&format!(
+            " WITH {} (keep_animation: false makes a copy without them)",
+            an
+        )),
+        (Some(an), false) => line.push_str(&format!(
+            " without {} (keep_animation: false)",
+            an.replace("its ", "the source's ")
+        )),
+        (None, _) => {}
+    }
+    match (unread, keep) {
+        (Some(why), true) => line.push_str(&format!(
+            "; the source's animation could not be read ({why}), so it was copied as it is (keep_animation: false makes a copy without it)"
+        )),
+        (Some(why), false) => line.push_str(&format!(
+            "; the source's animation could not be read ({why}); the copy has none (keep_animation: false)"
+        )),
+        (None, _) => {}
+    }
     if !said.is_empty() {
         line.push_str(&format!(" ({})", said.join(", ")));
     }
     Ok(Done {
         line,
         made: Some(Made::Slide(id)),
+        timelines: if anim.is_some() && keep {
+            vec![id]
+        } else {
+            Vec::new()
+        },
         ..Done::default()
     })
 }

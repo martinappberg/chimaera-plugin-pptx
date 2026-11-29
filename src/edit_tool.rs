@@ -648,7 +648,7 @@ struct Body {
 
 /// `queued`: the edit is not written yet; timelines are as it will leave
 /// them once applied.
-fn body(applied: &Applied, after: &Deck, queued: bool) -> Body {
+fn body(applied: &Applied, after: &Deck, queued: bool, path: &str) -> Body {
     let mut b = Body {
         text: String::new(),
         done: Vec::new(),
@@ -693,6 +693,21 @@ fn body(applied: &Applied, after: &Deck, queued: bool) -> Body {
         }
         for l in lines {
             b.text.push_str(&format!("  {l}\n"));
+        }
+        let clicks = s.timeline.clicks();
+        if clicks > 0 {
+            // The last click's reference: the slide fully built; the others
+            // differ only in the number.
+            b.text.push_str(&format!(
+                "  See each click: render_slides {{\"path\": {}, \"builds\": \"id:{id}\"}}; show the person: {} (click=0 to {clicks}, one per line)\n",
+                crate::timing::quote(path),
+                crate::builds::show_embed(
+                    path,
+                    &format!("slide {id} after click {clicks}"),
+                    *id,
+                    Some(clicks)
+                )
+            ));
         }
     }
     b
@@ -915,7 +930,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                 ));
             }
         };
-        let b = body(&applied, &after, false);
+        let b = body(&applied, &after, false, path);
         let n = b.done.len();
         if dry {
             told(h);
@@ -964,7 +979,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                     why,
                 },
                 &block,
-                &body(&applied, &after, true),
+                &body(&applied, &after, true, path),
             );
         }
         let key = crate::plugin::key(path);
@@ -1011,7 +1026,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                                 why: Why::Held(by),
                             },
                             &block,
-                            &body(&applied, &after, true),
+                            &body(&applied, &after, true, path),
                         );
                     }
                     Err(e) => {
@@ -1182,7 +1197,7 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
             ))
         }
     };
-    let b = body(&applied, &after, false);
+    let b = body(&applied, &after, false, path);
     // What is listed is what is counted (`create` is one of the lines).
     let n = b.done.len();
     if dry {
@@ -1797,7 +1812,7 @@ fn replay_one(
             Ok(d) => d,
             Err(e) => return One::Failed(format!("the result did not read back: {e}")),
         };
-        let b = body(&applied, &after, false);
+        let b = body(&applied, &after, false, path);
         let changes = pkg.changes();
         let after_snap = Box::new(Snapshot::of(&after, &loaded.stamp));
         if changes.is_empty() {
@@ -2230,19 +2245,20 @@ pub fn status_action(
 /// One line per operation, with its arguments: the agent's reference.
 /// Kept in one place so it can follow the operations as they are built.
 pub const OP_LINES: &str = "\
-add_slide {layout, after?, title?, body?, texts?, notes?}: a new slide from a layout of this deck, by its name, with the layout's placeholders (not date, footer or slide number); after: a slide id, \"start\" or \"end\" (default); title fills the title placeholder, body the first body, content or subtitle one; texts: {\"<placeholder idx>\": text}; a text is a string (\\n between paragraphs) or a list of paragraphs, each a string or {\"text\", \"level\"} (level 0 to 8, 0 the first); the answer names the new slide's id and its placeholders' ids.
-duplicate_slide {slide, after?}: a copy (right after it by default) with its own notes and a copy of each chart's workbook; pictures are shared; shapes keep their ids and names, and Morph pairs each with its copy while its words and picture stay the same.
+add_slide {layout, after?, title?, body?, texts?, notes?}: a new slide from a layout of this deck, by its name, with the layout's placeholders (not date, footer or slide number); after: a slide id, \"start\" or \"end\" (default); title fills the title placeholder, body the first body, content or subtitle one; texts: {\"<placeholder idx>\": text}; notes as in set_notes; a text is a string (\\n between paragraphs) or a list of paragraphs, each a string or {\"text\", \"level\", …} with format_text's properties (level 0 to 8, 0 the first); the answer names the new slide's id and its placeholders' ids. A deck whose only layout is Blank: add_slide \"Blank\", then add_text with bullets.
+duplicate_slide {slide, after?, keep_animation?}: a copy (right after it by default) with its own notes and a copy of each chart's workbook; pictures are shared; shapes keep their ids and names, and Morph pairs each with its copy while its words and picture stay the same; it keeps the source's animation and transition unless keep_animation: false (for a slide of new content).
 delete_slide {slide}: with its notes, and out of its sections and custom shows; refused while another slide links to it.
 move_slide {slide, after}: after a slide id, \"start\" or \"end\".
 hide_slide {slide, hidden?}: hidden (default true), or false to show it again.
-set_notes {slide, text}: the speaker notes, a text as in add_slide (\"\" clears them).
+set_notes {slide, text}: the speaker notes, a text as in add_slide whose paragraph objects take text and level only (\"\" clears them).
 morph_from {slide, pair?, duration?, after?}: a copy of the slide (right after it by default) with a Morph transition, duration in seconds (default 2); pair: shape ids on the slide to pair by !! names on both slides (a shape not listed whose words or picture change on the copy stops pairing and fades); shapes that share a name always get them; change the copy in the same call through \"@n/<shape id>\".
-set_text {shape, text, para?, from?, cell?}: the shape's text (a text as in add_slide), or only paragraph para (1-based, one paragraph), or a table cell: [row, col] (1-based); paragraph i keeps old paragraph i's formatting (added ones take the last one's); from: the text you read, checked first; a chart's text is refused.
+set_text {shape, text, para?, insert?, from?, cell?, bullets?, level?, align?, bold?, italic?, underline?, size?, color?, line_spacing?, space_before?, space_after?}: the shape's text (a text as in add_slide), or only paragraph para (1-based, one paragraph), or a table cell: [row, col] (1-based); paragraph i keeps old paragraph i's formatting (added ones take the last one's); format_text's properties given here are every written paragraph's (a paragraph object's own win); insert: true puts the text's paragraphs before paragraph para, para = count + 1 appends (so does para = count + 1 without insert): the other paragraphs stay as they are, so add a bullet this way, never by retyping the shape; from: the text you read (with insert, of paragraph para, or the last one when appending), checked first; a chart's text is refused.
+format_text {shape, paras?, cell?, text?, bullets?, level?, align?, bold?, italic?, underline?, size?, color?, line_spacing?, space_before?, space_after?}: formatting only, the words stay; paras: 2, \"2-4\" or a list (1-based; all when left out); text: the words whose bold, italic, underline, size or color change, the first time they occur in each paragraph (without paras, in the paragraphs that hold them); bullets: \"none\", \"layout\" (back to the layout's), \"number\" or one character (\"•\", \"–\"); level 0 to 8; align: left, center, right, justify; bold, italic, underline: true or false; size: points; color: text1, text2, background1, background2, accent1 to accent6 or six hex digits; line_spacing: a multiple (1.2); space_before, space_after: points.
 set_box {shape, x?, y?, w?, h?, rot?}: at least one; inches as deck_read prints them, rot in degrees; a shape in a group is refused (move the group).
 rename {shape, to}.
 delete_shape {shape}: a group with what it holds; the effects that target it go too.
 z_order {shape, to}: front, back, forward or backward, within its slide or group.
-add_text {slide, box, text, name?, size?, bold?, italic?, color?, align?}: a text box; text as in add_slide; size in points (1 to 400); bold, italic: true or false; color: six hex digits (\"1F4E79\"); align: left, center or right.
+add_text {slide, box, text, name?, size?, bold?, italic?, underline?, color?, align?, bullets?}: a text box; text as in add_slide (paragraph objects take format_text's properties); size in points (1 to 400); bold, italic, underline: true or false; color as in format_text; align: left, center, right or justify; bullets as in format_text, for every paragraph: a list gets real bullets, never typed \"• \".
 add_table {slide, box, rows, header?, name?}: rows: lists of cell texts (50 rows, 20 columns at most; short rows are padded); header (default true) styles the first row as a header.
 add_picture {slide, file, box | placeholder, fit?, name?, alt?, as?, group?, color?}: a PNG, JPEG or SVG from the workspace, in a box or in an empty picture, content or body placeholder (\"257/4\"); fit: contain (default, all of it inside) or cover (fills, cropped); alt: alt text; an SVG is stored with a PNG fallback: the PNG beside it with the same name, else one LibreOffice makes (the call waits for it). as: \"shapes\" (an SVG file, with `box`) places the drawing as native PowerPoint shapes in one group: editable, its labels live text, its parts named as the SVG names them (an id, a title, a label, schematic-figure's data-part) so you can animate or recolour one (the answer lists them); group: false (with as: \"shapes\"; no name or alt then) puts the drawing's top-level parts on the slide loose instead of in one group, each named one called \"!!<name>\", which is what a Morph between two versions of a drawing needs (Morph pairs a top-level !! shape with its namesake on the other slide; one group fades as a whole, and a part inside another part moves with it); it does this only when nothing visible would be lost (flat drawings, icons, plots up to 800 objects), and otherwise places the picture and says why in one line. color (with as: \"shapes\"): a theme colour (tx1, accent1…) or #RRGGBB for what the SVG draws in currentColor.
 add_icon {slide, icon, box, color?, style?, name?}: an icon from an installed icon pack, by the reference deck_icons lists (\"lucide/dna\"), fitted inside `box` as native shapes (one group, or one shape) that take the theme's text colour, or `color` (a theme colour like accent1, or #RRGGBB), where the icon is drawn in one colour; a drawing with colours of its own keeps them. `style`: one of the icon's styles. An icon the rule would not draw faithfully as shapes goes on as an SVG picture, and the answer says why. Its credit line is written into the slide's notes when its licence requires credit, and the answer says so.
@@ -2753,7 +2769,7 @@ mod tests {
                     End::Done(edit::Done::line("a part added"))
                 }
                 "delete_slide" => {
-                    cx.pkg.remove(op["name"].as_str().unwrap())?;
+                    cx.pkg.remove(op["slide"].as_str().unwrap())?;
                     End::Done(edit::Done::line("a part removed"))
                 }
                 "hide_slide" => End::Done(edit::Done::line("nothing")),
@@ -3278,8 +3294,8 @@ mod tests {
             json!({"path": PATH, "ops": [
                 rename("256/2", "X"),
                 {"op": "add_text", "name": "ppt/extra.xml", "text": "<a/>"},
-                {"op": "delete_slide", "name": "docProps/thumbnail.jpeg"},
-                {"op": "delete_slide", "name": "docProps/app.xml"},
+                {"op": "delete_slide", "slide": "docProps/thumbnail.jpeg"},
+                {"op": "delete_slide", "slide": "docProps/app.xml"},
             ]}),
         ));
         assert!(
@@ -3448,6 +3464,110 @@ mod tests {
         assert!(schema().to_string().len() <= SCHEMA_MAX);
     }
 
+    #[test]
+    fn the_manual_and_the_key_table_name_the_same_keys() {
+        // Each OP_LINES line's {…} is its row of edit::OP_KEYS, less `op`,
+        // and less `name` and `cid` beside a `shape` (checks the
+        // description explains once).
+        for line in OP_LINES.lines() {
+            let (name, rest) = line.split_once(" {").unwrap();
+            let inner = rest.split_once('}').unwrap().0;
+            let mut said: Vec<&str> = inner
+                .split([',', '|'])
+                .map(|k| k.trim().trim_end_matches('?'))
+                .collect();
+            let mut keys = edit::op_keys(name).unwrap_or_else(|| panic!("{name}: no row"));
+            keys.retain(|k| *k != "op");
+            if said.contains(&"shape") {
+                said.extend(["name", "cid"]);
+            }
+            said.sort_unstable();
+            said.dedup();
+            keys.sort_unstable();
+            assert_eq!(said, keys, "{name}");
+        }
+        assert_eq!(OP_LINES.lines().count(), edit::OPS.len());
+        assert_eq!(
+            edit::op_keys("create").unwrap(),
+            ["op", "theme", "template"]
+        );
+    }
+
+    /// Every JSON object in `text` that starts with `{"<first>"` (it may
+    /// span lines), as written.
+    fn objects_in<'t>(text: &'t str, first: &str) -> Vec<&'t str> {
+        let open = format!("{{\"{first}\"");
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(at) = text[from..].find(&open).map(|i| i + from) {
+            let (mut depth, mut quoted, mut escaped) = (0i32, false, false);
+            let mut end = None;
+            for (i, c) in text[at..].char_indices() {
+                match c {
+                    _ if escaped => escaped = false,
+                    '\\' if quoted => escaped = true,
+                    '"' => quoted = !quoted,
+                    '{' if !quoted => depth += 1,
+                    '}' if !quoted => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(at + i + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let end = end.unwrap_or_else(|| panic!("unclosed: {}", &text[at..]));
+            out.push(&text[at..end]);
+            from = end;
+        }
+        out
+    }
+
+    #[test]
+    fn every_example_operation_in_the_guide_and_the_skill_takes_known_keys() {
+        let guide = include_str!("guide.md");
+        let skill = include_str!("../agent/skills/decks/SKILL.md");
+        let ops_said = schema()["properties"]["ops"]["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let texts = [
+            ("guide.md", guide.to_string(), 16),
+            ("SKILL.md", skill.to_string(), 7),
+            ("deck_edit's description", description(), 2),
+            ("the ops parameter", ops_said, 1),
+        ];
+        for (whose, text, least) in &texts {
+            // `{"op": "<name>", …}` is the pattern, not an example.
+            let ops: Vec<&str> = objects_in(text, "op")
+                .into_iter()
+                .filter(|ex| !ex.starts_with("{\"op\": \"<name>\""))
+                .collect();
+            assert!(ops.len() >= *least, "{whose}: {} examples", ops.len());
+            for ex in ops {
+                let op: Value = chimaera_plugin_api::serde_json::from_str(ex)
+                    .unwrap_or_else(|e| panic!("{whose}: {ex} is no JSON: {e}"));
+                if let Err(f) = edit::check_keys(&op) {
+                    panic!("{whose}: {ex}: {}", f.text());
+                }
+                let name = op["op"].as_str().unwrap_or("");
+                assert!(edit::op_keys(name).is_some(), "{whose}: {ex}: no such op");
+            }
+            // A paragraph object shown on its own.
+            for ex in objects_in(text, "text") {
+                let Ok(p) = chimaera_plugin_api::serde_json::from_str::<Value>(ex) else {
+                    continue;
+                };
+                let op = json!({"op": "set_text", "shape": "1/2", "text": [p]});
+                if let Err(f) = edit::check_keys(&op) {
+                    panic!("{whose}: {ex}: {}", f.text());
+                }
+            }
+        }
+    }
+
     // ---- the real operations through the tool ----
 
     const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\"><rect width=\"400\" height=\"300\" fill=\"#c00\"/></svg>";
@@ -3592,6 +3712,7 @@ mod tests {
             .skip(1)
             .take_while(|l| l.starts_with("  "))
             .map(|l| l.trim().to_string())
+            .filter(|l| !l.starts_with("See each click: "))
             .collect()
     }
 
@@ -3646,6 +3767,10 @@ mod tests {
         assert!(on(src, "5") > 0);
         assert_eq!(on(copy, "5"), 0);
         assert_eq!(timeline_in(&t, 258), read::timeline_lines(copy));
+        assert!(
+            t.contains("  See each click: render_slides {\"path\": \"talk.pptx\", \"builds\": \"id:258\"}; show the person: ![slide 258 after click 5](talk.pptx#slide=id:258&click=5) (click=0 to 5, one per line)\n"),
+            "{t}"
+        );
         // The picture's bytes, in place.
         assert_eq!(media_with(&f, ".png", &png(300, 220)).len(), 1);
         let after_one = f.parts(PATH);

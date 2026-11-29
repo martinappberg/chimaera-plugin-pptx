@@ -33,6 +33,7 @@ fn run(pkg: &mut Pkg, op: Value) -> Result<Done, Fail> {
 fn run_with(pkg: &mut Pkg, files: &dyn Files, op: Value) -> Result<Done, Fail> {
     let name = op["op"].as_str().unwrap().to_string();
     let f = op_fn(&name).unwrap();
+    crate::edit::check_keys(&op)?;
     // A seed per run, as the tool's clock gives one per call.
     static SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(7);
     let seed = SEED.fetch_add(0x9e37_79b9, std::sync::atomic::Ordering::Relaxed);
@@ -499,7 +500,7 @@ fn a_slide_with_a_picture_table_chart_and_animation_is_duplicated() {
     .unwrap();
     assert_eq!(
         d.line,
-        "slide 257 added at position 2, a copy of slide 256 (1 chart copied with its own data workbook)"
+        "slide 257 added at position 2, a copy of slide 256 WITH its animation (6 clicks) (keep_animation: false makes a copy without them) (1 chart copied with its own data workbook)"
     );
     assert_eq!(ids(&pkg), vec![256, 257]);
     assert_eq!(
@@ -583,7 +584,7 @@ fn duplicate_goes_where_it_is_told_and_copies_notes() {
     .unwrap();
     assert_eq!(
         d.line,
-        "slide 260 added at position 5, a copy of slide 257 (notes copied)"
+        "slide 260 added at position 5, a copy of slide 257 WITH its animation (2 clicks) (keep_animation: false makes a copy without them) (notes copied)"
     );
     assert_eq!(ids(&pkg), vec![256, 257, 258, 259, 260]);
     assert_eq!(sections(&pkg), vec![vec![256, 257], vec![258, 259, 260]]);
@@ -840,6 +841,154 @@ fn duplicate_refuses_what_it_cannot_copy() {
         run(&mut pkg, json!({"op": "duplicate_slide", "slide": 999})),
         Err(Fail::Gone(_))
     ));
+}
+
+/// The copy's slide XML, from the operation's answer.
+fn copy_xml(pkg: &Pkg, d: &Done) -> String {
+    let Some(Made::Slide(id)) = d.made else {
+        panic!("{d:?}")
+    };
+    let at = slide_at(pkg, id).unwrap();
+    pkg.text(&at.part).unwrap().to_string()
+}
+
+/// The `interactive` deck's slide with its `p:timing` replaced by the
+/// hand-written case's (R20), optionally without its main sequence: an
+/// on-shape-click sequence alone.
+fn with_case_timing(case: &str, main: bool) -> Pkg {
+    let mut pkg = pkg_of(&corpus("interactive"));
+    let part = "ppt/slides/slide1.xml";
+    let xml = pkg.text(part).unwrap().to_string();
+    let caset = std::fs::read_to_string(format!(
+        "{}/tests/fixtures/timing/cases/{case}.xml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let cut = |s: &str, from: &str, to: &str| {
+        let a = s.find(from).unwrap();
+        let b = a + s[a..].find(to).unwrap() + to.len();
+        (a, b)
+    };
+    let (a, b) = cut(&caset, "<p:timing>", "</p:timing>");
+    let mut timing = caset[a..b].to_string();
+    if !main {
+        let (a, b) = cut(
+            &timing,
+            "<p:seq concurrent=\"1\" nextAc=\"seek\">",
+            "</p:seq>",
+        );
+        timing.replace_range(a..b, "");
+        assert!(!timing.contains("mainSeq") && timing.contains("interactiveSeq"));
+    }
+    let (a, b) = cut(&xml, "<p:timing>", "</p:timing>");
+    let mut new = xml.clone();
+    new.replace_range(a..b, &timing);
+    pkg.set(part, new.into_bytes()).unwrap();
+    pkg
+}
+
+/// R4: `keep_animation: false` removes the slide's whole `p:timing`, an
+/// on-shape-click sequence too; the answer words a slide whose only
+/// animation plays when a shape is clicked as that.
+#[test]
+fn a_copy_without_animation_has_no_timing_at_all() {
+    let mut pkg = pkg_of(&corpus("interactive"));
+    assert!(pkg
+        .text("ppt/slides/slide1.xml")
+        .unwrap()
+        .contains("<p:timing>"));
+    let d = run(
+        &mut pkg,
+        json!({"op": "duplicate_slide", "slide": 256, "keep_animation": false}),
+    )
+    .unwrap();
+    assert_eq!(
+        d.line,
+        "slide 257 added at position 2, a copy of slide 256 without the source's animation (1 click) (keep_animation: false)"
+    );
+    let x = copy_xml(&pkg, &d);
+    assert!(!x.contains("timing"), "{x}");
+    assert!(d.timelines.is_empty());
+    pkg.deck().unwrap();
+
+    // An on-shape-click sequence alone.
+    let mut pkg = with_case_timing("interactive-trigger", false);
+    let d = run(&mut pkg, json!({"op": "duplicate_slide", "slide": 256})).unwrap();
+    assert_eq!(
+        d.line,
+        "slide 257 added at position 2, a copy of slide 256 WITH its animation (a shape on it plays it when clicked) (keep_animation: false makes a copy without them)"
+    );
+    assert!(copy_xml(&pkg, &d).contains("interactiveSeq"));
+    let d = run(
+        &mut pkg,
+        json!({"op": "duplicate_slide", "slide": 256, "keep_animation": false}),
+    )
+    .unwrap();
+    assert_eq!(
+        d.line,
+        "slide 258 added at position 2, a copy of slide 256 without the source's animation (a shape on it plays it when clicked) (keep_animation: false)"
+    );
+    let x = copy_xml(&pkg, &d);
+    assert!(
+        !x.contains("timing") && !x.contains("interactiveSeq"),
+        "{x}"
+    );
+    pkg.deck().unwrap();
+
+    // Both: clicks, and a shape that plays more.
+    let mut pkg = with_case_timing("interactive-trigger", true);
+    let d = run(&mut pkg, json!({"op": "duplicate_slide", "slide": 256})).unwrap();
+    assert!(
+        d.line
+            .contains("WITH its animation (2 clicks, and a shape on it plays more when clicked)"),
+        "{}",
+        d.line
+    );
+}
+
+/// R4: a timing the reader skipped (here nested deeper than 32) is said in
+/// the answer: copied as it is by default, removed with `keep_animation:
+/// false`.
+#[test]
+fn a_copy_says_when_the_source_animation_could_not_be_read() {
+    let mut pkg = with_case_timing("over-nesting", true);
+    let tl = &pkg.deck().unwrap().slides[0].timeline;
+    assert_eq!(tl.skipped, Some("too-deep"));
+    assert!(!tl.is_animated());
+    let d = run(&mut pkg, json!({"op": "duplicate_slide", "slide": 256})).unwrap();
+    assert_eq!(
+        d.line,
+        "slide 257 added at position 2, a copy of slide 256; the source's animation could not be read (its animation nests deeper than 32), so it was copied as it is (keep_animation: false makes a copy without it)"
+    );
+    assert!(copy_xml(&pkg, &d).contains("<p:timing>"));
+    let d = run(
+        &mut pkg,
+        json!({"op": "duplicate_slide", "slide": 256, "keep_animation": false}),
+    )
+    .unwrap();
+    assert_eq!(
+        d.line,
+        "slide 258 added at position 2, a copy of slide 256; the source's animation could not be read (its animation nests deeper than 32); the copy has none (keep_animation: false)"
+    );
+    let x = copy_xml(&pkg, &d);
+    assert!(!x.contains("timing"), "{x}");
+    pkg.deck().unwrap();
+}
+
+/// R4: the timing inside `mc:AlternateContent` goes with its wrapper; a
+/// slide without one is spliced to itself.
+#[test]
+fn drop_timing_takes_a_wrapped_timing_and_nothing_else() {
+    let ns = r#"xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#;
+    let x = format!(
+        "<p:sld {ns}><p:cSld/><mc:AlternateContent><mc:Choice Requires=\"p14\"><p:timing/></mc:Choice><mc:Fallback><p:timing/></mc:Fallback></mc:AlternateContent><p:extLst/></p:sld>"
+    );
+    assert_eq!(
+        drop_timing("s", &x).unwrap(),
+        format!("<p:sld {ns}><p:cSld/><p:extLst/></p:sld>")
+    );
+    let y = format!("<p:sld {ns}><p:cSld/><p:transition/></p:sld>");
+    assert_eq!(drop_timing("s", &y).unwrap(), y);
 }
 
 // ---- delete_slide ----
@@ -1387,14 +1536,36 @@ fn accept_slides_decks() {
                 {"op": "delete_slide", "slide": 258}
             ]),
         ),
+        (
+            "duplicate-interactive-plain",
+            corpus("interactive"),
+            "interactive, its slide's timing the case interactive-trigger's (a click effect and a sequence a shape click plays), spliced in by the test",
+            "a slide with clicks and an on-shape-click sequence duplicated with keep_animation: false: the copy has no p:timing at all",
+            json!([
+                {"op": "duplicate_slide", "slide": 256, "keep_animation": false}
+            ]),
+        ),
     ];
     let mut index = Vec::new();
     for (case, bytes, from, what, ops) in cases {
-        let mut pkg = pkg_of(&bytes);
+        let mut pkg = if case == "duplicate-interactive-plain" {
+            with_case_timing("interactive-trigger", true)
+        } else {
+            pkg_of(&bytes)
+        };
         let files = ZipFiles(bytes.clone());
         let mut cx = Cx::new(&mut pkg, &files, 0x5eed_0000 + index.len() as u64);
         let done = apply(&mut cx, ops.as_array().unwrap(), None).unwrap();
         assert_eq!(done.left(), 0);
+        if case == "duplicate-interactive-plain" {
+            // R4: the source keeps both sequences, the copy has no timing.
+            let (src, copy) = (
+                pkg.text("ppt/slides/slide1.xml").unwrap(),
+                pkg.text("ppt/slides/slide2.xml").unwrap(),
+            );
+            assert!(src.contains("interactiveSeq") && src.contains("mainSeq"));
+            assert!(!copy.contains("timing"), "{copy}");
+        }
         pkg.deck().unwrap();
         let deck = format!("a3-slides-{case}.pptx");
         std::fs::write(
@@ -1417,4 +1588,42 @@ fn accept_slides_decks() {
         chimaera_plugin_api::serde_json::to_string_pretty(&Value::Array(index)).unwrap(),
     )
     .unwrap();
+}
+
+/// The evals' Blank-only seed (tasks m and n) reads as the tasks say: one
+/// layout, Blank; slide 1 fades in by paragraph, one per click, after a fade
+/// transition; a duplicate without its animation is a plain slide.
+#[test]
+fn the_evals_blank_only_seed_reads_as_its_tasks_say() {
+    let bytes = std::fs::read(format!(
+        "{}/tests/evals/decks/blank-only.pptx",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mut pkg = pkg_of(&bytes);
+    let deck = pkg.deck().unwrap();
+    let s1 = &deck.slides[0];
+    assert_eq!(s1.layout, "Blank");
+    assert_eq!(
+        s1.timeline.transition.as_ref().map(|t| t.kind.as_str()),
+        Some("fade")
+    );
+    assert_eq!(s1.timeline.clicks(), 3);
+    let d = run(
+        &mut pkg,
+        json!({"op": "duplicate_slide", "slide": 256, "keep_animation": false}),
+    )
+    .unwrap();
+    let Some(Made::Slide(id)) = d.made else {
+        panic!("{d:?}")
+    };
+    let deck = pkg.deck().unwrap();
+    let copy = deck.slides.iter().find(|s| s.id == id).unwrap();
+    assert!(
+        copy.timeline.transition.is_none(),
+        "{:?}",
+        copy.timeline.transition
+    );
+    assert!(copy.timeline.clicks() == 0);
+    assert_eq!(copy.layout, "Blank");
 }

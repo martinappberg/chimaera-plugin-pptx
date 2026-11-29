@@ -12,11 +12,18 @@ low contrast comes from the theme's own shape style (a note, not a problem).
 `flowering-plot.pptx` is the same talk with the result on slide 3 as a picture
 (an earlier PNG drawing of the plot in `figure.svg`, with other bar heights), which
 fades in on click 1 with PowerPoint's own timing: the deck for "I redrew the
-plot". `figure.svg` is a plot as analysis code writes one.
+plot". `figure.svg` is a plot as analysis code writes one; `pathway.svg` a three-box schematic whose parts carry
+ids (`cool-night`, `flc`, `flowering`), as a person or a drawing tool names them.
+`pathway-2.svg` (task s) is a later version of the same drawing: the same parts in the same order, the
+"flowering" box larger, lower and red. `flowering-dark.pptx` (task t) is `flowering.pptx` on the Dark theme,
+without the flaws, so a white page left under a figure shows on the slide.
+`findings.pptx` (task o) has a text box on slide 2 with three plain paragraphs
+and no bullet marks. `blank-only.pptx` (tasks p, q and r) has one layout, Blank:
+slide 1 is a text box whose three paragraphs fade in one per click, with a fade
+transition, both as PowerPoint saved them in the timing corpus
+(`paragraphs.pptx` slide 1, `transitions.pptx` slide 2), aimed at the box.
 
     .venv/bin/python tests/evals/make_decks.py flowering-plot.pptx   # only that one
-`figure.svg` is a plot as analysis code writes one; `pathway.svg` a three-box schematic whose parts carry
-ids (`cool-night`, `flc`, `flowering`), as a person or a drawing tool names them.
 """
 import re
 import struct
@@ -29,7 +36,7 @@ from pathlib import Path
 from lxml import etree
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE
-from pptx.util import Inches
+from pptx.util import Inches, Pt
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = Path(__file__).resolve().parent / "decks"
@@ -37,6 +44,7 @@ sys.path.insert(0, str(ROOT / "agent/skills/decks/scripts"))
 from deck import add, add_chart, add_picture, open_theme  # noqa: E402
 
 CORPUS = ROOT / "tests/fixtures/timing/decks/paragraphs.pptx"
+TRANSITIONS = ROOT / "tests/fixtures/timing/decks/transitions.pptx"
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 
 
@@ -99,6 +107,71 @@ def plot_talk() -> Presentation:
     return prs
 
 
+def corpus_transition(slide: int) -> etree._Element:
+    """The transition PowerPoint saved on a corpus slide (its mc:AlternateContent)."""
+    xml = zipfile.ZipFile(TRANSITIONS).read(f"ppt/slides/slide{slide}.xml").decode()
+    alt = re.search(r"<mc:AlternateContent.*?</mc:AlternateContent>", xml, re.S).group(0)
+    return etree.fromstring(f'<p:sld xmlns:p="{P}">{alt}</p:sld>')[0]
+
+
+def text_box(slide, box, lines, name, size=28):
+    """A plain text box, one paragraph per line, no bullets (as PowerPoint's Text Box makes one)."""
+    tb = slide.shapes.add_textbox(*(Inches(v) for v in box))
+    tb.name = name
+    tf = tb.text_frame
+    tf.word_wrap = True
+    for i, line in enumerate(lines):
+        p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+        p.text = line
+        for r in p.runs:
+            r.font.size = Pt(size)
+    return tb
+
+
+def widescreen() -> Presentation:
+    prs = Presentation()
+    prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
+    return prs
+
+
+def findings() -> Presentation:
+    """Task o: slide 2 holds a text box (no placeholder) with three plain paragraphs, no bullet marks."""
+    prs = widescreen()
+    s = prs.slides.add_slide(prs.slide_layouts.get_by_name("Title Slide"))
+    s.shapes.title.text = "Night temperature sets flowering time"
+    s.placeholders[1].text = "Plant Biology Seminar 2026"
+    s = prs.slides.add_slide(prs.slide_layouts.get_by_name("Title Only"))
+    s.shapes.title.text = "What we found"
+    text_box(s, (0.9, 1.9, 11.5, 3.6), ["Cool nights delayed bolting by 11 days",
+                                        "The delay grew with every degree cooler",
+                                        "flc-3 mutants flowered on time"], "Findings")
+    s = prs.slides.add_slide(prs.slide_layouts.get_by_name("Title Only"))
+    s.shapes.title.text = "Next steps"
+    return prs
+
+
+def blank_only() -> Presentation:
+    """Tasks p, q and r: a deck whose only layout is Blank. Slide 1 is a text box with
+    three paragraphs that fade in one per click (paragraphs.pptx slide 1's timing,
+    aimed at the box) and a fade transition (transitions.pptx slide 2's), both as
+    PowerPoint saved them; slide 2 closes the talk with no animation."""
+    prs = widescreen()
+    layouts = prs.slide_layouts
+    blank = layouts.get_by_name("Blank")
+    for layout in list(layouts):
+        if layout is not blank:
+            layouts.remove(layout)
+    s = prs.slides.add_slide(blank)
+    box = text_box(s, (1.0, 1.4, 11.3, 4.2), ["Our morning routine, measured",
+                                              "Twelve people kept a diary for a month",
+                                              "Here is what changed when they skipped a cup"], "Points", size=32)
+    s._element.append(corpus_transition(2))  # fade, 2 s
+    graft(s, 1, box)  # one paragraph per click, fading in
+    s = prs.slides.add_slide(blank)
+    text_box(s, (1.0, 3.0, 11.3, 1.5), ["Questions?"], "Closing", size=44)
+    return prs
+
+
 PATHWAY = '''<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="200" viewBox="0 0 720 200">
  <title>Cool nights delay flowering</title>
@@ -126,9 +199,19 @@ PATHWAY = '''<?xml version="1.0" encoding="UTF-8"?>
 </svg>
 '''
 
-def talk(flawed: bool) -> Presentation:
+# The same drawing as PATHWAY, a later version (task s): the same parts, named the
+# same and in the same order, with the "flowering" box larger, lower and red, and
+# the arrow to it longer. Two versions of one drawing are what a Morph pairs.
+PATHWAY_2 = PATHWAY.replace(
+    '<rect x="520" y="60" width="180" height="80" rx="12" fill="#5a9a4a"/>\n   <text x="610" y="107" fill="#ffffff">',
+    '<rect x="500" y="40" width="210" height="140" rx="12" fill="#b03a2e"/>\n   <text x="605" y="117" fill="#ffffff">',
+).replace('<path id="arrow-2" d="M454 100H514"', '<path id="arrow-2" d="M454 110H494"')
+assert PATHWAY_2 != PATHWAY and PATHWAY_2.count("b03a2e") == 1
+
+
+def talk(flawed: bool, theme: str = "") -> Presentation:
     # The flawed talk is on Dark: there a styled shape gets the theme-look note.
-    prs = open_theme("dark" if flawed else "academic", footer="A. Researcher  ·  Plant Biology Seminar 2026")
+    prs = open_theme(theme or ("dark" if flawed else "academic"), footer="A. Researcher  ·  Plant Biology Seminar 2026")
     add(prs, "Title", title="Night temperature sets flowering time",
         p1=["A. Researcher, B. Colleague", "Department of Plant Biology  ·  Seminar 2026"])
 
@@ -210,8 +293,12 @@ if __name__ == "__main__":
         "flowering.pptx": lambda p: talk(False).save(p),
         "flowering-flawed.pptx": lambda p: talk(True).save(p),
         "flowering-plot.pptx": lambda p: plot_talk().save(p),
+        "findings.pptx": lambda p: findings().save(p),
+        "blank-only.pptx": lambda p: blank_only().save(p),
         "figure.svg": lambda p: p.write_text(SVG, encoding="utf-8"),
         "pathway.svg": lambda p: p.write_text(PATHWAY, encoding="utf-8"),
+        "pathway-2.svg": lambda p: p.write_text(PATHWAY_2, encoding="utf-8"),
+        "flowering-dark.pptx": lambda p: talk(False, "dark").save(p),
     }
     for name, make in made.items():
         if not only or name in only:

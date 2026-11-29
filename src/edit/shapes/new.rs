@@ -3,11 +3,17 @@
 
 use chimaera_plugin_api::serde_json::Value;
 
+use chimaera_plugin_api::serde_json::json;
+
+use super::format::{self, colour_arg, Colour, Fmt};
 use super::text::{paras_arg, NewPara};
 use super::{name_arg, ns_prefix, parse, prefix, splice, tree_end, Cx, Done, Fail, Splice};
-use crate::edit::{box_arg, esc, esc_attr, free_shape_id, sp_tree, Made, NS_A, NS_P};
+use crate::edit::{box_arg, esc, esc_attr, free_shape_id, sp_tree, Made, ShapeRef, NS_A, NS_P};
 use crate::pptx::Rect;
 use crate::timing;
+
+const COLOR_SAID: &str =
+    "color: a theme colour (text1, accent1 to accent6, …) or six hex digits, like \"1F4E79\"";
 
 /// Table bounds.
 pub const ROWS_MAX: usize = 50;
@@ -96,21 +102,31 @@ pub fn add_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     let (bold, italic) = (flag("bold")?, flag("italic")?);
     let color = match &a["color"] {
         Value::Null => None,
-        Value::String(c) => {
-            let c = c.strip_prefix('#').unwrap_or(c);
-            if c.len() != 6 || !c.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(Fail::Bad("color: six hex digits, like \"1F4E79\"".into()));
-            }
-            Some(c.to_ascii_uppercase())
-        }
-        _ => return Err(Fail::Bad("color: six hex digits, like \"1F4E79\"".into())),
+        Value::String(c) => Some(match colour_arg(c) {
+            Some(Colour::Rgb(h)) => format!("<{{a}}srgbClr val=\"{h}\"/>"),
+            Some(Colour::Scheme(v)) => format!("<{{a}}schemeClr val=\"{v}\"/>"),
+            None => return Err(Fail::Bad(COLOR_SAID.into())),
+        }),
+        _ => return Err(Fail::Bad(COLOR_SAID.into())),
+    };
+    // Shape-wide bullets and underline are each paragraph's unless it
+    // says its own.
+    let wide = Fmt {
+        bullets: Fmt::of(&json!({"bullets": a["bullets"]}), "add_text")?.bullets,
+        underline: Fmt::of(&json!({"underline": a["underline"]}), "add_text")?.underline,
+        ..Fmt::default()
     };
     let align = match a["align"].as_str() {
         None if a["align"].is_null() => None,
         Some("left") => Some("l"),
         Some("center") => Some("ctr"),
         Some("right") => Some("r"),
-        _ => return Err(Fail::Bad("align: \"left\", \"center\" or \"right\"".into())),
+        Some("justify") => Some("just"),
+        _ => {
+            return Err(Fail::Bad(
+                "align: \"left\", \"center\", \"right\" or \"justify\"".into(),
+            ))
+        }
     };
     let s = slot(cx, slide)?;
     let name = name.unwrap_or_else(|| format!("TextBox {}", s.id.saturating_sub(1)));
@@ -129,7 +145,8 @@ pub fn add_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     }
     let props = |el: &str| match &color {
         Some(c) => format!(
-            "<{an}{el}{attrs}><{an}solidFill><{an}srgbClr val=\"{c}\"/></{an}solidFill></{an}{el}>"
+            "<{an}{el}{attrs}><{an}solidFill>{}</{an}solidFill></{an}{el}>",
+            c.replace("{a}", an)
         ),
         None if attrs.is_empty() && el == "rPr" => String::new(),
         None => format!("<{an}{el}{attrs}/>"),
@@ -168,15 +185,36 @@ pub fn add_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
         xf = xfrm(&format!("{an}xfrm"), an, &rect),
     );
     put(cx, &s, el)?;
+    let mut line = format!(
+        "slide {slide} #{} {} added: text box at {}, {} paragraph{}",
+        s.id,
+        timing::label(&name),
+        box_words(&rect),
+        paras.len(),
+        if paras.len() == 1 { "" } else { "s" }
+    );
+    // Each paragraph's own formatting (over the box's), on what was written.
+    let which: Vec<(usize, Fmt)> = paras
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i, p.fmt.or(&wide)))
+        .filter(|(_, f)| !f.is_empty())
+        .collect();
+    if !which.is_empty() {
+        let r = ShapeRef {
+            slide,
+            id: s.id,
+            name: None,
+            cid: None,
+        };
+        format::apply(cx, &r, None, &which, None)?;
+        let picked: Vec<usize> = which.iter().map(|(i, _)| *i).collect();
+        if let Some(w) = format::now_words(cx, &r, &picked) {
+            line.push_str(&format!("; {w}"));
+        }
+    }
     Ok(Done {
-        line: format!(
-            "slide {slide} #{} {} added: text box at {}, {} paragraph{}",
-            s.id,
-            timing::label(&name),
-            box_words(&rect),
-            paras.len(),
-            if paras.len() == 1 { "" } else { "s" }
-        ),
+        line,
         made: Some(Made::Shape { slide, id: s.id }),
         ..Done::default()
     })
