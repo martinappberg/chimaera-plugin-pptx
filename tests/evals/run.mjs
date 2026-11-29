@@ -47,6 +47,15 @@ const KEEP = process.argv.includes('--keep');
 // --inspect DIR: no agent at all. Render, check and read every deck in DIR
 // with the plugin and save its answers and pictures under the label (free).
 const INSPECT = arg('inspect', '');
+// --no-powerpoint: no real PowerPoint at all (a dry run): task k, which needs
+// it, is skipped, and the decks the runs leave are not opened in PowerPoint.
+const NO_POWERPOINT = process.argv.includes('--no-powerpoint');
+// The folder PowerPoint has saved decks in before (tests/acceptance/README.md):
+// task k's workspace is made in it, as a3e-<label>-<run>, and removed after.
+const PPT_WORK = process.env.A3_WORK ?? join(homedir(), 'dev/chimaera-pptx-harness/powerpoint-film/ppt');
+// Optional: a cargo command for accept_compare (the plugin's reader compares
+// each deck with PowerPoint's save of it); without it, open + save only.
+const CARGO = process.env.EVAL_CARGO ?? '';
 
 if (!BIN || !existsSync(BIN)) {
   console.error('Set CHIMAERA_BIN to a chimaera daemon binary (see tests/evals/README.md).');
@@ -201,6 +210,8 @@ async function inspectDeck(file, name, pictures) {
     render,
     check: await inspect('check_deck', { path: name }),
     read: await inspect('deck_read', { path: name }),
+    // Every slide's shapes, and on a Morph slide what pairs (task j).
+    shapes: await inspect('deck_read', { path: name, slides: '1-8' }),
   };
 }
 
@@ -251,7 +262,9 @@ function option(ev, want) {
 // The workspace lives outside this repository (an agent inside a checkout
 // would read its git state and project files); it is copied here afterwards.
 function seed(task, dir, key) {
-  const ws = join(HOME, 'w', key);
+  // A deck PowerPoint opens must sit where PowerPoint may save (task k).
+  const ws = task.powerpoint ? join(PPT_WORK, `a3e-${LABEL}-${key}`) : join(HOME, 'w', key);
+  rmSync(ws, { recursive: true, force: true });
   const before = join(dir, 'before');
   mkdirSync(ws, { recursive: true });
   mkdirSync(before, { recursive: true });
@@ -275,6 +288,7 @@ function seed(task, dir, key) {
 
 async function runOne(taskId, n) {
   const task = TASKS[taskId];
+  if (task.powerpoint && NO_POWERPOINT) { log(`${taskId}: needs PowerPoint, skipped (--no-powerpoint)`); return; }
   const dir = join(OUT, `${taskId}-${AGENT}-${n}`);
   rmSync(dir, { recursive: true, force: true });
   const root = seed(task, dir, `${taskId}-${n}`);
@@ -337,6 +351,14 @@ async function runOne(taskId, n) {
   if (!ready) meta.status = `no handshake (${boot})`;
   else await until(Date.now() + SETTLE_MS, () => null);
 
+  // Task k: PowerPoint opens the deck before the turn (powerpoint.py, the
+  // acceptance harness's rules). If it cannot, no turn is sent.
+  const held = task.powerpoint ? join(root, task.powerpoint.deck) : '';
+  if (ready && held) {
+    meta.powerpoint = { hold: ppt('hold', held) };
+    if (!meta.powerpoint.hold.ok) { meta.status = `powerpoint: ${meta.powerpoint.hold.problem}`; ready = false; }
+  }
+
   for (let t = 0; ready && t < task.turns.length; t++) {
     const turn = { prompt: task.turns[t], reply: '', started: Date.now() };
     send({ type: 'send', blocks: [{ type: 'text', text: task.turns[t] }] });
@@ -384,6 +406,20 @@ async function runOne(taskId, n) {
     writeFileSync(join(dir, `reply-${t + 1}.md`), turn.reply);
     if (end === 'timeout') { send({ type: 'interrupt' }); meta.status = 'time cap'; await sleep(3000); break; }
     if (end !== 'completed') { meta.status = end; break; }
+    if (end === 'completed' && held && t === task.turns.length - 1) {
+      // The person closes the deck in PowerPoint: what was queued must land
+      // in the file within 20 s.
+      const before = readFileSync(held);
+      meta.powerpoint.release = ppt('release', held);
+      const t0 = Date.now();
+      meta.powerpoint.applied_after_s = null;
+      while (Date.now() - t0 < 20_000) {
+        if (!readFileSync(held).equals(before)) { meta.powerpoint.applied_after_s = (Date.now() - t0) / 1000; break; }
+        await sleep(500);
+      }
+      // A write may land in two steps: let it settle before the deck is read.
+      await sleep(2000);
+    }
     const between = task.between?.[t + 1];
     if (between) {
       // The person's edit: a moment after the turn, as a save from PowerPoint would land.
@@ -396,6 +432,10 @@ async function runOne(taskId, n) {
 
   // What the plugin says about each deck the agent left, and when the agent
   // last wrote it (the grader asks whether it looked at the deck after that).
+  if (held && meta.powerpoint?.hold?.ok && !meta.powerpoint.release) {
+    // The turn did not end: the deck is still open in PowerPoint. Close it.
+    meta.powerpoint.release = ppt('release', held);
+  }
   const post = {};
   meta.decks = {};
   for (const f of readdirSync(root).filter((x) => x.endsWith('.pptx') && !x.startsWith('~$'))) {
@@ -411,6 +451,7 @@ async function runOne(taskId, n) {
     recursive: true,
     filter: (src) => !/\/(\.venv|venv|node_modules|__pycache__|\.git)(\/|$)/.test(src),
   });
+  if (task.powerpoint) rmSync(root, { recursive: true, force: true });
   saveNative(meta.init?.native, dir);
   meta.ended = new Date().toISOString();
   writeFileSync(join(dir, 'meta.json'), JSON.stringify(meta, null, 2));
@@ -436,11 +477,21 @@ function saveNative(id, dir) {
     const file = find(join(homedir(), '.claude/projects'), 1);
     if (!file) return;
     cpSync(file, join(dir, 'native.jsonl'));
-    if (dirname(file).includes(`pptx-evals-${process.pid}-w-`)) rmSync(dirname(file), { recursive: true, force: true });
+    if (dirname(file).includes(`pptx-evals-${process.pid}-w-`) || dirname(file).includes(`a3e-${LABEL}-`)) {
+      rmSync(dirname(file), { recursive: true, force: true });
+    }
   } else if (AGENT === 'codex') {
     const file = find(join(homedir(), '.codex/sessions'), 4);
     if (file) cpSync(file, join(dir, 'native.jsonl'));
   }
+}
+
+// ---- real PowerPoint (powerpoint.py) ------------------------------------
+
+function ppt(cmd, file) {
+  const r = spawnSync('python3', [join(HERE, 'powerpoint.py'), cmd, file], { encoding: 'utf8', timeout: 15 * 60_000 });
+  const last = (r.stdout || '').trim().split('\n').pop();
+  try { return JSON.parse(last); } catch { return { ok: false, problem: `powerpoint.py ${cmd}: ${(r.stderr || r.stdout || '').trim().slice(-300)}` }; }
 }
 
 // ---- main ----------------------------------------------------------------
@@ -469,4 +520,13 @@ try {
   }
 } finally {
   await stopDaemon();
+}
+
+// Every deck the runs left, through real PowerPoint one at a time (opened with
+// no prompt, saved, closed), after the daemon is gone. Per run: powerpoint.json.
+if (!INSPECT && !NO_POWERPOINT && TASK_IDS.length) {
+  log('PowerPoint: opening every deck the runs left, one at a time');
+  const r = spawnSync('python3', [join(HERE, 'powerpoint.py'), 'accept', OUT, ...(CARGO ? ['--compare', CARGO] : [])],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+  log(`PowerPoint: ${(r.stdout || '').trim().split('\n').pop()}`);
 }

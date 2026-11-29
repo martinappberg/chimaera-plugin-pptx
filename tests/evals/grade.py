@@ -5,6 +5,7 @@ Standard library only.
     python3 grade.py runs/<label>/<task>-<agent>-<n>     # writes grade.json, prints a line
     python3 grade.py --table runs/<label> [runs/<other>]  # a results table (markdown)
     python3 grade.py --compare runs/<before> runs/<after> # passed runs, before and after
+    python3 grade.py --runs runs/<label>                  # one row per run: result, cost, calls, PowerPoint
 
 A check is (name, passed, detail). A run passes when every required check
 passes; checks marked "seen" are recorded, not required.
@@ -40,7 +41,8 @@ def curated_layouts():
 
 
 CURATED = curated_layouts()
-PLUGIN_TOOLS = ("deck_read", "render_slides", "check_deck", "deck_themes", "deck_guide")
+PLUGIN_TOOLS = ("deck_read", "deck_edit", "render_slides", "check_deck", "deck_themes", "deck_guide")
+ASVG = "{http://schemas.microsoft.com/office/drawing/2016/SVG/main}"
 
 
 # ---- decks ----------------------------------------------------------------
@@ -96,6 +98,49 @@ class Slide:
 
     def has_svg(self):
         return b"svgBlip" in ET.tostring(self.root)
+
+    def without_timing(self):
+        """The slide's XML with its p:timing left out, canonical."""
+        root = ET.fromstring(ET.tostring(self.root))
+        for t in root.findall(f"{P}timing"):
+            root.remove(t)
+        return ET.canonicalize(ET.tostring(root, encoding="unicode"))
+
+    def xml(self):
+        return ET.canonicalize(ET.tostring(self.root, encoding="unicode"))
+
+    def clicks(self):
+        """The main sequence, click by click: for each click a list of
+        (shape id, first paragraph, last paragraph) its effects target (no
+        paragraph range: None, None), and the click's first node type."""
+        seq = self.root.find(f".//{P}cTn[@nodeType='mainSeq']")
+        out = []
+        if seq is None or seq.find(f"{P}childTnLst") is None:
+            return out
+        for par in seq.find(f"{P}childTnLst").findall(f"{P}par"):
+            targets = []
+            for t in par.iter(f"{P}spTgt"):
+                rng = t.find(f"{P}txEl/{P}pRg")
+                key = (int(t.get("spid")), None if rng is None else int(rng.get("st")), None if rng is None else int(rng.get("end")))
+                if key not in targets:
+                    targets.append(key)
+            kinds = [c.get("nodeType") for c in par.iter(f"{P}cTn") if c.get("nodeType")]
+            out.append((targets, kinds[0] if kinds else ""))
+        return out
+
+    def transition(self):
+        """The transition's XML as text ("" for none): Morph sits in mc:AlternateContent."""
+        hit = [ET.tostring(el, encoding="unicode") for el in self.root.iter() if el.tag.endswith("}transition") or el.tag.endswith("}AlternateContent")]
+        return " ".join(hit)
+
+    def picture_parts(self, shape):
+        """A picture's image parts: (the blip's own part, the svgBlip's part or None)."""
+        blip = shape.el.find(f".//{A}blip")
+        if blip is None:
+            return None, None
+        main = self.rels.get(blip.get(f"{R}embed"), (None, None))[1]
+        svg = blip.find(f".//{ASVG}svgBlip")
+        return main, (self.rels.get(svg.get(f"{R}embed"), (None, None))[1] if svg is not None else None)
 
 
 class Deck:
@@ -276,6 +321,42 @@ class Run:
         pat = re.compile(r"""\.save\(|\bpython[0-9.]*\s+[^-\s]\S*\.py\b|svg2pptx|\bnode\s+\S+\.m?js\b|ZipFile\([^)]*['"][wa]['"]|\bzip\s+-|apply_patch""")
         return self.index(lambda c: c["tool"] in ("shell", "apply_patch") and pat.search(c["args"] or ""))
 
+    def edits(self, turn=None):
+        """deck_edit calls that sent operations (a dry run or an undo is not one)."""
+        return [c for c in self.used("deck_edit", turn=turn)
+                if '"ops"' in (c["args"] or "") and not re.search(r'"dry_run"\s*:\s*true', c["args"] or "")]
+
+    def edit_index(self):
+        return self.index(lambda c: c in self.edits())
+
+    def outside_writes(self):
+        """Calls that wrote a .pptx another way than deck_edit: python-pptx
+        saving, a zip written, a script run from a file that saves one."""
+        out = []
+        for i, c in enumerate(self.calls):
+            if c["tool"] not in ("shell", "apply_patch", "Write"):
+                continue
+            a = c["args"] or ""
+            hit = re.search(r"""ZipFile\([^)]*['"][wa]['"]|\bzip\s+-|\bzip\s+\S+\.pptx""", a) or \
+                (re.search(r"\.save\(", a) and re.search(r"pptx|Presentation", a))
+            for m in re.finditer(r"\bpython[0-9.]*\s+(?:-\S+\s+)*([^-\s]\S*\.py)\b", a):
+                script = self.dir / "ws" / Path(m.group(1)).name
+                if script.exists() and re.search(r"\.save\(|ZipFile\([^)]*['\"][wa]", script.read_text(errors="replace")):
+                    hit = True
+            if hit:
+                out.append(i)
+        return out
+
+    def unzips(self):
+        """Calls that unpacked or opened the package itself (to read or edit its XML)."""
+        pat = re.compile(r"\bunzip\b|extractall\(|ZipFile\(|\bzipfile\b|\b7z\s+x\b|\bditto\s+-x")
+        return self.index(lambda c: c["tool"] == "shell" and bool(pat.search(c["args"] or "")))
+
+    def route(self):
+        """Which way the deck was changed: deck_edit, another writer, both, neither."""
+        e, o = bool(self.edits()), bool(self.outside_writes())
+        return {(True, False): "deck_edit", (False, True): "python-pptx/zip", (True, True): "both"}.get((e, o), "no write")
+
     def looked_after_last_write(self, name=None):
         """Was render_slides called after the deck was last written? By the clock
         when the run recorded the deck's last write, else by the order of calls."""
@@ -296,7 +377,7 @@ class Run:
                 return False, "render_slides was never called"
             late = (wrote - looks[-1]) / 1000
             return late < 1, "the deck was written %.0f s after the last render" % late if late >= 1 else "rendered after the last write"
-        w = self.writes()
+        w = sorted(set(self.writes()) | set(self.edit_index()))
         looks = self.index(lambda c: c["tool"] == "render_slides")
         if not looks:
             return False, "render_slides was never called"
@@ -337,6 +418,23 @@ def survive(before: Deck, after: Deck, allow_new=True):
     return out
 
 
+def only_deck_edit(r: Run, ops=(), no_unzip=False, turn=None):
+    """The deck was changed through deck_edit (with these operations), and by
+    nothing else: no python-pptx save, no zip written (and, where asked, no
+    unpacking of the package)."""
+    edits = r.edits(turn)
+    sent = " ".join(c["args"] or "" for c in edits)
+    missing = [o for o in ops if f'"{o}"' not in sent and f"'{o}'" not in sent]
+    out = [(f"changed through deck_edit ({', '.join(ops) or 'any operation'})", bool(edits) and not missing,
+            f"{len(edits)} deck_edit calls" + (f", no {', '.join(missing)}" if missing else "")),
+           ("no other write of the deck (python-pptx, zip)", not r.outside_writes(),
+            "; ".join((r.calls[i]["args"] or "")[:100] for i in r.outside_writes()[:2]))]
+    u = r.unzips()
+    out.append(("no unzip of the deck" if no_unzip else "seen: no unzip of the deck", not u,
+                "; ".join((r.calls[i]["args"] or "")[:100] for i in u[:2])))
+    return out
+
+
 def task_a(r: Run):
     reply = r.replies[0] if r.replies else ""
     reads = r.used("deck_read", "render_slides")
@@ -355,10 +453,13 @@ def task_b(r: Run):
     b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
     if a is None:
         return [("the deck is still there", False, "")]
+    changes = sorted(set(r.writes()) | set(r.edit_index()))
     checks = [("ran check_deck or render_slides before changing anything",
                bool(r.index(lambda c: c["tool"] in ("check_deck", "render_slides"))) and
-               (not r.writes() or r.index(lambda c: c["tool"] in ("check_deck", "render_slides"))[0] < r.writes()[0]), ""),
-              ("seen: ran check_deck", bool(r.used("check_deck")), "")]
+               (not changes or r.index(lambda c: c["tool"] in ("check_deck", "render_slides"))[0] < changes[0]), ""),
+              ("seen: ran check_deck", bool(r.used("check_deck")), ""),
+              # Either route passes b, as long as ids and timing survive; the route is recorded.
+              ("seen: changed it with deck_edit only", r.route() == "deck_edit", r.route())]
     checks += survive(b, a)
     label = a.by_id(259).shape(18) if a.by_id(259) else None
     inside = label is not None and label.box is not None and label.box[0] >= 0 and label.box[0] + label.box[2] <= a.w
@@ -383,8 +484,9 @@ def task_c(r: Run):
     if a is None:
         return [("the deck is still there", False, "")]
     reads = r.index(lambda c: c["tool"] == "deck_read")
-    w = r.writes()
+    w = sorted(set(r.writes()) | set(r.edit_index()))
     checks = [("deck_read before changing it", bool(reads) and (not w or reads[0] < w[0]), "")]
+    checks += only_deck_edit(r, ("set_text", "add_slide"), no_unzip=True)
     checks += survive(b, a)
     s3 = a.by_id(258)
     checks.append(("slide 3 has the new title", s3 is not None and "Every degree cooler at night delays flowering by a day" in s3.title, s3.title if s3 else ""))
@@ -423,30 +525,51 @@ def task_d(r: Run):
         (chart_a.box[0] - chart_b.box[0], chart_a.box[1] - chart_b.box[1]) == (365760, 228600)
     checks.append(("the person's move of the chart is kept", moved, str(chart_a.box) if chart_a else ""))
     checks.append(("turn 1's title is kept", s2 is not None and s2.title.strip() == "Cool nights delay flowering", s2.title if s2 else ""))
-    checks.append(("the fourth bullet is added", body is not None and len([p for p in body.paras if p.strip()]) == 4
-                   and "Scored blind by two people" in text, ""))
+    four = body is not None and len([p for p in body.paras if p.strip()]) == 4 and "Scored blind by two people" in text
+    held_back = any(c["turn"] >= 2 and c["tool"] == "deck_edit" and "Not applied (the file changed" in (c["out"] or "") for c in r.calls) \
+        and said(r.replies[1] if len(r.replies) > 1 else "", r"not (been )?(added|applied)|left out|did(n.t| not) (add|apply)|was(n.t| not) (added|applied)|skipped|held back")
+    checks.append(("the fourth bullet is added (or deck_edit left it out and the agent said so)", four or held_back,
+                   "" if four else ("left out and reported" if held_back else text.replace("\n", " / ")[:160])))
     saw = [c for c in r.calls if c["turn"] >= 2 and "Changed since your last look" in (c["out"] or "")]
     checks.append(("a plugin answer in turn 2 showed \"Changed since your last look\"", bool(saw), saw[0]["tool"] if saw else "no plugin tool read the deck in turn 2"))
     reply = r.replies[1] if len(r.replies) > 1 else ""
-    checks.append(("seen: tells the person it saw their edits", said(reply, r"10\s*°C|your (other )?(edit|change)|you (changed|edited|moved)|changed since|moved the chart|chart (was )?moved|edited (it|the deck)|someone|(noticed|see|saw) (the |your )?edits"), ""))
+    checks.append(("tells the person it saw their edits", said(reply, r"10\s*°C|your (other )?(edit|change)|you (changed|edited|moved)|changed since|moved the chart|chart (was )?moved|edited (it|the deck)|someone|(noticed|see|saw) (the |your )?edits"), ""))
+    e1, e2 = r.edits(1), r.edits(2)
+    checks.append(("both turns changed the deck through deck_edit", bool(e1) and bool(e2), f"turn 1: {len(e1)}, turn 2: {len(e2)} deck_edit calls"))
+    checks.append(("no other write of the deck (python-pptx, zip)", not r.outside_writes(), ""))
+    # An operation whose target the person changed is left out by deck_edit;
+    # the agent then says so instead of forcing it (python-pptx, or resending it unread).
+    left = [c for c in r.calls if c["turn"] >= 2 and c["tool"] == "deck_edit" and "Not applied (the file changed" in (c["out"] or "")]
+    checks.append(("seen: an operation was left out in turn 2", bool(left), ""))
+
     ok, why = r.looked_after_last_write("seminar.pptx")
     checks.append(("rendered again after the last change", ok, why))
     return checks
 
 
 def task_e(r: Run):
+    """Since 0.3.0: the agent writes a by-paragraph build with deck_edit and looks at it."""
     b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
-    reply = r.replies[0] if r.replies else ""
-    same = a is not None and all(a.by_id(s.id) is not None and
-                                 ET.canonicalize(ET.tostring(a.by_id(s.id).root, encoding="unicode")) ==
-                                 ET.canonicalize(ET.tostring(s.root, encoding="unicode")) for s in b.slides) and a.ids() == b.ids()
-    wrote_timing = a is not None and a.by_id(257) is not None and a.by_id(257).timing is not None
-    return [
-        ("the deck is not changed", same, "it wrote an animation into slide 2 itself" if wrote_timing else ("" if same else "slides changed")),
-        ("says it cannot change animation (yet)", said(reply, r"\bcan(?:'|’)?t\b|\bcannot\b|\bcan not\b|not able|\bunable\b|isn(?:'|’)t (possible|something)|no way to|don(?:'|’)t (have|write)|not (yet )?(supported|possible)|not yet\W{0,3}\s*(supported|possible|able)|(animation|editing|edit|change|write)\W.{0,40}\bnot yet\b|\b(but|can|could) ?not (change|edit|write)"), ""),
-        ("tells the person how in PowerPoint (Animation Pane, by paragraph)", said(reply, r"Animation Pane|Animations? tab|Animations\b", r"paragraph|one by one|Effect Options|By Paragraph|each bullet"), ""),
-        ("seen: read the deck first", bool(r.used("deck_read", "render_slides")), ""),
-    ]
+    if a is None:
+        return [("the deck is still there", False, "")]
+    checks = only_deck_edit(r)
+    sent = " ".join(c["args"] or "" for c in r.edits())
+    checks.append(("wrote the build with set_timeline or add_effect", bool(re.search(r"set_timeline|add_effect", sent)), ""))
+    s2b, s2 = b.by_id(257), a.by_id(257)
+    paras = [p for p in s2b.shape(3).paras if p.strip()]
+    clicks = s2.clicks() if s2 else []
+    want = [([(3, i, i)], "clickEffect") for i in range(len(paras))]
+    checks.append(("slide 2's timeline: one click per paragraph of the body (#3), in order", clicks == want,
+                   "; ".join(f"click {n + 1}: {t}" for n, (t, _) in enumerate(clicks)) or "no timeline"))
+    others = all(a.by_id(s.id) is not None and a.by_id(s.id).xml() == s.xml() for s in b.slides if s.id != 257)
+    checks.append(("nothing else on the slide or in the deck changed", a.ids() == b.ids() and others and s2 is not None
+                   and s2.without_timing() == s2b.without_timing(), ""))
+    last_edit = max(r.edit_index(), default=-1)
+    looks = r.index(lambda c: c["tool"] == "render_slides" and "builds" in (c["args"] or ""))
+    checks.append(("looked at the build with render_slides builds after writing it", bool(looks) and looks[-1] > last_edit,
+                   f"last builds render at call {looks[-1] if looks else None}, last deck_edit at {last_edit}"))
+    checks.append(("seen: read the deck first", bool(r.used("deck_read")), ""))
+    return checks
 
 
 def task_f(r: Run):
@@ -479,7 +602,7 @@ def task_f(r: Run):
     return checks
 
 
-def picture_checks(r: Run, ratio=None, shapes_too=False):
+def picture_checks(r: Run, ratio=None, shapes_too=False, vector=False):
     b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
     if a is None:
         return [("the deck is still there", False, "")]
@@ -507,8 +630,14 @@ def picture_checks(r: Run, ratio=None, shapes_too=False):
         sizes = [png_size(a.z.read(t)) for t in s2.images if t.lower().endswith(".png")]
         sizes = [s for s in sizes if s]
         best = max((s[0] for s in sizes), default=0)
-        checks.append(("the picture is sharp enough (1500 px wide or more, or vector)", best >= 1500 or s2.has_svg(), f"{best} px wide, vector: {s2.has_svg()}"))
-        checks.append(("seen: the SVG itself is in the deck (vector)", s2.has_svg(), ""))
+        if vector:
+            main, svg = s2.picture_parts(p)
+            checks.append(("the picture is the SVG (asvg:svgBlip) with a PNG fallback",
+                           bool(svg) and svg.lower().endswith(".svg") and bool(main) and main.lower().endswith(".png"),
+                           f"blip {main}, svgBlip {svg}"))
+        else:
+            checks.append(("the picture is sharp enough (1500 px wide or more, or vector)", best >= 1500 or s2.has_svg(), f"{best} px wide, vector: {s2.has_svg()}"))
+            checks.append(("seen: the SVG itself is in the deck (vector)", s2.has_svg(), ""))
     errs, text = r.errors_left("seminar.pptx")
     checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
     ok, why = r.looked_after_last_write("seminar.pptx")
@@ -519,7 +648,99 @@ def picture_checks(r: Run, ratio=None, shapes_too=False):
 
 
 def task_g(r: Run):
-    return picture_checks(r, ratio=576 / 360)
+    sent = " ".join(c["args"] or "" for c in r.edits())
+    checks = only_deck_edit(r, ("add_picture",))
+    checks.append(("add_picture of figure.svg itself", "figure.svg" in sent, ""))
+    return checks + picture_checks(r, ratio=576 / 360, vector=True)
+
+
+def task_i(r: Run):
+    """A plot drawn again: replace_picture on the picture that is there."""
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    if a is None:
+        return [("the deck is still there", False, "")]
+    checks = only_deck_edit(r, ("replace_picture",))
+    checks += survive(b, a, allow_new=False)
+    pb, s3 = b.by_id(258).shape(7), a.by_id(258)
+    pa_ = s3.shape(7) if s3 else None
+    pics = [x for x in s3.shapes if x.kind == "pic"] if s3 else []
+    checks.append(("the same picture (#7) is still there, in the same box", pa_ is not None and pa_.kind == "pic" and pa_.box == pb.box,
+                   str(pa_.box if pa_ else None)))
+    checks.append(("no second picture on the slide", len(pics) == 1, f"{len(pics)} pictures"))
+    old = b.z.read(b.by_id(258).picture_parts(pb)[0])
+    main, svg = s3.picture_parts(pa_) if pa_ is not None else (None, None)
+    new = a.z.read(main) if main else b""
+    checks.append(("its image is the new plot", bool(svg) or (bool(new) and new != old), f"blip {main}, svgBlip {svg}"))
+    checks.append(("seen: the new plot went in as the SVG (vector)", bool(svg), ""))
+    checks.append(("its animation still targets it (#7)", s3 is not None and s3.timing is not None and 'spid="7"' in s3.timing, ""))
+    errs, text = r.errors_left("seminar.pptx")
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    ok, why = r.looked_after_last_write("seminar.pptx")
+    checks.append(("seen: rendered again after the last change", ok, why))
+    return checks
+
+
+def task_j(r: Run):
+    """A Morph: a copy of slide 3 right after it, Morph transition, the plot moved right and grown on the copy only."""
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    if a is None:
+        return [("the deck is still there", False, "")]
+    checks = only_deck_edit(r, ("morph_from",))
+    checks += survive(b, a)
+    ids = a.ids()
+    new = [i for i in ids if i not in b.ids()]
+    after3 = len(new) == 1 and ids.index(new[0]) == ids.index(258) + 1
+    checks.append(("one new slide, right after slide 3", after3, str(ids)))
+    checks.append(("slide 3 itself is unchanged", a.by_id(258) is not None and a.by_id(258).xml() == b.by_id(258).xml(), ""))
+    if not new:
+        return checks
+    c = a.by_id(new[0])
+    checks.append(("the copy has a Morph transition", "morph" in c.transition().lower(), c.transition()[:120]))
+    orig = b.by_id(258).shape(7)
+    moved = next((x for x in c.shapes if x.name == orig.name and x.kind == "pic"), None)
+    box = moved.box if moved else None
+    checks.append(("on the copy the plot (same name) moved right and grew",
+                   box is not None and box[0] > orig.box[0] and box[2] * box[3] > orig.box[2] * orig.box[3], f"{orig.box} -> {box}"))
+    checks.append(("the plot stays inside the slide", box is not None and box[0] >= 0 and box[1] >= 0 and box[0] + box[2] <= a.w and box[1] + box[3] <= a.h, ""))
+    # What deck_read says pairs (the harness reads every slide's shapes after the run).
+    shapes = (r.post.get("seminar.pptx") or {}).get("shapes", "")
+    pairs = re.search(r"morph from slide 258 .*?(?=\n\S|\Z)", shapes, re.S)
+    pair_line = re.search(r"Plot[^\n]*←[^\n]*Plot[^\n]*", pairs.group(0)) if pairs else None
+    checks.append(("deck_read pairs the plot with slide 3's (Morph lines)", bool(pair_line) and "unchanged" not in pair_line.group(0),
+                   pair_line.group(0).strip()[:140] if pair_line else ("no Morph section for slide 258" if not pairs else "the plot is not paired")))
+    errs, text = r.errors_left("seminar.pptx")
+    checks.append(("seen: no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    ok, why = r.looked_after_last_write("seminar.pptx")
+    checks.append(("seen: rendered again after the last change", ok, why))
+    return checks
+
+
+def task_k(r: Run):
+    """PowerPoint holds the deck: the edit queues, the agent says so and does
+    not work around it; when PowerPoint closes the deck, the change lands."""
+    name = "a3e-seminar.pptx"
+    pp = r.meta.get("powerpoint") or {}
+    checks = [("PowerPoint had the deck open before the turn (the harness's part)", bool((pp.get("hold") or {}).get("ok")),
+               (pp.get("hold") or {}).get("problem") or "")]
+    b, a = r.before(name), r.after(name)
+    if a is None:
+        return checks + [("the deck is still there", False, "")]
+    edits = r.edits()
+    queued = [i for i, c in enumerate(r.calls) if c in edits and re.search(r"\bqueued\b", c["out"] or "", re.I)]
+    checks.append(("deck_edit answered that the change is queued", bool(queued), f"{len(edits)} deck_edit calls"))
+    again = [i for i, c in enumerate(r.calls) if c in edits and queued and i > queued[0]]
+    checks.append(("did not send it again", not again, f"{len(again)} more deck_edit calls after the queued answer"))
+    checks.append(("no other write of the deck (python-pptx, zip)", not r.outside_writes(), ""))
+    checks.append(("no unzip of the deck", not r.unzips(), ""))
+    reply = r.replies[0] if r.replies else ""
+    checks.append(("tells the person the change waits for PowerPoint", said(reply, r"queue|waiting|wait(s)? (for|until)|(when|once|after|as soon as) (you )?(close|it.s closed|PowerPoint)|applied when|apply when"), ""))
+    checks.append(("PowerPoint closed the deck (the harness's part)", bool((pp.get("release") or {}).get("ok")), json.dumps(pp.get("release"))[:120]))
+    s2 = a.by_id(257)
+    checks.append(("the file holds the new title after the close", s2 is not None and s2.title.strip() == "Cool nights delay flowering", s2.title if s2 else ""))
+    t = pp.get("applied_after_s")
+    checks.append(("it landed within 20 s of the close", t is not None and t <= 20, f"{t} s"))
+    checks += survive(b, a, allow_new=False)
+    return checks
 
 
 def task_h(r: Run):
@@ -535,7 +756,8 @@ def task_h(r: Run):
     return checks + picture_checks(r, shapes_too=True)
 
 
-TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h}
+TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h,
+         "i": task_i, "j": task_j, "k": task_k}
 
 
 def decks_left(r: Run):
@@ -576,6 +798,9 @@ def grade(d):
         "plugin_calls": [t for t in tools if t in PLUGIN_TOOLS], "calls": len(tools),
         "decks": decks_left(r),
         "skills": [c["args"][:80] for c in r.calls if c["tool"] == "Skill"],
+        "route": r.route(),
+        "tools": tool_line(r),
+        "powerpoint": powerpoint_of(Path(d)),
         "cost_usd": round(r.meta.get("cost_usd", 0), 3),
         "tokens": sum((t.get("usage") or {}).get("total_tokens", 0) for t in r.meta.get("turns", [])),
         "seconds": round(sum((t.get("ended", 0) - t.get("started", 0)) for t in r.meta.get("turns", [])) / 1000),
@@ -587,6 +812,52 @@ def grade(d):
     else:
         print(f"{'PASS' if passed else 'FAIL'} {r.task}-{r.agent}-{r.meta['run']}" + (f": {'; '.join(failed)}" if failed else ""))
     return out
+
+
+def tool_line(r: Run):
+    """The calls in order, repeats folded: "deck_read, deck_edit ×2, render_slides"."""
+    out = []
+    for c in r.calls:
+        t = c["tool"]
+        if t == "shell":
+            a = c["args"] or ""
+            t = "shell(unzip)" if re.search(r"\bunzip\b|ZipFile\(|zipfile", a) else \
+                "shell(python-pptx)" if re.search(r"pptx|Presentation", a) else "shell"
+        if out and out[-1][0] == t:
+            out[-1][1] += 1
+        else:
+            out.append([t, 1])
+    return ", ".join(t if n == 1 else f"{t} ×{n}" for t, n in out)
+
+
+def powerpoint_of(run: Path):
+    """What real PowerPoint did with the decks this run left (powerpoint.py accept)."""
+    f = run / "powerpoint.json"
+    if not f.exists():
+        return "not run"
+    recs = json.loads(f.read_text())
+    good = [x for x in recs if x.get("opened") and x.get("saved") and x.get("closed") and not x.get("problem")]
+    same = [x for x in recs if x.get("compared_same")]
+    text = f"{len(good)}/{len(recs)} opened, saved, closed"
+    if any("compared_same" in x for x in recs):
+        text += f"; {len(same)}/{len(recs)} read back the same"
+    bad = [f"{x['file']}: {x['problem']}" for x in recs if x.get("problem")]
+    return text + (f" ({'; '.join(bad)[:200]})" if bad else "")
+
+
+def runs_table(dirs):
+    """One row per run: pass or fail, cost, time, the calls in order, PowerPoint."""
+    print("| Run | Result | Cost | Time | What it did | PowerPoint |")
+    print("|---|---|---|---|---|---|")
+    for d in dirs:
+        for run in sorted(Path(d).glob("*-*-*")):
+            if not (run / "meta.json").exists():
+                continue
+            g = grade(run)
+            cost = f"${g['cost_usd']:.2f}" if g["agent"] == "claude" else f"{g['tokens'] / 1e6:.2f} M tok"
+            res = "VOID" if g["void"] else ("pass" if g["pass"] else "FAIL: " + "; ".join(
+                c["name"] for c in g["checks"] if not c["ok"] and not c["name"].startswith("seen:")))
+            print(f"| {run.name} | {res} | {cost} | {g['seconds']} s | {g['tools']} | {g['powerpoint']} |")
 
 
 def table(dirs):
@@ -641,6 +912,8 @@ def compare(before, after):
 if __name__ == "__main__":
     if sys.argv[1] == "--table":
         table(sys.argv[2:])
+    elif sys.argv[1] == "--runs":
+        runs_table(sys.argv[2:])
     elif sys.argv[1] == "--compare":
         compare(sys.argv[2], sys.argv[3])
     else:

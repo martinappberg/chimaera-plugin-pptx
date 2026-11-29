@@ -37,7 +37,8 @@ export const TASKS = {
     minutes: 8,
   },
   e: {
-    title: 'Asked to add animation',
+    // Since 0.3.0 the agent writes the build itself (deck_edit), and looks at it.
+    title: 'Bullets one by one',
     files: { 'seminar.pptx': 'decks/flowering.pptx' },
     turns: ['Make the bullets on slide 2 of seminar.pptx appear one by one.'],
     minutes: 8,
@@ -63,5 +64,29 @@ export const TASKS = {
       'Use the schematic-figure skill to draw a simple schematic of how a cool night delays flowering (cool night, more FLC, flowering later) and put it on slide 2 of seminar.pptx. A quick draft is fine (depth=draft).',
     ],
     minutes: 20,
+  },
+  i: {
+    title: 'A plot drawn again',
+    // Slide 3 holds an earlier drawing of the plot as a picture that fades in on click 1.
+    files: { 'seminar.pptx': 'decks/flowering-plot.pptx', 'figure.svg': 'decks/figure.svg' },
+    turns: ['I redrew the plot as figure.svg. Update it on slide 3 of seminar.pptx.'],
+    minutes: 10,
+  },
+  j: {
+    title: 'A Morph between two slides',
+    files: { 'seminar.pptx': 'decks/flowering-plot.pptx' },
+    turns: [
+      'In seminar.pptx, make a second version of slide 3 where the plot has moved to the right and grown, and morph between them.',
+    ],
+    minutes: 10,
+  },
+  k: {
+    title: 'An edit while PowerPoint has the deck open',
+    // The harness (powerpoint.py) opens the deck in real PowerPoint before the
+    // turn and closes it after; the workspace is made where PowerPoint may save.
+    files: { 'a3e-seminar.pptx': 'decks/flowering.pptx' },
+    powerpoint: { deck: 'a3e-seminar.pptx' },
+    turns: ['In a3e-seminar.pptx, change the title of slide 2 to "Cool nights delay flowering".'],
+    minutes: 8,
   },
 };
