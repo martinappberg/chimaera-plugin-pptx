@@ -12,12 +12,15 @@
 //!
 //! - `set_transition {transition}`: what `timing::transition_text` prints,
 //!   with or without its `transition:` head (`fade 0.7s`, `push dir=u 1s
-//!   after 3s`, `morph by-word 2s`, `other:checker 2s`), or `none`, which
-//!   removes the transition. Written: `fade`, `fade-black`, `push` and
-//!   `wipe` (each with `dir=l|r|u|d` or none), `cut`, `other:checker`,
-//!   `morph` (`by-object`, `by-word`, `by-char`), each with `after Ns`.
-//!   Refused: `no-click` and other `other:` elements (the corpus holds no
-//!   save of them).
+//!   after 3s`, `morph by-word 2s`, `checker 2s`), or `none`, which
+//!   removes the transition. Written: `fade`, `fade-black`, `cut`,
+//!   `cut-black`, `push` and `wipe` (each with `dir=l|r|u|d` or none),
+//!   `cover` and `pull` (`dir=l|r|u|d|lu|ru|ld|rd` or none), `split`
+//!   (`orient=vert`, `dir=in`, either or none), `randomBar` (`dir=vert` or
+//!   none), `zoom` (box: `dir=in` or none), `checker` (`other:checker`, the
+//!   old spelling, too), `morph` (`by-object`, `by-word`, `by-char`), each
+//!   with `after Ns`. Refused: `no-click`, the other named kinds and
+//!   `other:` elements (the corpus holds no save of them).
 //! - `add_effect {effect, at?}`: one effect as a step line writes it, with
 //!   its trigger in front: `click: fly-in from-left #5 ¶2 0.5s`, `with:
 //!   fade-in #7`, `after +0.2s: spin 90° #7 2s` (no trigger: `click`).
@@ -1494,6 +1497,10 @@ fn parse_transition(text: &str) -> Result<Option<Transition>, Fail> {
     Ok(tl.transition)
 }
 
+/// The transition kinds the writer has PowerPoint's save of.
+pub(crate) const WRITTEN_TRANSITIONS: &str =
+    "fade, fade-black, cut, cut-black, push, wipe, cover, pull, split, randomBar, zoom, checker, morph";
+
 fn transition_xml(t: &Transition, p: &str) -> Result<String, Fail> {
     if !t.advance_on_click {
         return Err(Fail::Bad(
@@ -1503,6 +1510,31 @@ fn transition_xml(t: &Transition, p: &str) -> Result<String, Fail> {
     if t.dur > timing::TEXT_TIME_MAX {
         return Err(Fail::Bad("a transition takes at most an hour".into()));
     }
+    // Kinds the corpus holds no save of are refused before their options.
+    match (t.kind.as_str(), t.element.as_deref()) {
+        ("other", Some(e)) => {
+            return Err(Fail::Bad(format!(
+                "the {e} transition can't be written yet: set it in PowerPoint's Transitions tab"
+            )))
+        }
+        ("other", None) => {
+            return Err(Fail::Bad(
+                "this transition can't be written yet: set it in PowerPoint's Transitions tab".into(),
+            ))
+        }
+        (k, _)
+            if timing::TRANSITION_KINDS.contains(&k)
+                && !WRITTEN_TRANSITIONS.split(", ").any(|w| w == k) =>
+        {
+            return Err(Fail::Bad(format!(
+                "the {k} transition can't be written yet (no corpus deck holds PowerPoint's save of it): set it in PowerPoint's Transitions tab, or write one of {WRITTEN_TRANSITIONS}"
+            )))
+        }
+        _ => {}
+    }
+    // The `dir` values PowerPoint saves for each kind (README, What
+    // PowerPoint does): absent is the element's default (push, wipe, cover
+    // and uncover from the left; split and box out; random bars across).
     let dir = match (t.kind.as_str(), t.dir.as_deref()) {
         (_, None) => String::new(),
         ("push" | "wipe", Some(d @ ("l" | "r" | "u" | "d"))) => format!(" dir=\"{d}\""),
@@ -1511,7 +1543,45 @@ fn transition_xml(t: &Transition, p: &str) -> Result<String, Fail> {
                 "dir={d}: push and wipe go dir=l, r, u or d"
             )))
         }
+        ("cover" | "pull", Some(d @ ("l" | "r" | "u" | "d" | "lu" | "ru" | "ld" | "rd"))) => {
+            format!(" dir=\"{d}\"")
+        }
+        ("cover" | "pull", Some(d)) => {
+            return Err(Fail::Bad(format!(
+                "dir={d}: cover and pull go dir=l, r, u, d, lu, ru, ld or rd"
+            )))
+        }
+        ("split" | "zoom", Some("in")) => " dir=\"in\"".to_string(),
+        ("split" | "zoom", Some(d)) => {
+            return Err(Fail::Bad(format!(
+                "dir={d}: {} goes dir=in, or no dir for out",
+                t.kind
+            )))
+        }
+        ("randomBar", Some("vert")) => " dir=\"vert\"".to_string(),
+        ("randomBar", Some(d)) => {
+            return Err(Fail::Bad(format!(
+                "dir={d}: randomBar goes dir=vert, or no dir for horizontal bars"
+            )))
+        }
+        // `p:checker` has `dir` (horz, vert), but no corpus deck holds
+        // PowerPoint's save of one with it.
+        ("checker", Some(d)) => {
+            return Err(Fail::Bad(format!(
+                "dir={d}: the corpus holds no save of a checker with a direction: write checker with no dir (across), or set its direction in PowerPoint's Transitions tab"
+            )))
+        }
         (k, Some(_)) => return Err(Fail::Bad(format!("{k} has no dir"))),
+    };
+    let orient = match (t.kind.as_str(), t.orient.as_deref()) {
+        (_, None) => String::new(),
+        ("split", Some("vert")) => " orient=\"vert\"".to_string(),
+        ("split", Some(o)) => {
+            return Err(Fail::Bad(format!(
+                "orient={o}: split goes orient=vert, or no orient for horizontal"
+            )))
+        }
+        (k, Some(_)) => return Err(Fail::Bad(format!("{k} has no orient"))),
     };
     let adv = t
         .advance_after
@@ -1527,28 +1597,34 @@ fn transition_xml(t: &Transition, p: &str) -> Result<String, Fail> {
             (p, "a:"),
         );
     }
-    // Each as transitions.pptx holds it (slide 2 fade, 3 fade through
-    // black, 4 and 5 push, 6 wipe, 7 cut, 8 checker).
+    // Each as the corpus holds it: transitions.pptx (slide 2 fade, 3 fade
+    // through black, 4 and 5 push, 6 wipe, 7 cut, 8 checker) and
+    // transition-kinds.pptx (2 cover, 3 uncover (pull), 4-7 split, 8 cut
+    // through black, 9 random bars, 10 and 11 box (zoom)). `orient` before
+    // `dir`, as PowerPoint wrote `p:split`.
     let el = match (t.kind.as_str(), t.element.as_deref()) {
         ("fade", _) => format!("<{p}fade/>"),
         ("fade-black", _) => format!("<{p}fade thruBlk=\"1\"/>"),
-        ("push", _) => format!("<{p}push{dir}/>"),
-        ("wipe", _) => format!("<{p}wipe{dir}/>"),
         ("cut", _) => format!("<{p}cut/>"),
-        ("other", Some("checker")) => format!("<{p}checker/>"),
-        ("other", Some(e)) => {
-            return Err(Fail::Bad(format!(
-                "the {e} transition can't be written yet: set it in PowerPoint's Transitions tab"
-            )))
+        ("cut-black", _) => format!("<{p}cut thruBlk=\"1\"/>"),
+        ("checker", _) => format!("<{p}checker/>"),
+        (k @ ("push" | "wipe" | "cover" | "pull" | "split" | "randomBar" | "zoom"), _) => {
+            format!("<{p}{k}{orient}{dir}/>")
         }
         (k, _) => {
             return Err(Fail::Bad(format!(
-                "transition {k} can't be written: fade, fade-black, push, wipe, cut, morph, other:checker, or none"
+                "transition {k} can't be written: {WRITTEN_TRANSITIONS}, or none"
             )))
         }
     };
+    // PowerPoint writes a transition of 1 s as `spd="slow"` alone, with no
+    // `p14:dur` and so no p14 Choice (transition-kinds.pptx).
     stencil::container(
-        stencil::TRANSITION,
+        if t.dur == 1000 {
+            stencil::TRANSITION_1S
+        } else {
+            stencil::TRANSITION
+        },
         &mut ids,
         &[
             ("DUR", dur.as_str()),

@@ -309,6 +309,9 @@ pub struct Shape {
     /// Its fill comes from its style (`p:style/a:fillRef`): the index and
     /// colour, so shapes sharing a style can be named together.
     pub style_fill: Option<StyleFill>,
+    /// Where its element starts in its part (bytes): ties it to its Morph
+    /// reading (`timing::morph::MorphShape::at`).
+    pub at: usize,
     /// What a person can change that the rest of the model does not show:
     /// what `deck_edit` checks before it overwrites a shape.
     pub guard: Guard,
@@ -391,16 +394,6 @@ impl Shape {
             _ => base.to_string(),
         }
     }
-
-    /// What Morph compares: the element, its geometry and a frame's content.
-    pub fn morph_kind(&self) -> String {
-        // A shape without a preset geometry draws as a rectangle.
-        let geom = match (self.elem, self.geom.as_deref()) {
-            ("sp", None) => "rect",
-            (_, g) => g.unwrap_or(""),
-        };
-        format!("{}:{geom}:{}", self.elem, self.frame.unwrap_or(""))
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -436,6 +429,8 @@ pub struct Slide {
     pub styles: Arc<Styles>,
     /// The state after each step, worked out once (`Slide::states`).
     pub states_cache: std::sync::OnceLock<Arc<Vec<timing::State>>>,
+    /// Its top-level shapes as Morph compares them (R34), or why not.
+    pub morph: timing::morph::Shapes,
 }
 
 /// A small owned XML element (DrawingML): the theme's styles, written into
@@ -728,6 +723,27 @@ fn rels(zip: &Zip, src: &dyn Source, part: &str) -> HashMap<String, (String, Str
         }
     }
     out
+}
+
+/// A part's relationships as Morph reads them (R34): id → target as
+/// written, external ones too; a repeated id keeps its last target.
+fn raw_rels(zip: &Zip, src: &dyn Source, part: &str) -> HashMap<String, String> {
+    let Ok(text) = zip.read_text(src, &rels_name(part)) else {
+        return HashMap::new();
+    };
+    let Ok(doc) = Document::parse(&text) else {
+        return HashMap::new();
+    };
+    doc.root_element()
+        .children()
+        .filter(|r| r.is_element() && r.tag_name().name() == "Relationship")
+        .map(|r| {
+            (
+                r.attribute("Id").unwrap_or("").to_string(),
+                r.attribute("Target").unwrap_or("").to_string(),
+            )
+        })
+        .collect()
 }
 
 fn rel_of_kind(rels: &HashMap<String, (String, String)>, kind: &str) -> Option<String> {
@@ -1158,6 +1174,7 @@ struct RawShape {
     /// `cells`, `format` and `crop`; `image` holds the blip's relationship
     /// id until the slide's relationships resolve it.
     guard: Guard,
+    at: usize,
 }
 
 /// A group's child space mapped into its parent's.
@@ -1301,6 +1318,7 @@ fn raw_shapes_in(
                 vert: None,
                 style_fill: None,
                 guard: Guard::default(),
+                at: n.range().start,
             });
             let inner = xfrm
                 .and_then(|x| {
@@ -1487,6 +1505,7 @@ fn raw_shapes_in(
                 None
             },
             guard: guard_of(n, elem, frame, body),
+            at: n.range().start,
         });
     }
 }
@@ -1847,20 +1866,41 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             unread: Some(why.to_string()),
             ..Slide::default()
         };
-        let Some(layout_part) = rel_of_kind(&srels, "slideLayout") else {
-            deck.slides.push(unread("it has no layout"));
-            continue;
-        };
         // R21: a part over 4 MiB isn't handed to the XML parser.
-        if zip
+        let too_large = zip
             .entries
             .iter()
             .find(|e| e.name == *slide_part)
-            .is_some_and(|e| e.size > timing::PART_MAX as u64)
-        {
+            .is_some_and(|e| e.size > timing::PART_MAX as u64);
+        let Some(layout_part) = rel_of_kind(&srels, "slideLayout") else {
+            let mut s = unread("it has no layout");
+            // Morph reads the slide's shapes all the same (R34), and skips
+            // it when it is hidden.
+            s.morph = timing::morph::Shapes::refused(if too_large {
+                "part-too-large"
+            } else {
+                "unreadable"
+            });
+            if !too_large {
+                if let Ok(t) = zip.read_text(src, slide_part) {
+                    if let Ok(doc) = Document::parse(&t) {
+                        let root = doc.root_element();
+                        s.hidden = matches!(root.attribute("show"), Some("0" | "false"));
+                        s.morph =
+                            timing::morph::Shapes::of(root, &t, &raw_rels(zip, src, slide_part));
+                    }
+                }
+            }
+            deck.slides.push(s);
+            release_morph(&mut deck.slides);
+            continue;
+        };
+        if too_large {
             let mut s = unread("its XML is over 4 MiB");
             s.timeline.skipped = Some("part-too-large");
+            s.morph = timing::morph::Shapes::refused("part-too-large");
             deck.slides.push(s);
+            release_morph(&mut deck.slides);
             continue;
         }
         if !layouts.contains_key(&layout_part) {
@@ -1932,6 +1972,8 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
         let sdoc = Document::parse(&stext).map_err(|e| format!("{slide_part}: {e}"))?;
         let hidden = matches!(sdoc.root_element().attribute("show"), Some("0" | "false"));
         let timeline = timing::parse_sized(sdoc.root_element(), stext.len());
+        let morph =
+            timing::morph::Shapes::of(sdoc.root_element(), &stext, &raw_rels(zip, src, slide_part));
         let slide_cid = slide_creation_id(sdoc.root_element());
         let (notes, notes_hash) = rel_of_kind(&srels, "notesSlide")
             .map(|p| notes_text(zip, src, &p))
@@ -2168,6 +2210,7 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                     }
                     g
                 },
+                at: s.at,
             });
         }
         deck.slides.push(Slide {
@@ -2191,9 +2234,72 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             },
             styles: theme.styles.clone(),
             states_cache: std::sync::OnceLock::new(),
+            morph,
         });
+        release_morph(&mut deck.slides);
+    }
+    // The last slide shown is no slide's "shown before" past the end.
+    if let Some(j) = deck.slides.iter().rposition(|s| !s.hidden) {
+        if !morph_needed(&deck.slides, j) {
+            if let Some(s) = deck.slides.get_mut(j) {
+                s.morph = timing::morph::Shapes::default();
+            }
+        }
     }
     Ok(deck)
+}
+
+fn is_morph(s: &Slide) -> bool {
+    s.timeline
+        .transition
+        .as_ref()
+        .is_some_and(|t| t.kind == "morph")
+}
+
+/// Whether slide `j`'s Morph shapes are read (R34): its transition is
+/// Morph, or it is shown and a Morph slide follows before the next slide
+/// shown (that one included).
+fn morph_needed(slides: &[Slide], j: usize) -> bool {
+    let Some(s) = slides.get(j) else {
+        return false;
+    };
+    if is_morph(s) {
+        return true;
+    }
+    if s.hidden {
+        return false;
+    }
+    for t in slides.iter().skip(j + 1) {
+        if is_morph(t) {
+            return true;
+        }
+        if !t.hidden {
+            break;
+        }
+    }
+    false
+}
+
+/// Called as each slide is read: keeps Morph's shapes (up to 500 a slide)
+/// only where a Morph compares them, so a deck holds them for its Morph
+/// slides, the slides shown before those, and the last slide shown.
+fn release_morph(slides: &mut [Slide]) {
+    let Some(i) = slides.len().checked_sub(1) else {
+        return;
+    };
+    let drop = match slides.get(i) {
+        Some(s) if s.hidden => Some(i),
+        // A slide shown: the slide shown before it is no later slide's.
+        Some(_) => slides
+            .get(..i)
+            .and_then(|b| b.iter().rposition(|s| !s.hidden)),
+        None => None,
+    };
+    if let Some(j) = drop.filter(|&j| !morph_needed(slides, j)) {
+        if let Some(s) = slides.get_mut(j) {
+            s.morph = timing::morph::Shapes::default();
+        }
+    }
 }
 
 /// The speaker notes: the notes slide's body placeholder, paragraph by

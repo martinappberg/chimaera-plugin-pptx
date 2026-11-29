@@ -117,8 +117,9 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
   Bullets one per click: one effect per paragraph (¶1, ¶2, …), each on its own
   click line. "at": "2.1" is click 2's first effect; "2" is the end of click 2;
   no "at" is a new click at the end. morph_from puts a copy of the slide right
-  behind it with a Morph transition: then move, resize or reword shapes on the
-  copy (set_box, set_text) and PowerPoint animates the difference. A "keep" line
+  behind it with a Morph transition: then move and resize shapes on the copy
+  (set_box) and PowerPoint animates the difference; a shape you will reword or
+  give another picture must be listed in "pair", or it fades. A "keep" line
   is an effect PowerPoint has and this tool does not write: leave the line as it
   is and the effect stays exactly as PowerPoint made it. When the tool says an
   effect can't be written yet, say so and give the steps in PowerPoint's
@@ -126,11 +127,13 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
   render_slides {path, builds: "<slide>"} and LOOK at every click (the answer of
   every animation change ends with that call, ready to send).
 - A plot that was drawn again: replace_picture, never delete and add. The picture
-  keeps its place, size, crop, animation and Morph pairing.
+  keeps its place, size, crop and animation; across a Morph the new image pairs
+  only by a !! name on both slides (rename).
 - Do only what was asked. Don't reorder slides, reword text or restyle a chart
   along the way: say what else you noticed and let the person decide. Change a
-  shape's text or box; don't delete it and make a new one (its animation and its
-  Morph pairing go by its id and name).
+  shape's text or box; don't delete it and make a new one (its animation goes by
+  its id). Across a Morph, move and resize freely; to reword a shape or change its
+  picture, list it in morph_from's pair (or give both the same !! name with rename).
 - The person's edits always stand. When deck_read, render_slides, check_deck or
   deck_edit starts with "Changed since your last look (… ago), by you or someone
   else", any of those changes you did not make yourself are the person's edits

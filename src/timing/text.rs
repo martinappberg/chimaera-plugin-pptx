@@ -338,6 +338,9 @@ pub fn transition_text(t: &Transition) -> String {
     if let Some(d) = t.dir.as_deref().filter(|d| plain(d)) {
         s.push_str(&format!(" dir={d}"));
     }
+    if let Some(o) = t.orient.as_deref().filter(|o| plain(o)) {
+        s.push_str(&format!(" orient={o}"));
+    }
     if let Some(m) = &t.morph {
         s.push_str(match m.as_str() {
             "byWord" => " by-word",
@@ -909,6 +912,7 @@ fn parse_transition(t: &mut Toks) -> Result<Transition, String> {
         kind: String::new(),
         element: None,
         dir: None,
+        orient: None,
         dur: 0,
         advance_after: None,
         advance_on_click: true,
@@ -917,6 +921,14 @@ fn parse_transition(t: &mut Toks) -> Result<Transition, String> {
     let kind = t.word().ok_or("transition: which?")?.to_string();
     t.next();
     match kind.split_once(':') {
+        // Before R14 named it, the writer took checkerboard as
+        // `other:checker`: that text still reads as `checker`. No other
+        // kind was written so; its options would be dropped, so say its
+        // name instead.
+        Some(("other", "checker")) => tr.kind = "checker".into(),
+        Some(("other", e)) if TRANSITION_KINDS.contains(&e) => {
+            return Err(format!("transition {kind}: write {e}, the name it has now"))
+        }
         Some(("other", e)) if !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()) => {
             tr.kind = "other".into();
             tr.element = Some(e.to_string());
@@ -924,10 +936,11 @@ fn parse_transition(t: &mut Toks) -> Result<Transition, String> {
         Some(_) => return Err(format!("transition {kind}: only other takes :element")),
         None => tr.kind = kind.clone(),
     }
-    if !matches!(
+    if !(matches!(
         tr.kind.as_str(),
-        "none" | "fade" | "fade-black" | "push" | "wipe" | "cut" | "morph" | "other"
-    ) {
+        "none" | "fade" | "fade-black" | "cut" | "cut-black" | "morph" | "other"
+    ) || TRANSITION_KINDS.contains(&tr.kind.as_str()))
+    {
         return Err(format!("transition {kind}: not one Chimaera knows"));
     }
     let mut seen: HashSet<&'static str> = HashSet::new();
@@ -978,6 +991,14 @@ fn parse_transition(t: &mut Toks) -> Result<Transition, String> {
                     return Err(format!("{w}: dir=l, r, u, d …"));
                 }
                 tr.dir = Some(d.to_string());
+            }
+            w if w.starts_with("orient=") => {
+                once("orient")?;
+                let o = &w[7..];
+                if o.is_empty() || o.len() > 16 || !o.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    return Err(format!("{w}: orient=horz or vert"));
+                }
+                tr.orient = Some(o.to_string());
             }
             w if w.ends_with('s') && !w.starts_with('-') => {
                 once("duration")?;
