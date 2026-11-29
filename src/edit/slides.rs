@@ -906,18 +906,83 @@ fn copy_ct_missing(pkg: &Pkg, part: &str) -> Result<bool, String> {
     Ok(content_type_of(pkg, part)?.is_none())
 }
 
-/// A slide's animation and transition in words, from its XML: `its
-/// animation (3 clicks) and its fade transition`; None when it has
-/// neither.
-fn animation_words(xml: &str) -> Option<String> {
-    let doc = roxmltree::Document::parse(xml).ok()?;
+/// A slide's animation as the timeline reader sees it: its words, and why
+/// its timing could not be read when it has one the reader skipped.
+struct Anim {
+    words: Option<String>,
+    /// `timing::skipped_reason`'s words, when the slide has a `p:timing`
+    /// (or is too large to tell) that the reader did not read.
+    unread: Option<&'static str>,
+}
+
+fn anim_of(xml: &str) -> Anim {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return Anim {
+            words: None,
+            unread: Some(timing::skipped_reason("unreadable")),
+        };
+    };
     let tl = timing::parse_sized(doc.root_element(), xml.len());
+    let unread = tl
+        .skipped
+        .filter(|code| *code == "part-too-large" || !timing_spans(doc.root_element()).is_empty())
+        .map(timing::skipped_reason);
+    Anim {
+        words: animation_words(&tl),
+        unread,
+    }
+}
+
+/// The spans of the slide's own `p:timing`: the element, or the
+/// `mc:AlternateContent` that holds one in a branch.
+fn timing_spans(sld: Node) -> Vec<std::ops::Range<usize>> {
+    let is_timing =
+        |n: &Node| n.tag_name().name() == "timing" && n.tag_name().namespace() == Some(NS_P);
+    sld.children()
+        .filter(|c| c.is_element())
+        .filter(|c| {
+            is_timing(c)
+                || (c.tag_name().name() == "AlternateContent"
+                    && c.children()
+                        .filter(|b| b.is_element())
+                        .any(|b| b.children().any(|t| is_timing(&t))))
+        })
+        .map(|c| c.range())
+        .collect()
+}
+
+/// The slide's XML without its `p:timing`, by a splice.
+fn drop_timing(name: &str, xml: &str) -> Result<String, Fail> {
+    let doc = parse(name, xml).map_err(Fail::Bad)?;
+    let cuts = timing_spans(doc.root_element())
+        .into_iter()
+        .map(|r| Splice::new(r, ""))
+        .collect();
+    splice(xml, cuts).map_err(Fail::Bad)
+}
+
+/// A slide's animation and transition in words: `its animation (3 clicks)
+/// and its fade transition`; None when it has neither.
+fn animation_words(tl: &timing::Timeline) -> Option<String> {
     let anim = tl.is_animated().then(|| {
+        let main = tl.steps.iter().any(|s| !s.is_empty());
+        let shape = !tl.interactive.is_empty();
         let n = tl.clicks();
-        match n {
-            0 => "its animation (no clicks: it plays by itself)".to_string(),
-            1 => "its animation (1 click)".to_string(),
-            n => format!("its animation ({n} clicks)"),
+        match (main, n, shape) {
+            (false, _, true) => "its animation (a shape on it plays it when clicked)".to_string(),
+            (_, 0, false) => "its animation (no clicks: it plays by itself)".to_string(),
+            (_, 0, true) => {
+                "its animation (no clicks: it plays by itself, and a shape on it plays more when clicked)"
+                    .to_string()
+            }
+            (_, 1, false) => "its animation (1 click)".to_string(),
+            (_, 1, true) => {
+                "its animation (1 click, and a shape on it plays more when clicked)".to_string()
+            }
+            (_, n, false) => format!("its animation ({n} clicks)"),
+            (_, n, true) => {
+                format!("its animation ({n} clicks, and a shape on it plays more when clicked)")
+            }
         }
     });
     let trans = tl
@@ -946,16 +1011,18 @@ pub fn duplicate_slide(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
         _ => return Err(Fail::Bad("keep_animation: true or false".into())),
     };
     let w = where_arg(cx, a, "after", Some(Where::After(src)))?;
-    let (_, sxml) = cx.slide_xml(src)?;
-    let anim = animation_words(&sxml);
-    // Without animation: the copy's XML with no transition and no timeline,
-    // through the timeline writer.
-    let copy_xml = match (&anim, keep) {
-        (Some(_), false) => {
-            let at = slide_at(cx.pkg, src)?;
+    let (at, sxml) = cx.slide_xml(src)?;
+    let Anim {
+        words: anim,
+        unread,
+    } = anim_of(&sxml);
+    // Without animation: the copy's XML with no transition (the timeline
+    // writer) and no `p:timing` at all (a splice: the timeline writer keeps
+    // on-shape-click sequences, and a timing it could not read is gone too).
+    let copy_xml = match (anim.is_some() || unread.is_some(), keep) {
+        (true, false) => {
             let x = crate::timing_write::set_transition(&sxml, "none", None)?.xml;
-            let infos = super::shape_infos(&at.part, &x)?;
-            Some(crate::timing_write::set_timeline(&x, &infos, "", None)?.xml)
+            Some(drop_timing(&at.part, &x)?)
         }
         _ => None,
     };
@@ -972,6 +1039,15 @@ pub fn duplicate_slide(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
         (Some(an), false) => line.push_str(&format!(
             " without {} (keep_animation: false)",
             an.replace("its ", "the source's ")
+        )),
+        (None, _) => {}
+    }
+    match (unread, keep) {
+        (Some(why), true) => line.push_str(&format!(
+            "; the source's animation could not be read ({why}), so it was copied as it is (keep_animation: false makes a copy without it)"
+        )),
+        (Some(why), false) => line.push_str(&format!(
+            "; the source's animation could not be read ({why}); the copy has none (keep_animation: false)"
         )),
         (None, _) => {}
     }
