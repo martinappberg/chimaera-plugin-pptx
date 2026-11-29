@@ -745,7 +745,7 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     // gives a `p:graphicFrame` empty content, so tables pair whatever their
     // cells say (`m6` 3) and a cell's words never change a pair.
     let (watch, what) = match cell {
-        None => match super::morph_whose(cx, t.r.slide, &s, "words") {
+        None => match super::morph_whose(cx, t.r.slide, s, "words") {
             Some((id, name, what)) => (super::morph_watch(cx, t.r.slide, id, &name), what),
             None => (None, String::new()),
         },
