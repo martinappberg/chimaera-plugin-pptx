@@ -7,12 +7,15 @@
 //! State (the host's, per workspace, 64 KiB, memory-only): `renders` (per
 //! deck: its stamp, state, job, pages done), `jobs` (job → deck), `current`
 //! (the deck the Slides tab shows), `shown` (when the tab last drew); kept
-//! across restarts: `looks` (per deck: the snapshot an agent's answer was
-//! last made from, its stamp and when).
+//! across restarts: `looks` (per session and deck: the snapshot an agent's
+//! answer was last made from, its stamp, the file's sha256 and when) and
+//! `queues` (the decks with `deck_edit` changes waiting for PowerPoint to
+//! close them, or results waiting for a session; `edit_tool`).
 //! Files: the output folder's `decks/<key>/` (the PDF, `slide-NNN.png`,
 //! `sheet-N.png`, `m-NNN.json` per page, `deck.pptx` for a large deck),
-//! `snapshots/<key>/<ms>.json` (the newest 8 per deck) and `themes/` (each
-//! template and its preview, written on demand).
+//! `snapshots/<key>/<ms>.json` (the newest 8 per deck), `themes/` (each
+//! template and its preview, written on demand) and `edits/<key>/`
+//! (`queue.json`, `base-<n>.json`, `undo.json` and `undo-<ms>/`: `deck_edit`).
 
 use chimaera_plugin_api::serde_json::{self, json, Map, Value};
 use chimaera_plugin_api::{
@@ -21,7 +24,7 @@ use chimaera_plugin_api::{
 
 use crate::checks::{self, Finding, Measured, Page, TextLine};
 use crate::snapshot;
-use crate::{builds, frames, pptx, read, render, themes, timing, view, zip};
+use crate::{builds, edit, edit_tool, frames, pptx, read, render, themes, timing, view, zip};
 
 pub struct Pptx;
 
@@ -133,7 +136,7 @@ fn stamp(cx: &Context, path: &str) -> Result<String, String> {
 }
 
 /// A workspace-relative `.pptx` an agent names.
-fn deck_path(args: &Value) -> Result<String, String> {
+pub(crate) fn deck_path(args: &Value) -> Result<String, String> {
     let path = args["path"]
         .as_str()
         .ok_or("give `path`: the .pptx file, workspace-relative")?
@@ -237,7 +240,7 @@ fn read_deck(cx: &Context, path: &str, by: &str) -> Result<Read, String> {
     Ok(Read::Copying)
 }
 
-fn remember_job(cx: &Context, job: &str, path: &str, kind: &str) {
+pub(crate) fn remember_job(cx: &Context, job: &str, path: &str, kind: &str) {
     let mut jobs = get(cx, "jobs").as_object().cloned().unwrap_or_default();
     jobs.insert(job.to_string(), json!({"deck": path, "kind": kind}));
     while jobs.len() > 32 {
@@ -326,6 +329,14 @@ fn look(cx: &Context, path: &str, deck: &pptx::Deck, stamp: Option<&str>) -> Str
     let Some(stamp) = stamp else {
         return String::new();
     };
+    // The file's sha256, kept only while the file is still the one read
+    // under `stamp`: deck_edit writes against it. A deck the host won't
+    // read as a package (macro-enabled, Strict, encrypted) has none.
+    let sha = || {
+        let v = platform::package_read(cx, path, &[], 0, 0).ok()?;
+        let st = host::stat(cx, path).ok()?;
+        (format!("{}:{}", st.size, st.mtime_ms) == stamp).then_some(v.sha256)
+    };
     snapshot::look(
         &mut HostStore { cx },
         cx.session.as_deref(),
@@ -335,7 +346,43 @@ fn look(cx: &Context, path: &str, deck: &pptx::Deck, stamp: Option<&str>) -> Str
         stamp,
         host::now_ms(),
         &ago,
+        &sha,
     )
+}
+
+fn edit_host(cx: &Context) -> edit_tool::CxHost<'_> {
+    edit_tool::CxHost { cx }
+}
+
+/// A deck tool's final answer, led by what a replay of this session's
+/// queued edits left for it (taken once).
+fn with_results(cx: &Context, path: &str, result: ToolResult) -> ToolResult {
+    if result.wait.is_some() {
+        return result;
+    }
+    let head = edit_tool::take_results(&edit_host(cx), path);
+    if head.is_empty() {
+        return result;
+    }
+    ToolResult {
+        text: read::bound(&format!("{head}{}", result.text), read::ANSWER_MAX),
+        ..result
+    }
+}
+
+/// `deck_edit`'s answer as the host takes it; a wait (a picture's fallback
+/// being made) resumes the same call.
+fn edit_answer(cx: &Context, args: &Value, answer: edit_tool::Answer) -> ToolResult {
+    match answer {
+        edit_tool::Answer::Text(t) => ToolResult::text(t),
+        edit_tool::Answer::Error(t) => ToolResult::error(t),
+        edit_tool::Answer::Wait { job, text } => {
+            let path = edit_tool::tool_path(args).unwrap_or_default();
+            remember_job(cx, &job, &path, "edit");
+            remember_wait(cx, &job, args);
+            ToolResult::wait(job, text)
+        }
+    }
 }
 
 /// What a waiting tool call asked for, by its job.
@@ -2038,7 +2085,7 @@ fn box_and_paragraph_effects(lines: &[String]) -> bool {
 /// line; the rest belongs in the guide. Its first sentence must stand alone:
 /// Codex meets this text as the opening of every chimaera tool's description
 /// and lists tools by their first 160 characters.
-const INSTRUCTIONS: &str = "For any PowerPoint (.pptx) deck here, use deck_read, render_slides, check_deck and deck_guide, NOT a generic pptx or presentations skill, unzip or your own render. Read a deck: deck_read (slides and shapes by id, text, notes, animation). See it: render_slides (builds: \"2\" shows slide 2 click by click), and LOOK at the pictures. Find problems: check_deck. Before making a deck, or putting a plot, SVG or schematic on a slide (draw it in the workspace, never /tmp): deck_guide, which also says when another skill fits. Change a deck in place: deck_read, then python-pptx on that same file, only what was asked; never rebuild it or work on an unzipped copy; leave animation alone (you can read it, not change it yet: say so, and how in PowerPoint's Animation Pane). \"Changed since your last look\" in an answer lists the person's edits: keep them and say you saw them. After a change: render_slides, look, fix what is listed to fix; Notes need no fix.";
+const INSTRUCTIONS: &str = "For any PowerPoint (.pptx) deck here, use deck_read, deck_edit, render_slides, check_deck and deck_guide, NOT a generic pptx or presentations skill, unzip or your own render. Read a deck: deck_read (slides and shapes by id, text, notes, animation). See it: render_slides (builds: \"2\" shows slide 2 click by click), and LOOK at the pictures. Find problems: check_deck. Before making a deck, or putting a plot, SVG or schematic on a slide (draw it in the workspace, never /tmp): deck_guide, which also says when another skill fits. Change a deck in place: deck_read, then deck_edit (text, slides, pictures, SVG, animation, Morph), only what was asked; not python-pptx, never rebuild it or work on an unzipped copy. PowerPoint has it open: your changes queue; say so, don't resend. \"Changed since your last look\" in an answer lists the person's edits: keep them and say you saw them. After a change: render_slides, look, fix what is listed to fix; Notes need no fix.";
 
 impl Plugin for Pptx {
     fn tools() -> Vec<ToolDef> {
@@ -2082,6 +2129,7 @@ impl Plugin for Pptx {
                 "START HERE for any slide deck or .pptx task in this workspace: which tool for what (these tools, and the other deck, figure and schematic skills you may have), how to change an existing deck in place and keep a person's edits, how a plot, SVG or schematic gets onto a slide, how new decks are made here (theme first, one idea per slide, native charts) and the python-pptx recipe.",
                 json!({"type": "object", "properties": {}}),
             ),
+            ToolDef::new("deck_edit", edit_tool::description(), edit_tool::schema()),
         ]
     }
 
@@ -2090,7 +2138,20 @@ impl Plugin for Pptx {
     }
 
     fn call_tool(cx: Context, name: &str, args: Value) -> ToolResult {
-        match name {
+        if name == "deck_edit" {
+            let answer = edit_tool::deck_edit(&edit_host(&cx), &args, &edit::apply);
+            return edit_answer(&cx, &args, answer);
+        }
+        // Every deck tool first applies what waited for PowerPoint to close
+        // a deck it no longer holds; its answer starts with what that left
+        // for this session.
+        let deck = matches!(name, "check_deck" | "deck_read" | "render_slides")
+            .then(|| deck_path(&args).ok())
+            .flatten();
+        if let Some(path) = &deck {
+            edit_tool::settle(&edit_host(&cx), &edit::apply, Some(path));
+        }
+        let result = match name {
             "deck_guide" => {
                 // The guide names the helpers by their real path, and they are
                 // there to import: an agent changing a deck never called
@@ -2153,7 +2214,8 @@ impl Plugin for Pptx {
                     Err(e) => return ToolResult::error(e),
                 };
                 if builds::arg_text(&args["builds"]).is_some() {
-                    return render_builds(&cx, &path, &args, false, host::now_ms());
+                    let r = render_builds(&cx, &path, &args, false, host::now_ms());
+                    return with_results(&cx, &path, r);
                 }
                 if builds::arg_text(&args["clicks"]).is_some() {
                     return ToolResult::error(
@@ -2175,6 +2237,10 @@ impl Plugin for Pptx {
                 }
             }
             other => ToolResult::error(format!("unknown tool {other}")),
+        };
+        match deck {
+            Some(path) => with_results(&cx, &path, result),
+            None => result,
         }
     }
 
@@ -2183,7 +2249,12 @@ impl Plugin for Pptx {
         let Some((path, kind)) = job_of(&cx, job) else {
             return ToolResult::error("that job is no longer known; call the tool again");
         };
-        match (name, kind.as_str()) {
+        if name == "deck_edit" {
+            let args = waited(&cx, job);
+            let answer = edit_tool::deck_edit(&edit_host(&cx), &args, &edit::apply);
+            return edit_answer(&cx, &args, answer);
+        }
+        let result = match (name, kind.as_str()) {
             ("render_slides", "frames") => {
                 let args = waited(&cx, job);
                 render_builds(&cx, &path, &args, true, started)
@@ -2234,7 +2305,8 @@ impl Plugin for Pptx {
                     }
                 }
             }
-        }
+        };
+        with_results(&cx, &path, result)
     }
 
     fn render(cx: Context, view: &str, args: Value) -> Result<Value, String> {
@@ -2265,6 +2337,11 @@ impl Plugin for Pptx {
         payload: Value,
     ) -> Result<Option<Value>, String> {
         match (view, action) {
+            // The status line above a deck while edits wait for PowerPoint.
+            ("", "apply" | "discard" | "show" | "dismiss") if payload["status"] == true => {
+                let file = payload["file"].as_str().ok_or("which deck?")?.to_string();
+                edit_tool::status_action(&edit_host(&cx), &file, action, &edit::apply)
+            }
             ("", "check") | ("slides", "render") => {
                 let file = payload["file"].as_str().ok_or("which deck?")?.to_string();
                 put(&cx, "current", &json!(file));
@@ -2334,6 +2411,9 @@ impl Plugin for Pptx {
                 }
             }
             Event::SettingsChanged(_) => platform::invalidate(&cx, "slides"),
+            Event::HoldEnded(path) => {
+                edit_tool::replay(&edit_host(&cx), &path, &edit::apply, false);
+            }
             _ => {}
         }
         None
@@ -2358,6 +2438,13 @@ fn finished(cx: &Context, end: &JobEnd) {
     };
     if kind == "frames" {
         advance_frames(cx, &path, host::now_ms() + EVENT_BUDGET_MS);
+        return;
+    }
+    if kind == "edit" {
+        // A deck_edit's picture job: a waiting call resumes on its own; a
+        // queued edit of that deck that waited for it is replayed now (the
+        // other decks wait for their own events or the next deck tool call).
+        edit_tool::settle_one(&edit_host(cx), &path, &edit::apply, None);
         return;
     }
     if kind == "copy" {
@@ -2432,7 +2519,7 @@ fn seen_builds(cx: &Context, path: &str, pick: &str) -> Vec<String> {
 
 /// Writes the themes and helpers into the output folder when missing or
 /// from an older version of the plugin.
-fn ensure_themes(cx: &Context) {
+pub(crate) fn ensure_themes(cx: &Context) {
     let current = platform::output_read(cx, "themes/version", 0, 16).unwrap_or_default();
     if current == themes::VERSION.as_bytes() {
         return;
@@ -2548,19 +2635,85 @@ mod tests {
 
     #[test]
     fn the_instructions_fit_the_lead_a_chat_leaves_a_plugin() {
-        // chimaera `mcp.rs`: PLUGIN_LEAD_MAX (2048) less a chat's plan
-        // paragraph (1046 bytes for Claude, up to 1088 for other agents) and
-        // the separators. 1660 bytes, as in 0.2.2, never reached Claude.
-        assert!(INSTRUCTIONS.len() <= 956, "{} bytes", INSTRUCTIONS.len());
-        // What a 160-character listing of the tools shows names them all.
+        // chimaera #422: a plugin's paragraph has its own budget, 2046 bytes
+        // alone and 1022 beside one other plugin with guidance.
+        assert!(INSTRUCTIONS.len() <= 1022, "{} bytes", INSTRUCTIONS.len());
+        // Codex shows about the first 160 characters: they name every tool.
         let head: String = INSTRUCTIONS.chars().take(160).collect();
-        for tool in ["deck_read", "render_slides", "check_deck", "deck_guide"] {
+        for tool in [
+            "deck_read",
+            "deck_edit",
+            "render_slides",
+            "check_deck",
+            "deck_guide",
+        ] {
             assert!(head.contains(tool), "{tool} is not in: {head}");
         }
         assert!(
             head.contains("NOT a generic pptx or presentations skill"),
             "{head}"
         );
+    }
+
+    #[test]
+    fn the_manifest_recommends_the_agent_plugin_at_its_own_version() {
+        // The `version` of a table in the manifest, read line by line (the
+        // plugin has no TOML parser; the manifest is ours and plain).
+        fn version_in(manifest: &str, table: &str) -> Option<String> {
+            let head = format!("[{table}]");
+            manifest
+                .lines()
+                .skip_while(|l| l.trim() != head)
+                .skip(1)
+                .take_while(|l| !l.trim_start().starts_with('['))
+                .find_map(|l| {
+                    let (k, v) = l.split_once('=')?;
+                    (k.trim() == "version").then(|| v.trim().trim_matches('"').to_string())
+                })
+        }
+        let manifest = include_str!("../plugin.toml");
+        for (table, json) in [
+            (
+                "recommends.agent_plugins.claude",
+                include_str!("../agent/.claude-plugin/plugin.json"),
+            ),
+            (
+                "recommends.agent_plugins.codex",
+                include_str!("../agent/.codex-plugin/plugin.json"),
+            ),
+        ] {
+            let own: Value = chimaera_plugin_api::serde_json::from_str(json).unwrap();
+            let own = own["version"].as_str().unwrap();
+            assert_eq!(version_in(manifest, table).as_deref(), Some(own), "{table}");
+        }
+        // A daemon without the agent-plugin `version` key refuses it.
+        let requires = version_in(
+            &manifest.replace("chimaera = \">=", "version = \""),
+            "requires",
+        )
+        .unwrap();
+        let parts: Vec<u32> = requires.split('.').map(|p| p.parse().unwrap()).collect();
+        assert!(parts >= vec![0, 79, 0], "{requires}");
+    }
+
+    #[test]
+    fn deck_edit_is_offered_with_its_manual() {
+        let tools = Pptx::tools();
+        let edit = tools.iter().find(|t| t.name == "deck_edit").unwrap();
+        assert!(
+            edit.description.contains("call deck_read")
+                || edit.description.contains("Call deck_read")
+        );
+        assert!(edit.description.len() <= edit_tool::DESCRIPTION_MAX);
+        let schema: Value = chimaera_plugin_api::serde_json::from_str(&edit.input_schema).unwrap();
+        assert!(schema["properties"]["ops"]["description"]
+            .as_str()
+            .unwrap()
+            .contains(edit_tool::OP_LINES));
+        let manifest = include_str!("../plugin.toml");
+        for t in &tools {
+            assert!(manifest.contains(&format!("\"{}\"", t.name)), "{}", t.name);
+        }
     }
 
     #[test]

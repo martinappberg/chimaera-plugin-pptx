@@ -108,8 +108,8 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chimaera-plugin-api"
-version = "0.2.0"
-source = "git+https://github.com/martinappberg/chimaera.git?rev=a31a8f4e5f625a299ddcac7721b734c7ee65f8b9#a31a8f4e5f625a299ddcac7721b734c7ee65f8b9"
+version = "0.5.0"
+source = "git+https://github.com/martinappberg/chimaera.git?rev=eae1583b9d56e5730fe67d2dbe87049cd8d6e576#eae1583b9d56e5730fe67d2dbe87049cd8d6e576"
 dependencies = [
  "serde",
  "serde_json",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "chimaera-plugin-pptx"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "chimaera-plugin-api",
  "hayro",

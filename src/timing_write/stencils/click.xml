@@ -1,0 +1,2 @@
+<!-- recorded from entrances.pptx slide 1: one click group (cTn id 3) -->
+<p:par><p:cTn id="{ID}" fill="hold"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:childTnLst>{BODY}</p:childTnLst></p:cTn></p:par>

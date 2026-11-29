@@ -1,0 +1,2 @@
+<!-- recorded from exits-emphasis.pptx slide 2, effect 1 (#2, emph/6/0, 2000 ms); the same in 8 more -->
+<p:par><p:cTn id="{ID}" presetID="6" presetClass="emph" presetSubtype="0" fill="hold" grpId="{GRP}" nodeType="{NODE}"><p:stCondLst><p:cond delay="{DELAY}"/></p:stCondLst><p:childTnLst><p:animScale><p:cBhvr><p:cTn id="{ID}" dur="{D}" fill="hold"/><p:tgtEl>{TGT}</p:tgtEl></p:cBhvr><p:by x="{SX}" y="{SY}"/></p:animScale></p:childTnLst></p:cTn></p:par>

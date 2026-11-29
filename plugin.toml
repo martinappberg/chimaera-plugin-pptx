@@ -1,21 +1,29 @@
 id = "pptx"
 name = "PowerPoint"
-version = "0.2.4"
-summary = "Agents see their slides, build on curated themes, and fix what the deck checker finds."
-description = "Gives every agent in the workspace eyes for .pptx decks: render_slides turns slides into pictures the agent sees in the same answer (with builds, a slide click by click, with what emphasis holds after each click: grown, turned, transparent, recoloured), check_deck finds text overflowing its box, shapes off the slide, fonts the deck doesn't embed, low contrast and inconsistent type, and eight curated themes (Academic, Journal, Classic, Editorial, Business, Minimal, Dark, Contrast), the user's own template, or a theme made from their description, with a guide, teach building from a theme's layouts instead of free text boxes. deck_read reads an existing deck precisely, by the ids PowerPoint keeps: slides, shapes, notes, transitions, Morph pairs and each slide's animation timeline with what emphasis holds after each click, and tells the agent what changed in the file since it last looked, so a person's edits in PowerPoint are kept. Check on any .pptx opens its rendered slides beside their problems. Pictures come from LibreOffice, the one program it runs: the one your terminals have (a module counts), or the macOS app; renders stay in the plugin's own folder, never in your project."
+version = "0.3.0"
+summary = "Agents see their slides, change decks in place without overwriting a person's edits, build on curated themes, and fix what the deck checker finds."
+description = "Gives every agent in the workspace eyes for .pptx decks: render_slides turns slides into pictures the agent sees in the same answer (with builds, a slide click by click, with what emphasis holds after each click: grown, turned, transparent, recoloured), check_deck finds text overflowing its box, shapes off the slide, fonts the deck doesn't embed, low contrast and inconsistent type, and eight curated themes (Academic, Journal, Classic, Editorial, Business, Minimal, Dark, Contrast), the user's own template, or a theme made from their description, with a guide, teach building from a theme's layouts instead of free text boxes. deck_read reads an existing deck precisely, by the ids PowerPoint keeps: slides, shapes, notes, transitions, Morph pairs and each slide's animation timeline with what emphasis holds after each click, and tells the agent what changed in the file since it last looked, so a person's edits in PowerPoint are kept. deck_edit changes a deck in place by small operations addressed by those ids: slides, text, pictures and SVG, tables, animation timelines, transitions and Morph. Every write is checked against the file on disk, a person's edits are never overwritten and are reported to the agent, and while PowerPoint has the deck open the changes queue and apply when it closes. Check on any .pptx opens its rendered slides beside their problems. Pictures come from LibreOffice, the one program it runs: the one your terminals have (a module counts), or the macOS app; renders stay in the plugin's own folder, never in your project."
 homepage = "https://github.com/martinappberg/chimaera-plugin-pptx"
-api = "0.2"
+api = "0.5"
+
+[requires]
+# The first release with both plugin API 0.5 (v0.78.0) and the agent-plugin
+# `version` key below (chimaera #422, unreleased when this was written and
+# expected as v0.79.0: confirm the number on the releases page before this
+# plugin is released). A daemon without #422 refuses that key.
+chimaera = ">=0.79.0"
 
 [access]
 files = "read"
+writes = ["*.pptx"]
 
 [provides]
-mcp_tools = ["render_slides", "check_deck", "deck_read", "deck_themes", "deck_guide"]
-events = ["file-changed", "job-finished", "settings-changed"]
+mcp_tools = ["render_slides", "check_deck", "deck_read", "deck_edit", "deck_themes", "deck_guide"]
+events = ["file-changed", "job-finished", "settings-changed", "hold-ended"]
 
 [adds]
 ui = ["Check on every .pptx: its rendered slides beside their problems · a Themes gallery"]
-agents = ["render_slides shows an agent its slides, and a slide's builds click by click with what emphasis holds · check_deck lists overflow, off-slide shapes, fonts, contrast, animation mistakes, and what a held grow, turn or colour does to the slide · deck_read reads a deck's slides, shapes and animation by id, and what changed since the agent last looked · deck_themes · deck_guide"]
+agents = ["render_slides shows an agent its slides, and a slide's builds click by click with what emphasis holds · check_deck lists overflow, off-slide shapes, fonts, contrast, animation mistakes, and what a held grow, turn or colour does to the slide · deck_read reads a deck's slides, shapes and animation by id, and what changed since the agent last looked · deck_edit changes a deck in place by small id-addressed operations: slides, text, pictures and SVG, tables, animation timelines, transitions and Morph; every write is checked against the file on disk; while PowerPoint has the deck open, changes queue and apply when it closes; a person's edits are never overwritten and are reported · deck_themes · deck_guide"]
 
 [[views]]
 id = "slides"
@@ -78,10 +86,12 @@ summary = "The decks skill gives claude and codex the same themes and guide outs
 [recommends.agent_plugins.claude]
 id = "decks@chimaera-plugin-pptx"
 marketplace = "martinappberg/chimaera-plugin-pptx"
+version = "0.3.0"
 
 [recommends.agent_plugins.codex]
 id = "decks@chimaera-plugin-pptx"
 marketplace = "martinappberg/chimaera-plugin-pptx"
+version = "0.3.0"
 
 [release]
 github = "martinappberg/chimaera-plugin-pptx"

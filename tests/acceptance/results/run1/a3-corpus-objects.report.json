@@ -1,0 +1,156 @@
+{
+  "more": 0,
+  "size": [
+    12192000,
+    6858000
+  ],
+  "slides": [
+    {
+      "cid": null,
+      "effects": [
+        "» click",
+        "click: fade-in #2 0.5s",
+        "» click",
+        "click: wipe-in from-left #3 0.5s",
+        "» click",
+        "click: fade-in #4 0.5s",
+        "» click",
+        "click: zoom-in #5 0.5s",
+        "» click",
+        "click: wipe-in from-left #8 0.5s",
+        "» click",
+        "click: fly-in from-bottom #9 0.5s"
+      ],
+      "hidden": false,
+      "id": 256,
+      "layout": "Blank",
+      "notes_hash": "14695981039346656037",
+      "pos": 1,
+      "shapes": [
+        {
+          "box": [
+            548640,
+            914400,
+            2743200,
+            2011680
+          ],
+          "cid": null,
+          "id": 2,
+          "kind": "picture",
+          "name": "Pic",
+          "text": "",
+          "text_hash": "14695981039346656037"
+        },
+        {
+          "box": [
+            3657600,
+            914400,
+            3657600,
+            2011680
+          ],
+          "cid": null,
+          "id": 3,
+          "kind": "table",
+          "name": "Table",
+          "text": "",
+          "text_hash": "14695981039346656037"
+        },
+        {
+          "box": [
+            7680960,
+            914400,
+            4023360,
+            2926080
+          ],
+          "cid": null,
+          "id": 4,
+          "kind": "chart",
+          "name": "Chart",
+          "text": "",
+          "text_hash": "14695981039346656037"
+        },
+        {
+          "box": [
+            548640,
+            3840480,
+            2743200,
+            2011680
+          ],
+          "cid": null,
+          "id": 5,
+          "kind": "group",
+          "name": "Group",
+          "text": "",
+          "text_hash": "14695981039346656037"
+        },
+        {
+          "box": [
+            548640,
+            3840480,
+            1371600,
+            2011680
+          ],
+          "cid": null,
+          "id": 6,
+          "kind": "shape",
+          "name": "Group left",
+          "text": "",
+          "text_hash": "14695981039346656037"
+        },
+        {
+          "box": [
+            1920240,
+            3840480,
+            1371600,
+            2011680
+          ],
+          "cid": null,
+          "id": 7,
+          "kind": "shape:ellipse",
+          "name": "Group right",
+          "text": "",
+          "text_hash": "14695981039346656037"
+        },
+        {
+          "box": [
+            3657600,
+            4206240,
+            3657600,
+            1097280
+          ],
+          "cid": null,
+          "id": 8,
+          "kind": "line",
+          "name": "Line",
+          "text": "",
+          "text_hash": "14695981039346656037"
+        },
+        {
+          "box": [
+            7863840,
+            4206240,
+            2194560,
+            1280160
+          ],
+          "cid": null,
+          "id": 9,
+          "kind": "text",
+          "name": "Rotated",
+          "text": "Rotated",
+          "text_hash": "7846014789442481610"
+        }
+      ],
+      "timeline": [
+        "1 click: fade-in #2 \"Pic\" 0.5s",
+        "2 click: wipe-in from-left #3 \"Table\" 0.5s",
+        "3 click: fade-in #4 \"Chart\" 0.5s",
+        "4 click: zoom-in #5 \"Group\" 0.5s",
+        "5 click: wipe-in from-left #8 \"Line\" 0.5s",
+        "6 click: fly-in from-bottom #9 \"Rotated\" 0.5s"
+      ],
+      "title": "",
+      "transition": null,
+      "unread": null
+    }
+  ]
+}

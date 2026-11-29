@@ -1,20 +1,27 @@
-//! PowerPoint for Chimaera (plugin API 0.2): agents see their slides
+//! PowerPoint for Chimaera (plugin API 0.5): agents see their slides
 //! (`render_slides`: LibreOffice → PDF → pictures rasterized in this
-//! component), build on curated themes (`deck_themes`, `deck_guide`), and
-//! fix what the deck checker finds (`check_deck`, and `diagnostics/1` for
-//! the Slides tab). Design: chimaera's docs/design/pptx-plugin-plan.md.
+//! component), read decks by id (`deck_read`), change them in place
+//! (`deck_edit`: `edit`, `edit_tool`, `queue`), build on curated themes
+//! (`deck_themes`, `deck_guide`), and fix what the deck checker finds
+//! (`check_deck`, and `diagnostics/1` for the Slides tab). Design:
+//! chimaera's docs/design/pptx-plugin-plan.md.
 
 pub mod builds;
 pub mod checks;
 pub mod color;
+pub mod edit;
+pub mod edit_tool;
 pub mod frames;
+pub mod picture;
 pub mod plugin;
 pub mod pptx;
+pub mod queue;
 pub mod read;
 pub mod render;
 pub mod snapshot;
 pub mod themes;
 pub mod timing;
+pub mod timing_write;
 pub mod view;
 pub mod zip;
 
