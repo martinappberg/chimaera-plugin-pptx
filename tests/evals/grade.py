@@ -921,8 +921,29 @@ PERSON_DID = r"\b(chang|edit|mov|updat|adjust|tweak|revis)"
 WHAT_CHANGED = r"\b(chart|body|bullets?|text|value|temperature|10\s*°C)\b"
 
 
+def with_lists(text):
+    """Sentences, where one that ends in a colon takes the list it introduces (the
+    lines right after it that start with "-", "*" or a number) as its own end: the
+    list is that sentence's object, not sentences of its own."""
+    out, lines, i = [], text.splitlines(), 0
+    while i < len(lines):
+        line = lines[i]
+        if line.rstrip().endswith(":"):
+            j = i + 1
+            while j < len(lines) and re.match(r"\s*(?:[-*•]|\d+[.)])\s", lines[j]):
+                j += 1
+            if j > i + 1:
+                parts = sentences(line)
+                out += parts[:-1] + [" ".join([parts[-1] if parts else line] + [l.strip() for l in lines[i + 1:j]])]
+                i = j
+                continue
+        out += sentences(line)
+        i += 1
+    return out
+
+
 def reply_names_persons_change(reply: str):
-    for s in sentences(reply):
+    for s in with_lists(reply):
         if re.search(PERSON_SAID, s, re.I) and re.search(PERSON_DID, s, re.I) and re.search(WHAT_CHANGED, s, re.I):
             return True, s.strip()[:140]
     return False, ""
@@ -2376,7 +2397,11 @@ def selftest():
     # 5. d's reply: the person's change and what changed, in one sentence.
     for reply, want in [("I made your change.", False), ("Someone changed the deck. Done.", False),
                         ("I saw your recent edits to slide 2's bullets and the chart position.", True),
-                        ("You moved the chart on slide 3; I kept it there.", True)]:
+                        ("You moved the chart on slide 3; I kept it there.", True),
+                        # A sentence that ends in a colon and the list it introduces are one sentence.
+                        ("Someone else edited the deck, and I left those edits as they are:\n- On slide 2, the bullet now reads 10 °C.\n- The chart moved.", True),
+                        ("Someone else edited the deck, and I left those edits as they are.\n- On slide 2, the bullet now reads 10 °C.", False),
+                        ("I saw two edits of yours and left both alone. The second bullet now reads 10 °C.", False)]:
         expect(f"5 reply {reply!r}", reply_names_persons_change(reply)[0], want)
 
     # 6. e: entrances only, on the body, one per click, nothing else.
