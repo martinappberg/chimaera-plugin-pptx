@@ -23,7 +23,17 @@ When the PowerPoint plugin is on (you have `deck_read`, `deck_edit`, `render_sli
 - What `check_deck` lists "to fix" is to fix, at its cause (shorter text, another layout). What it lists under "Notes" is for you to know: change nothing for a note unless the person asks.
 - When an answer from these tools starts with "Changed since your last look (… ago), by you or someone else", any of those changes you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them, build on them, and tell the person in a line that you saw them. Call `deck_read` again before each new change.
 - Never make a helper deck, a copy of the deck or a preview folder in the workspace to look at something or to try something: `dry_run`, `render_slides` and `builds` are for that. The workspace is the person's.
-- After `render_slides` the pictures are in the tool's answer for you to look at: tell the person what you saw, in words, and do not write image links to a deck or to the plugin's picture files in your reply (the chat does not draw them).<!-- How to show a slide in your reply: to come. -->
+- After `render_slides` the pictures are in the tool's answer for you to look at; image links to the plugin's picture files are not drawn in the chat.
+- To show the person a slide: `render_slides` (with `builds` too) is how you look; to show the person, write a reference to the deck itself in your reply, and the chat draws that state live from the real file. Neither needs a helper copy of the deck or a picture file in the workspace. `![caption](talks/deck.pptx#slide=3)` draws slide 3 (its place) with everything on it; `![caption](talks/deck.pptx#slide=id:257)` draws the slide whose id is 257 wherever it stands now (prefer ids: `deck_read` prints them). Add `&click=2` for that slide after two clicks, `&click=0` for it as it opens; a click past the last shows the last. The path is the deck's, workspace-relative, in `<…>` inside the link when it has spaces or parentheses. The same reference as a plain path in prose (`talks/deck.pptx#slide=3&click=2`) is a link whose hover shows that state. `render_slides` and `deck_edit` end their answers with these references ready to copy. To show a build click by click, one embed per line with nothing else in that paragraph (they draw as a strip, three across); for a slide with three clicks:
+
+  ```markdown
+  ![slide 257 before click 1](talks/deck.pptx#slide=id:257&click=0)
+  ![slide 257 after click 1](talks/deck.pptx#slide=id:257&click=1)
+  ![slide 257 after click 2](talks/deck.pptx#slide=id:257&click=2)
+  ![slide 257 after click 3](talks/deck.pptx#slide=id:257&click=3)
+  ```
+
+  In a Chimaera that does not draw it yet, the person gets a link that opens the deck.
 - Timeline lines starting "=" are derived: what emphasis holds once that click has played. A "Not shown:" line under build pictures names what a picture draws differently from PowerPoint in a way that matters.
 
 ## Other deck skills, and when they are the right one

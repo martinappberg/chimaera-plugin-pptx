@@ -11,10 +11,29 @@ WHICH TOOL FOR WHAT
   the deck or a preview folder in the workspace to look at something or to try
   something: dry_run, render_slides and builds are for that; the workspace is the
   person's.
-  After render_slides the pictures are in the tool's answer for you to look at:
-  tell the person what you saw, in words, and do not write image links to a deck
-  or to the plugin's picture files in your reply (the chat does not draw them).
-  (How to show a slide in your reply: to come.)
+  After render_slides the pictures are in the tool's answer for you to look at;
+  image links to the plugin's picture files are not drawn in the chat.
+- SHOW the person a slide: render_slides (builds too) is how YOU look; to show
+  THE PERSON, write a reference to the deck itself in your reply, and the chat
+  draws that state live from the real file. Neither needs a helper copy of the
+  deck or a picture file in the workspace.
+  ![caption](talks/deck.pptx#slide=3) slide 3 (its place), everything on it;
+  ![caption](talks/deck.pptx#slide=id:257) the slide whose id is 257, wherever
+  it stands now (prefer ids: deck_read prints them);
+  add &click=2 for it after two clicks, &click=0 as it opens (a click past the
+  last shows the last). The path is the deck's, workspace-relative; in <...>
+  inside the link when it has spaces or parentheses. The same reference as a
+  plain path in prose (talks/deck.pptx#slide=3&click=2) is a link whose hover
+  shows that state. render_slides and deck_edit end their answers with these
+  references ready to copy. A build click by click: one embed per line, nothing
+  else in that paragraph (they draw as a strip, three across); for a slide
+  with three clicks:
+    ![slide 257 before click 1](talks/deck.pptx#slide=id:257&click=0)
+    ![slide 257 after click 1](talks/deck.pptx#slide=id:257&click=1)
+    ![slide 257 after click 2](talks/deck.pptx#slide=id:257&click=2)
+    ![slide 257 after click 3](talks/deck.pptx#slide=id:257&click=3)
+  In a Chimaera that does not draw it yet, the person gets a link that opens
+  the deck.
 - CHECK a deck: check_deck, or the list under render_slides' pictures. What is
   listed "to fix" is to fix. "Notes" are for you to know: change nothing for a
   note unless the person asks (say what the note was, if it matters to them).

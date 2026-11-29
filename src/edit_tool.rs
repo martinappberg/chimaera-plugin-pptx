@@ -608,10 +608,19 @@ fn body(applied: &Applied, after: &Deck, queued: bool, path: &str) -> Body {
         for l in lines {
             b.text.push_str(&format!("  {l}\n"));
         }
-        if s.timeline.clicks() > 0 {
+        let clicks = s.timeline.clicks();
+        if clicks > 0 {
+            // The last click's reference: the slide fully built; the others
+            // differ only in the number.
             b.text.push_str(&format!(
-                "  See each click: render_slides {{\"path\": {}, \"builds\": \"id:{id}\"}}\n",
-                crate::timing::quote(path)
+                "  See each click: render_slides {{\"path\": {}, \"builds\": \"id:{id}\"}}; show the person: {} (click=0 to {clicks}, one per line)\n",
+                crate::timing::quote(path),
+                crate::builds::show_embed(
+                    path,
+                    &format!("slide {id} after click {clicks}"),
+                    *id,
+                    Some(clicks)
+                )
             ));
         }
     }
@@ -3672,7 +3681,7 @@ mod tests {
         assert_eq!(on(copy, "5"), 0);
         assert_eq!(timeline_in(&t, 258), read::timeline_lines(copy));
         assert!(
-            t.contains("  See each click: render_slides {\"path\": \"talk.pptx\", \"builds\": \"id:258\"}\n"),
+            t.contains("  See each click: render_slides {\"path\": \"talk.pptx\", \"builds\": \"id:258\"}; show the person: ![slide 258 after click 5](talk.pptx#slide=id:258&click=5) (click=0 to 5, one per line)\n"),
             "{t}"
         );
         // The picture's bytes, in place.
