@@ -328,9 +328,24 @@ enum Body<'a, 'i> {
     },
 }
 
-/// `set_text {shape, text, para?, from?, cell?}`.
+/// `set_text {shape, text, para?, insert?, from?, cell?}` and `format_text`'s
+/// properties: those at the top are each written paragraph's, under the
+/// paragraph object's own (as `add_text`'s are).
 pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
-    let paras = paras_arg(a, "text")?;
+    let mut paras = paras_arg(a, "text")?;
+    let wide = Fmt::of(a, "set_text")?;
+    if !wide.is_empty() {
+        // A level is written with the paragraph (`para_xml`), as a
+        // paragraph object's is.
+        let rest = Fmt {
+            level: None,
+            ..wide.clone()
+        };
+        for p in &mut paras {
+            p.level = p.level.or(wide.level);
+            p.fmt = p.fmt.or(&rest);
+        }
+    }
     let para = match &a["para"] {
         Value::Null => None,
         v => Some(

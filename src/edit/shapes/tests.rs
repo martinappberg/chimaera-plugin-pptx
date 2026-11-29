@@ -29,6 +29,7 @@ fn run(pkg: &mut Pkg, op: &Value) -> Result<Done, Fail> {
         "add_table" => super::add_table,
         o => panic!("{o}"),
     };
+    crate::edit::check_keys(op)?;
     f(&mut cx, op)
 }
 

@@ -2150,14 +2150,14 @@ pub fn status_action(
 /// One line per operation, with its arguments: the agent's reference.
 /// Kept in one place so it can follow the operations as they are built.
 pub const OP_LINES: &str = "\
-add_slide {layout, after?, title?, body?, texts?, notes?}: a new slide from a layout of this deck, by its name, with the layout's placeholders (not date, footer or slide number); after: a slide id, \"start\" or \"end\" (default); title fills the title placeholder, body the first body, content or subtitle one; texts: {\"<placeholder idx>\": text}; a text is a string (\\n between paragraphs) or a list of paragraphs, each a string or {\"text\", \"level\", …} with format_text's properties (level 0 to 8, 0 the first); the answer names the new slide's id and its placeholders' ids. A deck whose only layout is Blank: add_slide \"Blank\", then add_text with bullets.
+add_slide {layout, after?, title?, body?, texts?, notes?}: a new slide from a layout of this deck, by its name, with the layout's placeholders (not date, footer or slide number); after: a slide id, \"start\" or \"end\" (default); title fills the title placeholder, body the first body, content or subtitle one; texts: {\"<placeholder idx>\": text}; notes as in set_notes; a text is a string (\\n between paragraphs) or a list of paragraphs, each a string or {\"text\", \"level\", …} with format_text's properties (level 0 to 8, 0 the first); the answer names the new slide's id and its placeholders' ids. A deck whose only layout is Blank: add_slide \"Blank\", then add_text with bullets.
 duplicate_slide {slide, after?, keep_animation?}: a copy (right after it by default) with its own notes and a copy of each chart's workbook; pictures are shared; shapes keep their ids and names, and Morph pairs each with its copy while its words and picture stay the same; it keeps the source's animation and transition unless keep_animation: false (for a slide of new content).
 delete_slide {slide}: with its notes, and out of its sections and custom shows; refused while another slide links to it.
 move_slide {slide, after}: after a slide id, \"start\" or \"end\".
 hide_slide {slide, hidden?}: hidden (default true), or false to show it again.
-set_notes {slide, text}: the speaker notes, a text as in add_slide (\"\" clears them).
+set_notes {slide, text}: the speaker notes, a text as in add_slide whose paragraph objects take text and level only (\"\" clears them).
 morph_from {slide, pair?, duration?, after?}: a copy of the slide (right after it by default) with a Morph transition, duration in seconds (default 2); pair: shape ids on the slide to pair by !! names on both slides (a shape not listed whose words or picture change on the copy stops pairing and fades); shapes that share a name always get them; change the copy in the same call through \"@n/<shape id>\".
-set_text {shape, text, para?, insert?, from?, cell?}: the shape's text (a text as in add_slide), or only paragraph para (1-based, one paragraph), or a table cell: [row, col] (1-based); paragraph i keeps old paragraph i's formatting (added ones take the last one's); insert: true puts the text's paragraphs before paragraph para, para = count + 1 appends (so does para = count + 1 without insert): the other paragraphs stay as they are, so add a bullet this way, never by retyping the shape; from: the text you read (with insert, of paragraph para, or the last one when appending), checked first; a chart's text is refused.
+set_text {shape, text, para?, insert?, from?, cell?, bullets?, level?, align?, bold?, italic?, underline?, size?, color?, line_spacing?, space_before?, space_after?}: the shape's text (a text as in add_slide), or only paragraph para (1-based, one paragraph), or a table cell: [row, col] (1-based); paragraph i keeps old paragraph i's formatting (added ones take the last one's); format_text's properties given here are every written paragraph's (a paragraph object's own win); insert: true puts the text's paragraphs before paragraph para, para = count + 1 appends (so does para = count + 1 without insert): the other paragraphs stay as they are, so add a bullet this way, never by retyping the shape; from: the text you read (with insert, of paragraph para, or the last one when appending), checked first; a chart's text is refused.
 format_text {shape, paras?, cell?, text?, bullets?, level?, align?, bold?, italic?, underline?, size?, color?, line_spacing?, space_before?, space_after?}: formatting only, the words stay; paras: 2, \"2-4\" or a list (1-based; all when left out); text: the words whose bold, italic, underline, size or color change, the first time they occur in each paragraph (without paras, in the paragraphs that hold them); bullets: \"none\", \"layout\" (back to the layout's), \"number\" or one character (\"•\", \"–\"); level 0 to 8; align: left, center, right, justify; bold, italic, underline: true or false; size: points; color: text1, text2, background1, background2, accent1 to accent6 or six hex digits; line_spacing: a multiple (1.2); space_before, space_after: points.
 set_box {shape, x?, y?, w?, h?, rot?}: at least one; inches as deck_read prints them, rot in degrees; a shape in a group is refused (move the group).
 rename {shape, to}.
@@ -2673,7 +2673,7 @@ mod tests {
                     End::Done(edit::Done::line("a part added"))
                 }
                 "delete_slide" => {
-                    cx.pkg.remove(op["name"].as_str().unwrap())?;
+                    cx.pkg.remove(op["slide"].as_str().unwrap())?;
                     End::Done(edit::Done::line("a part removed"))
                 }
                 "hide_slide" => End::Done(edit::Done::line("nothing")),
@@ -3198,8 +3198,8 @@ mod tests {
             json!({"path": PATH, "ops": [
                 rename("256/2", "X"),
                 {"op": "add_text", "name": "ppt/extra.xml", "text": "<a/>"},
-                {"op": "delete_slide", "name": "docProps/thumbnail.jpeg"},
-                {"op": "delete_slide", "name": "docProps/app.xml"},
+                {"op": "delete_slide", "slide": "docProps/thumbnail.jpeg"},
+                {"op": "delete_slide", "slide": "docProps/app.xml"},
             ]}),
         ));
         assert!(
@@ -3366,6 +3366,110 @@ mod tests {
             .to_string();
         assert!(ops.ends_with(OP_LINES));
         assert!(schema().to_string().len() <= SCHEMA_MAX);
+    }
+
+    #[test]
+    fn the_manual_and_the_key_table_name_the_same_keys() {
+        // Each OP_LINES line's {…} is its row of edit::OP_KEYS, less `op`,
+        // and less `name` and `cid` beside a `shape` (checks the
+        // description explains once).
+        for line in OP_LINES.lines() {
+            let (name, rest) = line.split_once(" {").unwrap();
+            let inner = rest.split_once('}').unwrap().0;
+            let mut said: Vec<&str> = inner
+                .split([',', '|'])
+                .map(|k| k.trim().trim_end_matches('?'))
+                .collect();
+            let mut keys = edit::op_keys(name).unwrap_or_else(|| panic!("{name}: no row"));
+            keys.retain(|k| *k != "op");
+            if said.contains(&"shape") {
+                said.extend(["name", "cid"]);
+            }
+            said.sort_unstable();
+            said.dedup();
+            keys.sort_unstable();
+            assert_eq!(said, keys, "{name}");
+        }
+        assert_eq!(OP_LINES.lines().count(), edit::OPS.len());
+        assert_eq!(
+            edit::op_keys("create").unwrap(),
+            ["op", "theme", "template"]
+        );
+    }
+
+    /// Every JSON object in `text` that starts with `{"<first>"` (it may
+    /// span lines), as written.
+    fn objects_in<'t>(text: &'t str, first: &str) -> Vec<&'t str> {
+        let open = format!("{{\"{first}\"");
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(at) = text[from..].find(&open).map(|i| i + from) {
+            let (mut depth, mut quoted, mut escaped) = (0i32, false, false);
+            let mut end = None;
+            for (i, c) in text[at..].char_indices() {
+                match c {
+                    _ if escaped => escaped = false,
+                    '\\' if quoted => escaped = true,
+                    '"' => quoted = !quoted,
+                    '{' if !quoted => depth += 1,
+                    '}' if !quoted => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(at + i + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let end = end.unwrap_or_else(|| panic!("unclosed: {}", &text[at..]));
+            out.push(&text[at..end]);
+            from = end;
+        }
+        out
+    }
+
+    #[test]
+    fn every_example_operation_in_the_guide_and_the_skill_takes_known_keys() {
+        let guide = include_str!("guide.md");
+        let skill = include_str!("../agent/skills/decks/SKILL.md");
+        let ops_said = schema()["properties"]["ops"]["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let texts = [
+            ("guide.md", guide.to_string(), 16),
+            ("SKILL.md", skill.to_string(), 7),
+            ("deck_edit's description", description(), 2),
+            ("the ops parameter", ops_said, 1),
+        ];
+        for (whose, text, least) in &texts {
+            // `{"op": "<name>", …}` is the pattern, not an example.
+            let ops: Vec<&str> = objects_in(text, "op")
+                .into_iter()
+                .filter(|ex| !ex.starts_with("{\"op\": \"<name>\""))
+                .collect();
+            assert!(ops.len() >= *least, "{whose}: {} examples", ops.len());
+            for ex in ops {
+                let op: Value = chimaera_plugin_api::serde_json::from_str(ex)
+                    .unwrap_or_else(|e| panic!("{whose}: {ex} is no JSON: {e}"));
+                if let Err(f) = edit::check_keys(&op) {
+                    panic!("{whose}: {ex}: {}", f.text());
+                }
+                let name = op["op"].as_str().unwrap_or("");
+                assert!(edit::op_keys(name).is_some(), "{whose}: {ex}: no such op");
+            }
+            // A paragraph object shown on its own.
+            for ex in objects_in(text, "text") {
+                let Ok(p) = chimaera_plugin_api::serde_json::from_str::<Value>(ex) else {
+                    continue;
+                };
+                let op = json!({"op": "set_text", "shape": "1/2", "text": [p]});
+                if let Err(f) = edit::check_keys(&op) {
+                    panic!("{whose}: {ex}: {}", f.text());
+                }
+            }
+        }
     }
 
     // ---- the real operations through the tool ----

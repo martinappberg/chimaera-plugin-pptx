@@ -799,6 +799,57 @@ fn set_text_writes_each_paragraphs_formatting() {
 }
 
 #[test]
+fn set_text_takes_formatting_at_its_top_for_every_paragraph() {
+    // R8: `bullets` beside `text` was ignored ("text set", no bullets).
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let d = ok(
+        &mut pkg,
+        json!({"op": "set_text", "shape": "256/3", "text": ["A", {"text": "B", "bullets": "–"}, "C"],
+               "bullets": "•", "bold": true, "level": 1}),
+    );
+    assert!(
+        d.line
+            .starts_with("slide 256 #3 \"Body\": text set, 3 paragraphs; "),
+        "{}",
+        d.line
+    );
+    let l = lines(&pkg, 256);
+    assert!(
+        l.contains("¶1 \"A\" · bullet • · level 1 · 28 pt · bold · tx1"),
+        "{l}"
+    );
+    // The paragraph object's own bullet wins; the rest are the top's.
+    assert!(
+        l.contains("¶2 \"B\" · bullet – · level 1 · 28 pt · bold · tx1"),
+        "{l}"
+    );
+    assert!(
+        l.contains("¶3 \"C\" · bullet • · level 1 · 28 pt · bold · tx1"),
+        "{l}"
+    );
+    // One paragraph, appended: only it takes them.
+    ok(
+        &mut pkg,
+        json!({"op": "set_text", "shape": "256/3", "para": 4, "insert": true, "text": "D",
+               "bullets": "none", "italic": true}),
+    );
+    let l = lines(&pkg, 256);
+    assert!(l.contains("¶4 \"D\" · no bullet"), "{l}");
+    assert!(l.contains("italic"), "{l}");
+    assert!(
+        l.contains("¶3 \"C\" · bullet • · level 1 · 28 pt · bold · tx1"),
+        "{l}"
+    );
+    let b = bad(
+        &mut pkg,
+        json!({"op": "set_text", "shape": "256/3", "text": "x", "bullets": "xy"}),
+    );
+    assert!(b.starts_with("set_text: bullets"), "{b}");
+    // The properties the refusals list are the key table's.
+    assert_eq!(super::format::PROPS, crate::edit::FORMAT_KEYS.join(", "));
+}
+
+#[test]
 fn add_text_makes_real_bullets() {
     let mut pkg = pkg_of(&corpus("paragraphs"));
     let d = ok(

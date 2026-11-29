@@ -33,6 +33,7 @@ fn run(pkg: &mut Pkg, op: Value) -> Result<Done, Fail> {
 fn run_with(pkg: &mut Pkg, files: &dyn Files, op: Value) -> Result<Done, Fail> {
     let name = op["op"].as_str().unwrap().to_string();
     let f = op_fn(&name).unwrap();
+    crate::edit::check_keys(&op)?;
     // A seed per run, as the tool's clock gives one per call.
     static SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(7);
     let seed = SEED.fetch_add(0x9e37_79b9, std::sync::atomic::Ordering::Relaxed);

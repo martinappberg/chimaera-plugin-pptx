@@ -1444,6 +1444,7 @@ fn op_fn(name: &str) -> Option<Run> {
 pub fn apply_one(cx: &mut Cx, op: &Value) -> Result<Done, Fail> {
     let run = op_fn(op["op"].as_str().unwrap_or(""))
         .ok_or_else(|| Fail::Bad("no such operation".into()))?;
+    check_keys(op)?;
     run(cx, op)
 }
 
@@ -1471,6 +1472,187 @@ pub const OPS: &[&str] = &[
     "remove_effect",
     "set_timeline",
 ];
+
+/// A shape an operation addresses: `name` and `cid` beside it are checks.
+const SHAPE_KEYS: &[&str] = &["shape", "name", "cid"];
+/// `format_text`'s properties (`Fmt::of` reads them; `format::PROPS` says
+/// them): what a paragraph object and `set_text` take too.
+pub(crate) const FORMAT_KEYS: &[&str] = &[
+    "bullets",
+    "level",
+    "align",
+    "bold",
+    "italic",
+    "underline",
+    "size",
+    "color",
+    "line_spacing",
+    "space_before",
+    "space_after",
+];
+
+/// Every operation's keys besides `op`, as `OP_LINES` documents them (a
+/// test holds the two together): any other key is refused, so a misspelt
+/// or misplaced one is never silently ignored. `create` is the tool's.
+pub const OP_KEYS: &[(&str, &[&[&str]])] = &[
+    (
+        "add_slide",
+        &[&["layout", "after", "title", "body", "texts", "notes"]],
+    ),
+    ("duplicate_slide", &[&["slide", "after", "keep_animation"]]),
+    ("delete_slide", &[&["slide"]]),
+    ("move_slide", &[&["slide", "after"]]),
+    ("hide_slide", &[&["slide", "hidden"]]),
+    ("set_notes", &[&["slide", "text"]]),
+    ("morph_from", &[&["slide", "pair", "duration", "after"]]),
+    (
+        "set_text",
+        &[
+            SHAPE_KEYS,
+            &["text", "para", "insert", "from", "cell"],
+            FORMAT_KEYS,
+        ],
+    ),
+    (
+        "format_text",
+        &[SHAPE_KEYS, &["paras", "cell", "text"], FORMAT_KEYS],
+    ),
+    ("set_box", &[SHAPE_KEYS, &["x", "y", "w", "h", "rot"]]),
+    ("rename", &[SHAPE_KEYS, &["to"]]),
+    ("delete_shape", &[SHAPE_KEYS]),
+    ("z_order", &[SHAPE_KEYS, &["to"]]),
+    (
+        "add_text",
+        &[&[
+            "slide",
+            "box",
+            "text",
+            "name",
+            "size",
+            "bold",
+            "italic",
+            "underline",
+            "color",
+            "align",
+            "bullets",
+        ]],
+    ),
+    ("add_table", &[&["slide", "box", "rows", "header", "name"]]),
+    // `name` names the new picture (beside `placeholder` it is no check).
+    (
+        "add_picture",
+        &[&["slide", "file", "box", "placeholder", "fit", "name", "alt"]],
+    ),
+    ("replace_picture", &[SHAPE_KEYS, &["file"]]),
+    ("set_transition", &[&["slide", "transition", "from"]]),
+    ("add_effect", &[&["slide", "effect", "at"]]),
+    ("remove_effect", &[&["slide", "at", "from"]]),
+    ("set_timeline", &[&["slide", "timeline", "from"]]),
+    ("create", &[&["theme", "template"]]),
+];
+
+/// The keys operation `name` takes, `op` first (None: no such operation).
+pub fn op_keys(name: &str) -> Option<Vec<&'static str>> {
+    let (_, groups) = OP_KEYS.iter().find(|(n, _)| *n == name)?;
+    let mut keys = vec!["op"];
+    keys.extend(groups.iter().flat_map(|g| g.iter().copied()));
+    Some(keys)
+}
+
+/// A paragraph object's keys: its text, its level and `format_text`'s
+/// properties; in speaker notes, its text and level only (notes take no
+/// formatting).
+fn para_keys(notes: bool) -> Vec<&'static str> {
+    let mut keys = vec!["text", "level"];
+    if !notes {
+        keys.extend(FORMAT_KEYS.iter().filter(|k| **k != "level"));
+    }
+    keys
+}
+
+/// `a` and `b` one edit apart: one character added, dropped or changed,
+/// or two neighbours swapped.
+fn one_edit(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a == b || a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let rest = |s: &[char], k: usize| s.get(head + k..).map(<[char]>::to_vec);
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Less => rest(&a, 0) == rest(&b, 1),
+        std::cmp::Ordering::Greater => rest(&a, 1) == rest(&b, 0),
+        std::cmp::Ordering::Equal => {
+            rest(&a, 1) == rest(&b, 1)
+                || (a.get(head) == b.get(head + 1)
+                    && a.get(head + 1) == b.get(head)
+                    && rest(&a, 2) == rest(&b, 2))
+        }
+    }
+}
+
+/// Keys longer than this are no one's misspelling.
+const KEY_SAID_MAX: usize = 40;
+
+/// The first key of `obj` not in `known`: the refusal, `what` naming the
+/// object (`set_text`, `set_text's box`).
+fn unknown_key(obj: &Value, known: &[&str], what: &str) -> Result<(), Fail> {
+    let Some(m) = obj.as_object() else {
+        return Ok(());
+    };
+    let Some(k) = m.keys().find(|k| !known.contains(&k.as_str())) else {
+        return Ok(());
+    };
+    let near = (k.chars().count() <= KEY_SAID_MAX)
+        .then(|| known.iter().find(|c| one_edit(k, c)))
+        .flatten();
+    Err(Fail::Bad(format!(
+        "{what} has no {}: its keys are {}{}",
+        timing::label(k),
+        known.join(", "),
+        near.map(|c| format!("; did you mean \"{c}\"?"))
+            .unwrap_or_default()
+    )))
+}
+
+/// The operation's keys checked against `OP_KEYS` before anything runs,
+/// and those of the objects inside it the operations parse: paragraph
+/// objects (`{"text", "level", …}`) and boxes (`{x, y, w, h}`). An unknown
+/// operation passes here (`check_ops` names it).
+pub fn check_keys(op: &Value) -> Result<(), Fail> {
+    let name = op["op"].as_str().unwrap_or("");
+    let Some(known) = op_keys(name) else {
+        return Ok(());
+    };
+    unknown_key(op, &known, name)?;
+    let paras = |key: &str, v: &Value, notes: bool| -> Result<(), Fail> {
+        for p in v.as_array().into_iter().flatten() {
+            unknown_key(
+                p,
+                &para_keys(notes),
+                &format!("{name}'s {key}: a paragraph object"),
+            )?;
+        }
+        Ok(())
+    };
+    match name {
+        "set_text" | "add_text" => paras("text", &op["text"], false)?,
+        "set_notes" => paras("text", &op["text"], true)?,
+        "add_slide" => {
+            paras("title", &op["title"], false)?;
+            paras("body", &op["body"], false)?;
+            paras("notes", &op["notes"], true)?;
+            for v in op["texts"].as_object().into_iter().flat_map(|m| m.values()) {
+                paras("texts", v, false)?;
+            }
+        }
+        _ => {}
+    }
+    if known.contains(&"box") {
+        unknown_key(&op["box"], &["x", "y", "w", "h"], &format!("{name}'s box"))?;
+    }
+    Ok(())
+}
 
 fn touches(cx: &Cx, name: &str, a: &Value, seen: &Snapshot) -> Vec<Touch> {
     let slide = |k: &str| cx.slide_arg(a, k).ok();
@@ -1928,6 +2110,7 @@ pub fn check_ops(ops: &Value) -> Result<&Vec<Value>, String> {
         if name == "create" && i > 0 {
             return Err("create starts a new deck: it must be the first operation".into());
         }
+        check_keys(op).map_err(|f| format!("operation {}: {}", i + 1, f.text()))?;
     }
     Ok(list)
 }
@@ -1943,6 +2126,13 @@ pub fn apply(
     ops: &[Value],
     changed: Option<(&Snapshot, &Snapshot)>,
 ) -> Result<Applied, String> {
+    // The tool checked the keys (`check_ops`); a queued call was checked
+    // when it was queued. Tests reach `apply` directly: their operations
+    // must pass the same table.
+    #[cfg(test)]
+    for (i, op) in ops.iter().enumerate() {
+        check_keys(op).map_err(|f| format!("operation {}: {}", i + 1, f.text()))?;
+    }
     let mut out = Applied::default();
     for (i, op) in ops.iter().enumerate() {
         let name = op["op"].as_str().unwrap_or("").to_string();
@@ -2237,6 +2427,145 @@ pub mod testkit {
 mod tests {
     use super::testkit::*;
     use super::*;
+    use chimaera_plugin_api::serde_json::json;
+
+    fn keys_refused(op: Value) -> String {
+        match check_keys(&op) {
+            Err(Fail::Bad(s)) => s,
+            other => panic!("{op}: expected Bad, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_operation_refuses_a_key_it_does_not_take() {
+        // R8: `"colour"` (and any key no operation reads) was ignored.
+        let e = check_ops(
+            &json!([{"op": "set_text", "shape": "258/3", "text": "A", "colour": "accent1"}]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "operation 1: set_text has no \"colour\": its keys are op, shape, name, cid, text, para, insert, from, cell, bullets, level, align, bold, italic, underline, size, color, line_spacing, space_before, space_after; did you mean \"color\"?"
+        );
+        let names: Vec<&str> = OP_KEYS.iter().map(|(n, _)| *n).collect();
+        let mut want: Vec<&str> = OPS.to_vec();
+        want.push("create");
+        assert_eq!(names.len(), want.len());
+        for n in &want {
+            assert!(names.contains(n), "{n} has no row");
+        }
+        for (name, _) in OP_KEYS {
+            let e = keys_refused(json!({"op": name, "zzz": 1}));
+            assert!(
+                e.starts_with(&format!("{name} has no \"zzz\": its keys are op, ")),
+                "{e}"
+            );
+            assert!(!e.contains("did you mean"), "{e}");
+            // Every key of its row passes.
+            let mut all = json!({});
+            for k in op_keys(name).unwrap() {
+                all[k] = json!(name);
+            }
+            check_keys(&all).unwrap();
+        }
+        // A transposition, a dropped and an added letter.
+        assert!(
+            keys_refused(json!({"op": "set_box", "shape": "1/2", "rto": 3}))
+                .ends_with("did you mean \"rot\"?")
+        );
+        assert!(
+            keys_refused(json!({"op": "add_slide", "layout": "x", "tile": "T"}))
+                .ends_with("did you mean \"title\"?")
+        );
+        assert!(
+            keys_refused(json!({"op": "morph_from", "slide": 1, "pairs": [2]}))
+                .ends_with("did you mean \"pair\"?")
+        );
+        // `set_text_now` rewrites a set_text with `para` and `insert`: keys
+        // it takes.
+        let keys = op_keys("set_text").unwrap();
+        assert!(keys.contains(&"para") && keys.contains(&"insert"));
+        // `dry_run` and `undo` are the tool's, not an operation's.
+        assert!(
+            keys_refused(json!({"op": "delete_slide", "slide": 1, "dry_run": true}))
+                .starts_with("delete_slide has no \"dry_run\"")
+        );
+    }
+
+    #[test]
+    fn objects_inside_an_operation_refuse_unknown_keys() {
+        let e = keys_refused(
+            json!({"op": "set_text", "shape": "1/2", "text": [{"text": "A", "bolt": true}]}),
+        );
+        assert_eq!(e, "set_text's text: a paragraph object has no \"bolt\": its keys are text, level, bullets, align, bold, italic, underline, size, color, line_spacing, space_before, space_after; did you mean \"bold\"?");
+        let e = keys_refused(
+            json!({"op": "add_slide", "layout": "x", "texts": {"1": [{"text": "A", "levle": 1}]}}),
+        );
+        assert!(
+            e.starts_with("add_slide's texts: a paragraph object has no \"levle\""),
+            "{e}"
+        );
+        assert!(e.ends_with("did you mean \"level\"?"), "{e}");
+        // Notes take no formatting: a bold there was silently dropped.
+        let e = keys_refused(
+            json!({"op": "set_notes", "slide": 1, "text": [{"text": "A", "bold": true}]}),
+        );
+        assert_eq!(
+            e,
+            "set_notes's text: a paragraph object has no \"bold\": its keys are text, level"
+        );
+        let e = keys_refused(
+            json!({"op": "add_slide", "layout": "x", "notes": [{"text": "A", "size": 9}]}),
+        );
+        assert!(
+            e.starts_with("add_slide's notes: a paragraph object has no \"size\""),
+            "{e}"
+        );
+        let e = keys_refused(
+            json!({"op": "add_text", "slide": 1, "text": "A", "box": {"x": 1, "y": 1, "w": 2, "height": 1}}),
+        );
+        assert_eq!(
+            e,
+            "add_text's box has no \"height\": its keys are x, y, w, h"
+        );
+        let e = keys_refused(
+            json!({"op": "add_picture", "slide": 1, "file": "a.png", "box": {"x": 1, "y": 1, "w": 2, "hh": 1}}),
+        );
+        assert!(e.ends_with("did you mean \"h\"?"), "{e}");
+        check_keys(&json!({"op": "add_slide", "layout": "x", "title": [{"text": "T", "bold": true, "level": 0}],
+            "body": ["a", {"text": "b", "bullets": "•"}], "texts": {"13": "c"}, "notes": [{"text": "n", "level": 1}]}))
+        .unwrap();
+        // A key past KEY_SAID_MAX is quoted cut and given no guess.
+        let mut op = json!({"op": "rename", "shape": "1/2", "to": "x"});
+        op["c".repeat(200).as_str()] = json!(1);
+        let e = keys_refused(op);
+        assert!(!e.contains("did you mean") && e.len() < 400, "{e}");
+    }
+
+    #[test]
+    fn one_edit_is_one_character_or_one_swap() {
+        for (a, b) in [
+            ("colour", "color"),
+            ("color", "colour"),
+            ("colr", "color"),
+            ("cloor", "color"),
+            ("colos", "color"),
+            ("x", "w"),
+            ("pra", "para"),
+        ] {
+            assert!(one_edit(a, b), "{a} {b}");
+        }
+        for (a, b) in [
+            ("color", "color"),
+            ("clr", "color"),
+            ("ocolr", "color"),
+            ("abc", "xyz"),
+            ("", "ab"),
+            ("text", "next1"),
+        ] {
+            assert!(!one_edit(a, b), "{a} {b}");
+        }
+    }
 
     #[test]
     fn splices_apply_in_order_and_refuse_overlap() {

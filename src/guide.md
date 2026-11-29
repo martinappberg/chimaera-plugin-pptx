@@ -92,7 +92,9 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
   picture on "@1"). Boxes are in inches, as deck_read prints them. set_text keeps
   the formatting; a list of strings is one paragraph each, and a paragraph
   object takes format_text's properties ({"text": "…", "bullets": "•", "bold":
-  true}). Layout names are the deck's own (deck_read prints each slide's).
+  true}); beside set_text's "text" they are every paragraph's it writes. A key
+  an operation does not take is refused, never ignored. Layout names are the
+  deck's own (deck_read prints each slide's).
 - Formatting is format_text, never typed characters: bullets are "•", "–",
   "number", "none" or "layout" (back to the layout's), never a "• " typed at the
   start of the text. format_text changes the look and leaves every word alone.
