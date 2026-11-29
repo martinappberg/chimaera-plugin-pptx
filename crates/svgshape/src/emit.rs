@@ -8,7 +8,6 @@
 //! only when they change what is drawn: a shape a clip leaves whole keeps
 //! its curves.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use usvg::tiny_skia_path as tsp;
@@ -42,6 +41,9 @@ pub(crate) struct Item {
     /// The name was made up here, not given by the SVG.
     pub auto: bool,
     pub parts: Vec<Part>,
+    /// A group's children, kept only for `loose` placement, where a figure
+    /// that is one group is opened up into them.
+    kids: Option<Vec<Item>>,
 }
 
 impl Item {
@@ -69,6 +71,7 @@ impl Item {
             id,
             auto,
             parts,
+            kids: None,
         }
     }
 
@@ -305,29 +308,47 @@ pub(crate) fn run(svg: &str, opt: &Options) -> Result<Converted, String> {
             None => xml,
         }
     };
+    // A figure that is one group (everything drawn inside one named group)
+    // is opened up: its parts are that group's children. The group's own id
+    // is then not written.
+    let mut items = items;
+    while opt.loose && items.len() == 1 && items[0].kids.is_some() {
+        items = items.remove(0).kids.unwrap_or_default();
+    }
     if opt.loose && items.len() > 1 {
         // No group of their own: the parts lie on the slide, for a Morph
         // between two versions of the figure. A part the SVG named gets
         // PowerPoint's own mark for that, a name starting with `!!`: Morph
         // pairs a `!!` shape with its namesake on the other slide whatever
-        // else changed, and with nothing else. Two of a name are told apart
-        // by a number, in drawing order (the same in every version drawn in
-        // the same order). A part with a made-up name keeps it, and pairs
-        // as any shape does, by kind and content.
-        let mut items = items;
-        let mut seen: HashMap<String, u32> = HashMap::new();
+        // else changed, and with nothing else. So no two may share a name:
+        // a second one gets a number, in drawing order (the same in every
+        // version drawn in the same order), and the name is cut first so
+        // the mark and the number survive the length a name may have. A
+        // part with a made-up name keeps it, and pairs as any shape does,
+        // by kind and content.
+        let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
         for it in &mut items {
             if it.auto {
                 continue;
             }
-            let n = seen.entry(it.name.clone()).or_insert(0);
-            *n += 1;
-            let plain = it.name.trim_start_matches('!').to_string();
-            let name = if *n > 1 {
-                format!("!!{plain} {}", *n)
+            let plain: String = it
+                .name
+                .trim_start_matches('!')
+                .trim()
+                .chars()
+                .take(crate::ctx::NAME_MAX - 10)
+                .collect();
+            let plain = if plain.is_empty() {
+                "part".to_string()
             } else {
-                format!("!!{plain}")
+                plain
             };
+            let mut name = format!("!!{plain}");
+            let mut n = 1u32;
+            while !taken.insert(name.clone()) {
+                n += 1;
+                name = format!("!!{plain} {n}");
+            }
             it.rename(&name);
         }
         out.id = items[0].id;
@@ -811,7 +832,13 @@ fn group(
         // around a ready-made part (`L.group(p, {part: "arrow-1"})` around
         // the engine's "arrow") is the author's name for that part.
         if let Some(n) = &name {
-            let inner_group = kids[0].parts.first().is_some_and(|p| p.kind == "group");
+            // A real group inside, not a line that became a group with its
+            // markers (that one keeps the name its own element has).
+            let inner_group = kids[0].parts.first().is_some_and(|p| p.kind == "group")
+                && matches!(
+                    g.children(),
+                    [usvg::Node::Group(inner)] if cx.names.tag(inner.id()).is_none_or(|t| t == "g")
+                );
             if kids[0].auto || inner_group {
                 kids[0].rename(n);
             }
@@ -884,6 +911,9 @@ pub(crate) fn wrap(cx: &mut Ctx, kids: Vec<Item>, name: &str, auto: bool) -> Ite
     cx.rep.stat("groups");
     let mut item = Item::new(pre, name, post, b, id, "group", auto);
     item.parts.extend(parts);
+    if cx.opt.loose {
+        item.kids = Some(kids);
+    }
     item
 }
 
@@ -1490,10 +1520,13 @@ fn path(cx: &mut Ctx, p: &usvg::Path, m: &Mat, st: &State, points: &mut usize) -
     };
     let mut sharp = st.clone();
     sharp.effect = None;
+    let before = *points;
     let made = path_shapes(cx, p, m, &sharp, points);
     if made.is_empty() {
         return made;
     }
+    // The copies hold the same points again: the figure's budget counts them.
+    *points += *points - before;
     // `blur` is twice the standard deviation in EMU; the radius is three times it.
     let under: Option<Vec<Item>> = made.iter().map(|i| i.blurred(cx, 1.5 * blur)).collect();
     match under {
@@ -2134,6 +2167,10 @@ fn image(cx: &mut Ctx, im: &usvg::Image, m: &Mat, st: &State) -> Vec<Item> {
             return Vec::new();
         }
     };
+    if st.effect.is_some() {
+        // A picture takes no shadow, soft edge or glow here: say so.
+        cx.rep.warn("filter on a picture dropped");
+    }
     let (w, h) = (f64::from(im.size().width()), f64::from(im.size().height()));
     let (sx, sy, rot, shear_ok, flip) = m.decompose();
     if !shear_ok {

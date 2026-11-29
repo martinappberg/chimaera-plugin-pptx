@@ -245,9 +245,10 @@ pub struct Converted {
     /// when nothing was drawn.
     pub xml: String,
     /// The top element's id (the first of them with `loose`), and how many
-    /// ids were written: every id from `first_id` to `first_id + ids - 1`
-    /// is used once. The top group (when there is one) takes the last of
-    /// them.
+    /// ids were taken: every id written lies from `first_id` to
+    /// `first_id + ids - 1` and is used once. Without `loose` every one of
+    /// them is written, the top group (when there is one) taking the last;
+    /// with `loose` the ids of groups that were opened up are left out.
     pub id: u32,
     pub ids: u32,
     /// The ids of the top-level elements, in drawing order.

@@ -65,10 +65,22 @@ def files(root: Path) -> dict[str, Path]:
     return {p.relative_to(root).as_posix(): p for p in sorted(root.rglob("*")) if p.is_file() or p.is_symlink()}
 
 
+def executable(p: Path) -> bool:
+    return bool(p.stat().st_mode & 0o111)
+
+
 def upstream_files() -> dict[str, Path]:
+    """The files the pinned commit tracks under the skill folder: never what happens to lie in the working tree
+    beside them (a render's output, an editor's backup)."""
     if not UPSTREAM.is_dir():
         sys.exit("the submodule is not checked out: git submodule update --init third_party/schematic-figure")
-    got = files(UPSTREAM)
+    rel = UPSTREAM.relative_to(SUBMODULE).as_posix()
+    listed = subprocess.run(["git", "-C", str(SUBMODULE), "ls-files", "-z", "--", rel],
+                            capture_output=True, text=True, check=True).stdout.split("\0")
+    got = {n[len(rel) + 1:]: SUBMODULE / n for n in sorted(listed) if n}
+    for name, p in got.items():
+        if not p.exists():
+            sys.exit("the submodule's working tree lacks %s: git -C third_party/schematic-figure checkout ." % name)
     for name, p in got.items():
         if p.is_symlink():
             sys.exit("upstream has a link at %s: not copied, look at it first" % name)
@@ -89,6 +101,8 @@ def check() -> int:
             wrong.append("missing: %s" % name)
         elif not filecmp.cmp(src, have[name], shallow=False):
             wrong.append("differs from upstream: %s" % name)
+        elif executable(src) != executable(have[name]):
+            wrong.append("executable bit differs from upstream: %s" % name)
     wrong += ["not in upstream: %s" % n for n in have if n not in want and n not in OURS]
     licence = BUNDLED / "LICENSE"
     if not licence.is_file() or licence.read_bytes() != (SUBMODULE / "LICENSE").read_bytes():
@@ -118,6 +132,7 @@ def sync() -> int:
         dst = BUNDLED / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
+        dst.chmod(0o755 if executable(src) else 0o644)
     shutil.copyfile(SUBMODULE / "LICENSE", BUNDLED / "LICENSE")
     (BUNDLED / "SOURCE").write_text(source_text(commit))
     size = sum(p.stat().st_size for p in files(BUNDLED).values())

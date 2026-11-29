@@ -1124,3 +1124,140 @@ fn a_designed_schematic_is_all_native_with_its_parts_named() {
         );
     }
 }
+
+/// Loose names are never shared, whatever the SVG calls its parts: a part
+/// already called like another one's numbered name, a name that only
+/// differs by a leading `!`, and names as long as a name may be.
+#[test]
+fn loose_names_never_collide() {
+    let mut o = opts();
+    o.loose = true;
+    let tops = |body: &str| -> Vec<String> {
+        let c = convert(&svg(body), &o);
+        assert!(c.report.error.is_none(), "{:?}", c.report);
+        c.parts
+            .iter()
+            .filter(|p| p.depth == 0)
+            .map(|p| p.name.clone())
+            .collect()
+    };
+    let unique = |names: &[String]| {
+        let mut seen = std::collections::HashSet::new();
+        assert!(names.iter().all(|n| seen.insert(n.clone())), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|n| n.starts_with("!!") && n.chars().count() <= 80),
+            "{names:?}"
+        );
+    };
+    let part = |name: &str, x: u32| {
+        format!(
+            r#"<g data-part="{name}"><rect x="{x}" width="5" height="5"/><rect x="{x}" y="10" width="5" height="5"/></g>"#
+        )
+    };
+    let numbered = tops(&[part("arrow", 0), part("arrow", 10), part("arrow 2", 20)].concat());
+    unique(&numbered);
+    assert_eq!(numbered[..2], ["!!arrow", "!!arrow 2"]);
+    unique(&tops(
+        &[part("a", 0), part("!a", 10), part("!!a", 20)].concat(),
+    ));
+    let long = "n".repeat(80);
+    unique(&tops(
+        &[
+            part(&long, 0),
+            part(&long, 10),
+            part(&format!("{}xy", &long[..78]), 20),
+        ]
+        .concat(),
+    ));
+}
+
+/// A figure drawn as one named group is opened up when its parts are to lie
+/// loose: the parts are that group's children, not the one group.
+#[test]
+fn a_figure_that_is_one_group_is_opened_up_when_loose() {
+    let body = r#"<g data-part="pathway"><g data-part="a"><rect width="5" height="5"/><rect y="10" width="5" height="5"/></g><g data-part="b"><rect x="20" width="5" height="5"/><rect x="20" y="10" width="5" height="5"/></g></g>"#;
+    let grouped = run(body);
+    assert_eq!(grouped.parts[0].name, "pathway");
+    let mut o = opts();
+    o.loose = true;
+    let c = convert(&svg(body), &o);
+    check_ids(&c, &o);
+    let tops: Vec<&str> = c
+        .parts
+        .iter()
+        .filter(|p| p.depth == 0)
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(tops, ["!!a", "!!b"]);
+    assert_eq!(c.tops.len(), 2);
+    assert!(!c.xml.contains("pathway"));
+}
+
+/// Every id written is one of the ids counted, once.
+fn check_ids(c: &Converted, o: &Options) {
+    let wrapped = format!(
+        r#"<w xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">{}</w>"#,
+        c.xml
+    );
+    let doc = roxmltree::Document::parse(&wrapped).unwrap();
+    let mut seen = std::collections::HashSet::new();
+    for n in doc.descendants().filter(|n| n.tag_name().name() == "cNvPr") {
+        let id: u32 = n.attribute("id").unwrap().parse().unwrap();
+        assert!(id >= o.first_id && id < o.first_id + c.ids, "{id}");
+        assert!(seen.insert(id), "id {id} twice");
+    }
+}
+
+/// A glow's blurred copies hold the path's points a second time, and the
+/// figure's point budget counts them.
+#[test]
+fn blurred_copies_count_against_the_point_budget() {
+    let filter = r##"<filter id="g" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="1" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter><linearGradient id="l"><stop offset="0" stop-color="#e00"/><stop offset="1" stop-color="#00e"/></linearGradient>"##;
+    // one saw-edged strip of about 9,000 points (it never crosses itself, so
+    // every point is written), drawn ten times: under the budget of 150,000
+    // plain, over it when every one glows
+    let mut d = String::from("M0 8");
+    for i in 0..9000 {
+        d.push_str(&format!(" L{:.2} {}", f64::from(i) * 0.01, i % 2));
+    }
+    d.push_str(" L90 8 Z");
+    let many = |glow: bool| -> String {
+        let f = if glow { r#" filter="url(#g)""# } else { "" };
+        (0..10)
+            .map(|k| format!(r#"<path d="{d}" transform="translate(0 {k})" fill="url(#l)"{f}/>"#))
+            .collect()
+    };
+    let plain = convert(&svg(&format!("{filter}{}", many(false))), &opts());
+    assert!(plain.report.error.is_none(), "{:?}", plain.report.error);
+    let glowing = convert(&svg(&format!("{filter}{}", many(true))), &opts());
+    let why = glowing.report.error.expect("over the point budget");
+    assert!(why.contains("points"), "{why}");
+}
+
+/// A name around one drawn line with markers is not the line's name: the
+/// line keeps its own.
+#[test]
+fn a_wrapping_name_renames_a_group_not_a_line_with_markers() {
+    let c = run(
+        r#"<defs><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z"/></marker></defs><g id="arrows"><line id="main" x1="5" y1="5" x2="60" y2="5" stroke="black" marker-end="url(#m)"/></g><rect y="20" width="5" height="5"/>"#,
+    );
+    assert!(c.parts.iter().any(|p| p.name == "main"), "{:?}", c.parts);
+    assert!(!c.parts.iter().any(|p| p.name == "arrows"), "{:?}", c.parts);
+}
+
+/// A filter on a picture is not drawn, and is counted.
+#[test]
+fn a_filter_on_a_picture_is_counted() {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let c = run(&format!(
+        r#"<filter id="s"><feDropShadow dx="1" dy="1" stdDeviation="1"/></filter><image filter="url(#s)" width="10" height="10" href="data:image/png;base64,{png}"/>"#
+    ));
+    assert!(
+        c.report.warn.contains_key("filter on a picture dropped"),
+        "{:?}",
+        c.report
+    );
+    assert_eq!(mode(&c), Mode::Picture);
+}

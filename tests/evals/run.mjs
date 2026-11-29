@@ -263,18 +263,21 @@ async function startInspector() {
 async function onlyBundledSkills() {
   const which = (name) => execFileSync('/usr/bin/which', [name], { env: ENV, encoding: 'utf8' }).trim();
   const q = (v) => `'${v.replace(/'/g, `'\\''`)}'`;
-  const empty = join(HOME, 'agent-home');
-  mkdirSync(empty, { recursive: true });
-  const claude = join(HOME, 'claude-bundled.sh');
-  writeFileSync(claude, `#!/bin/sh\nexec ${q(which('claude'))} --setting-sources project,local "$@"\n`, { mode: 0o755 });
-  const codex = join(HOME, 'codex-bundled.sh');
-  writeFileSync(
-    codex,
-    `#!/bin/sh\nCODEX_HOME=${q(process.env.CODEX_HOME ?? join(homedir(), '.codex'))} HOME=${q(empty)} exec ${q(which('codex'))} "$@"\n`,
-    { mode: 0o755 },
-  );
-  await api('PUT', '/api/v1/settings', { 'agents.claude.path': claude, 'agents.codex.path': codex });
-  log(`agents see only the bundled skills (wrappers in ${HOME})`);
+  // Only the agent this invocation runs: the other CLI need not be installed.
+  const wrapper = join(HOME, `${AGENT}-bundled.sh`);
+  if (AGENT === 'claude') {
+    writeFileSync(wrapper, `#!/bin/sh\nexec ${q(which('claude'))} --setting-sources project,local "$@"\n`, { mode: 0o755 });
+  } else {
+    const empty = join(HOME, 'agent-home');
+    mkdirSync(empty, { recursive: true });
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh\nCODEX_HOME=${q(process.env.CODEX_HOME ?? join(homedir(), '.codex'))} HOME=${q(empty)} exec ${q(which('codex'))} "$@"\n`,
+      { mode: 0o755 },
+    );
+  }
+  await api('PUT', '/api/v1/settings', { [`agents.${AGENT}.path`]: wrapper });
+  log(`${AGENT} sees only the bundled skills (wrapper ${wrapper})`);
 }
 
 // A debug daemon compiles the plugin on its first call, which takes longer
@@ -333,7 +336,11 @@ async function textsGiven() {
   } catch (err) { out.instructions_error = String(err.message ?? err); }
   try { out.guide = sha(await inspect('deck_guide', {})); } catch (err) { out.guide_error = String(err.message ?? err); }
   // --skill tree: this checkout's skill; installed: whatever the machine has, not read here.
-  out.skill = SKILL === 'tree' ? sha(readFileSync(join(REPO, 'agent/skills/decks/SKILL.md'), 'utf8')) : 'installed (not hashed)';
+  // tree: the decks skill of this checkout; bundled: every skill of its agent bundle, by their SKILL.md files.
+  const skillText = (name) => readFileSync(join(REPO, 'agent/skills', name, 'SKILL.md'), 'utf8');
+  out.skill = SKILL === 'tree' ? sha(skillText('decks'))
+    : SKILL === 'bundled' ? sha(readdirSync(join(REPO, 'agent/skills')).sort().map((n) => `${n}\n${skillText(n)}`).join('\n'))
+      : 'installed (not hashed)';
   out.sha = sha([out.tools, out.instructions, out.guide, out.skill]);
   return out;
 }

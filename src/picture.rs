@@ -1223,6 +1223,11 @@ fn as_shapes(
             "`alt` describes one object: with \"group\": false the drawing is several; leave out one of the two".into(),
         ));
     }
+    if loose && name.is_some() {
+        return Err(Fail::Bad(
+            "`name` names one object: with \"group\": false the parts keep the names the SVG gives them; leave out one of the two".into(),
+        ));
+    }
     let (at, _) = cx.slide_xml(slide)?;
     if let Some(why) = svgshapes::too_large(cx.files, file) {
         return Ok(Err(format!("kept as a picture, not shapes: {why}")));
@@ -1243,6 +1248,12 @@ fn as_shapes(
     let mut notes: Vec<String> = svgshapes::parts_note(slide, &placed.parts, placed.tops > 1)
         .into_iter()
         .collect();
+    if placed.tops > 1 {
+        notes.push(format!(
+            "in later operations of this call \"@N\" is the first part only (#{}): address the others by the ids above",
+            placed.id
+        ));
+    }
     if tint.is_some() && placed.tinted.is_none() {
         notes.push(
             "`color` was not used: the SVG has colours of its own and no currentColor".into(),
@@ -1304,6 +1315,11 @@ pub fn add_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     // `as: "shapes"`: the SVG as native shapes when nothing visible is
     // lost; else it goes on as the picture it would have been, with why.
     let mut kept_as_picture = None;
+    if !a["group"].is_null() && a["as"] != "shapes" {
+        return Err(Fail::Bad(
+            "`group` goes with `as: \"shapes\"`: it says whether the drawing's shapes are one group or lie loose".into(),
+        ));
+    }
     match a["as"].as_str() {
         None if a["as"].is_null() => {}
         Some("picture") => {}

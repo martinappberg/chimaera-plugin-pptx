@@ -181,10 +181,13 @@ FIGURES: A PLOT, AN SVG, A SCHEMATIC
   {"op": "add_effect", "slide": 258, "effect": "click: fade-in #14 0.5s"}
   reveals one on a click.
   A MORPH between two versions of a drawing (a part moves, grows or changes
-  colour): add "group": false. The parts then lie loose on the slide, and
-  each part the SVG named is called "!!<name>": PowerPoint's Morph pairs a
+  colour): add "group": false. The drawing's top-level parts then lie loose
+  on the slide (a drawing that is one group is opened into its parts), and
+  each of them the SVG named is called "!!<name>": PowerPoint's Morph pairs a
   "!!" shape with its namesake on the other slide whatever else changed. A
-  drawing in one group fades as a whole. Either place version 1 loose,
+  drawing in one group fades as a whole, and a part inside another part
+  stays inside it and moves with it: draw each thing that is to move on its
+  own directly under the figure, not inside another named group. Either place version 1 loose,
   morph_from that slide and move or recolour the named parts on the copy; or
   place version 1 on one slide and version 2 on the next, both loose and in
   the same box, and give the second slide the transition:

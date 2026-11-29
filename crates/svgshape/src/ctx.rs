@@ -93,7 +93,10 @@ pub(crate) fn esc(s: &str) -> String {
 }
 
 /// A name as PowerPoint's selection pane shows it: one line, not too long.
+/// The longest name written, in characters.
+pub(crate) const NAME_MAX: usize = 80;
+
 pub(crate) fn clean_name(s: &str) -> String {
     let joined = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    joined.chars().take(80).collect()
+    joined.chars().take(NAME_MAX).collect()
 }

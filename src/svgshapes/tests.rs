@@ -514,3 +514,28 @@ fn loose_parts_pair_by_name_with_another_version_on_the_next_slide() {
     );
     assert!(refused.is_err());
 }
+
+/// `group` and `name` are refused where they would be ignored.
+#[test]
+fn group_and_name_are_refused_where_they_would_do_nothing() {
+    let original = corpus("objects");
+    let mut pkg = pkg_of(&original);
+    let (slide, _) = first_slide(&pkg);
+    let f = files().with("figs/flat.svg", FLAT.as_bytes());
+    let bad = |pkg: &mut edit::Pkg, op: Value| -> String {
+        match run(pkg, &f, json!([op])) {
+            Err(e) => format!("{e:?}"),
+            Ok(_) => "accepted".into(),
+        }
+    };
+    let no_shapes = bad(
+        &mut pkg,
+        json!({"op": "add_picture", "slide": slide, "file": "figs/flat.svg", "group": false, "box": {"x": 1, "y": 1, "w": 3, "h": 3}}),
+    );
+    assert!(no_shapes.contains("`group` goes with"), "{no_shapes}");
+    let named = bad(
+        &mut pkg,
+        json!({"op": "add_picture", "slide": slide, "file": "figs/flat.svg", "as": "shapes", "group": false, "name": "Figure", "box": {"x": 1, "y": 1, "w": 3, "h": 3}}),
+    );
+    assert!(named.contains("`name` names one object"), "{named}");
+}
