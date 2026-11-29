@@ -1,0 +1,2 @@
+<!-- recorded from morph.pptx slides 2-4 (OPT: byObject, byWord, byChar) -->
+<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:p159="http://schemas.microsoft.com/office/powerpoint/2015/09/main" Requires="p159"><p:transition spd="slow" xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main" p14:dur="{DUR}"{ADV}><p159:morph option="{OPT}"/></p:transition></mc:Choice><mc:Fallback><p:transition spd="slow"{ADV}><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>

@@ -1,0 +1,2 @@
+<!-- recorded from entrances.pptx slide 1: p:timing, its tmRoot par (MAIN: the main sequence, BLD: the build list) -->
+<p:timing><p:tnLst><p:par><p:cTn id="{ID}" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst>{MAIN}</p:childTnLst></p:cTn></p:par></p:tnLst>{BLD}</p:timing>

@@ -1,0 +1,2 @@
+<!-- recorded from triggers.pptx slide 2: the group that runs when the slide starts (cTn id 3; MAIN: the main sequence cTn id) -->
+<p:par><p:cTn id="{ID}" fill="hold"><p:stCondLst><p:cond delay="indefinite"/><p:cond evt="onBegin" delay="0"><p:tn val="{MAIN}"/></p:cond></p:stCondLst><p:childTnLst>{BODY}</p:childTnLst></p:cTn></p:par>

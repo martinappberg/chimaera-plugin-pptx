@@ -1,0 +1,2 @@
+<!-- recorded from emphasis.pptx slide 1, effect 4 (#3, emph/6/0, 2000 ms); the same in 0 more -->
+<p:par><p:cTn id="{ID}" presetID="6" presetClass="emph" presetSubtype="0" fill="hold" grpId="{GRP}" nodeType="{NODE}"><p:stCondLst><p:cond delay="{DELAY}"/></p:stCondLst><p:childTnLst><p:animScale><p:cBhvr><p:cTn id="{ID}" dur="{D}" fill="hold"/><p:tgtEl>{TGT}</p:tgtEl></p:cBhvr><p:by x="150000" y="150000"/><p:to x="{SX}" y="{SY}"/></p:animScale></p:childTnLst></p:cTn></p:par>
