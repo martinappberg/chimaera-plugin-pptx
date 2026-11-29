@@ -1843,18 +1843,27 @@ add_effect {slide, effect, at?}: one effect as a timeline line writes it, its tr
 remove_effect {slide, at, from?}: at: \"step.index\" as keep lines number them (\"2.1\": click 2's first effect, keep effects counted); from: the effect as you read it, checked first.
 set_timeline {slide, timeline, from?}: the slide's whole timeline in deck_read's text: = lines are skipped, a transition: line sets the transition, trigger lines stay as they are or are left out; keep lines stay as they are; from: the timeline you read, checked first.";
 
-/// `deck_edit`'s description: the agent's whole manual for it.
+/// The host offers at most this much of a tool's description
+/// (`TOOL_DESCRIPTION_MAX` in Chimaera's plugin runtime); the rest is cut.
+pub const DESCRIPTION_MAX: usize = 2 << 10;
+/// A tool's input schema over this refuses the plugin (`TOOL_SCHEMA_MAX`).
+pub const SCHEMA_MAX: usize = 16 << 10;
+
+/// `deck_edit`'s description: how it works, within what the host offers.
+/// Each operation's arguments (`OP_LINES`) ride in the `ops` parameter's
+/// description, which the host does not cut.
 pub fn description() -> String {
     format!(
-        "CHANGE an existing .pptx IN PLACE. ALWAYS use this to change a deck that exists, instead of python-pptx, which cannot touch animation, refuses SVG pictures, and can write over a deck a person has open in PowerPoint. Call deck_read on the deck first: deck_edit refuses a deck you have not read. Address a slide by its id as deck_read prints it (257), a shape as \"<slide id>/<shape id>\" (\"257/5\"; name and cid beside it are checks), and what an earlier operation of the same call made as \"@2\" (the slide or shape operation 2 made; \"@2/3\": shape 3 on the slide operation 2 made). The answer names every new id, and prints the timeline of each slide whose animation changed. Boxes are {{x, y, w, h}} in inches. Each operation is a small change to the file; everything else stays byte for byte, and the person can keep working on it in PowerPoint. When the file changed since your last look, the answer starts with what changed: the person's changes are kept, an operation whose target they changed is left out and says so, and the others apply. While PowerPoint has the deck open, the changes queue and apply when it closes, on top of what was saved then (the answer says so: do not send them again). dry_run: true says what would change and writes nothing. undo: true (no ops) takes back this deck's last deck_edit while the file is still as it left it. A first operation {{\"op\": \"create\", \"theme\": \"<id>\"}} or {{\"op\": \"create\", \"template\": \"<workspace .pptx or .potx>\"}} makes a new deck at path (the workspace's template or theme when neither is given; themes: {}); the operations after it fill it. Operations, each {{\"op\": \"<name>\", …}}:\n{OP_LINES}",
-        theme_ids()
+        "CHANGE an existing .pptx IN PLACE: use this for a deck that exists, not python-pptx (which cannot write animation or SVG pictures, and can write over a deck open in PowerPoint). Call deck_read on the deck first: deck_edit refuses a deck you have not read. A slide is its id as deck_read prints it (257), a shape \"<slide id>/<shape id>\" (\"257/5\"; name and cid beside it are checks), and what an earlier operation of the same call made \"@2\" (\"@2/3\": shape 3 on the slide operation 2 made). Boxes are {{x, y, w, h}} in inches. Each operation is a small change; the rest of the file stays byte for byte, and the person can keep working on it in PowerPoint. The answer names every new id and prints the timeline of each slide whose animation changed. When the file changed since your last look, the answer starts with what changed: the person's changes stay, an operation whose target they changed is left out and says so, the others apply. While PowerPoint has the deck open, the changes queue and apply when it closes, on top of what was saved then (the answer says so: do not send them again). dry_run: true says what would change and writes nothing. undo: true (no ops) takes back this deck's last deck_edit while the file is as it left it. A first operation {{\"op\": \"create\", \"theme\": \"<id>\"}} or {{\"op\": \"create\", \"template\": \"<workspace .pptx or .potx>\"}} makes a new deck at path (the workspace's template or theme when neither is given; themes: {}); the operations after it fill it. Operations: {}. Each one's arguments are in the description of ops.",
+        theme_ids(),
+        edit::OPS.join(", ")
     )
 }
 
 pub fn schema() -> Value {
     json!({"type": "object", "properties": {
         "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
-        "ops": {"type": "array", "items": {"type": "object"}, "description": "The operations, in order: [{\"op\": \"set_text\", \"shape\": \"257/5\", \"text\": \"…\"}, …] (64 at most)"},
+        "ops": {"type": "array", "items": {"type": "object"}, "description": format!("The operations, in order (64 at most), each {{\"op\": \"<name>\", …}}, like {{\"op\": \"set_text\", \"shape\": \"257/5\", \"text\": \"…\"}}:\n{OP_LINES}")},
         "dry_run": {"type": "boolean", "description": "Say what would change; write nothing"},
         "undo": {"type": "boolean", "description": "Take back this deck's last deck_edit (no ops)"},
     }, "required": ["path"]})
@@ -2980,6 +2989,18 @@ mod tests {
         }
         assert_eq!(schema()["required"], json!(["path"]));
         assert_eq!(schema()["properties"]["ops"]["items"]["type"], "object");
+        // All of it reaches the agent: the host cuts a description over
+        // 2 KiB and refuses a schema over 16 KiB.
+        assert!(d.len() <= DESCRIPTION_MAX, "{} bytes", d.len());
+        for op in edit::OPS {
+            assert!(d.contains(op), "{op}");
+        }
+        let ops = schema()["properties"]["ops"]["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(ops.ends_with(OP_LINES));
+        assert!(schema().to_string().len() <= SCHEMA_MAX);
     }
 
 

@@ -2657,7 +2657,12 @@ mod tests {
             edit.description.contains("call deck_read")
                 || edit.description.contains("Call deck_read")
         );
-        assert!(edit.description.contains(edit_tool::OP_LINES));
+        assert!(edit.description.len() <= edit_tool::DESCRIPTION_MAX);
+        let schema: Value = chimaera_plugin_api::serde_json::from_str(&edit.input_schema).unwrap();
+        assert!(schema["properties"]["ops"]["description"]
+            .as_str()
+            .unwrap()
+            .contains(edit_tool::OP_LINES));
         let manifest = include_str!("../plugin.toml");
         for t in &tools {
             assert!(manifest.contains(&format!("\"{}\"", t.name)), "{}", t.name);
