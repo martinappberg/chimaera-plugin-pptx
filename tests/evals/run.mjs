@@ -99,10 +99,18 @@ const PACKS = arg('packs', process.env.EVAL_PACKS ?? '');
 // keychain, which keeps it away from any keychain at all.
 const shq = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
 
+const WRAPPER_MARK = '# Evals only (tests/evals/run.mjs)';
+
 // The browser the skill would find, by its own search (macOS and Linux).
-function realBrowser() {
+// A CHROME that is the wrapper being written, or a wrapper an earlier run
+// left, is not a browser: the search goes on past it (or the wrapper would
+// start itself for ever).
+function realBrowser(writing) {
   const named = process.env.CHROME;
-  if (named && existsSync(named)) return named;
+  const ours = (f) => {
+    try { return resolve(f) === resolve(writing) || readFileSync(f, 'utf8').slice(0, 400).includes(WRAPPER_MARK); } catch { return false; }
+  };
+  if (named && existsSync(named) && !ours(named)) return named;
   const apps = ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium',
     '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'];
   const dirs = (process.env.EVAL_PATH ?? process.env.PATH ?? '').split(':').filter(Boolean);
@@ -113,11 +121,13 @@ function realBrowser() {
 // Writes the wrapper to `file`; null when this machine has no Chromium (the
 // skill then says so itself, as it does outside an eval).
 function writeBrowserWrapper(file) {
-  const real = realBrowser();
+  const real = realBrowser(file);
   if (!real) return null;
+  // --use-mock-keychain is the macOS switch; --password-store=basic is its
+  // counterpart on Linux (no keyring or wallet prompt there).
   writeFileSync(
     file,
-    `#!/bin/sh\n# Evals only (tests/evals/run.mjs): the real browser, with the person's home folder and a mock keychain.\nHOME=${shq(homedir())} exec ${shq(real)} --use-mock-keychain --password-store=basic "$@"\n`,
+    `#!/bin/sh\n${WRAPPER_MARK}: the real browser, with the person's home folder and a mock keychain.\nHOME=${shq(homedir())} exec ${shq(real)} --use-mock-keychain --password-store=basic "$@"\n`,
     { mode: 0o755 },
   );
   return real;
@@ -126,7 +136,12 @@ function writeBrowserWrapper(file) {
 // --browser-wrapper FILE: write that wrapper to FILE, say which browser it
 // starts, and start nothing else (to look at it, or to try it by hand).
 if (process.argv.includes('--browser-wrapper')) {
-  const file = resolve(arg('browser-wrapper', ''));
+  const given = arg('browser-wrapper', '');
+  if (!given || given.startsWith('--')) {
+    console.error('--browser-wrapper FILE: name the file to write the wrapper to.');
+    process.exit(2);
+  }
+  const file = resolve(given);
   const real = writeBrowserWrapper(file);
   console.log(real ? `${file} starts ${real}` : 'no Chromium browser found on this machine');
   process.exit(real ? 0 : 1);
@@ -379,6 +394,15 @@ async function onlyBundledSkills() {
   if (AGENT === 'claude') {
     writeFileSync(wrapper, `#!/bin/sh\n${chrome}exec ${q(which('claude'))} --setting-sources project,local "$@"\n`, { mode: 0o755 });
   } else {
+    // Codex hands its own environment on to the commands it runs unless its
+    // configuration says otherwise. If it would not hand CHROME on, the
+    // skill would start a bare Chrome under the stand-in home and macOS
+    // would show the keychain dialog: such a run is not started.
+    const cfg = join(process.env.CODEX_HOME ?? join(homedir(), '.codex'), 'config.toml');
+    const filters = codexEnvFilter(existsSync(cfg) ? readFileSync(cfg, 'utf8') : '');
+    if (ENV.CHROME && filters) {
+      throw new Error(`Codex's configuration (${cfg}) filters the environment of the commands it runs (${filters}), so CHROME would not reach the browser a skill starts and macOS would show a "Keychain Not Found" dialog under the stand-in home. Not starting a --skill bundled run with Codex; see tests/evals/README.md.`);
+    }
     const empty = join(HOME, 'agent-home');
     mkdirSync(empty, { recursive: true });
     writeFileSync(
@@ -389,6 +413,28 @@ async function onlyBundledSkills() {
   }
   await api('PUT', '/api/v1/settings', { [`agents.${AGENT}.path`]: wrapper });
   log(`${AGENT} sees only the bundled skills (wrapper ${wrapper})`);
+}
+
+// What in a Codex config.toml would keep CHROME from the commands Codex
+// runs: an `inherit` other than "all", an `include_only` list, or an
+// `exclude` pattern that matches the name. Null when nothing does. Read as
+// text: the table may be a section or an inline table.
+function codexEnvFilter(text) {
+  const at = text.search(/["']?shell_environment_policy["']?/);
+  if (at < 0) return null;
+  const rest = text.slice(at);
+  const section = /^["']?shell_environment_policy["']?\s*\]/.test(rest)
+    ? rest.slice(0, 1 + rest.slice(1).search(/\n\s*\[/) || rest.length)
+    : rest.slice(0, rest.indexOf('\n') < 0 ? rest.length : rest.indexOf('\n'));
+  const inherit = /["']?inherit["']?\s*=\s*["'](\w+)["']/.exec(section)?.[1];
+  if (inherit && inherit !== 'all') return `inherit = "${inherit}"`;
+  if (/["']?include_only["']?\s*=\s*\[\s*[^\]\s]/.test(section)) return 'an include_only list';
+  const exclude = /["']?exclude["']?\s*=\s*\[([^\]]*)\]/.exec(section)?.[1] ?? '';
+  for (const pat of exclude.match(/["'][^"']+["']/g) ?? []) {
+    const re = new RegExp(`^${pat.slice(1, -1).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`, 'i');
+    if (re.test('CHROME')) return `exclude ${pat}`;
+  }
+  return null;
 }
 
 // A debug daemon compiles the plugin on its first call, which takes longer
