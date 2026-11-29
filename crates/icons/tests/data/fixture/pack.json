@@ -1,0 +1,54 @@
+{
+ "schema": 1,
+ "set": "fixture",
+ "name": "Fixture",
+ "version": "1.0.0",
+ "home": "https://example.invalid/fixture-icons",
+ "built": "2026-11-28",
+ "upstream": {
+  "version": "1.0.0",
+  "url": "https://example.invalid/fixture-icons/releases/1.0.0/fixture-icons-1.0.0.zip",
+  "sha256": "480d36248ca33393ff7ae36842b35ecb8a35f8156af6c945a99e2221ff9c0d9a",
+  "size": 15231
+ },
+ "index": {
+  "path": "index.json",
+  "sha256": "ce8c6850baeb85f397c957ac0ea499ca0bf983f3069f09e12dead90b12b2590f",
+  "bytes": 2165
+ },
+ "svg": "svg/{style}/{id}.svg",
+ "source": "https://example.invalid/fixture-icons/{id}",
+ "counts": {
+  "icons": 24,
+  "licences": {
+   "cc0": 20,
+   "cc0-credit": 4
+  },
+  "skipped_deprecated": 1,
+  "rejected": 0
+ },
+ "licences": [
+  {
+   "attribution": false,
+   "credit": "{name} icon: {set} {version} (CC0)",
+   "key": "cc0",
+   "name": "CC0 1.0 Universal",
+   "share_alike": false,
+   "spdx": "CC0-1.0",
+   "state_changes": false,
+   "text": "LICENSES/fixture-LICENSE.txt",
+   "url": "https://creativecommons.org/publicdomain/zero/1.0/"
+  },
+  {
+   "attribution": false,
+   "credit": "{name} icon: {set} {version}, drawn for the plugin's tests (CC0)",
+   "key": "cc0-credit",
+   "name": "CC0 1.0 Universal, courtesy credit",
+   "share_alike": false,
+   "spdx": "CC0-1.0",
+   "state_changes": false,
+   "text": "LICENSES/fixture-LICENSE.txt",
+   "url": "https://creativecommons.org/publicdomain/zero/1.0/"
+  }
+ ]
+}

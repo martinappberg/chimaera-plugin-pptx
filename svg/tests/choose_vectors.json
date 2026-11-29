@@ -1,0 +1,639 @@
+{
+ "about": "What svg/choose.py decides for each report; crates/svgshape's choose must agree exactly.",
+ "cases": [
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [],
+    "mode": "shapes",
+    "objects": 11,
+    "reason": "shapes: 11 shapes, nothing dropped"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "groups": 1,
+     "shapes": 11
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [],
+    "mode": "shapes",
+    "objects": 1,
+    "reason": "shapes: 1 shape, nothing dropped"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "shapes": 1
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [],
+    "mode": "shapes",
+    "objects": 96,
+    "reason": "shapes: 66 shapes, 29 live text boxes, 1 picture, nothing dropped"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "groups": 12,
+     "pictures": 1,
+     "shapes": 66,
+     "text boxes": 29
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [],
+    "mode": "shapes",
+    "objects": 4,
+    "reason": "shapes: 1 shape, 1 live text box, 2 pictures, nothing dropped"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "pictures": 2,
+     "shapes": 1,
+     "text boxes": 1
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [],
+    "mode": "shapes",
+    "objects": 3,
+    "reason": "shapes: 0 shapes, 3 live text boxes, nothing dropped"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "text boxes": 3
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "clip-path dropped (text in a clip path) x276",
+     "mask dropped"
+    ],
+    "mode": "picture",
+    "objects": 200,
+    "reason": "picture: native shapes would drop clip-path dropped (text in a clip path) x276, mask dropped"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "shapes": 200
+    },
+    "warn": {
+     "clip-path dropped (text in a clip path)": 276,
+     "mask dropped": 1
+    }
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "a",
+     "b",
+     "c",
+     "d",
+     "e"
+    ],
+    "mode": "picture",
+    "objects": 5,
+    "reason": "picture: native shapes would drop a, b, c, and 2 more"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "shapes": 5
+    },
+    "warn": {
+     "a": 1,
+     "b": 1,
+     "c": 1,
+     "d": 1,
+     "e": 1
+    }
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "c x7",
+     "a x2",
+     "b x2"
+    ],
+    "mode": "picture",
+    "objects": 5,
+    "reason": "picture: native shapes would drop c x7, a x2, b x2"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "shapes": 5
+    },
+    "warn": {
+     "a": 2,
+     "b": 2,
+     "c": 7
+    }
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [],
+    "mode": "shapes",
+    "objects": 5,
+    "reason": "shapes: 5 shapes, nothing dropped"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "shapes": 5
+    },
+    "warn": {
+     "gone": 0
+    }
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "some future shortcut"
+    ],
+    "mode": "picture",
+    "objects": 5,
+    "reason": "picture: native shapes would draw it differently (some future shortcut)"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {
+     "some future shortcut": 1
+    },
+    "stats": {
+     "shapes": 5
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "pattern fill: solid fallback x2"
+    ],
+    "mode": "picture",
+    "objects": 5,
+    "reason": "picture: native shapes would draw it differently (pattern fill: solid fallback x2)"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {
+     "pattern fill: solid fallback": 2,
+     "stroke-dashoffset ignored (dashes start at the line start)": 4
+    },
+    "stats": {
+     "shapes": 5
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [],
+    "mode": "shapes",
+    "objects": 5,
+    "reason": "shapes: 5 shapes, nothing dropped, 1 small approximation"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {
+     "stroke-dashoffset ignored (dashes start at the line start)": 1
+    },
+    "stats": {
+     "shapes": 5
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [],
+    "mode": "shapes",
+    "objects": 5,
+    "reason": "shapes: 5 shapes, nothing dropped, 2 small approximations"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {
+     "stroke-dashoffset ignored (dashes start at the line start)": 2
+    },
+    "stats": {
+     "shapes": 5
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "mask dropped"
+    ],
+    "mode": "picture",
+    "objects": 5,
+    "reason": "picture: native shapes would drop mask dropped"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {
+     "blur filter -> soft edge": 1
+    },
+    "stats": {
+     "shapes": 5
+    },
+    "warn": {
+     "mask dropped": 1
+    }
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "nothing drawn"
+    ],
+    "mode": "picture",
+    "objects": 0,
+    "reason": "picture: the converter found nothing it can draw as shapes"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {},
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "nothing drawn"
+    ],
+    "mode": "picture",
+    "objects": 0,
+    "reason": "picture: the converter found nothing it can draw as shapes"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "groups": 3
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [],
+    "mode": "shapes",
+    "objects": 800,
+    "reason": "shapes: 800 shapes, nothing dropped"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "shapes": 800
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "over the cap"
+    ],
+    "mode": "picture",
+    "objects": 801,
+    "reason": "picture: 801 objects is over the 800 a slide stays easy to edit with"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "shapes": 801
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "over the cap"
+    ],
+    "mode": "picture",
+    "objects": 1547,
+    "reason": "picture: 1,547 objects is over the 800 a slide stays easy to edit with"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "shapes": 1523,
+     "text boxes": 24
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 20,
+   "expect": {
+    "lost": [
+     "over the cap"
+    ],
+    "mode": "picture",
+    "objects": 30,
+    "reason": "picture: 30 objects is over the 20 a slide stays easy to edit with"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "shapes": 30
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 1000000,
+   "expect": {
+    "lost": [
+     "over the cap"
+    ],
+    "mode": "picture",
+    "objects": 1234567,
+    "reason": "picture: 1,234,567 objects is over the 1,000,000 a slide stays easy to edit with"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "stats": {
+     "shapes": 1234567
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "converter failed"
+    ],
+    "mode": "picture",
+    "objects": 3,
+    "reason": "picture: the converter failed on this SVG (not readable XML (unexpected end))"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "error": "not readable XML (unexpected end)\nsecond line",
+    "stats": {
+     "shapes": 3
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "converter failed"
+    ],
+    "mode": "picture",
+    "objects": 0,
+    "reason": "picture: the converter failed on this SVG (xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx)"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "error": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "stats": {},
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "converter failed"
+    ],
+    "mode": "picture",
+    "objects": 3,
+    "reason": "picture: the converter failed on this SVG (first)"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "error": "first\rsecond",
+    "stats": {
+     "shapes": 3
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "converter failed"
+    ],
+    "mode": "picture",
+    "objects": 3,
+    "reason": "picture: the converter failed on this SVG (a)"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "error": "a\u000bb\fc",
+    "stats": {
+     "shapes": 3
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "converter failed"
+    ],
+    "mode": "picture",
+    "objects": 3,
+    "reason": "picture: the converter failed on this SVG (sep)"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "error": "\u001f\u001c sep\u001dmore\u001e",
+    "stats": {
+     "shapes": 3
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "converter failed"
+    ],
+    "mode": "picture",
+    "objects": 3,
+    "reason": "picture: the converter failed on this SVG (next line)"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "error": "next lineafter",
+    "stats": {
+     "shapes": 3
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "converter failed"
+    ],
+    "mode": "picture",
+    "objects": 3,
+    "reason": "picture: the converter failed on this SVG (line)"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "error": "line sep para",
+    "stats": {
+     "shapes": 3
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [
+     "converter failed"
+    ],
+    "mode": "picture",
+    "objects": 3,
+    "reason": "picture: the converter failed on this SVG (no message)"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "error": " \t\n ",
+    "stats": {
+     "shapes": 3
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [],
+    "mode": "shapes",
+    "objects": 3,
+    "reason": "shapes: 3 shapes, nothing dropped"
+   },
+   "prefer": "shapes",
+   "report": {
+    "approx": {},
+    "error": "",
+    "stats": {
+     "shapes": 3
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [],
+    "mode": "picture",
+    "objects": 3,
+    "reason": "picture: asked for (exact look, vector in PowerPoint, PNG fallback elsewhere)"
+   },
+   "prefer": "picture",
+   "report": {
+    "approx": {},
+    "stats": {
+     "shapes": 3
+    },
+    "warn": {}
+   }
+  },
+  {
+   "cap": 800,
+   "expect": {
+    "lost": [],
+    "mode": "picture",
+    "objects": 3,
+    "reason": "picture: asked for (exact look, vector in PowerPoint, PNG fallback elsewhere)"
+   },
+   "prefer": "picture",
+   "report": {
+    "approx": {},
+    "stats": {
+     "shapes": 3
+    },
+    "warn": {
+     "mask dropped": 1
+    }
+   }
+  }
+ ],
+ "v": 1
+}

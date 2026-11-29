@@ -1,0 +1,333 @@
+{
+  "control/labels.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 1,
+    "text boxes": 5,
+    "warn": []
+  },
+  "control/rects.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 5,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons-filled/cell.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 8,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons-filled/flask.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 6,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons-filled/mitochondrion.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 3,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons-filled/mouse.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 7,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons-filled/petri-dish.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 9,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/activity.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 1,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/arrow-right.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 2,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/atom.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 3,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/beaker.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 3,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/brain.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 8,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/bug.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 11,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/chart-column.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 4,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/circle-check.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 2,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/database.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 3,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/dna.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 11,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/flask-conical.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 3,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/git-branch.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 3,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/heart-pulse.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 2,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/leaf.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 2,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/microscope.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 6,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/pill.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 2,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/settings.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 2,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/syringe.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 6,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/test-tube.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 3,
+    "text boxes": 0,
+    "warn": []
+  },
+  "icons/thermometer.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 1,
+    "text boxes": 0,
+    "warn": []
+  },
+  "plots/grouped-bars.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 105,
+    "text boxes": 18,
+    "warn": []
+  },
+  "plots/heatmap.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 2,
+    "shapes": 57,
+    "text boxes": 54,
+    "warn": []
+  },
+  "plots/kaplan-meier.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 55,
+    "text boxes": 17,
+    "warn": []
+  },
+  "plots/two-panel.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 97,
+    "text boxes": 32,
+    "warn": []
+  },
+  "plots/volcano.svg": {
+    "approx": [],
+    "mode": "picture",
+    "pictures": 0,
+    "shapes": 1523,
+    "text boxes": 24,
+    "warn": []
+  },
+  "schematics/clips.svg": {
+    "approx": [],
+    "mode": "picture",
+    "pictures": 0,
+    "shapes": 48,
+    "text boxes": 7,
+    "warn": [
+      "clip-path dropped (text in a clip path)"
+    ]
+  },
+  "schematics/gradients-effects.svg": {
+    "approx": [
+      "group opacity pushed down to children",
+      "pattern fill: solid fallback",
+      "radial gradient: an ellipse on the slide, drawn as a circle of the same area",
+      "radial gradient: focal point away from the centre, drawn from the focus"
+    ],
+    "mode": "picture",
+    "pictures": 0,
+    "shapes": 21,
+    "text boxes": 16,
+    "warn": [
+      "glow filter (blur + merge) dropped",
+      "mask dropped"
+    ]
+  },
+  "schematics/illustrated-cell.svg": {
+    "approx": [
+      "radial gradient: an ellipse on the slide, drawn as a circle of the same area",
+      "radial gradient: focal point away from the centre, drawn from the focus"
+    ],
+    "mode": "picture",
+    "pictures": 0,
+    "shapes": 185,
+    "text boxes": 7,
+    "warn": [
+      "glow filter (blur + merge) dropped"
+    ]
+  },
+  "schematics/markers.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 41,
+    "text boxes": 19,
+    "warn": []
+  },
+  "schematics/pathway.svg": {
+    "approx": [],
+    "mode": "shapes",
+    "pictures": 0,
+    "shapes": 54,
+    "text boxes": 28,
+    "warn": []
+  },
+  "upstream-engine/bio-motors-trees.svg": {
+    "approx": [],
+    "mode": "picture",
+    "pictures": 0,
+    "shapes": 1084,
+    "text boxes": 39,
+    "warn": [
+      "mask dropped"
+    ]
+  },
+  "upstream-engine/demo.svg": {
+    "approx": [],
+    "mode": "picture",
+    "pictures": 0,
+    "shapes": 212,
+    "text boxes": 11,
+    "warn": [
+      "glow filter (blur + merge) dropped"
+    ]
+  }
+}

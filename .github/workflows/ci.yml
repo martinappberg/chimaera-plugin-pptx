@@ -1,4 +1,4 @@
-# Every push and pull request: format, lint, the crate's native unit tests
+# Every push and pull request: format, lint, the workspace's native tests
 # (the pure logic; host imports are stubs there), and the wasm build itself;
 # and the Python groundwork's tests (icon packs, SVG on slides), after
 # applying the patches to the pinned upstream submodule (a patch that no
@@ -19,8 +19,10 @@ jobs:
       - run: rustup show
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      # The workspace: the plugin and the libraries it is built from
+      # (crates/svgshape, the SVG converter; crates/icons, the icon search).
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
       - run: cargo build --release --target wasm32-wasip2 --locked
   python:
     runs-on: ubuntu-latest

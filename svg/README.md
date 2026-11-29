@@ -92,6 +92,24 @@ python svg/measure.py --out /tmp/svgm/before-ppt --rendered-pdf /tmp/svgm/svgm-b
 
 With `--rendered-pdf` the harness rebuilds the deck with the same converter (for its Counters and XML), checks against `--slide-order` that the files, their order and the converter are the same as in the deck that was rendered, and scores the PDF's pages instead of calling LibreOffice. It writes its own report, table and pictures, so it compares with any other run like a LibreOffice one.
 
+## The Rust converter behind the harness (`rust/`)
+
+The converter the plugin ships is `crates/svgshape`. `svg/rust/svg2pptx_native.py` gives its command-line program the interface the harness drives (`--converter svg/rust`), so both converters make a deck from the same files and are scored the same way:
+
+```sh
+cargo +1.99.1 build --release -p deck-svgshape --features raster --bin svgshape
+python svg/measure.py --out /tmp/svgm/rust --converter svg/rust --compare /tmp/svgm/before
+target/release/svgshape survey <folder of SVGs> --tint tx1     # every file's decision and reasons, no deck
+```
+
+`SVGSHAPE_BIN` names the program when it is not at `target/release/svgshape`.
+
+## PowerPoint by script (`powerpoint_check.py`)
+
+On a Mac with PowerPoint: `open` (each deck opens with no repair prompt), `export` (PowerPoint's own PDF, for `--rendered-pdf` above), `edit` (ungroup a figure, recolour a named part, give it an Appear effect, save, and read the saved file back) and `timing` (the seconds behind the object cap). The rules it keeps are at the top of the file: it acts only while every open presentation is one of its own `svgr-*` copies, closes only what it opened, never quits PowerPoint and never answers a dialog. `SVGR_WORK` is the folder it copies decks into; pick one PowerPoint may already write to, or its first export there stops at "Grant File Access".
+
+`make_gradient_probes.py` writes the two probe decks that show which box each program lays a gradient over (docs/svg-to-shapes.md, "Gradients: which box, and what shape").
+
 ## The tables in docs/svg-to-shapes.md
 
 `svg/tables.py` prints them from run folders, so the document's numbers are the runs': `python svg/tables.py testset --before RUN --after RUN --powerpoint RUN...` for the before, after and PowerPoint table (the Rule column is `svg.choose.choose` on each file's converter block), and `python svg/tables.py sample --after RUN --powerpoint RUN...` for a sample of pack icons measured with `--testset`. Percentiles are nearest-rank.
@@ -102,4 +120,4 @@ With `--rendered-pdf` the harness rebuilds the deck with the same converter (for
 .venv/bin/python -m unittest discover -s svg/tests -t .
 ```
 
-`tests/test_measure.py` covers the pure parts: the fit box, the pixel metrics on synthetic pictures, the SVG feature counter, the text and dropped checks.
+`tests/choose_vectors.json` (written by `tests/make_choose_vectors.py` from `choose.py`) is the contract the Rust rule is held to. `tests/test_measure.py` covers the pure parts: the fit box, the pixel metrics on synthetic pictures, the SVG feature counter, the text and dropped checks.

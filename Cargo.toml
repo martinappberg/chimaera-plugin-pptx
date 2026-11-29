@@ -20,6 +20,12 @@ png = "0.18"
 roxmltree = "0.20"
 miniz_oxide = "0.8"
 
+# One lock file and one target folder for the plugin and the libraries beside
+# it (crates/svgshape, the SVG converter; crates/icons, the icon search);
+# `cargo build` here still builds the plugin alone.
+[workspace]
+members = ["crates/svgshape", "crates/icons"]
+
 [features]
 # A probe build for the colour vectors inside the WebAssembly component:
 # `deck_themes {"vector_probe": true}` answers with the check's result.
