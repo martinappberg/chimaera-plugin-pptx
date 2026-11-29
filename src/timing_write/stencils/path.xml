@@ -1,2 +1,2 @@
-<!-- recorded from paths.pptx slide 1, effect 1 (#2, path/63/0, 2000 ms); the same in 10 more -->
+<!-- recorded from paths.pptx slide 1, effect 1 (#2, path/63/0, 2000 ms); the same in 21 more -->
 <p:par><p:cTn id="{ID}" presetID="{PRESET}" presetClass="path" presetSubtype="0" accel="50000" decel="50000" fill="hold" grpId="{GRP}" nodeType="{NODE}"><p:stCondLst><p:cond delay="{DELAY}"/></p:stCondLst><p:childTnLst><p:animMotion origin="layout" path="{PATH}" pathEditMode="relative" ptsTypes=""><p:cBhvr><p:cTn id="{ID}" dur="{D}" fill="hold"/><p:tgtEl>{TGT}</p:tgtEl><p:attrNameLst><p:attrName>ppt_x</p:attrName><p:attrName>ppt_y</p:attrName></p:attrNameLst></p:cBhvr></p:animMotion></p:childTnLst></p:cTn></p:par>

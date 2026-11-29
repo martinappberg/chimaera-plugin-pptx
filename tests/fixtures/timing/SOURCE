@@ -3,3 +3,4 @@ web-ui/src/lib/previews/fixtures/pptx-timing/ README.md, decks/, goldens/, cases
 src/timing.rs (golden_parity) holds the Rust parser to every goldens/*.json, byte for byte;
 src/color.rs holds the colour model to colors.json; src/checks.rs reads fallbacks.json.
 A change here is a contract change: re-vendor them all together and update this commit.
+Added on their own (not a re-vendor): decks/exits-options.pptx, decks/paths-more.pptx and goldens/exits-options.json, goldens/paths-more.json, from martinappberg/chimaera branch claude/pptx-corpus-more-effects (not yet merged; the same files byte for byte).

@@ -56,7 +56,7 @@ macro_rules! st {
 }
 
 /// Every effect the corpus holds in the vocabulary, by (class, preset,
-/// subtype). A path's preset is a slot (`PATH_PRESETS`).
+/// subtype). A path's preset is a slot (`PATHS`).
 pub static EFFECTS: &[Stencil] = &[
     st!("entr", 1, 0, "", Some(0), "appear-entr-1-0.xml"),
     st!("entr", 10, 0, "", Some(500), "fade-in-entr-10-0.xml"),
@@ -77,11 +77,42 @@ pub static EFFECTS: &[Stencil] = &[
     st!("entr", 4, 16, "", Some(2000), "box-in-entr-4-16.xml"),
     st!("entr", 3, 10, "", Some(500), "blinds-in-entr-3-10.xml"),
     st!("entr", 9, 0, "", Some(500), "dissolve-in-entr-9-0.xml"),
+    st!("entr", 16, 26, "", Some(500), "split-in-entr-16-26.xml"),
+    st!("entr", 16, 42, "", Some(500), "split-in-entr-16-42.xml"),
+    st!("entr", 16, 37, "", Some(500), "split-in-entr-16-37.xml"),
+    st!("entr", 21, 2, "", Some(2000), "wheel-in-entr-21-2.xml"),
+    st!("entr", 21, 3, "", Some(2000), "wheel-in-entr-21-3.xml"),
+    st!("entr", 21, 4, "", Some(2000), "wheel-in-entr-21-4.xml"),
+    st!("entr", 21, 8, "", Some(2000), "wheel-in-entr-21-8.xml"),
+    st!("entr", 4, 32, "", Some(2000), "box-in-entr-4-32.xml"),
+    st!("entr", 23, 528, "", Some(500), "zoom-in-entr-23-528.xml"),
     st!("exit", 1, 0, "", Some(0), "disappear-exit-1-0.xml"),
     st!("exit", 10, 0, "", Some(500), "fade-out-exit-10-0.xml"),
+    st!("exit", 2, 1, "", Some(500), "fly-out-exit-2-1.xml"),
+    st!("exit", 2, 2, "", Some(500), "fly-out-exit-2-2.xml"),
+    st!("exit", 2, 4, "", Some(500), "fly-out-exit-2-4.xml"),
     st!("exit", 2, 8, "", Some(500), "fly-out-exit-2-8.xml"),
     st!("exit", 22, 1, "", Some(500), "wipe-out-exit-22-1.xml"),
+    st!("exit", 22, 2, "", Some(500), "wipe-out-exit-22-2.xml"),
+    st!("exit", 22, 4, "", Some(500), "wipe-out-exit-22-4.xml"),
+    st!("exit", 22, 8, "", Some(500), "wipe-out-exit-22-8.xml"),
     st!("exit", 23, 16, "", Some(500), "zoom-out-exit-23-16.xml"),
+    st!("exit", 23, 544, "", Some(500), "zoom-out-exit-23-544.xml"),
+    st!("exit", 42, 0, "", Some(1000), "float-out-exit-42-0.xml"),
+    st!("exit", 16, 21, "", Some(500), "split-out-exit-16-21.xml"),
+    st!("exit", 16, 26, "", Some(500), "split-out-exit-16-26.xml"),
+    st!("exit", 16, 42, "", Some(500), "split-out-exit-16-42.xml"),
+    st!("exit", 16, 37, "", Some(500), "split-out-exit-16-37.xml"),
+    st!("exit", 21, 1, "", Some(2000), "wheel-out-exit-21-1.xml"),
+    st!("exit", 21, 2, "", Some(2000), "wheel-out-exit-21-2.xml"),
+    st!("exit", 21, 3, "", Some(2000), "wheel-out-exit-21-3.xml"),
+    st!("exit", 21, 4, "", Some(2000), "wheel-out-exit-21-4.xml"),
+    st!("exit", 21, 8, "", Some(2000), "wheel-out-exit-21-8.xml"),
+    st!("exit", 6, 16, "", Some(2000), "circle-out-exit-6-16.xml"),
+    st!("exit", 6, 32, "", Some(2000), "circle-out-exit-6-32.xml"),
+    st!("exit", 4, 16, "", Some(2000), "box-out-exit-4-16.xml"),
+    st!("exit", 4, 32, "", Some(2000), "box-out-exit-4-32.xml"),
+    st!("exit", 3, 10, "", Some(500), "blinds-out-exit-3-10.xml"),
     st!("exit", 9, 0, "", Some(2000), "dissolve-out-exit-9-0.xml"),
     st!(
         "emph",
@@ -107,12 +138,39 @@ pub static EFFECTS: &[Stencil] = &[
     st!("path", 0, 0, "", Some(2000), "path.xml"),
 ];
 
-/// The motion path presets PowerPoint saved in the corpus (`paths.pptx`,
-/// `order.pptx`): lines right (63), down (42) and diagonal (49), an arc
-/// (44), a circle (1). The order deck's `Chained` path (a string edited
-/// into PowerPoint's save under preset 42, which PowerPoint kept on saving
-/// again) shows that the preset and the string are independent.
-pub const PATH_PRESETS: &[i64] = &[1, 42, 44, 49, 63];
+/// The motion path presets PowerPoint saved in the corpus, each with what
+/// it is (the name PowerPoint's scripting gives it): `paths.pptx` and
+/// `order.pptx` hold lines right (63), down (42) and diagonal (49), an arc
+/// (44) and a circle (1); `paths-more.pptx` lines left (35) and up (64),
+/// the other diagonal (56), arcs down (37), left (51) and right (58), turns
+/// (36, 43, 50, 57) and a loop (24). All of them write the one path stencil
+/// (`path.xml`: every save of every preset slots to it). The order deck's
+/// `Chained` path (a string edited into PowerPoint's save under preset 42,
+/// which PowerPoint kept on saving again) shows that the preset and the
+/// string are independent.
+pub const PATHS: &[(i64, &str)] = &[
+    (63, "line right"),
+    (35, "line left"),
+    (64, "line up"),
+    (42, "line down"),
+    (49, "diagonal down right"),
+    (56, "diagonal up right"),
+    (44, "arc up"),
+    (37, "arc down"),
+    (51, "arc left"),
+    (58, "arc right"),
+    (36, "turn right"),
+    (43, "turn up"),
+    (50, "turn down"),
+    (57, "turn up right"),
+    (1, "circle"),
+    (24, "loop de loop"),
+];
+
+/// A path preset PowerPoint saved.
+pub fn path_preset(preset: i64) -> bool {
+    PATHS.iter().any(|(p, _)| *p == preset)
+}
 
 pub static SKELETON: &str = include_str!("stencils/skeleton.xml");
 pub static MAIN_SEQ: &str = include_str!("stencils/mainseq.xml");
@@ -144,7 +202,7 @@ pub fn find(
         s.class == class
             && s.variant == variant
             && if class == "path" {
-                PATH_PRESETS.contains(&preset) && subtype == 0
+                path_preset(preset) && subtype == 0
             } else {
                 s.preset == preset && s.subtype == subtype
             }
