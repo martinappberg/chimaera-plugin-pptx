@@ -26,7 +26,7 @@ if (process.argv.includes('--help') || process.argv.includes('-h')) {
   // Before anything starts: --help runs no daemon and no agent.
   console.log(`node tests/evals/run.mjs [--agent claude|codex] [--tasks a,b,…] [--runs N] [--first N] [--label NAME]
   [--model ID] [--skill installed|tree] [--dist DIR] [--out DIR] [--settle SECONDS] [--max-tools N] [--keep]
-  [--no-powerpoint] [--inspect DIR]
+  [--no-powerpoint] [--inspect DIR] [--probe FILE.json] [--packs DIR|download]
 BILLED: every run starts a real agent session. Needs CHIMAERA_BIN. See tests/evals/README.md.`);
   process.exit(0);
 }
@@ -293,7 +293,7 @@ async function textsGiven() {
   out.sha = sha([out.tools, out.instructions, out.guide, out.skill]);
   return out;
 }
-const PLUGIN_TOOL_NAMES = ['deck_read', 'deck_edit', 'render_slides', 'check_deck', 'deck_themes', 'deck_guide'];
+const PLUGIN_TOOL_NAMES = ['deck_read', 'deck_edit', 'render_slides', 'check_deck', 'deck_themes', 'deck_guide', 'deck_icons'];
 let TEXTS = null;
 
 // A sha256 of every .pptx in the workspace, and the workspace's file list, one
