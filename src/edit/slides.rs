@@ -807,10 +807,12 @@ fn chart_data(
         let size = match cx.pkg.bytes(name) {
             Some(b) => b.len() as u64,
             None if cx.pkg.has(name) => cx.pkg.listed.get(*name).map_or(0, |l| l.size),
-            None => return Err(Fail::Bad(format!(
+            None => {
+                return Err(Fail::Bad(format!(
                 "slide {src}: a chart's data workbook {} is missing: duplicate it in PowerPoint",
                 timing::label(name)
-            ))),
+            )))
+            }
         };
         if size > WORKBOOK_MAX {
             return Err(too_large(size));

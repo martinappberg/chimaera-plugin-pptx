@@ -962,6 +962,28 @@ mod tests {
     }
 
     #[test]
+    fn slide_creation_ids_appearing_alone_are_no_change() {
+        // A snapshot stored before the reader found slides' creation ids
+        // (p:cSld/p:extLst) has none; the deck read now has them.
+        let now = with_cids(corpus("triggers"), "pp");
+        let mut then = now.clone();
+        for s in then.slides.iter_mut() {
+            s.creation_id = None;
+        }
+        let stored = Snapshot::of(&then, "a").to_bytes().unwrap();
+        let old = Snapshot::from_bytes(&stored).unwrap();
+        assert!(old.slides.iter().all(|s| s.cid.is_none()));
+        let new = Snapshot::of(&now, "a");
+        assert!(new.slides.iter().all(|s| s.cid.is_some()));
+        assert!(changes(&old, &new).is_empty());
+        assert_eq!(regenerated(&old, &new), None);
+        assert_eq!(block(&old, &new, "now"), None);
+        // Nor the other way round (a snapshot newer than the deck's read).
+        assert!(changes(&new, &old).is_empty());
+        assert_eq!(block(&new, &old, "now"), None);
+    }
+
+    #[test]
     fn long_reports_are_cut_and_lines_bounded() {
         let deck = corpus("transitions");
         let old = Snapshot::of(&deck, "a");

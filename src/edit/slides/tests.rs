@@ -558,6 +558,9 @@ fn a_slide_with_a_picture_table_chart_and_animation_is_duplicated() {
             .collect()
     };
     assert_eq!(names(0), names(1));
+    // The reader finds the copy's creation id where PowerPoint keeps it.
+    assert!(deck.slides[1].creation_id.is_some());
+    assert_ne!(deck.slides[1].creation_id, deck.slides[0].creation_id);
     assert_eq!(
         timing::render(&deck.slides[0].timeline, &|_| None),
         timing::render(&deck.slides[1].timeline, &|_| None)

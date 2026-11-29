@@ -643,6 +643,23 @@ fn child<'a, 'i>(n: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
         .find(|c| c.is_element() && c.tag_name().name() == name)
 }
 
+/// A slide's `p14:creationId@val`: PowerPoint writes it in
+/// `p:sld/p:cSld/p:extLst`; `p:sld/p:extLst` is the second place looked.
+fn slide_creation_id(sld: Node) -> Option<String> {
+    let in_ext = |l: Node| {
+        l.children()
+            .filter(|e| e.is_element() && e.tag_name().name() == "ext")
+            .flat_map(|e| e.children())
+            .find(|d| d.is_element() && d.tag_name().name() == "creationId")
+            .and_then(|d| d.attribute("val"))
+            .map(str::to_string)
+    };
+    child(sld, "cSld")
+        .and_then(|c| child(c, "extLst"))
+        .and_then(in_ext)
+        .or_else(|| child(sld, "extLst").and_then(in_ext))
+}
+
 fn children<'a, 'i>(n: Node<'a, 'i>, name: &'static str) -> impl Iterator<Item = Node<'a, 'i>> {
     n.children()
         .filter(move |c| c.is_element() && c.tag_name().name() == name)
@@ -1593,12 +1610,7 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
         let sdoc = Document::parse(&stext).map_err(|e| format!("{slide_part}: {e}"))?;
         let hidden = matches!(sdoc.root_element().attribute("show"), Some("0" | "false"));
         let timeline = timing::parse_sized(sdoc.root_element(), stext.len());
-        let slide_cid = child(sdoc.root_element(), "extLst").and_then(|l| {
-            l.descendants()
-                .find(|d| d.tag_name().name() == "creationId")
-                .and_then(|d| d.attribute("val"))
-                .map(str::to_string)
-        });
+        let slide_cid = slide_creation_id(sdoc.root_element());
         let notes = rel_of_kind(&srels, "notesSlide")
             .map(|p| notes_text(zip, src, &p))
             .unwrap_or_default();
@@ -1954,6 +1966,52 @@ mod tests {
             (id, name.as_str(), cid.as_deref()),
             (7, "Chart 3", Some("{A1B2-C3}"))
         );
+    }
+
+    #[test]
+    fn a_slide_creation_id_is_read_where_powerpoint_writes_it() {
+        let src = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/timing/decks/paragraphs.pptx"
+        ))
+        .unwrap();
+        let z = Zip::open(&src).unwrap();
+        assert_eq!(read(&z, &src).unwrap().slides[0].creation_id, None);
+        // As PowerPoint saves it: after p:spTree, in p:cSld's own extLst.
+        let ext = |v: &str| {
+            format!(
+                r#"<p:extLst><p:ext uri="{{BB962C8B-B14F-4D97-AF65-F5344CB8AC3E}}"><p14:creationId xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main" val="{v}"/></p:ext></p:extLst>"#
+            )
+        };
+        let with = |xml: String| {
+            let mut w = crate::zip::Writer::new();
+            for e in &z.entries {
+                let b = if e.name == "ppt/slides/slide1.xml" {
+                    xml.clone().into_bytes()
+                } else {
+                    z.read(&src, &e.name).unwrap()
+                };
+                w.deflated(&e.name, &b).unwrap();
+            }
+            let out = w.finish();
+            let z2 = Zip::open(&out).unwrap();
+            read(&z2, &out).unwrap().slides[0].creation_id.clone()
+        };
+        let xml = z.read_text(&src, "ppt/slides/slide1.xml").unwrap();
+        assert!(xml.contains("</p:spTree></p:cSld>"));
+        let in_csld = xml.replace(
+            "</p:spTree></p:cSld>",
+            &format!("</p:spTree>{}</p:cSld>", ext("395608555")),
+        );
+        assert_eq!(with(in_csld.clone()).as_deref(), Some("395608555"));
+        // The second place: p:sld's own extLst.
+        let end = xml.rfind("</p:sld>").unwrap();
+        let in_sld = format!("{}{}</p:sld>", &xml[..end], ext("7"));
+        assert_eq!(with(in_sld).as_deref(), Some("7"));
+        // Both: PowerPoint's place wins.
+        let end = in_csld.rfind("</p:sld>").unwrap();
+        let both = format!("{}{}</p:sld>", &in_csld[..end], ext("7"));
+        assert_eq!(with(both).as_deref(), Some("395608555"));
     }
 
     #[test]
