@@ -1,8 +1,8 @@
 # After 0.3.0: Claude's two misses in the follow-up, looked at step by step, 2026-11-29
 
-What this establishes. Neither miss came from what the follow-up changed. Task f has a cause and a fix that held in every session since: a deck rebuilt by its script passed through no tool that could say "render again", and now the build kit says it. Task n has no cause among the things that changed, and no fix here: typing the SVG by hand after starting the schematic-figure skill is a shortcut Claude on Sonnet takes at draft depth in some sessions, 3 of 9, and it took it again in the confirming run on the new wording. What this does not establish: a rate for either. Six f sessions and nine n sessions are too few.
+What this establishes. Neither miss came from what the follow-up changed. Task f has a cause and a fix that held in every session since: a deck rebuilt by its script passed through no tool that could say "render again", and now the build kit says it. Task n has no cause among the things that changed, and no fix here: typing the SVG by hand after starting the schematic-figure skill is a shortcut Claude on Sonnet takes at draft depth in some sessions, 3 of 9, and it took it again in the confirming run on the new wording. One sentence in the skill's own text, tried on a copy, was followed by four sessions out of four that used the engine; that text is upstream's. What this does not establish: a rate for either. Six f sessions and thirteen n sessions are too few.
 
-No agent session was started before the transcripts were read. Then: eight short Claude sessions on Sonnet as probes (four of them stopped at the step that answers the question), and the confirming runs the cadence rule allows, f and n once each, with f once more after the review changed the kit's line. No Codex run: it passed every run of these tasks.
+No agent session was started before the transcripts were read. Then: twelve short Claude sessions on Sonnet as probes (eight of them stopped at the step that answers the question), and the confirming runs the cadence rule allows, f and n once each, with f once more after the review changed the kit's line. No Codex run: it passed every run of these tasks.
 
 ## A correction to the section below
 
@@ -39,7 +39,20 @@ Where the sessions part: the first step after the skill's text arrives. On that 
 - All three sessions that typed the SVG loaded the tools first: 3 of 5 such sessions, against 0 of 4 that called `deck_guide` first. That is a lead, not a finding; with nine sessions it can be chance.
 - All three replies say it themselves, in nearly the same words: "At draft depth I wrote the SVG by hand and skipped the skill's `figure.js` and `check.mjs` gate". Claude read "simple", "three boxes" and "a quick draft is fine (depth=draft)" as leave to skip the engine. The skill's text does not grant that (its draft depth still runs the gate), but it does not say in so many words that a draft is still drawn by `figure.js`.
 - The wording this branch adds to the guide and to the `decks` skill (once the skill is named or started, its engine draws, a quick draft or three boxes too) cannot be said to work. Two probes on it used the engine; the confirming run never opened the guide at all, against the lead text's "before … putting a schematic on a slide: deck_guide", and typed its SVG. The wording stays because it is true and because eight of the nine sessions did read the guide before drawing, two of the three failing ones among them.
-- What would reach every session is the skill's own text, the last thing Claude reads before it decides. The bundled copy is upstream's and is not patched. The suggestion for its authors is in the pull request.
+- What would reach every session is the skill's own text, the last thing Claude reads before it decides. The bundled copy is upstream's and is not patched. The suggestion for its authors is in the pull request, and was tried (below).
+
+### The suggested sentence in the skill's own text, tried on a copy
+
+Four more stopped n sessions, 19:03 to 19:05 UTC, with one sentence added to the draft row of the skill's depth table in the copy the workspace gets (the file in this repository was changed for the run and put back, byte for byte): "The figure is still drawn by `figure/figure.js` with the engine, also when it is three boxes: draft shortens the plan and the checks, not the drawing." Everything else as in the confirming runs (texts `7116a96967`, which differ from theirs in the skill alone).
+
+| Session | First step after the skill | Its plan | Went to |
+|---|---|---|---|
+| 1 | `deck_guide` | none | the engine (stopped as it searched the skill's process for `render.mjs`) |
+| 2 | loads the tools | "Draw schematic (figure.js, gate)" | the engine (stopped as it wrote `figure.js`) |
+| 3 | `deck_guide` | none | the engine (stopped as it wrote `figure.js`) |
+| 4 | `deck_guide` | none | the engine (stopped as it wrote `figure.js`); its first line says "drawn with the engine" |
+
+Four of four, against six of nine without the sentence. That is the right direction and not a proof: at the earlier rate four in a row happen by chance about one time in five, and only session 2 took the path on which all three failures lay. What that one session shows is the plan: where the failing sessions planned "Draw SVG schematic", it planned `figure.js` and the gate. The sentence is upstream's to take; nothing in this repository carries it.
 
 ## Task f: a deck rebuilt by its script after the render, not rendered again
 
@@ -60,7 +73,7 @@ Six of six, against two of four before. None of the plain sessions rebuilt by sc
 
 ## How it was run
 
-Same Mac, same harness (`--skill bundled`, Claude Code 2.1.332 on `sonnet`), a debug Chimaera daemon built from chimaera `main` at `a8ac6063`, 18:32 to 18:59 UTC. Probes with `--no-powerpoint`; the n probes with `--stop-on '<svg|render\.mjs|check\.mjs|export default function draw'`, which interrupts the session at the first tool call that either types an SVG or touches the engine. A stopped session is billed, but its cost is not reported, so the cost is known only for the seven sessions that ran to their end: $1.70. Probes 1 and 2 of n ran on the build 0.3.0 was released from (texts `7a60822bac`); everything else on this branch's. The text hash now covers the build kit too, since it speaks to the agent, so the hashes of the confirming runs are not comparable with earlier ones. Runs are in `runs/probe-n-base`, `runs/probe-n-fix`, `runs/probe-f-fix`, `runs/probe-f-rebuild` and `runs/after-0.3.0`.
+Same Mac, same harness (`--skill bundled`, Claude Code 2.1.332 on `sonnet`), a debug Chimaera daemon built from chimaera `main` at `a8ac6063`, 18:32 to 19:05 UTC. Probes with `--no-powerpoint`; the n probes with `--stop-on '<svg|render\.mjs|check\.mjs|export default function draw'`, which interrupts the session at the first tool call that either types an SVG or touches the engine. A stopped session is billed, but its cost is not reported, so the cost is known only for the seven sessions that ran to their end: $1.70; eight stopped ones add to it. Probes 1 and 2 of n ran on the build 0.3.0 was released from (texts `7a60822bac`); everything else on this branch's. The text hash now covers the build kit too, since it speaks to the agent, so the hashes of the confirming runs are not comparable with earlier ones. Runs are in `runs/probe-n-base`, `runs/probe-n-fix`, `runs/probe-f-fix`, `runs/probe-f-rebuild`, `runs/probe-n-upstream` and `runs/after-0.3.0`.
 
 # Follow-up to the gate (`deck-edit-followup`), 2026-11-29: the render line and links, affected tasks only
 
