@@ -1,0 +1,1690 @@
+//! `deck_edit`, the tool: read the package through the host, apply the
+//! call's operations (`edit::apply`), check the result reads back, and
+//! write what changed against the sha256 the agent's last look recorded,
+//! so a person's saved work is never written over. While PowerPoint holds
+//! the deck the edit queues (`queue`) and is replayed when it closes; the
+//! last edit of a deck can be undone while the file is as it left it.
+//!
+//! Every host call goes through `Host`, so the whole flow runs natively in
+//! tests with a fake; `CxHost` is the real one over a call's `Context`.
+
+use std::collections::BTreeMap;
+
+use chimaera_plugin_api::serde_json::{json, Value};
+use chimaera_plugin_api::{
+    host, platform, Context, HoldBy, Level, PackageEdit, PackageView, WriteOutcome,
+};
+
+use crate::edit::{self, Applied, Bytes, Changes, End, Listed, Made, Pkg};
+use crate::pptx::Deck;
+use crate::queue::{self, Entry, Kept, Queue, Undo};
+use crate::snapshot::{self, Snapshot};
+use crate::{read, themes, zip};
+
+/// Bytes asked of one `package_read` (the host clamps to 8 MiB).
+const READ_CAP: u32 = 8 << 20;
+/// Names asked of one `package_read`.
+const NAMES_MAX: usize = 64;
+/// Slides whose timeline one answer prints.
+const TIMELINES_MAX: usize = 8;
+/// A queue file (8 entries of at most 256 KiB of operations).
+const QUEUE_FILE_MAX: u32 = 4 << 20;
+/// Parts the host takes in memory beside streamed ones in an undo (bytes).
+const UNDO_MEM_MAX: u64 = 16 << 20;
+/// The state key listing the decks with a queue (kept across restarts).
+pub const QUEUES: &str = "queues";
+
+/// What `deck_edit` asks of the host.
+pub trait Host {
+    /// The calling agent session.
+    fn session(&self) -> Option<String>;
+    fn now_ms(&self) -> u64;
+    fn log(&self, message: &str);
+    /// Size, mtime (ms), and whether it is a folder.
+    fn stat(&self, path: &str) -> Result<(u64, u64, bool), String>;
+    fn read_at(&self, path: &str, offset: u64, cap: u32) -> Result<Vec<u8>, String>;
+    fn package_read(
+        &self,
+        path: &str,
+        names: &[&str],
+        offset: u64,
+        cap: u32,
+    ) -> Result<PackageView, String>;
+    fn package_write(
+        &self,
+        target: &str,
+        source: Option<&str>,
+        expect: Option<&str>,
+        edit: &PackageEdit,
+    ) -> Result<WriteOutcome, String>;
+    fn held(&self, path: &str) -> Result<Option<HoldBy>, String>;
+    fn watch_hold(&self, path: &str) -> Result<(), String>;
+    /// `status/1` above `path`; `null` removes it.
+    fn status(&self, path: &str, data: &Value) -> Result<(), String>;
+    fn output_read(&self, path: &str, offset: u64, cap: u32) -> Result<Vec<u8>, String>;
+    fn output_write(&self, path: &str, bytes: &[u8]) -> Result<(), String>;
+    fn output_remove(&self, path: &str) -> Result<(), String>;
+    /// Names in an output folder.
+    fn output_list(&self, dir: &str) -> Vec<String>;
+    /// A kept or in-memory state value (`null` when none).
+    fn state_get(&self, key: &str) -> Value;
+    /// Keep a state value across restarts.
+    fn state_keep(&self, key: &str, value: &Value) -> Result<(), String>;
+    fn setting(&self, key: &str) -> Option<Value>;
+    /// The curated themes written into the output folder.
+    fn ensure_themes(&self);
+}
+
+/// The host itself, for one call.
+pub struct CxHost<'a> {
+    pub cx: &'a Context,
+}
+
+impl Host for CxHost<'_> {
+    fn session(&self) -> Option<String> {
+        self.cx.session.clone()
+    }
+    fn now_ms(&self) -> u64 {
+        host::now_ms()
+    }
+    fn log(&self, message: &str) {
+        host::log(Level::Warn, message)
+    }
+    fn stat(&self, path: &str) -> Result<(u64, u64, bool), String> {
+        host::stat(self.cx, path).map(|s| (s.size, s.mtime_ms, s.is_dir))
+    }
+    fn read_at(&self, path: &str, offset: u64, cap: u32) -> Result<Vec<u8>, String> {
+        host::read_at(self.cx, path, offset, cap)
+    }
+    fn package_read(
+        &self,
+        path: &str,
+        names: &[&str],
+        offset: u64,
+        cap: u32,
+    ) -> Result<PackageView, String> {
+        platform::package_read(self.cx, path, names, offset, cap)
+    }
+    fn package_write(
+        &self,
+        target: &str,
+        source: Option<&str>,
+        expect: Option<&str>,
+        edit: &PackageEdit,
+    ) -> Result<WriteOutcome, String> {
+        platform::package_write(self.cx, target, source, expect, edit)
+    }
+    fn held(&self, path: &str) -> Result<Option<HoldBy>, String> {
+        platform::held(self.cx, path)
+    }
+    fn watch_hold(&self, path: &str) -> Result<(), String> {
+        platform::watch_hold(self.cx, path)
+    }
+    fn status(&self, path: &str, data: &Value) -> Result<(), String> {
+        if data.is_null() {
+            platform::unpublish(self.cx, "status/1", path)
+        } else {
+            platform::publish(self.cx, "status/1", path, data)
+        }
+    }
+    fn output_read(&self, path: &str, offset: u64, cap: u32) -> Result<Vec<u8>, String> {
+        platform::output_read(self.cx, path, offset, cap)
+    }
+    fn output_write(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        platform::output_write(self.cx, path, bytes)
+    }
+    fn output_remove(&self, path: &str) -> Result<(), String> {
+        platform::output_remove(self.cx, path)
+    }
+    fn output_list(&self, dir: &str) -> Vec<String> {
+        platform::output_list(self.cx, dir, 256)
+            .map(|v| v.into_iter().map(|e| e.name).collect())
+            .unwrap_or_default()
+    }
+    fn state_get(&self, key: &str) -> Value {
+        host::state_get(self.cx, key)
+            .ok()
+            .flatten()
+            .unwrap_or(Value::Null)
+    }
+    fn state_keep(&self, key: &str, value: &Value) -> Result<(), String> {
+        platform::state_keep(self.cx, key, value)
+    }
+    fn setting(&self, key: &str) -> Option<Value> {
+        platform::setting(self.cx, key)
+    }
+    fn ensure_themes(&self) {
+        crate::plugin::ensure_themes(self.cx)
+    }
+}
+
+/// The looks, as the snapshot bookkeeping sees them, through `Host`.
+struct Looks<'a>(&'a dyn Host);
+
+impl snapshot::Store for Looks<'_> {
+    fn read(&self, f: &str) -> Option<Vec<u8>> {
+        self.0
+            .output_read(f, 0, snapshot::BYTES_MAX as u32 + 1)
+            .ok()
+    }
+    fn write(&mut self, f: &str, b: &[u8]) -> bool {
+        self.0.output_write(f, b).is_ok()
+    }
+    fn remove(&mut self, p: &str) {
+        let _ = self.0.output_remove(p);
+    }
+    fn list(&self, dir: &str) -> Vec<String> {
+        self.0.output_list(dir)
+    }
+    fn looks(&self) -> Value {
+        self.0.state_get("looks")
+    }
+    fn keep_looks(&mut self, v: &Value) -> bool {
+        match self.0.state_keep("looks", v) {
+            Ok(()) => true,
+            Err(e) => {
+                self.0.log(&format!("pptx: looks not kept: {e}"));
+                false
+            }
+        }
+    }
+}
+
+/// How the call's operations are applied: `edit::apply` in the plugin, a
+/// stand-in in tests.
+pub type ApplyFn<'f> = &'f dyn Fn(
+    &mut edit::Cx<'_>,
+    &[Value],
+    Option<(&Snapshot, &Snapshot)>,
+) -> Result<Applied, String>;
+
+/// A tool's answer, in the host's three kinds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer {
+    Text(String),
+    Error(String),
+    Wait { job: String, text: String },
+}
+
+impl Answer {
+    fn led(self, head: &str) -> Answer {
+        let b = |t: String| read::bound(&format!("{head}{t}"), read::ANSWER_MAX);
+        match self {
+            Answer::Text(t) => Answer::Text(b(t)),
+            Answer::Error(t) => Answer::Error(b(t)),
+            w => w,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        match self {
+            Answer::Text(t) | Answer::Error(t) => t,
+            Answer::Wait { text, .. } => text,
+        }
+    }
+}
+
+fn ago(now: u64, ms: u64) -> String {
+    let s = now.saturating_sub(ms) / 1000;
+    match s {
+        0..=9 => "just now".into(),
+        10..=59 => format!("{s} s ago"),
+        60..=3599 => format!("{} min ago", s / 60),
+        _ => format!("{} h ago", s / 3600),
+    }
+}
+
+/// The deck `deck_edit` names: a workspace-relative `.pptx`; another
+/// PowerPoint kind gets its own refusal.
+pub fn tool_path(args: &Value) -> Result<String, String> {
+    let raw = args["path"].as_str().unwrap_or("").trim();
+    let low = raw.to_ascii_lowercase();
+    for ext in [".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".ppt"] {
+        if low.ends_with(ext) {
+            return Err(format!(
+                "{}: only .pptx decks are changed; save a copy as .pptx in PowerPoint",
+                crate::timing::label(raw)
+            ));
+        }
+    }
+    crate::plugin::deck_path(args)
+}
+
+// ---- reading the package ----
+
+/// A package read whole (its XML), at one sha256 and stamp.
+pub struct Loaded {
+    pub pkg: Pkg,
+    pub sha: String,
+    /// `size:mtime`, as the other tools stamp a deck.
+    pub stamp: String,
+    /// Every part: (name, size, crc).
+    pub list: Vec<(String, u64, u32)>,
+}
+
+/// `deck_edit` loads XML parts, relationships and the content types.
+pub fn loads(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.ends_with(".xml") || n.ends_with(".rels")
+}
+
+fn stamp_of(h: &dyn Host, path: &str) -> Option<String> {
+    h.stat(path)
+        .ok()
+        .filter(|(_, _, dir)| !dir)
+        .map(|(size, mtime, _)| format!("{size}:{mtime}"))
+}
+
+fn mib(n: u64) -> String {
+    format!("{:.1} MiB", n as f64 / f64::from(1u32 << 20))
+}
+
+/// One part's bytes, read in pieces, while the file's sha256 is `sha`.
+/// None: the file changed.
+fn read_part(
+    h: &dyn Host,
+    path: &str,
+    name: &str,
+    sha: &str,
+    mut have: Vec<u8>,
+    max: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    loop {
+        let v = h.package_read(path, &[name], have.len() as u64, READ_CAP)?;
+        if v.sha256 != sha {
+            return Ok(None);
+        }
+        let Some(d) = v.data.into_iter().next() else {
+            return Err(format!("{name} could not be read"));
+        };
+        if d.bytes.is_empty() && d.truncated {
+            return Err(format!("{name} could not be read"));
+        }
+        have.extend_from_slice(&d.bytes);
+        if have.len() as u64 > max {
+            return Err(format!("{name} is over {}", mib(max)));
+        }
+        if !d.truncated {
+            return Ok(Some(have));
+        }
+    }
+}
+
+/// The package's XML at one version; None when the file changed while it
+/// was read.
+#[allow(clippy::type_complexity)]
+fn read_package(
+    h: &dyn Host,
+    path: &str,
+) -> Result<Option<(Pkg, String, Vec<(String, u64, u32)>)>, String> {
+    let view = h.package_read(path, &[], 0, 0)?;
+    let sha = view.sha256.clone();
+    let list: Vec<(String, u64, u32)> = view
+        .parts
+        .iter()
+        .map(|p| (p.name.clone(), p.size, p.crc32))
+        .collect();
+    let wanted: Vec<(&str, u64)> = list
+        .iter()
+        .filter(|(n, _, _)| loads(n))
+        .map(|(n, s, _)| (n.as_str(), *s))
+        .collect();
+    let total: u64 = wanted.iter().map(|(_, s)| *s).sum();
+    if total > edit::XML_MAX {
+        return Err(format!(
+            "{path} has {} of XML: too large to edit here (at most {})",
+            mib(total),
+            mib(edit::XML_MAX)
+        ));
+    }
+    let mut parts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut batches: Vec<Vec<&str>> = Vec::new();
+    let (mut cur, mut size): (Vec<&str>, u64) = (Vec::new(), 0);
+    for (name, s) in &wanted {
+        if !cur.is_empty() && (cur.len() >= NAMES_MAX || size + s > u64::from(READ_CAP)) {
+            batches.push(std::mem::take(&mut cur));
+            size = 0;
+        }
+        cur.push(name);
+        size += s;
+    }
+    if !cur.is_empty() {
+        batches.push(cur);
+    }
+    let mut read_total: u64 = 0;
+    for names in batches {
+        let v = h.package_read(path, &names, 0, READ_CAP)?;
+        if v.sha256 != sha {
+            return Ok(None);
+        }
+        for (i, name) in names.iter().enumerate() {
+            let Some(d) = v.data.get(i).filter(|d| d.name == *name) else {
+                return Err(format!("{name} could not be read"));
+            };
+            let bytes = if d.truncated {
+                match read_part(h, path, name, &sha, d.bytes.clone(), edit::XML_MAX)? {
+                    Some(b) => b,
+                    None => return Ok(None),
+                }
+            } else {
+                d.bytes.clone()
+            };
+            read_total += bytes.len() as u64;
+            if read_total > edit::XML_MAX {
+                return Err(format!(
+                    "{path} has over {} of XML: too large to edit here",
+                    mib(edit::XML_MAX)
+                ));
+            }
+            parts.insert(name.to_string(), bytes);
+        }
+    }
+    let listed = list
+        .iter()
+        .map(|(n, size, crc)| {
+            (
+                n.clone(),
+                Listed {
+                    size: *size,
+                    crc: *crc,
+                },
+            )
+        })
+        .collect();
+    Ok(Some((Pkg::new(listed, parts), sha, list)))
+}
+
+/// The package at one version (read again once when it changed meanwhile).
+pub fn load(h: &dyn Host, path: &str) -> Result<Loaded, String> {
+    for _ in 0..2 {
+        let before = stamp_of(h, path);
+        let Some((pkg, sha, list)) = read_package(h, path)? else {
+            continue;
+        };
+        let after = stamp_of(h, path);
+        if let (Some(a), Some(b)) = (&before, &after) {
+            if a == b {
+                return Ok(Loaded {
+                    pkg,
+                    sha,
+                    stamp: b.clone(),
+                    list,
+                });
+            }
+        }
+    }
+    Err(format!("{path} keeps changing while it is read"))
+}
+
+/// A package from a deck file's bytes (a curated theme).
+pub fn pkg_of_zip(bytes: &[u8]) -> Result<Pkg, String> {
+    let src = bytes.to_vec();
+    let z = zip::Zip::open(&src)?;
+    let mut listed = BTreeMap::new();
+    let mut parts = BTreeMap::new();
+    let mut total = 0u64;
+    for e in &z.entries {
+        listed.insert(
+            e.name.clone(),
+            Listed {
+                size: e.size,
+                crc: e.crc,
+            },
+        );
+        if loads(&e.name) {
+            total += e.size;
+            if total > edit::XML_MAX {
+                return Err("the template's XML is too large to edit here".into());
+            }
+            parts.insert(e.name.clone(), z.read(&src, &e.name)?);
+        }
+    }
+    Ok(Pkg::new(listed, parts))
+}
+
+// ---- pictures and workspace files ----
+
+/// What the pictures an edit needs are: ready (each SVG's PNG fallback,
+/// by the SVG's path), or a LibreOffice job to wait for.
+pub enum Prep {
+    Ready(BTreeMap<String, (Bytes, Vec<u8>)>),
+    Wait { job: String, text: String },
+}
+
+// integrator: wire picture::host::prepare
+fn prepare_pictures(_h: &dyn Host, _path: &str, _ops: &[Value]) -> Prep {
+    Prep::Ready(BTreeMap::new())
+}
+
+/// Workspace files for the operations, through the host.
+struct HostFiles<'a> {
+    h: &'a dyn Host,
+    prepared: BTreeMap<String, (Bytes, Vec<u8>)>,
+}
+
+impl edit::Files for HostFiles<'_> {
+    fn stat(&self, path: &str) -> Result<(u64, u64), String> {
+        let (size, mtime, dir) = self.h.stat(path)?;
+        if dir {
+            return Err(format!("{path} is a folder"));
+        }
+        Ok((size, mtime))
+    }
+    fn read(&self, path: &str, offset: u64, cap: u32) -> Result<Vec<u8>, String> {
+        self.h.read_at(path, offset, cap)
+    }
+    fn fallback(&self, svg: &str) -> Option<(Bytes, Vec<u8>)> {
+        self.prepared.get(svg).cloned()
+    }
+}
+
+// ---- after the operations ----
+
+/// The edited package reads back: the deck, or why not.
+fn self_check(pkg: &Pkg, before: &Deck, applied: &Applied) -> Result<Deck, String> {
+    let after = pkg.deck()?;
+    for (_, end) in &applied.ends {
+        let End::Done(d) = end else { continue };
+        match d.made {
+            Some(Made::Slide(id)) if !after.slides.iter().any(|s| s.id == id) => {
+                return Err(format!("slide {id} is not in it"));
+            }
+            Some(Made::Shape { slide, id })
+                if !after
+                    .slides
+                    .iter()
+                    .any(|s| s.id == slide && s.shapes.iter().any(|sh| sh.id == id)) =>
+            {
+                return Err(format!("slide {slide} #{id} is not in it"));
+            }
+            _ => {}
+        }
+    }
+    for s in &after.slides {
+        let was_read = before
+            .slides
+            .iter()
+            .any(|b| b.id == s.id && b.unread.is_none());
+        if let (Some(why), true) = (&s.unread, was_read) {
+            return Err(format!("slide {} no longer reads: {why}", s.id));
+        }
+    }
+    Ok(after)
+}
+
+/// What an answer says of the operations.
+struct Body {
+    text: String,
+    /// `1 rename: …` per operation that ran.
+    done: Vec<String>,
+    /// `2 set_text: …` per operation left out.
+    left: Vec<String>,
+}
+
+fn body(applied: &Applied, after: &Deck) -> Body {
+    let mut b = Body {
+        text: String::new(),
+        done: Vec::new(),
+        left: Vec::new(),
+    };
+    let mut timelines: Vec<u32> = Vec::new();
+    for (i, (name, end)) in applied.ends.iter().enumerate() {
+        match end {
+            End::Done(d) => {
+                let line = queue::cut(&format!("{} {name}: {}", i + 1, d.line));
+                b.text.push_str(&format!("  {line}\n"));
+                for n in d.notes.iter().take(8) {
+                    b.text.push_str(&format!("    note: {}\n", queue::cut(n)));
+                }
+                b.done.push(line);
+                for id in &d.timelines {
+                    if !timelines.contains(id) {
+                        timelines.push(*id);
+                    }
+                }
+            }
+            End::Left(why) => b.left.push(queue::cut(&format!("{} {name}: {why}", i + 1))),
+        }
+    }
+    if !b.left.is_empty() {
+        b.text.push_str(
+            "Not applied (the file changed since your last look; what a person changed stands):\n",
+        );
+        for l in &b.left {
+            b.text.push_str(&format!("  {l}\n"));
+        }
+    }
+    for id in timelines.iter().take(TIMELINES_MAX) {
+        let Some(s) = after.slides.iter().find(|s| s.id == *id) else {
+            continue;
+        };
+        b.text.push_str(&format!("Slide {id}'s timeline now:\n"));
+        let lines = read::timeline_lines(s);
+        if lines.is_empty() {
+            b.text.push_str("  (no animation)\n");
+        }
+        for l in lines {
+            b.text.push_str(&format!("  {l}\n"));
+        }
+    }
+    b
+}
+
+/// The operations that ran, for the activity log: `deck_edit: rename ×2,
+/// add_slide`.
+fn note_of(applied: &Applied, lead: &str) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for (name, end) in &applied.ends {
+        if !matches!(end, End::Done(_)) || name == "create" {
+            continue;
+        }
+        match counts.iter_mut().find(|(n, _)| n == name) {
+            Some(c) => c.1 += 1,
+            None => counts.push((name, 1)),
+        }
+    }
+    let list: Vec<String> = counts
+        .iter()
+        .map(|(n, k)| {
+            if *k == 1 {
+                n.to_string()
+            } else {
+                format!("{n} ×{k}")
+            }
+        })
+        .collect();
+    queue::clean(
+        &format!("{lead}{}", list.join(", ")),
+        queue::NOTE_MAX,
+        false,
+    )
+}
+
+fn package_edit(c: Changes, note: &str) -> PackageEdit {
+    let mut e = PackageEdit::new();
+    for (n, b) in c.replaced {
+        e = match b {
+            Bytes::Mem(v) => e.replace(n, v),
+            Bytes::File(p) => e.replace_file(n, p),
+            Bytes::Output(p) => e.replace_output(n, p),
+        };
+    }
+    for (n, b) in c.added {
+        e = match b {
+            Bytes::Mem(v) => e.add(n, v),
+            Bytes::File(p) => e.add_file(n, p),
+            Bytes::Output(p) => e.add_output(n, p),
+        };
+    }
+    for n in c.removed {
+        e = e.remove(n);
+    }
+    e.note(queue::clean(note, queue::NOTE_MAX, false))
+}
+
+fn done_count(applied: &Applied) -> usize {
+    applied
+        .ends
+        .iter()
+        .filter(|(n, e)| matches!(e, End::Done(_)) && n != "create")
+        .count()
+}
+
+// ---- looks ----
+
+fn record_look(h: &dyn Host, path: &str, snap: &Snapshot, sha: Option<&str>) -> bool {
+    snapshot::record(
+        &mut Looks(h),
+        h.session().as_deref(),
+        path,
+        &crate::plugin::key(path),
+        snap,
+        sha,
+        h.now_ms(),
+    )
+}
+
+/// The look after this session's own write: kept only when the file is
+/// still the one written.
+fn record_written(h: &dyn Host, path: &str, after: &Deck, new: &str) {
+    let Some(stamp) = stamp_of(h, path) else {
+        return;
+    };
+    match h.package_read(path, &[], 0, 0) {
+        Ok(v) if v.sha256 == new => {
+            record_look(h, path, &Snapshot::of(after, &stamp), Some(new));
+        }
+        _ => {}
+    }
+}
+
+// ---- the tool ----
+
+/// `deck_edit {path, ops, dry_run?, undo?}`.
+pub fn deck_edit(h: &dyn Host, args: &Value, apply: ApplyFn) -> Answer {
+    let path = match tool_path(args) {
+        Ok(p) => p,
+        Err(e) => return Answer::Error(e),
+    };
+    settle(h, apply);
+    let head = take_results(h, &path);
+    let answer = if args["undo"].as_bool() == Some(true) {
+        if args["ops"].as_array().is_some_and(|l| !l.is_empty()) {
+            Answer::Error("undo takes no ops: send {path, undo: true} alone".into())
+        } else {
+            undo(h, &path)
+        }
+    } else {
+        edit_call(h, &path, args, apply)
+    };
+    answer.led(&head)
+}
+
+fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
+    let ops = match edit::check_ops(&args["ops"]) {
+        Ok(l) => l.clone(),
+        Err(e) => return Answer::Error(e),
+    };
+    let dry = args["dry_run"].as_bool() == Some(true);
+    if ops[0]["op"] == "create" {
+        return create(h, path, &ops, dry, apply);
+    }
+    let session = h.session();
+    let seen = snapshot::seen(&Looks(h), session.as_deref(), path);
+    let Some((seen, seen_sha)) = seen.and_then(|s| {
+        let sha = s.sha.clone()?;
+        Some((s, sha))
+    }) else {
+        return Answer::Error(format!(
+            "deck_edit changes a deck you have read: call deck_read {{\"path\": \"{path}\"}} first"
+        ));
+    };
+    let prepared = match prepare_pictures(h, path, &ops) {
+        Prep::Ready(m) => m,
+        Prep::Wait { job, text } => return Answer::Wait { job, text },
+    };
+    let files = HostFiles { h, prepared };
+    let mut block = String::new();
+    for attempt in 0..2 {
+        let loaded = match load(h, path) {
+            Ok(l) => l,
+            Err(e) => return Answer::Error(format!("{block}Nothing was written. {e}")),
+        };
+        let mut pkg = loaded.pkg;
+        let before = match pkg.deck() {
+            Ok(d) => d,
+            Err(e) => {
+                return Answer::Error(format!(
+                    "{block}Nothing was written: {path} does not read as a deck ({e})"
+                ))
+            }
+        };
+        let now = Snapshot::of(&before, &loaded.stamp);
+        let changed = seen_sha != loaded.sha;
+        block = if changed {
+            snapshot::block(&seen.snap, &now, &ago(h.now_ms(), seen.at)).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        // The agent has been told what changed: that is its look now.
+        let told = |h: &dyn Host| {
+            if !block.is_empty() {
+                record_look(h, path, &now, Some(&loaded.sha));
+            }
+        };
+        let applied = {
+            let mut cx = edit::Cx::new(&mut pkg, &files, h.now_ms());
+            apply(&mut cx, &ops, changed.then_some((&seen.snap, &now)))
+        };
+        let applied = match applied {
+            Ok(a) => a,
+            Err(e) => {
+                told(h);
+                return Answer::Error(format!("{block}Nothing was written. {e}"));
+            }
+        };
+        let after = match self_check(&pkg, &before, &applied) {
+            Ok(d) => d,
+            Err(e) => {
+                told(h);
+                return Answer::Error(format!(
+                    "{block}Nothing was written (the result did not read back: {e}). This is the plugin's fault, not yours: tell the person."
+                ));
+            }
+        };
+        let b = body(&applied, &after);
+        let n = done_count(&applied);
+        if dry {
+            told(h);
+            return Answer::Text(format!(
+                "{block}Would change (dry run, nothing written): {path}, {}.\n{}",
+                queue::changes(n),
+                b.text
+            ));
+        }
+        let changes = pkg.changes();
+        if changes.is_empty() {
+            record_look(h, path, &now, Some(&loaded.sha));
+            return Answer::Text(format!(
+                "{block}{path}: nothing to write ({} applied).\n{}",
+                queue::changes(n),
+                b.text
+            ));
+        }
+        let key = crate::plugin::key(path);
+        let kept = keep_for_undo(h, path, &key, &pkg, &changes, &loaded.sha);
+        let edit = package_edit(changes, &note_of(&applied, "deck_edit: "));
+        drop(pkg);
+        match h.package_write(path, None, Some(&loaded.sha), &edit) {
+            Ok(WriteOutcome::Written(new)) => {
+                let undo_line = match kept {
+                    Ok(k) => finish_undo(h, &key, k, &new, loaded.list),
+                    Err(why) => {
+                        clear_undo(h, &key);
+                        format!("(No undo for this edit: {why}.)\n")
+                    }
+                };
+                record_written(h, path, &after, &new);
+                return Answer::Text(format!(
+                    "{block}{path}: {} written.\n{}{undo_line}",
+                    queue::changes(n),
+                    b.text
+                ));
+            }
+            other => {
+                if let Ok(k) = &kept {
+                    let _ = h.output_remove(&k.dir);
+                }
+                match other {
+                    Ok(WriteOutcome::Changed(_)) if attempt == 0 => continue,
+                    Ok(WriteOutcome::Changed(_)) => {
+                        told(h);
+                        return Answer::Error(format!(
+                            "{block}{path}: the file keeps changing; nothing was written. Read it again (deck_read) and send your changes again."
+                        ));
+                    }
+                    Ok(WriteOutcome::Held(by)) => {
+                        return queue_held(
+                            h,
+                            Held {
+                                path,
+                                ops: &ops,
+                                applied: &applied,
+                                base: &now,
+                                sha: &loaded.sha,
+                                by,
+                            },
+                            &block,
+                            &b,
+                        );
+                    }
+                    Err(e) => {
+                        told(h);
+                        return Answer::Error(format!("{block}Nothing was written. {e}"));
+                    }
+                    Ok(WriteOutcome::Written(_)) => unreachable!("handled above"),
+                }
+            }
+        }
+    }
+    Answer::Error(format!(
+        "{block}{path}: the file keeps changing; nothing was written."
+    ))
+}
+
+// ---- create ----
+
+enum Source {
+    Theme(&'static themes::Theme),
+    Template(String),
+}
+
+fn theme_ids() -> String {
+    themes::THEMES
+        .iter()
+        .map(|t| t.id)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn template_path(p: &str) -> Result<String, String> {
+    let p = p.trim().trim_start_matches("./").to_string();
+    let low = p.to_ascii_lowercase();
+    if !(low.ends_with(".pptx") || low.ends_with(".potx"))
+        || p.starts_with('/')
+        || p.split('/').any(|c| c == "..")
+    {
+        return Err(format!(
+            "create: template {} must be a workspace-relative .pptx or .potx",
+            crate::timing::label(&p)
+        ));
+    }
+    Ok(p)
+}
+
+fn pick_source(h: &dyn Host, op: &Value) -> Result<Source, String> {
+    let theme = op["theme"].as_str().filter(|s| !s.trim().is_empty());
+    let template = op["template"].as_str().filter(|s| !s.trim().is_empty());
+    let find = |t: &str| {
+        themes::find(t).map(Source::Theme).ok_or_else(|| {
+            format!(
+                "create: no theme {}; the themes are {}",
+                crate::timing::label(t),
+                theme_ids()
+            )
+        })
+    };
+    match (theme, template) {
+        (Some(_), Some(_)) => Err("create: give theme or template, not both".into()),
+        (Some(t), None) => find(t),
+        (None, Some(p)) => template_path(p).map(Source::Template),
+        (None, None) => {
+            let set_template = h
+                .setting("template")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .filter(|s| !s.trim().is_empty());
+            if let Some(p) = set_template {
+                return template_path(&p).map(Source::Template);
+            }
+            match h
+                .setting("theme")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .and_then(|t| themes::find(&t))
+            {
+                Some(t) => Ok(Source::Theme(t)),
+                None => Err(format!(
+                    "create: no theme is set for this workspace: give theme (one of {}) or template (a .pptx or .potx in the workspace), as the person asked or as the deck is for (deck_themes shows them)",
+                    theme_ids()
+                )),
+            }
+        }
+    }
+}
+
+const CT_TEMPLATE: &str =
+    "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml";
+const CT_PRESENTATION: &str =
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml";
+
+fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) -> Answer {
+    if h.stat(path).is_ok() {
+        return Answer::Error(format!(
+            "{path} exists already: create makes a new file. To change this deck, read it (deck_read) and call deck_edit without create."
+        ));
+    }
+    let source = match pick_source(h, &ops[0]) {
+        Ok(s) => s,
+        Err(e) => return Answer::Error(e),
+    };
+    let (mut pkg, from, label) = match &source {
+        Source::Theme(t) => match pkg_of_zip(t.pptx) {
+            Ok(p) => (
+                p,
+                format!("output:themes/{}.pptx", t.id),
+                format!("the {} theme", t.name),
+            ),
+            Err(e) => return Answer::Error(format!("Nothing was written. {e}")),
+        },
+        Source::Template(p) => match load(h, p) {
+            Ok(l) => (l.pkg, p.clone(), format!("the template {p}")),
+            Err(e) => return Answer::Error(format!("Nothing was written. {p}: {e}")),
+        },
+    };
+    // A template's main part becomes a presentation's, as "Save as .pptx" does.
+    if let Ok(ct) = pkg.text(edit::CT_NAME) {
+        if ct.contains(CT_TEMPLATE) {
+            let new = ct.replace(CT_TEMPLATE, CT_PRESENTATION).into_bytes();
+            if let Err(e) = pkg.set(edit::CT_NAME, new) {
+                return Answer::Error(format!("Nothing was written. {e}"));
+            }
+        }
+    }
+    let before = match pkg.deck() {
+        Ok(d) => d,
+        Err(e) => {
+            return Answer::Error(format!("Nothing was written: {label} does not read ({e})"))
+        }
+    };
+    let files = HostFiles {
+        h,
+        prepared: BTreeMap::new(),
+    };
+    let applied = {
+        let mut cx = edit::Cx::new(&mut pkg, &files, h.now_ms());
+        apply(&mut cx, ops, None)
+    };
+    let applied = match applied {
+        Ok(a) => a,
+        Err(e) => return Answer::Error(format!("Nothing was written. {e}")),
+    };
+    let after = match self_check(&pkg, &before, &applied) {
+        Ok(d) => d,
+        Err(e) => {
+            return Answer::Error(format!(
+                "Nothing was written (the result did not read back: {e}). This is the plugin's fault, not yours: tell the person."
+            ))
+        }
+    };
+    let b = body(&applied, &after);
+    let n = done_count(&applied);
+    if dry {
+        return Answer::Text(format!(
+            "Would make (dry run, nothing written): {path} from {label}, then {}.\n{}",
+            queue::changes(n),
+            b.text
+        ));
+    }
+    if matches!(source, Source::Theme(_)) {
+        h.ensure_themes();
+    }
+    let edit = package_edit(
+        pkg.changes(),
+        &note_of(&applied, &format!("deck_edit: a new deck from {label}; ")),
+    );
+    match h.package_write(path, Some(&from), None, &edit) {
+        Ok(WriteOutcome::Written(new)) => {
+            record_written(h, path, &after, &new);
+            Answer::Text(format!(
+                "{path}: a new deck from {label}, {} written.\n{}",
+                queue::changes(n),
+                b.text
+            ))
+        }
+        Ok(WriteOutcome::Changed(_)) => {
+            Answer::Error(format!("{path} exists already: nothing was written."))
+        }
+        Ok(WriteOutcome::Held(_)) => Answer::Error(format!(
+            "{path} is open in PowerPoint: nothing was written."
+        )),
+        Err(e) => Answer::Error(format!("Nothing was written. {e}")),
+    }
+}
+
+// ---- undo ----
+
+fn undo_file(key: &str) -> String {
+    format!("{}/undo.json", queue::dir(key))
+}
+
+fn read_undo(h: &dyn Host, key: &str) -> Option<Undo> {
+    h.output_read(&undo_file(key), 0, 4 << 20)
+        .ok()
+        .and_then(|b| Undo::from_bytes(&b))
+}
+
+fn clear_undo(h: &dyn Host, key: &str) {
+    if let Some(u) = read_undo(h, key) {
+        let _ = h.output_remove(&u.dir);
+    }
+    let _ = h.output_remove(&undo_file(key));
+}
+
+/// The old bytes of every part an edit replaces or removes, kept as output
+/// files before the write (one part in memory at a time). Err: why this
+/// edit has no undo.
+fn keep_for_undo(
+    h: &dyn Host,
+    path: &str,
+    key: &str,
+    pkg: &Pkg,
+    c: &Changes,
+    sha: &str,
+) -> Result<Undo, String> {
+    let size_of = |name: &str| -> u64 {
+        match pkg.before(name) {
+            Some(b) => b.len() as u64,
+            None => pkg.listed.get(name).map_or(0, |l| l.size),
+        }
+    };
+    let names: Vec<(&str, bool)> = c
+        .replaced
+        .iter()
+        .map(|(n, _)| (n.as_str(), true))
+        .chain(c.removed.iter().map(|n| (n.as_str(), false)))
+        .collect();
+    let total: u64 = names.iter().map(|(n, _)| size_of(n)).sum();
+    if total > queue::UNDO_BYTES_MAX {
+        return Err(format!(
+            "it changed {} of parts, more than the {} an undo keeps",
+            mib(total),
+            mib(queue::UNDO_BYTES_MAX)
+        ));
+    }
+    if let Some((n, _)) = names
+        .iter()
+        .find(|(n, _)| size_of(n) > queue::UNDO_PART_MAX)
+    {
+        return Err(format!(
+            "{n} is over {} (too large to keep)",
+            mib(queue::UNDO_PART_MAX)
+        ));
+    }
+    let dir = format!("{}/undo-{}", queue::dir(key), h.now_ms());
+    let mut u = Undo {
+        dir: dir.clone(),
+        added: c.added.iter().map(|(n, _)| n.clone()).collect(),
+        ..Undo::default()
+    };
+    for (i, (name, replaced)) in names.iter().enumerate() {
+        let bytes = match pkg.before(name) {
+            Some(b) => b.to_vec(),
+            None => match read_part(h, path, name, sha, Vec::new(), queue::UNDO_PART_MAX) {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    let _ = h.output_remove(&dir);
+                    return Err("the file changed while it was read".into());
+                }
+                Err(e) => {
+                    let _ = h.output_remove(&dir);
+                    return Err(e);
+                }
+            },
+        };
+        let file = format!("{dir}/{i}.bin");
+        if let Err(e) = h.output_write(&file, &bytes) {
+            let _ = h.output_remove(&dir);
+            return Err(format!("its parts could not be kept ({e})"));
+        }
+        let k = Kept {
+            part: name.to_string(),
+            file,
+            size: bytes.len() as u64,
+        };
+        if *replaced {
+            u.replaced.push(k);
+        } else {
+            u.removed.push(k);
+        }
+    }
+    Ok(u)
+}
+
+/// After a write: the undo record kept, the previous one gone. The answer's
+/// line about it.
+fn finish_undo(
+    h: &dyn Host,
+    key: &str,
+    mut u: Undo,
+    new: &str,
+    list: Vec<(String, u64, u32)>,
+) -> String {
+    let old = read_undo(h, key);
+    u.sha = new.to_string();
+    u.list = list;
+    u.at = h.now_ms();
+    if let Err(e) = h.output_write(&undo_file(key), &u.to_bytes()) {
+        let _ = h.output_remove(&u.dir);
+        if let Some(o) = old {
+            let _ = h.output_remove(&o.dir);
+        }
+        let _ = h.output_remove(&undo_file(key));
+        return format!("(No undo for this edit: it could not be kept ({e}).)\n");
+    }
+    if let Some(o) = old.filter(|o| o.dir != u.dir) {
+        let _ = h.output_remove(&o.dir);
+    }
+    "Undo: deck_edit {\"path\": …, \"undo\": true}, while the file stays as it is now.\n".into()
+}
+
+fn undo(h: &dyn Host, path: &str) -> Answer {
+    let key = crate::plugin::key(path);
+    let Some(u) = read_undo(h, &key) else {
+        return Answer::Error(format!(
+            "There is no deck_edit of {path} to undo: only the last one is kept, while the file stays as it left it."
+        ));
+    };
+    let mut edit = PackageEdit::new();
+    let (mut mem, mut streamed) = (0u64, 0usize);
+    let small = |k: &Kept| {
+        let n = k.part.to_ascii_lowercase();
+        n == "[content_types].xml" || n == "_rels/.rels" || k.size <= 64 << 10
+    };
+    let mut part = |k: &Kept, add: bool, mut e: PackageEdit| -> Result<PackageEdit, String> {
+        if !small(k) && streamed < queue::STREAMED_MAX {
+            streamed += 1;
+            return Ok(if add {
+                e.add_output(k.part.clone(), k.file.clone())
+            } else {
+                e.replace_output(k.part.clone(), k.file.clone())
+            });
+        }
+        mem += k.size;
+        if mem > UNDO_MEM_MAX {
+            return Err("its parts are too large to put back in one write".into());
+        }
+        let b = h
+            .output_read(&k.file, 0, READ_CAP)
+            .map_err(|e| format!("a kept part is gone ({e})"))?;
+        if b.len() as u64 != k.size {
+            return Err("a kept part is not as it was kept".into());
+        }
+        e = if add {
+            e.add(k.part.clone(), b)
+        } else {
+            e.replace(k.part.clone(), b)
+        };
+        Ok(e)
+    };
+    for k in &u.replaced {
+        edit = match part(k, false, edit) {
+            Ok(e) => e,
+            Err(why) => return Answer::Error(format!("Not undone: {why}.")),
+        };
+    }
+    for k in &u.removed {
+        edit = match part(k, true, edit) {
+            Ok(e) => e,
+            Err(why) => return Answer::Error(format!("Not undone: {why}.")),
+        };
+    }
+    for n in &u.added {
+        edit = edit.remove(n.clone());
+    }
+    let edit = edit.note("deck_edit: undo of the last edit");
+    match h.package_write(path, None, Some(&u.sha), &edit) {
+        Ok(WriteOutcome::Written(new)) => {
+            clear_undo(h, &key);
+            let mut t = match h.package_read(path, &[], 0, 0) {
+                Ok(v) => {
+                    let now: Vec<(String, u64, u32)> = v
+                        .parts
+                        .iter()
+                        .map(|p| (p.name.clone(), p.size, p.crc32))
+                        .collect();
+                    let diff = queue::list_diff(&u.list, &now);
+                    if diff.is_empty() {
+                        format!(
+                            "Undone: all {} parts match the deck before that edit.\n",
+                            u.list.len()
+                        )
+                    } else {
+                        format!(
+                            "Undone, but these parts differ from the deck before that edit: {}.\n",
+                            diff.join(", ")
+                        )
+                    }
+                }
+                Err(_) => "Undone.\n".to_string(),
+            };
+            match load(h, path) {
+                Ok(l) if l.sha == new => {
+                    if let Ok(d) = l.pkg.deck() {
+                        record_look(h, path, &Snapshot::of(&d, &l.stamp), Some(&new));
+                    }
+                }
+                _ => t.push_str("(The file changed right after; read it again.)\n"),
+            }
+            Answer::Text(t)
+        }
+        Ok(WriteOutcome::Changed(_)) => Answer::Error(format!(
+            "Not undone: {path} changed since that edit, by you or someone else: undoing would overwrite that. Read it (deck_read) and change it back with deck_edit instead."
+        )),
+        Ok(WriteOutcome::Held(_)) => Answer::Error(format!(
+            "Not undone: PowerPoint has {path} open. Close it in PowerPoint first, then undo (an undo is not queued)."
+        )),
+        Err(e) => Answer::Error(format!("Not undone. {e}")),
+    }
+}
+
+// ---- the queue while PowerPoint holds a deck ----
+
+fn queue_file(key: &str) -> String {
+    format!("{}/queue.json", queue::dir(key))
+}
+
+fn base_file(key: &str, n: u64) -> String {
+    format!("{}/base-{n}.json", queue::dir(key))
+}
+
+fn load_queue(h: &dyn Host, key: &str) -> Queue {
+    h.output_read(&queue_file(key), 0, QUEUE_FILE_MAX)
+        .map(|b| Queue::from_bytes(&b))
+        .unwrap_or_default()
+}
+
+/// The queue file and the index, as the queue now is.
+fn store_queue(h: &dyn Host, path: &str, key: &str, q: &Queue) -> bool {
+    let ok = if q.entries.is_empty() && q.results.is_empty() && q.unfit.is_empty() {
+        let _ = h.output_remove(&queue_file(key));
+        true
+    } else {
+        h.output_write(&queue_file(key), &q.to_bytes()).is_ok()
+    };
+    let index = queue::index_with(&h.state_get(QUEUES), path, q);
+    let kept = h.state_keep(QUEUES, &index).is_ok();
+    ok && kept
+}
+
+fn chip(h: &dyn Host, path: &str, q: &Queue) {
+    let data = if !q.entries.is_empty() {
+        queue::waiting_chip(q)
+    } else if !q.unfit.is_empty() {
+        queue::unfit_chip(&q.unfit)
+    } else {
+        Value::Null
+    };
+    if let Err(e) = h.status(path, &data) {
+        h.log(&format!("pptx: the status above {path} not shown: {e}"));
+    }
+}
+
+struct Held<'a> {
+    path: &'a str,
+    ops: &'a [Value],
+    applied: &'a Applied,
+    base: &'a Snapshot,
+    sha: &'a str,
+    by: HoldBy,
+}
+
+fn queue_held(h: &dyn Host, w: Held, block: &str, b: &Body) -> Answer {
+    let path = w.path;
+    let who = match w.by {
+        HoldBy::Office => "PowerPoint has",
+        HoldBy::App => "PowerPoint on the person's own computer has",
+    };
+    let keep: Vec<bool> = w
+        .applied
+        .ends
+        .iter()
+        .map(|(_, e)| matches!(e, End::Done(_)))
+        .collect();
+    let ops = queue::renumber(w.ops, &keep);
+    let refuse = |why: String| {
+        record_look(h, path, w.base, Some(w.sha));
+        Answer::Error(format!("{block}{who} {path} open, and {why}"))
+    };
+    if Value::Array(ops.clone()).to_string().len() > edit::OPS_BYTES_MAX {
+        return refuse("these changes are too large to queue: nothing was written.".into());
+    }
+    let key = crate::plugin::key(path);
+    let mut q = load_queue(h, &key);
+    if q.entries.len() >= queue::ENTRIES_MAX {
+        return refuse(format!(
+            "{} edits are already waiting for it to close: nothing was written. Wait until the person closes it, or ask them to apply or discard what waits (the line above the deck in Chimaera).",
+            queue::ENTRIES_MAX
+        ));
+    }
+    if !queue::room_for(&h.state_get(QUEUES), path) {
+        return refuse(format!(
+            "{} decks already have edits waiting for PowerPoint: nothing was written. Try again once one of them is closed.",
+            queue::DECKS_MAX
+        ));
+    }
+    let Some(base) = w.base.to_bytes() else {
+        return refuse("the deck is too large to queue changes for: nothing was written.".into());
+    };
+    let n = q.next + 1;
+    if h.output_write(&base_file(&key, n), &base).is_err() {
+        return refuse("its changes could not be queued: nothing was written.".into());
+    }
+    q.next = n;
+    q.entries.push(Entry {
+        n,
+        session: h.session(),
+        at: h.now_ms(),
+        ops,
+        lines: b
+            .done
+            .iter()
+            .map(|l| l.split_once(' ').map_or(l.as_str(), |(_, r)| r).to_string())
+            .collect(),
+        applying: None,
+    });
+    if !store_queue(h, path, &key, &q) {
+        q.entries.pop();
+        let _ = h.output_remove(&base_file(&key, n));
+        store_queue(h, path, &key, &q);
+        return refuse("its changes could not be queued: nothing was written.".into());
+    }
+    if let Err(e) = h.watch_hold(path) {
+        h.log(&format!("pptx: no watch on {path}: {e}"));
+    }
+    chip(h, path, &q);
+    record_look(h, path, w.base, Some(w.sha));
+    let n = b.done.len();
+    Answer::Text(format!(
+        "{block}{who} {path} open: {} queued and will be applied when it closes, on top of what is saved then. Do not send {} again.\n{}",
+        if n == 1 {
+            "1 change is".to_string()
+        } else {
+            format!("{n} changes are")
+        },
+        if n == 1 { "it" } else { "them" },
+        b.text
+    ))
+}
+
+/// How one queued entry's replay ended.
+enum One {
+    Written {
+        done: Vec<String>,
+        left: Vec<String>,
+    },
+    Held,
+    /// The file kept changing, or the queue could not be stored: try later.
+    Later,
+    Failed(String),
+}
+
+fn replay_one(
+    h: &dyn Host,
+    path: &str,
+    key: &str,
+    q: &mut Queue,
+    base: &Snapshot,
+    apply: ApplyFn,
+    over_hold: bool,
+) -> One {
+    let Some(entry) = q.entries.first().cloned() else {
+        return One::Later;
+    };
+    let files = HostFiles {
+        h,
+        prepared: BTreeMap::new(),
+    };
+    for attempt in 0..2 {
+        let loaded = match load(h, path) {
+            Ok(l) => l,
+            Err(e) => return One::Failed(e),
+        };
+        let mut pkg = loaded.pkg;
+        let before = match pkg.deck() {
+            Ok(d) => d,
+            Err(e) => return One::Failed(format!("{path} does not read as a deck ({e})")),
+        };
+        let now = Snapshot::of(&before, &loaded.stamp);
+        let applied = {
+            let mut cx = edit::Cx::new(&mut pkg, &files, h.now_ms());
+            apply(&mut cx, &entry.ops, Some((base, &now)))
+        };
+        let applied = match applied {
+            Ok(a) => a,
+            Err(e) => return One::Failed(e),
+        };
+        let after = match self_check(&pkg, &before, &applied) {
+            Ok(d) => d,
+            Err(e) => return One::Failed(format!("the result did not read back: {e}")),
+        };
+        let b = body(&applied, &after);
+        let changes = pkg.changes();
+        if changes.is_empty() {
+            return One::Written {
+                done: b.done,
+                left: b.left,
+            };
+        }
+        // Marked before the write: a replay stopped between the write and
+        // the next store must not run again on top of itself.
+        if let Some(e) = q.entries.first_mut() {
+            e.applying = Some(loaded.sha.clone());
+        }
+        if !store_queue(h, path, key, q) {
+            return One::Later;
+        }
+        let edit =
+            package_edit(changes, &note_of(&applied, "deck_edit, queued: ")).over_hold(over_hold);
+        drop(pkg);
+        let out = h.package_write(path, None, Some(&loaded.sha), &edit);
+        if !matches!(out, Ok(WriteOutcome::Written(_))) {
+            if let Some(e) = q.entries.first_mut() {
+                e.applying = None;
+            }
+            store_queue(h, path, key, q);
+        }
+        match out {
+            Ok(WriteOutcome::Written(_)) => {
+                return One::Written {
+                    done: b.done,
+                    left: b.left,
+                }
+            }
+            Ok(WriteOutcome::Held(_)) => return One::Held,
+            Ok(WriteOutcome::Changed(_)) if attempt == 0 => continue,
+            Ok(WriteOutcome::Changed(_)) => return One::Later,
+            Err(e) => return One::Failed(e),
+        }
+    }
+    One::Later
+}
+
+/// What a replay did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Replayed {
+    /// Operations written.
+    pub applied: usize,
+    /// Operations or entries that no longer fit.
+    pub unfit: usize,
+    /// Operations still waiting.
+    pub waiting: usize,
+}
+
+/// Apply a deck's queued edits, oldest first, each against the file as it
+/// is now (what the person changed while PowerPoint had it stands).
+/// `over_hold`: the person chose Apply now.
+pub fn replay(h: &dyn Host, path: &str, apply: ApplyFn, over_hold: bool) -> Replayed {
+    let key = crate::plugin::key(path);
+    let mut q = load_queue(h, &key);
+    let mut r = Replayed::default();
+    if q.entries.is_empty() {
+        return r;
+    }
+    let when = if over_hold {
+        "when the person chose Apply now in Chimaera"
+    } else {
+        "when it closed"
+    };
+    let mut unfit: Vec<String> = Vec::new();
+    let drop_first = |q: &mut Queue, why: &str, unfit: &mut Vec<String>| {
+        let e = q.entries.remove(0);
+        q.tell(e.session.clone(), &queue::dropped_text(path, why, &e.lines));
+        unfit.extend(e.lines.iter().cloned());
+        let _ = h.output_remove(&base_file(&key, e.n));
+        store_queue(h, path, &key, q);
+    };
+    while let Some(e) = q.entries.first().cloned() {
+        if let Some(was) = &e.applying {
+            let now = h.package_read(path, &[], 0, 0).map(|v| v.sha256);
+            if now.as_ref() != Ok(was) {
+                drop_first(
+                    &mut q,
+                    "may or may not have been applied (the plugin was interrupted while writing): read the deck and check",
+                    &mut unfit,
+                );
+                r.unfit += e.ops.len();
+                continue;
+            }
+        }
+        let base = h
+            .output_read(&base_file(&key, e.n), 0, snapshot::BYTES_MAX as u32 + 1)
+            .ok()
+            .and_then(|b| Snapshot::from_bytes(&b));
+        let Some(base) = base else {
+            drop_first(
+                &mut q,
+                "could not be applied: their record is gone",
+                &mut unfit,
+            );
+            r.unfit += e.ops.len();
+            continue;
+        };
+        match replay_one(h, path, &key, &mut q, &base, apply, over_hold) {
+            One::Written { done, left } => {
+                let gone = q.entries.remove(0);
+                q.tell(
+                    gone.session.clone(),
+                    &queue::result_text(path, when, &done, &left),
+                );
+                r.applied += done.len();
+                r.unfit += left.len();
+                unfit.extend(left);
+                // The entry and its result in one store.
+                store_queue(h, path, &key, &q);
+                let _ = h.output_remove(&base_file(&key, gone.n));
+            }
+            One::Held => {
+                if let Err(e) = h.watch_hold(path) {
+                    h.log(&format!("pptx: no watch on {path}: {e}"));
+                }
+                break;
+            }
+            One::Later => break,
+            One::Failed(why) => {
+                drop_first(
+                    &mut q,
+                    &format!("could not be applied: {}", queue::cut(&why)),
+                    &mut unfit,
+                );
+                r.unfit += e.ops.len();
+            }
+        }
+    }
+    if !unfit.is_empty() {
+        unfit.truncate(queue::LINES_MAX);
+        q.unfit = unfit;
+    }
+    store_queue(h, path, &key, &q);
+    r.waiting = q.waiting();
+    chip(h, path, &q);
+    r
+}
+
+/// Replay what waits for decks PowerPoint no longer holds; watch again the
+/// ones it still does (watches do not survive a daemon restart). One state
+/// read when nothing waits.
+pub fn settle(h: &dyn Host, apply: ApplyFn) {
+    for path in queue::waiting_decks(&h.state_get(QUEUES)) {
+        match h.held(&path) {
+            Ok(None) => {
+                replay(h, &path, apply, false);
+            }
+            Ok(Some(_)) => {
+                let _ = h.watch_hold(&path);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// What replays left for this session about `path`, taken (they start the
+/// next answer of any deck tool, once).
+pub fn take_results(h: &dyn Host, path: &str) -> String {
+    let session = h.session();
+    if !queue::has_results(&h.state_get(QUEUES), path, session.as_deref()) {
+        return String::new();
+    }
+    let key = crate::plugin::key(path);
+    let mut q = load_queue(h, &key);
+    let texts = q.take(session.as_deref());
+    store_queue(h, path, &key, &q);
+    texts.concat()
+}
+
+/// A click on the chip above a deck: `apply`, `discard`, `show`, `dismiss`.
+pub fn status_action(
+    h: &dyn Host,
+    path: &str,
+    action: &str,
+    apply: ApplyFn,
+) -> Result<Option<Value>, String> {
+    let key = crate::plugin::key(path);
+    let message = |t: String| {
+        Ok(Some(
+            json!({"message": queue::clean(&t, queue::SHOW_MAX, true)}),
+        ))
+    };
+    match action {
+        "apply" => {
+            let r = replay(h, path, apply, true);
+            let mut t = if r.applied > 0 {
+                format!(
+                    "Applied {}. PowerPoint still shows the version it opened: close it there without saving, or its next save replaces these changes.",
+                    queue::changes(r.applied)
+                )
+            } else {
+                "Nothing was applied.".to_string()
+            };
+            if r.unfit > 0 {
+                t.push_str(&format!(
+                    " {} no longer fit (Show lists them).",
+                    queue::changes(r.unfit)
+                ));
+            }
+            if r.waiting > 0 {
+                t.push_str(&format!(" {} still waiting.", queue::changes(r.waiting)));
+            }
+            message(t)
+        }
+        "discard" => {
+            let mut q = load_queue(h, &key);
+            let n = q.waiting();
+            for e in std::mem::take(&mut q.entries) {
+                q.tell(
+                    e.session.clone(),
+                    &queue::dropped_text(
+                        path,
+                        "were discarded by the person in Chimaera",
+                        &e.lines,
+                    ),
+                );
+                let _ = h.output_remove(&base_file(&key, e.n));
+            }
+            q.unfit.clear();
+            store_queue(h, path, &key, &q);
+            chip(h, path, &q);
+            message(format!("Discarded {}.", queue::changes(n)))
+        }
+        "show" => message(queue::show_text(path, &load_queue(h, &key))),
+        "dismiss" => {
+            let mut q = load_queue(h, &key);
+            q.unfit.clear();
+            store_queue(h, path, &key, &q);
+            chip(h, path, &q);
+            message("Dismissed.".into())
+        }
+        other => Err(format!("the status above {path} has no action {other}")),
+    }
+}
+
+// ---- the tool's definition ----
+
+/// One line per operation, with its arguments: the agent's reference.
+/// Kept in one place so it can follow the operations as they are built.
+pub const OP_LINES: &str = "\
+add_slide {layout, after?, title?, body?, texts?, notes?}: a new slide from a layout of this deck, by its name; after: a slide id, \"start\" or \"end\" (default); title and body fill those placeholders; texts: {\"<placeholder idx>\": text}; a text is a string (\\n between paragraphs) or a list of paragraphs, each a string or {\"text\", \"level\"}.
+duplicate_slide {slide, after?}: a copy (right after it by default) with its own notes; shapes keep their ids and names, so Morph pairs them.
+delete_slide {slide}: with its notes; refused while another slide links to it.
+move_slide {slide, after}: after a slide id, or \"start\".
+hide_slide {slide, hidden?}: hidden (default true), or false to show it again.
+set_notes {slide, text}: the speaker notes.
+morph_from {slide, pair?, duration?, after?}: a copy of the slide with a Morph transition (duration in seconds); pair: shape ids to pair with !! names (shapes that share a name always are).
+set_text {shape, text, para?, from?, cell?}: the shape's text, or paragraph para (1-based), or a table cell [row, col]; formatting is kept; from: the text you read, checked first.
+set_box {shape, x?, y?, w?, h?, rot?}: inches as deck_read prints them; rot in degrees.
+rename {shape, to}.
+delete_shape {shape}: with the animation that targets it.
+z_order {shape, to}: front, back, forward or backward.
+add_text {slide, box, text, name?, size?, bold?, italic?, color?, align?}: a text box.
+add_table {slide, box, rows, header?, name?}: rows: lists of cell texts (50 rows, 20 columns at most).
+add_picture {slide, file, box | placeholder, fit?, name?, alt?}: a PNG, JPEG or SVG from the workspace, in a box or in an empty placeholder (\"257/4\"); fit: contain (default) or cover.
+replace_picture {shape, file}: the picture's bytes only; place, size, crop, animation and Morph pairing stay.
+set_transition {slide, transition, from?}: as deck_read prints it (\"fade 0.7s\", \"morph by-object 1.5s\") or \"none\".
+add_effect {slide, effect, at?}: one effect in the timeline text's own syntax; at: click.effect (\"2.1\").
+remove_effect {slide, at, from?}.
+set_timeline {slide, timeline, from?}: the slide's whole timeline, in deck_read's timeline text.";
+
+/// `deck_edit`'s description: the agent's whole manual for it.
+pub fn description() -> String {
+    format!(
+        "CHANGE an existing .pptx IN PLACE. ALWAYS use this to change a deck that exists, instead of python-pptx, which cannot touch animation, refuses SVG pictures, and can write over a deck a person has open in PowerPoint. Call deck_read on the deck first: deck_edit refuses a deck you have not read. Address a slide by its id as deck_read prints it (257), a shape as \"<slide id>/<shape id>\" (\"257/5\"; name and cid beside it are checks), and what an earlier operation of the same call made as \"@2\" (\"@2/3\": shape 3 on the slide operation 2 made). Boxes are {{x, y, w, h}} in inches. Each operation is a small change to the file; everything else stays byte for byte, and the person can keep working on it in PowerPoint. When the file changed since your last look, the answer starts with what changed: the person's changes are kept, an operation whose target they changed is left out and says so, and the others apply. While PowerPoint has the deck open, the changes queue and apply when it closes, on top of what was saved then (the answer says so: do not send them again). dry_run: true says what would change and writes nothing. undo: true (no ops) takes back this deck's last deck_edit while the file is still as it left it. A first operation {{\"op\": \"create\", \"theme\": \"<id>\"}} or {{\"op\": \"create\", \"template\": \"<workspace .pptx or .potx>\"}} makes a new deck at path (the workspace's theme when neither is given; themes: {}); the operations after it fill it. Operations, each {{\"op\": \"<name>\", …}}:\n{OP_LINES}",
+        theme_ids()
+    )
+}
+
+pub fn schema() -> Value {
+    json!({"type": "object", "properties": {
+        "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
+        "ops": {"type": "array", "items": {"type": "object"}, "description": "The operations, in order: [{\"op\": \"set_text\", \"shape\": \"257/5\", \"text\": \"…\"}, …] (64 at most)"},
+        "dry_run": {"type": "boolean", "description": "Say what would change; write nothing"},
+        "undo": {"type": "boolean", "description": "Take back this deck's last deck_edit (no ops)"},
+    }, "required": ["path"]})
+}

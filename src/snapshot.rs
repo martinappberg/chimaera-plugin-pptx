@@ -620,9 +620,42 @@ pub fn look_key(session: Option<&str>, path: &str) -> String {
     }
 }
 
+/// The file's sha256 is 64 lowercase hex digits.
+pub fn is_sha(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// What a session last saw of a deck: the snapshot, the file's stamp and
+/// sha256 then (None for a look recorded before looks kept it, or of a deck
+/// the host would not read as a package), and when.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub snap: Snapshot,
+    pub stamp: String,
+    pub sha: Option<String>,
+    pub at: u64,
+}
+
+/// This session's last look at `path`, with its snapshot (None: no look,
+/// or its snapshot file is gone).
+pub fn seen(store: &dyn Store, session: Option<&str>, path: &str) -> Option<Seen> {
+    let v = store.looks()[look_key(session, path)].clone();
+    let snap = Snapshot::from_bytes(&store.read(v["file"].as_str()?)?)?;
+    Some(Seen {
+        snap,
+        stamp: v["stamp"].as_str().unwrap_or("").to_string(),
+        sha: v["sha"].as_str().filter(|s| is_sha(s)).map(str::to_string),
+        at: v["at"].as_u64().unwrap_or(0),
+    })
+}
+
 /// Snapshot `deck` for this session's answer; when the file changed since
 /// that session last looked, the change block to start the answer with.
-/// The snapshot and the look are stored together or not at all.
+/// The snapshot and the look are stored together or not at all. `sha`
+/// answers the file's sha256 under `stamp` (or None); it is asked only when
+/// a new look is recorded or the stored one has none.
 #[allow(clippy::too_many_arguments)]
 pub fn look(
     store: &mut dyn Store,
@@ -633,14 +666,20 @@ pub fn look(
     stamp: &str,
     now: u64,
     ago: &dyn Fn(u64) -> String,
+    sha: &dyn Fn() -> Option<String>,
 ) -> String {
     let lk = look_key(session, path);
-    let dir = format!("snapshots/{deck_key}/{:016x}", hash(session.unwrap_or("")));
     let mut looks = store.looks().as_object().cloned().unwrap_or_default();
     let seen = looks.get(&lk).cloned().unwrap_or(Value::Null);
     if seen["stamp"].as_str() == Some(stamp) {
+        let missing = seen["sha"].as_str().is_none();
         if let Some(o) = looks.get_mut(&lk).and_then(Value::as_object_mut) {
             o.insert("at".into(), json!(now));
+            if missing {
+                if let Some(s) = sha() {
+                    o.insert("sha".into(), json!(s));
+                }
+            }
         }
         let _ = store.keep_looks(&Value::Object(looks));
         return String::new();
@@ -652,19 +691,39 @@ pub fn look(
         .and_then(|b| Snapshot::from_bytes(&b))
         .and_then(|old| block(&old, &new, &ago(seen["at"].as_u64().unwrap_or(now))))
         .unwrap_or_default();
-    let file = format!("{dir}/{now}.json");
-    let Some(bytes) = new.to_bytes() else {
+    if !record(store, session, path, deck_key, &new, sha().as_deref(), now) {
         text.push_str(NOT_RECORDED);
-        return text;
+    }
+    text
+}
+
+/// Record `snap` as this session's look at `path` (with the file's sha256
+/// when known): the snapshot and the look stored together or not at all.
+/// Whether it was kept.
+pub fn record(
+    store: &mut dyn Store,
+    session: Option<&str>,
+    path: &str,
+    deck_key: &str,
+    snap: &Snapshot,
+    sha: Option<&str>,
+    now: u64,
+) -> bool {
+    let lk = look_key(session, path);
+    let dir = format!("snapshots/{deck_key}/{:016x}", hash(session.unwrap_or("")));
+    let mut looks = store.looks().as_object().cloned().unwrap_or_default();
+    let file = format!("{dir}/{now}.json");
+    let Some(bytes) = snap.to_bytes() else {
+        return false;
     };
     if !store.write(&file, &bytes) {
-        text.push_str(NOT_RECORDED);
-        return text;
+        return false;
     }
-    looks.insert(
-        lk,
-        json!({"stamp": stamp, "file": file, "at": now, "dir": dir}),
-    );
+    let mut entry = json!({"stamp": snap.stamp, "file": file, "at": now, "dir": dir});
+    if let Some(s) = sha.filter(|s| is_sha(s)) {
+        entry["sha"] = json!(s);
+    }
+    looks.insert(lk, entry);
     let mut evicted = Vec::new();
     while looks.len() > LOOKS_KEPT {
         let oldest = looks
@@ -678,8 +737,7 @@ pub fn look(
     }
     if !store.keep_looks(&Value::Object(looks.clone())) {
         store.remove(&file);
-        text.push_str(NOT_RECORDED);
-        return text;
+        return false;
     }
     // Snapshots no look refers to go: an evicted pair's folder, and in this
     // pair's folder all but the newest two.
@@ -705,7 +763,7 @@ pub fn look(
             store.remove(&f);
         }
     }
-    text
+    true
 }
 
 #[cfg(test)]
@@ -1022,6 +1080,7 @@ mod tests {
                 &format!("s{n}"),
                 t,
                 &ago,
+                &|| None,
             )
         };
         assert_eq!(call(&mut m, Some("A"), 0, 1), "");
@@ -1058,6 +1117,7 @@ mod tests {
                 "s0",
                 i,
                 &ago,
+                &|| None,
             );
         }
         let looks = m.looks.as_object().unwrap();
@@ -1087,6 +1147,7 @@ mod tests {
             "s0",
             1,
             &ago,
+            &|| None,
         );
         let before = (m.files.clone(), m.looks.clone());
         m.refuse_looks = true;
@@ -1099,6 +1160,7 @@ mod tests {
             "s1",
             2,
             &ago,
+            &|| None,
         );
         assert!(
             t.contains("\"Edit 0\" → \"Edit 1\"") && t.ends_with(NOT_RECORDED),
@@ -1116,7 +1178,80 @@ mod tests {
             "s1",
             3,
             &ago,
+            &|| None,
         );
         assert!(t.contains("\"Edit 0\" → \"Edit 1\""), "{t}");
+    }
+
+    #[test]
+    fn a_look_keeps_the_files_sha_and_asks_for_it_only_when_needed() {
+        use std::cell::Cell;
+        let mut m = Mem::default();
+        let ago = |_| "now".to_string();
+        let asked = Cell::new(0);
+        let sha = "a".repeat(64);
+        let give = || {
+            asked.set(asked.get() + 1);
+            Some(sha.clone())
+        };
+        // An old look, recorded before looks kept the sha.
+        look(
+            &mut m,
+            Some("A"),
+            "d.pptx",
+            "d-1",
+            &edited(0),
+            "s0",
+            1,
+            &ago,
+            &|| None,
+        );
+        assert_eq!(seen(&m, Some("A"), "d.pptx").unwrap().sha, None);
+        // The same file again: the sha is added once, then not asked for.
+        look(
+            &mut m,
+            Some("A"),
+            "d.pptx",
+            "d-1",
+            &edited(0),
+            "s0",
+            2,
+            &ago,
+            &give,
+        );
+        look(
+            &mut m,
+            Some("A"),
+            "d.pptx",
+            "d-1",
+            &edited(0),
+            "s0",
+            3,
+            &ago,
+            &give,
+        );
+        assert_eq!(asked.get(), 1);
+        let s = seen(&m, Some("A"), "d.pptx").unwrap();
+        assert_eq!(
+            (s.sha.as_deref(), s.at, s.stamp.as_str()),
+            (Some(sha.as_str()), 3, "s0")
+        );
+        // A new look asks; a value that is not a sha is not kept.
+        look(
+            &mut m,
+            Some("A"),
+            "d.pptx",
+            "d-1",
+            &edited(1),
+            "s1",
+            4,
+            &ago,
+            &|| Some("x".into()),
+        );
+        assert_eq!(seen(&m, Some("A"), "d.pptx").unwrap().sha, None);
+        // Its snapshot gone: no look to edit from.
+        m.files.clear();
+        assert!(seen(&m, Some("A"), "d.pptx").is_none());
+        assert!(seen(&m, Some("B"), "d.pptx").is_none());
     }
 }
