@@ -172,6 +172,9 @@ pub struct Entry {
     /// Replay attempts started and not ended (stored before each attempt,
     /// cleared when one ends in any orderly way).
     pub tries: u32,
+    /// Queued behind earlier entries (not for PowerPoint holding the deck):
+    /// its result says so.
+    pub behind: bool,
 }
 
 /// What a replay left for one session.
@@ -222,6 +225,7 @@ impl Queue {
                 "lines": e.lines,
                 "applying": e.applying,
                 "tries": e.tries,
+                "behind": e.behind,
             })).collect::<Vec<_>>(),
             "results": self.results.iter().map(|r| json!({
                 "session": r.session,
@@ -261,6 +265,7 @@ impl Queue {
                     tries: e["tries"]
                         .as_u64()
                         .map_or(0, |t| u32::try_from(t).unwrap_or(u32::MAX)),
+                    behind: e["behind"].as_bool().unwrap_or(false),
                 })
                 .collect(),
             results: v["results"]
@@ -481,21 +486,39 @@ pub fn show_text(path: &str, q: &Queue) -> String {
     clean(&parts.join(" · "), SHOW_MAX, false)
 }
 
-/// A replay's result for the session that queued the entry.
-pub fn result_text(path: &str, when: &str, applied: &[String], left: &[String]) -> String {
-    let mut t =
-        format!("While PowerPoint had {path} open, your queued changes were applied {when}");
-    if applied.is_empty() {
-        t = format!(
+/// A replay's result for the session that queued the entry (`behind`: it
+/// queued behind earlier entries, not for PowerPoint holding the deck).
+pub fn result_text(
+    path: &str,
+    when: &str,
+    applied: &[String],
+    left: &[String],
+    behind: bool,
+) -> String {
+    let mut t = match (behind, applied.is_empty()) {
+        (false, false) => {
+            format!("While PowerPoint had {path} open, your queued changes were applied {when}")
+        }
+        (false, true) => format!(
             "While PowerPoint had {path} open, none of your queued changes could be applied {when}"
-        );
-    }
+        ),
+        (true, false) => {
+            format!("Your changes queued for {path} behind earlier ones were applied after them")
+        }
+        (true, true) => format!(
+            "None of your changes queued for {path} behind earlier ones could be applied after them"
+        ),
+    };
     t.push_str(":\n");
     for l in applied {
         t.push_str(&format!("  {}\n", cut(l)));
     }
     if !left.is_empty() {
-        t.push_str("Not applied (what the person changed while it was open stands):\n");
+        t.push_str(if behind {
+            "Not applied (what a person changed meanwhile stands):\n"
+        } else {
+            "Not applied (what the person changed while it was open stands):\n"
+        });
         for l in left {
             t.push_str(&format!("  {}\n", cut(l)));
         }
@@ -505,8 +528,12 @@ pub fn result_text(path: &str, when: &str, applied: &[String], left: &[String]) 
 }
 
 /// A result for an entry that was not applied at all.
-pub fn dropped_text(path: &str, why: &str, lines: &[String]) -> String {
-    let mut t = format!("While PowerPoint had {path} open, your queued changes {why}:\n");
+pub fn dropped_text(path: &str, why: &str, lines: &[String], behind: bool) -> String {
+    let mut t = if behind {
+        format!("Your changes queued for {path} behind earlier ones {why}:\n")
+    } else {
+        format!("While PowerPoint had {path} open, your queued changes {why}:\n")
+    };
     for l in lines {
         t.push_str(&format!("  {}\n", cut(l)));
     }
@@ -648,6 +675,7 @@ mod tests {
             lines: vec!["1 rename: slide 256 #2 \"\u{202e}evil\"".into(); 40],
             applying: None,
             tries: 0,
+            behind: false,
         });
         let chip = waiting_chip(&q);
         assert_eq!(chip["text"], "2 changes waiting until PowerPoint closes");
@@ -674,6 +702,7 @@ mod tests {
             ],
             applying: None,
             tries: 0,
+            behind: false,
         });
         q.unfit = vec!["rename: slide 257 #2".into()];
         let t = show_text("d.pptx", &q);
@@ -711,6 +740,7 @@ mod tests {
             lines: vec![],
             applying: None,
             tries: 0,
+            behind: false,
         });
         for i in 0..DECKS_MAX {
             idx = index_with(&idx, &format!("w{i}.pptx"), &waiting, now);
@@ -783,6 +813,7 @@ mod tests {
             lines: vec!["1 rename: x".into()],
             applying: Some("f".repeat(64)),
             tries: 2,
+            behind: true,
         });
         for i in 0..10 {
             q.tell(

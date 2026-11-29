@@ -1582,6 +1582,7 @@ fn queue_held(h: &dyn Host, w: Held, block: &str, b: &Body) -> Answer {
             .collect(),
         applying: None,
         tries: 0,
+        behind: matches!(w.why, Why::Behind { .. }),
     });
     if matches!(w.why, Why::Held(_)) {
         q.wait = None;
@@ -1867,7 +1868,7 @@ fn replay_until(
         let now = h.now_ms();
         q.tell(
             e.session.clone(),
-            &queue::dropped_text(path, why, &e.lines),
+            &queue::dropped_text(path, why, &e.lines, e.behind),
             now,
         );
         unfit.extend(e.lines.iter().cloned());
@@ -1955,7 +1956,7 @@ fn replay_until(
                 }
                 q.tell(
                     gone.session.clone(),
-                    &queue::result_text(path, when, &done, &left),
+                    &queue::result_text(path, when, &done, &left, gone.behind),
                     h.now_ms(),
                 );
                 r.applied += done.len();
@@ -2102,6 +2103,7 @@ pub fn status_action(
                         path,
                         "were discarded by the person in Chimaera",
                         &e.lines,
+                        e.behind,
                     ),
                     h.now_ms(),
                 );
@@ -3762,11 +3764,10 @@ mod tests {
         assert_eq!(f.writes.get(), 2);
         assert!(named(&f, PATH, "R"));
         let res = take_results(&f, PATH);
-        assert_eq!(
-            res.matches("were applied when it closed").count(),
-            2,
-            "{res}"
-        );
+        // Each result says why it waited: PowerPoint, or the edits before it.
+        assert!(res.starts_with("While PowerPoint had talk.pptx open, your queued changes were applied when it closed:\n  1 rename: slide 256 #3"), "{res}");
+        assert!(res.contains("\nYour changes queued for talk.pptx behind earlier ones were applied after them:\n  1 rename: slide 256 #3"), "{res}");
+        assert_eq!(res.matches("While PowerPoint had").count(), 1, "{res}");
     }
 
     /// T5: an undo is not taken under edits queued after it.
@@ -3949,6 +3950,7 @@ mod tests {
             lines: vec!["rename: other".into()],
             applying: None,
             tries: 0,
+            behind: false,
         });
         let theirs = other.to_bytes();
         f.output_write(&queue_file(&key), &theirs).unwrap();
