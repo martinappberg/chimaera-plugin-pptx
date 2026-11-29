@@ -391,3 +391,134 @@ fn deck_read_names_every_kind_of_link_and_bounds_them() {
         "{inv}"
     );
 }
+
+// ---- decks for PowerPoint's acceptance run ----
+
+fn theme(name: &str) -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/themes/out/{name}-sample.pptx",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+/// Writes `a3l-<case>.pptx` and `a3l.json` into `$A3_OUT`.
+#[test]
+#[ignore]
+fn accept_link_decks() {
+    let Ok(out) = std::env::var("A3_OUT") else {
+        eprintln!("A3_OUT is not set: nothing written");
+        return;
+    };
+    std::fs::create_dir_all(&out).unwrap();
+    let cases: Vec<(&str, &str, Value)> = vec![
+        ("web-words", "paragraphs", json!([
+            {"op": "format_text", "shape": "256/3", "text": "Second", "link": "https://example.org/a?b=1&c=2"},
+            {"op": "format_text", "shape": "256/3", "paras": 3, "link": "HTTP://Example.org/x%20y"}])),
+        ("mail-words", "paragraphs", json!([
+            {"op": "format_text", "shape": "256/3", "text": "First", "link": {"mail": "ada@example.org", "subject": "Ada's slides: part 1 (draft)", "cc": ["b@example.org"], "body": "See slide 2 ✓"}},
+            {"op": "format_text", "shape": "257/2", "paras": 1, "link": "mailto:lab@example.org?subject=Hello"}])),
+        ("shape-links", "objects", json!([
+            {"op": "set_link", "shape": "256/2", "link": "https://example.org/picture"},
+            {"op": "set_link", "shape": "256/9", "link": {"mail": "ada@example.org", "subject": "Rotated"}},
+            {"op": "set_link", "shape": "256/5", "link": "https://example.org/group"},
+            {"op": "format_text", "shape": "256/3", "cell": [1, 1], "link": "https://example.org/cell"}])),
+        ("link-removed", "paragraphs", json!([
+            {"op": "format_text", "shape": "256/3", "paras": "1-2", "link": "https://example.org/kept"},
+            {"op": "format_text", "shape": "256/3", "paras": 2, "link": "none"},
+            {"op": "set_link", "shape": "256/2", "link": "https://example.org/gone"},
+            {"op": "set_link", "shape": "256/2", "link": "none"}])),
+        ("duplicate-both", "paragraphs", json!([
+            {"op": "format_text", "shape": "256/3", "text": "point", "link": "https://example.org/dup"},
+            {"op": "set_link", "shape": "256/2", "link": {"mail": "ada@example.org", "subject": "Copied"}},
+            {"op": "duplicate_slide", "slide": 256}])),
+        ("picture-placeholder", "academic-sample", json!([
+            {"op": "add_slide", "layout": "Picture", "title": "An empty picture placeholder"}])),
+    ];
+    let mut list = Vec::new();
+    for (case, from, ops) in cases {
+        let bytes = if from == "academic-sample" {
+            theme("academic")
+        } else {
+            corpus(from)
+        };
+        let mut pkg = pkg_of(&bytes);
+        let lines: Vec<String> = {
+            let mut cx = Cx::new(&mut pkg, &NoFiles, 7);
+            let done = crate::edit::apply(&mut cx, ops.as_array().unwrap(), None)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(done.left(), 0, "{case}");
+            done.ends
+                .iter()
+                .filter_map(|(_, e)| match e {
+                    crate::edit::End::Done(d) => Some(d.line.clone()),
+                    crate::edit::End::Left(w) => Some(w.clone()),
+                })
+                .collect()
+        };
+        pkg.deck().unwrap();
+        let deck = format!("a3l-{case}.pptx");
+        std::fs::write(
+            format!("{out}/{deck}"),
+            crate::edit::testkit::written(&bytes, &pkg, &|_| Vec::new()),
+        )
+        .unwrap();
+        list.push(json!({"deck": deck, "from": from, "ops": ops, "lines": lines}));
+    }
+    std::fs::write(
+        format!("{out}/a3l.json"),
+        chimaera_plugin_api::serde_json::to_string_pretty(&Value::Array(list)).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Every link, as the reader resolves it and `deck_read` says it, the
+/// same in each written deck and PowerPoint's save of it: `A3_COMPARE`.
+#[test]
+#[ignore]
+fn accept_links_kept() {
+    let Ok(dir) = std::env::var("A3_COMPARE") else {
+        return;
+    };
+    let read_deck = |p: &std::path::Path| {
+        let b = std::fs::read(p).unwrap();
+        let z = crate::zip::Zip::open(&b).unwrap();
+        crate::pptx::read(&z, &b).unwrap()
+    };
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter_map(|n| n.strip_suffix("-saved.pptx").map(str::to_string))
+        .collect();
+    names.sort();
+    let mut bad = Vec::new();
+    for n in &names {
+        let p = std::path::Path::new(&dir);
+        let (a, b) = (
+            read_deck(&p.join(format!("{n}.pptx"))),
+            read_deck(&p.join(format!("{n}-saved.pptx"))),
+        );
+        let mut count = 0;
+        for sa in &a.slides {
+            let sb = b.slides.iter().find(|s| s.id == sa.id).unwrap();
+            for x in &sa.shapes {
+                let Some(y) = sb.shapes.iter().find(|y| y.id == x.id) else {
+                    continue;
+                };
+                count += x.links.len();
+                let w = |s: &Shape| -> Vec<String> {
+                    s.links
+                        .iter()
+                        .map(|l| format!("{:?} {:?} {} {}", l.cell, l.para, l.text, read::link_words(l)))
+                        .collect()
+                };
+                if w(x) != w(y) || x.guard.text_links != y.guard.text_links || x.guard.link != y.guard.link {
+                    bad.push(format!("{n} slide {} #{}: {:?} → {:?}", sa.id, x.id, w(x), w(y)));
+                }
+            }
+        }
+        println!("{n}: {count} links compared");
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(!names.is_empty(), "no pairs in {dir}");
+}

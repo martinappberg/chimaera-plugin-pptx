@@ -220,6 +220,12 @@ pub fn compare(deck: &str, written: &Deck, saved: &Deck) -> Compared {
             if snapshot::ShapeSnap::format_changed(x, y) {
                 strict.push(format!("{who} run formatting changed"));
             }
+            // Its links, where they are and where they go.
+            if snapshot::ShapeSnap::text_links_changed(x, y)
+                || snapshot::ShapeSnap::link_changed(x, y)
+            {
+                strict.push(format!("{who} links changed"));
+            }
         }
     }
     let mut normalized = Vec::new();
