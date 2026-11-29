@@ -5,6 +5,9 @@
 mod format;
 #[cfg(test)]
 mod format_tests;
+mod morph_note;
+#[cfg(test)]
+mod morph_note_tests;
 mod new;
 #[cfg(test)]
 mod tests;
@@ -25,6 +28,7 @@ use crate::timing;
 
 pub use format::format_text;
 pub(crate) use format::{apply as format_apply, now_words, Fmt};
+pub(crate) use morph_note::{notes as morph_notes, watch as morph_watch};
 pub use new::{add_table, add_text};
 pub(crate) use text::para_count;
 pub use text::set_text;

@@ -651,6 +651,11 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
             if count == 1 { "" } else { "s" }
         ),
     };
+    // A Morph this shape paired across before its words change.
+    let watch = match (cell, s.group) {
+        (None, None) => super::morph_watch(cx, t.r.slide, s.id, &s.name),
+        _ => None,
+    };
     // A hyperlink only a replaced run had: its relationship goes.
     if had_refs {
         drop_unused_rels(cx, &t.slide.part, &t.xml, &new_xml)?;
@@ -682,6 +687,7 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
             }
         }
     }
+    notes.extend(super::morph_notes(cx, watch, "its words changed"));
     Ok(Done {
         line,
         notes,

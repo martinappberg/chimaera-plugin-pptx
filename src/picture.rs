@@ -1466,6 +1466,11 @@ pub fn replace_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     };
     let added = room_for(cx.pkg, if new_svg { 2 } else { 1 })?;
 
+    // A Morph this picture paired across before its image changes.
+    let watch = match s.group {
+        None => crate::edit::shapes::morph_watch(cx, r.slide, s.id, &s.name),
+        Some(_) => None,
+    };
     // Everything is checked: change the package.
     let x = Pfx::at(blip);
     let mut edits = Vec::new();
@@ -1600,6 +1605,11 @@ pub fn replace_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
             notes.push(n);
         }
     }
+    notes.extend(crate::edit::shapes::morph_notes(
+        cx,
+        watch,
+        "its picture changed",
+    ));
     Ok(Done {
         line: format!(
             "{who}: picture replaced by {} ({}), {}",

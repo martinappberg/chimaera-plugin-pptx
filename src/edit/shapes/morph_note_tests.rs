@@ -1,0 +1,167 @@
+//! The note a Morph pair an edit breaks gets, on the corpus's Morph decks
+//! and on a `morph_from` copy.
+
+use chimaera_plugin_api::serde_json::{json, Value};
+
+use crate::edit::testkit::{corpus, pkg_of};
+use crate::edit::{self, slide_list, Applied, Cx, Done, End, NoFiles, Pkg};
+
+fn run(pkg: &mut Pkg, ops: Value) -> Applied {
+    let mut cx = Cx::new(pkg, &NoFiles, 7);
+    edit::apply(&mut cx, ops.as_array().unwrap(), None).unwrap()
+}
+
+fn done(a: &Applied, i: usize) -> &Done {
+    match &a.ends[i].1 {
+        End::Done(d) => d,
+        End::Left(w) => panic!("left out: {w}"),
+    }
+}
+
+fn ids(pkg: &Pkg) -> Vec<u32> {
+    slide_list(pkg).unwrap().iter().map(|s| s.id).collect()
+}
+
+fn morph_notes(d: &Done) -> Vec<&String> {
+    d.notes.iter().filter(|n| n.contains("Morph")).collect()
+}
+
+#[test]
+fn rewording_a_plain_shape_on_a_morph_slide_says_it_fades() {
+    let mut pkg = pkg_of(&corpus("morph"));
+    let s = ids(&pkg);
+    // Slide 2 is a Morph from slide 1; its #2 "Box" pairs by its words.
+    let a = run(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": format!("{}/2", s[1]), "text": "Crate"}]),
+    );
+    let n = morph_notes(done(&a, 0));
+    assert_eq!(
+        n,
+        vec![&format!(
+            "across the Morph with slide {}, #2 no longer pairs (its words changed): it fades. To morph it, give it and its partner the same !! name: {{\"op\": \"rename\", \"shape\": \"{}/2\", \"to\": \"!!Box\"}} on both slides",
+            s[0], s[1]
+        )]
+    );
+    // Nothing was renamed: the name is the agent's to give.
+    let deck = pkg.deck().unwrap();
+    let sh = deck.slides[1].shapes.iter().find(|x| x.id == 2).unwrap();
+    assert_eq!(sh.name, "Box");
+}
+
+#[test]
+fn rewording_the_slide_before_a_morph_says_it_too() {
+    let mut pkg = pkg_of(&corpus("morph"));
+    let s = ids(&pkg);
+    let a = run(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": format!("{}/3", s[0]), "text": "Spot"}]),
+    );
+    let n = morph_notes(done(&a, 0));
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert!(
+        n[0].starts_with(&format!(
+            "across the Morph with slide {}, #3 no longer pairs (its words changed)",
+            s[1]
+        )),
+        "{}",
+        n[0]
+    );
+}
+
+#[test]
+fn a_bang_name_or_the_same_words_keep_the_pair_and_say_nothing() {
+    let mut pkg = pkg_of(&corpus("morph"));
+    let s = ids(&pkg);
+    let a = run(
+        &mut pkg,
+        json!([
+            {"op": "set_text", "shape": format!("{}/5", s[1]), "text": "Hero, reworded"},
+            {"op": "set_text", "shape": format!("{}/2", s[1]), "text": "Box"},
+            {"op": "format_text", "shape": format!("{}/3", s[1]), "bold": true},
+        ]),
+    );
+    for i in 0..3 {
+        assert!(morph_notes(done(&a, i)).is_empty(), "{:?}", done(&a, i));
+    }
+}
+
+#[test]
+fn a_shape_that_did_not_pair_gets_no_note() {
+    let mut pkg = pkg_of(&corpus("morph"));
+    let s = ids(&pkg);
+    // Slide 3's "Label" has other words than slide 2's: it fades already.
+    let a = run(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": format!("{}/2", s[2]), "text": "Delta"}]),
+    );
+    assert!(morph_notes(done(&a, 0)).is_empty());
+}
+
+#[test]
+fn appending_a_paragraph_breaks_the_pair_too() {
+    let mut pkg = pkg_of(&corpus("morph-pairs"));
+    let s = ids(&pkg);
+    // Slide 4 is a Morph from slide 3: #2 "T2" pairs with "T1" by its words.
+    let a = run(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": format!("{}/2", s[3]), "para": 2, "insert": true, "text": "Lima"}]),
+    );
+    let n = morph_notes(done(&a, 0));
+    assert_eq!(n.len(), 1, "{:?}", done(&a, 0));
+    assert!(
+        n[0].contains(&format!(
+            "across the Morph with slide {}, #2 no longer pairs (its words changed)",
+            s[2]
+        )) && n[0].contains("\"to\": \"!!T2\""),
+        "{}",
+        n[0]
+    );
+    // A shape named `!!` keeps its pair.
+    let a = run(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": format!("{}/4", s[3]), "text": "Alpha beta gamma"}]),
+    );
+    assert!(morph_notes(done(&a, 0)).is_empty());
+}
+
+#[test]
+fn a_morph_from_copy_reworded_says_so_unless_the_shape_is_in_pair() {
+    // Without pair: the reworded copy's label fades, and the answer says so.
+    let mut pkg = pkg_of(&corpus("morph"));
+    let s = ids(&pkg);
+    let a = run(
+        &mut pkg,
+        json!([
+            {"op": "morph_from", "slide": s[0]},
+            {"op": "set_text", "shape": "@1/4", "text": "Alpha, then more"},
+        ]),
+    );
+    let copy = match done(&a, 0).made {
+        Some(edit::Made::Slide(id)) => id,
+        ref m => panic!("{m:?}"),
+    };
+    let n = morph_notes(done(&a, 1));
+    assert_eq!(n.len(), 1, "{:?}", done(&a, 1));
+    assert!(
+        n[0].starts_with(&format!(
+            "across the Morph with slide {}, #4 no longer pairs (its words changed): it fades.",
+            s[0]
+        )) && n[0].contains(&format!("\"shape\": \"{copy}/4\", \"to\": \"!!Label\"")),
+        "{}",
+        n[0]
+    );
+
+    // With the shape in pair: it pairs by its !! name, and no note.
+    let mut pkg = pkg_of(&corpus("morph"));
+    let a = run(
+        &mut pkg,
+        json!([
+            {"op": "morph_from", "slide": s[0], "pair": [4]},
+            {"op": "set_text", "shape": "@1/4", "text": "Alpha, then more"},
+        ]),
+    );
+    let line = &done(&a, 0).line;
+    assert!(line.contains("!!"), "{line}");
+    assert!(morph_notes(done(&a, 1)).is_empty(), "{:?}", done(&a, 1));
+}
