@@ -1057,10 +1057,11 @@ pub fn morph_lines(prev: &Slide, cur: &Slide) -> Vec<String> {
             ""
         };
         let mut ch = Vec::new();
-        if let (Some(sa), Some(sb)) = (
+        let both = (
             a.0.and_then(|i| prev.shapes.get(i)),
             b.0.and_then(|i| cur.shapes.get(i)),
-        ) {
+        );
+        if let (Some(sa), Some(sb)) = both {
             ch = changes(sa, sb);
             if sa.what() != sb.what() {
                 ch.push(format!("{} → {}", sa.what(), sb.what()));
@@ -1075,10 +1076,11 @@ pub fn morph_lines(prev: &Slide, cur: &Slide) -> Vec<String> {
             "    {} ← {}{why}: {}",
             name(cur, &cl, b),
             name(prev, &pl, a),
-            if ch.is_empty() {
-                "unchanged".to_string()
-            } else {
-                ch.join("; ")
+            match (ch.is_empty(), both) {
+                // Not compared: either shape isn't among the listed ones.
+                (true, (None, _) | (_, None)) => "paired".to_string(),
+                (true, _) => "unchanged".to_string(),
+                (false, _) => ch.join("; "),
             }
         ));
     }
@@ -1392,6 +1394,26 @@ mod tests {
                     .all(|(a, b, r)| a == b && *r == morph::Rule::Look
                         || a == b && *r == morph::Rule::Name),
             "{p:?}"
+        );
+    }
+
+    /// A pair whose shape isn't among the listed ones is not compared, so
+    /// its line claims no change and no sameness.
+    #[test]
+    fn a_pair_not_compared_says_only_paired() {
+        let d = corpus("morph");
+        let lines = morph_lines(&d.slides[1], &d.slides[1]).join("\n");
+        assert!(
+            lines.contains("#3 \"Dot\" ← #3 \"Dot\": unchanged"),
+            "{lines}"
+        );
+        let mut cur = d.slides[1].clone();
+        cur.shapes.retain(|s| s.id != 3);
+        let lines = morph_lines(&d.slides[1], &cur).join("\n");
+        assert!(lines.contains("#3 ← #3 \"Dot\": paired\n"), "{lines}");
+        assert!(
+            lines.contains("#2 \"Box\" ← #2 \"Box\": unchanged"),
+            "{lines}"
         );
     }
 
