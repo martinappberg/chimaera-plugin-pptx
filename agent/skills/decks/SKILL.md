@@ -13,8 +13,8 @@ When the PowerPoint plugin is on (you have `deck_read`, `deck_edit`, `render_sli
 
 | To | Use | Not |
 |---|---|---|
-| Read a deck | `deck_read {path}`: every slide by its id, titles, layouts, notes, transitions, the animation click by click; `slides: "3"` or `"id:257"` adds each shape by `#id` with its box and text | unzip, a text dump, python-pptx just to look |
-| See a deck | `render_slides {path}`; `slides: "3"` at full size; `builds: "3"` one picture per click, with what emphasis holds. Look at the pictures | your own `soffice` run |
+| Read a deck | `deck_read {path}`: every slide by its id, titles, layouts, notes, transitions, the animation click by click; `slides: "3"` or `"id:257"` adds each shape by `#id` with its box and text, and each text's paragraphs with their bullets, level, alignment, size, bold and colour | unzip, a text dump, python-pptx just to look |
+| See a deck, slide by slide and click by click | `render_slides {path}`; `slides: "3"` at full size; `builds: "3"` or `"id:262"` one picture per click, with what emphasis holds. Look at the pictures | your own `soffice` run; a helper deck, a copy of the deck or a preview folder in the workspace |
 | Check a deck | `check_deck {path}` (the same list is under `render_slides`' pictures) | guessing from the XML |
 | Change a deck that exists | `deck_edit {path, ops}` (below), after `deck_read` | python-pptx (it cannot touch animation, refuses SVG, and can write over a deck open in PowerPoint), rebuilding the deck, or editing an unpacked copy |
 | Make a new deck | `deck_themes`, then the recipe below | pptxgenjs, blank slides with text boxes |
@@ -22,6 +22,8 @@ When the PowerPoint plugin is on (you have `deck_read`, `deck_edit`, `render_sli
 
 - What `check_deck` lists "to fix" is to fix, at its cause (shorter text, another layout). What it lists under "Notes" is for you to know: change nothing for a note unless the person asks.
 - When an answer from these tools starts with "Changed since your last look (… ago), by you or someone else", any of those changes you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them, build on them, and tell the person in a line that you saw them. Call `deck_read` again before each new change.
+- Never make a helper deck, a copy of the deck or a preview folder in the workspace to look at something or to try something: `dry_run`, `render_slides` and `builds` are for that. The workspace is the person's.
+- After `render_slides` the pictures are in the tool's answer for you to look at: tell the person what you saw, in words, and do not write image links to a deck or to the plugin's picture files in your reply (the chat does not draw them).<!-- How to show a slide in your reply: to come. -->
 - Timeline lines starting "=" are derived: what emphasis holds once that click has played. A "Not shown:" line under build pictures names what a picture draws differently from PowerPoint in a way that matters.
 
 ## Other deck skills, and when they are the right one
@@ -40,6 +42,8 @@ Read the deck first (`deck_read`; `deck_edit` refuses a deck you have not read),
 ```json
 {"path": "deck.pptx", "ops": [
   {"op": "set_text", "shape": "258/2", "text": "Warm days delay flowering"},
+  {"op": "set_text", "shape": "258/3", "para": 4, "insert": true, "text": "A fourth bullet"},
+  {"op": "format_text", "shape": "258/3", "paras": "1-4", "bullets": "•"},
   {"op": "add_slide", "layout": "Title and Content", "after": 258, "title": "What we do next", "body": ["One", "Two"]},
   {"op": "add_picture", "slide": "@2", "file": "figs/fit.svg", "box": {"x": 6.2, "y": 1.6, "w": 6, "h": 4.5}},
   {"op": "set_timeline", "slide": 258, "timeline": "1 click: fade-in #3 ¶1\n2 click: fade-in #3 ¶2"},
@@ -48,6 +52,9 @@ Read the deck first (`deck_read`; `deck_edit` refuses a deck you have not read),
 ```
 
 - A slide is its id; a shape is `"<slide id>/<shape id>"`; `"@2"` is what operation 2 of the same call made. Boxes are inches. The tool's description lists every operation.
+- Formatting is `format_text` (bullets `"•"`, `"–"`, `"number"`, `"none"`, `"layout"`; level, align, bold, italic, underline, size, color; `text` picks words inside a paragraph); it leaves every word alone. A paragraph object given to `set_text`, `add_text` or `add_slide` takes the same properties. Never type a "• " into the text to make a bullet.
+- To add a bullet or a line: `set_text` with `para` and `insert: true` (`para` = the count + 1 appends). Never retype a whole shape to add one line: it rewrites paragraphs the person may have just changed.
+- A slide for new content is `add_slide` from a layout; a deck with only a Blank layout gets `add_slide "Blank"` and `add_text` with real bullets, or `duplicate_slide` with `keep_animation: false` and its text replaced. Never a duplicate that brings the source's animation along unasked.
 - Animation is written in the timeline text `deck_read` prints (one effect per paragraph, `¶1`, `¶2`, for bullets one per click). A `keep` line is an effect this tool does not write: leave it and it stays as PowerPoint made it. `morph_from` copies a slide with a Morph transition; then move or reword shapes on the copy.
 - A plot drawn again: `replace_picture`, so it keeps its place, size, animation and Morph pairing. An SVG goes in as a real vector picture (`add_picture`).
 - The person's edits stand: an operation whose target they changed since your last look is left out and named; look at what is there now and decide with them. While PowerPoint has the deck open your changes are queued and apply when it closes: say so, don't send them again, and don't reach around the queue with python-pptx.
