@@ -165,3 +165,44 @@ fn a_morph_from_copy_reworded_says_so_unless_the_shape_is_in_pair() {
     assert!(line.contains("!!"), "{line}");
     assert!(morph_notes(done(&a, 1)).is_empty(), "{:?}", done(&a, 1));
 }
+
+/// Writes `a3m-morph-note.pptx` and `a3m-morph-note.json` into `$A3_OUT`: the
+/// corpus's Morph deck with one pair broken (slide 2's "Box" reworded, the
+/// note said) and one kept (slide 2's "Dot" renamed "!!Dot" on both slides,
+/// then reworded, no note), for PowerPoint's acceptance run.
+#[test]
+#[ignore]
+fn accept_morph_note_deck() {
+    let Ok(out) = std::env::var("A3_OUT") else {
+        eprintln!("A3_OUT is not set: nothing written");
+        return;
+    };
+    std::fs::create_dir_all(&out).unwrap();
+    let bytes = corpus("morph");
+    let mut pkg = pkg_of(&bytes);
+    let s = ids(&pkg);
+    let ops = json!([
+        {"op": "set_text", "shape": format!("{}/2", s[1]), "text": "Crate"},
+        {"op": "rename", "shape": format!("{}/3", s[0]), "to": "!!Dot"},
+        {"op": "rename", "shape": format!("{}/3", s[1]), "to": "!!Dot"},
+        {"op": "set_text", "shape": format!("{}/3", s[1]), "text": "Spot"},
+    ]);
+    let a = run(&mut pkg, ops.clone());
+    assert_eq!(morph_notes(done(&a, 0)).len(), 1);
+    assert!(morph_notes(done(&a, 3)).is_empty());
+    let notes: Vec<Value> = (0..4)
+        .map(|i| json!({"line": done(&a, i).line, "notes": done(&a, i).notes}))
+        .collect();
+    pkg.deck().unwrap();
+    std::fs::write(
+        format!("{out}/a3m-morph-note.pptx"),
+        crate::edit::testkit::written(&bytes, &pkg, &|_| Vec::new()),
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{out}/a3m-morph-note.json"),
+        chimaera_plugin_api::serde_json::to_string_pretty(&json!({"ops": ops, "answers": notes}))
+            .unwrap(),
+    )
+    .unwrap();
+}

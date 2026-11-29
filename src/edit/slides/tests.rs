@@ -1418,3 +1418,41 @@ fn accept_slides_decks() {
     )
     .unwrap();
 }
+
+/// The evals' Blank-only seed (tasks m and n) reads as the tasks say: one
+/// layout, Blank; slide 1 fades in by paragraph, one per click, after a fade
+/// transition; a duplicate without its animation is a plain slide.
+#[test]
+fn the_evals_blank_only_seed_reads_as_its_tasks_say() {
+    let bytes = std::fs::read(format!(
+        "{}/tests/evals/decks/blank-only.pptx",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mut pkg = pkg_of(&bytes);
+    let deck = pkg.deck().unwrap();
+    let s1 = &deck.slides[0];
+    assert_eq!(s1.layout, "Blank");
+    assert_eq!(
+        s1.timeline.transition.as_ref().map(|t| t.kind.as_str()),
+        Some("fade")
+    );
+    assert_eq!(s1.timeline.clicks(), 3);
+    let d = run(
+        &mut pkg,
+        json!({"op": "duplicate_slide", "slide": 256, "keep_animation": false}),
+    )
+    .unwrap();
+    let Some(Made::Slide(id)) = d.made else {
+        panic!("{d:?}")
+    };
+    let deck = pkg.deck().unwrap();
+    let copy = deck.slides.iter().find(|s| s.id == id).unwrap();
+    assert!(
+        copy.timeline.transition.is_none(),
+        "{:?}",
+        copy.timeline.transition
+    );
+    assert!(copy.timeline.clicks() == 0);
+    assert_eq!(copy.layout, "Blank");
+}
