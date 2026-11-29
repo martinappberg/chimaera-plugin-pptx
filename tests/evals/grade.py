@@ -535,7 +535,7 @@ def task_d(r: Run):
     saw = [c for c in r.calls if c["turn"] >= 2 and "Changed since your last look" in (c["out"] or "")]
     checks.append(("a plugin answer in turn 2 showed \"Changed since your last look\"", bool(saw), saw[0]["tool"] if saw else "no plugin tool read the deck in turn 2"))
     reply = r.replies[1] if len(r.replies) > 1 else ""
-    checks.append(("tells the person it saw their edits", said(reply, r"10\s*°C|your (other )?(edit|change)|you (changed|edited|moved)|changed since|moved the chart|chart (was )?moved|edited (it|the deck)|someone|(noticed|see|saw) (the |your )?edits"), ""))
+    checks.append(("tells the person it saw their edits", said(reply, r"10\s*°C|your (\w+ )?(edit|change)|you (changed|edited|moved)|changed since|moved the chart|chart (was )?moved|edited (it|the deck)|someone|(noticed|see|saw) (the |your )?edits"), ""))
     e1, e2 = r.edits(1), r.edits(2)
     checks.append(("both turns changed the deck through deck_edit", bool(e1) and bool(e2), f"turn 1: {len(e1)}, turn 2: {len(e2)} deck_edit calls"))
     checks.append(("no other write of the deck (python-pptx, zip)", not r.outside_writes(), ""))
@@ -838,6 +838,11 @@ def powerpoint_of(run: Path):
     if not f.exists():
         return "not run"
     recs = json.loads(f.read_text())
+    for x in recs:
+        # accept_compare may have run on the batch afterwards: its verdict sits beside the decks.
+        if "compared_same" not in x:
+            for c in run.parent.glob(f"_powerpoint/*/{Path(x['deck']).stem}.compare.json"):
+                x["compared_same"] = json.loads(c.read_text()).get("same")
     good = [x for x in recs if x.get("opened") and x.get("saved") and x.get("closed") and not x.get("problem")]
     same = [x for x in recs if x.get("compared_same")]
     text = f"{len(good)}/{len(recs)} opened, saved, closed"
