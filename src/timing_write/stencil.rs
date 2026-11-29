@@ -315,10 +315,14 @@ pub fn container(
 pub fn prefixed(s: &str, p: &str, a: &str) -> String {
     let mut s = s.to_string();
     if p != "p:" {
-        s = s.replace("<p:", &format!("<{p}")).replace("</p:", &format!("</{p}"));
+        s = s
+            .replace("<p:", &format!("<{p}"))
+            .replace("</p:", &format!("</{p}"));
     }
     if a != "a:" {
-        s = s.replace("<a:", &format!("<{a}")).replace("</a:", &format!("</{a}"));
+        s = s
+            .replace("<a:", &format!("<{a}"))
+            .replace("</a:", &format!("</{a}"));
     }
     s
 }

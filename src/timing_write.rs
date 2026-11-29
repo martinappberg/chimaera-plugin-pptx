@@ -287,7 +287,9 @@ fn read_cur(xml: &str) -> Result<Cur, Fail> {
             .filter_map(|p| el(p, "cTn"))
             .find(|c| c.attribute("nodeType") == Some("tmRoot"));
         let root_list = root.and_then(|r| el(r, "childTnLst"));
-        cur.root_list_start = root_list.and_then(|l| content_span(xml, l)).map(|r| r.start);
+        cur.root_list_start = root_list
+            .and_then(|l| content_span(xml, l))
+            .map(|r| r.start);
         let seqs: Vec<Node> = root_list.into_iter().flat_map(|l| els(l, "seq")).collect();
         let main = seqs.iter().find_map(|s| {
             el(*s, "cTn")
@@ -426,7 +428,10 @@ fn seg_of(e: &Effect) -> String {
         steps: vec![vec![e.clone()]],
         ..Timeline::default()
     };
-    timing::effect_items(&tl).into_iter().next().unwrap_or_default()
+    timing::effect_items(&tl)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }
 
 /// One effect as a step line writes it, with names: `click: fly-in …`.
@@ -435,7 +440,10 @@ fn shown(e: &Effect, names: &dyn Fn(u32) -> Option<String>) -> String {
         steps: vec![vec![e.clone()]],
         ..Timeline::default()
     };
-    let line = timing::render(&tl, names).into_iter().next().unwrap_or_default();
+    let line = timing::render(&tl, names)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     let rest = line.strip_prefix("on-load").unwrap_or(&line);
     let rest = rest.strip_prefix(' ').unwrap_or(rest);
     if rest.starts_with(':') || rest.starts_with('+') {
@@ -464,7 +472,9 @@ fn count_line(tl: &Timeline) -> String {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
     /// A shape with text: `filled` when it draws a background.
-    Sp { filled: bool },
+    Sp {
+        filled: bool,
+    },
     /// A picture, table, group or connector: PowerPoint writes no build.
     Plain,
     Chart,
@@ -500,7 +510,12 @@ fn kind_of(xml: &str, spid: u32) -> Kind {
                     c.is_element()
                         && matches!(
                             c.tag_name().name(),
-                            "noFill" | "solidFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill"
+                            "noFill"
+                                | "solidFill"
+                                | "gradFill"
+                                | "blipFill"
+                                | "pattFill"
+                                | "grpFill"
                         )
                 })
             });
@@ -565,7 +580,9 @@ fn complete(e: &mut Effect, shapes: &[ShapeInfo], xml: &str) -> Result<(), Fail>
     let Some(target) = e.target.clone() else {
         return Err(Fail::Bad(format!("{what} needs a shape, like #5")));
     };
-    let id = target.id().ok_or_else(|| Fail::Bad(format!("#{}: no such shape", target.spid())))?;
+    let id = target
+        .id()
+        .ok_or_else(|| Fail::Bad(format!("#{}: no such shape", target.spid())))?;
     let Some(info) = shapes.iter().find(|s| s.id == id) else {
         return Err(Fail::Bad(format!(
             "#{id} is not a shape on this slide: {}",
@@ -618,7 +635,8 @@ fn complete(e: &mut Effect, shapes: &[ShapeInfo], xml: &str) -> Result<(), Fail>
     if e.name == "path" {
         if e.path.is_none() {
             return Err(Fail::Bad(
-                "a path needs its path in fractions of the slide, like path:63 [M 0 0 L 0.25 0 E]".into(),
+                "a path needs its path in fractions of the slide, like path:63 [M 0 0 L 0.25 0 E]"
+                    .into(),
             ));
         }
         if !stencil::PATH_PRESETS.contains(&e.preset) {
@@ -775,7 +793,11 @@ fn plan(cur: &Cur, ask: &Timeline) -> Result<Vec<Vec<Item>>, Fail> {
     for (k, step) in ask.steps.iter().enumerate() {
         let mut row = Vec::new();
         for (i, e) in step.iter().enumerate() {
-            let seg = ask_items.get(k).and_then(|s| s.get(i)).cloned().unwrap_or_default();
+            let seg = ask_items
+                .get(k)
+                .and_then(|s| s.get(i))
+                .cloned()
+                .unwrap_or_default();
             let body = body_of(&seg);
             let best = by_body.get(body).and_then(|c| {
                 c.iter()
@@ -827,18 +849,22 @@ fn plan(cur: &Cur, ask: &Timeline) -> Result<Vec<Vec<Item>>, Fail> {
     // renumbered or moved, never merged into another).
     for (k, row) in out.iter().enumerate() {
         for it in row {
-            let Item::Reuse { cur: g, .. } = it else { continue };
+            let Item::Reuse { cur: g, .. } = it else {
+                continue;
+            };
             let (ck, ci, _) = flat[*g];
-            let Some(old) = cur.tl.steps.get(ck).and_then(|s| s.get(ci)) else { continue };
+            let Some(old) = cur.tl.steps.get(ck).and_then(|s| s.get(ci)) else {
+                continue;
+            };
             if !old.as_keep() {
                 continue;
             }
-            let with_old = row.iter().any(|o| {
-                matches!(o, Item::Reuse { cur: h, .. } if h != g && flat[*h].0 == ck)
-            });
-            let with_other = row.iter().any(|o| {
-                matches!(o, Item::Reuse { cur: h, .. } if flat[*h].0 != ck)
-            });
+            let with_old = row
+                .iter()
+                .any(|o| matches!(o, Item::Reuse { cur: h, .. } if h != g && flat[*h].0 == ck));
+            let with_other = row
+                .iter()
+                .any(|o| matches!(o, Item::Reuse { cur: h, .. } if flat[*h].0 != ck));
             if (k == 0) != (ck == 0) || (with_other && !with_old) {
                 return Err(Fail::Bad(format!(
                     "keep {ck}.{} stays in its {}: it stands for XML kept as it is (leave it there, or remove it)",
@@ -874,7 +900,10 @@ struct Writer<'a> {
 
 impl Writer<'_> {
     fn kind(&mut self, id: u32) -> Kind {
-        *self.kinds.entry(id).or_insert_with(|| kind_of(self.xml, id))
+        *self
+            .kinds
+            .entry(id)
+            .or_insert_with(|| kind_of(self.xml, id))
     }
 
     /// The build group a new effect joins or opens.
@@ -925,8 +954,9 @@ impl Writer<'_> {
                 entry_ok
                     && uses.is_some_and(|u| {
                         !u.is_empty()
-                            && u.iter()
-                                .all(|x| x.paras && x.class == mine.class && x.preset == mine.preset)
+                            && u.iter().all(|x| {
+                                x.paras && x.class == mine.class && x.preset == mine.preset
+                            })
                     })
             });
             if let Some(g) = join {
@@ -947,8 +977,7 @@ impl Writer<'_> {
             ),
             _ => String::new(),
         };
-        self.new_bld
-            .push(((u64::from(id), g), spid.clone(), entry));
+        self.new_bld.push(((u64::from(id), g), spid.clone(), entry));
         self.groups.entry((spid, g)).or_default().push(mine);
         Some(g)
     }
@@ -1005,16 +1034,20 @@ impl Writer<'_> {
 /// XML stays as it is.
 fn verbatim(cur: &Cur, k: usize, row: &[Item]) -> Option<usize> {
     let first = match row.first()? {
-        Item::Reuse { cur: g, trig: None, delay: None } => *g,
+        Item::Reuse {
+            cur: g,
+            trig: None,
+            delay: None,
+        } => *g,
         _ => return None,
     };
     let gi = cur.groups.iter().position(|g| g.effects.contains(&first))?;
     let g = &cur.groups[gi];
     let role_ok = (g.step == Some(0)) == (k == 0);
     let same = g.effects.len() == row.len()
-        && row.iter().zip(g.effects.clone()).all(|(it, want)| {
-            matches!(it, Item::Reuse { cur, trig: None, delay: None } if *cur == want)
-        });
+        && row.iter().zip(g.effects.clone()).all(
+            |(it, want)| matches!(it, Item::Reuse { cur, trig: None, delay: None } if *cur == want),
+        );
     (role_ok && same).then_some(gi)
 }
 
@@ -1078,7 +1111,11 @@ fn write_main(
         }
     }
     if ask.steps.first().is_some_and(Vec::is_empty)
-        && ask.steps.get(1).and_then(|s| s.first()).is_some_and(|e| e.trigger != Trigger::Click)
+        && ask
+            .steps
+            .get(1)
+            .and_then(|s| s.first())
+            .is_some_and(|e| e.trigger != Trigger::Click)
     {
         return Err(Fail::Bad(
             "click 1 starts without a click: it would run on load; write it as on-load: …".into(),
@@ -1091,7 +1128,11 @@ fn write_main(
         for (i, it) in row.iter().enumerate() {
             match it {
                 Item::New => stats.written += 1,
-                Item::Reuse { cur: g, trig, delay } => {
+                Item::Reuse {
+                    cur: g,
+                    trig,
+                    delay,
+                } => {
                     let ck = cur_step(&cur, *g);
                     let ci = *g - cur.steps.get(ck).map_or(0, |r| r.start);
                     if trig.is_some() || delay.is_some() {
@@ -1115,13 +1156,10 @@ fn write_main(
         .collect();
     stats.removed = cur.effects.len() - reused.len();
     let untouched = rows.len() == cur.tl.steps.len()
-        && verb
-            .iter()
-            .enumerate()
-            .all(|(k, v)| match v {
-                Some(g) => cur.groups[*g].step == Some(k),
-                None => rows[k].is_empty() && cur.tl.steps[k].is_empty(),
-            })
+        && verb.iter().enumerate().all(|(k, v)| match v {
+            Some(g) => cur.groups[*g].step == Some(k),
+            None => rows[k].is_empty() && cur.tl.steps[k].is_empty(),
+        })
         && drop.is_none_or(|d| !cur.bld_entries.iter().any(|b| b.spid == d));
     if untouched {
         return Ok((xml.to_string(), stats));
@@ -1176,13 +1214,22 @@ fn write_main(
         let gid = w.ids.take()?.to_string();
         let mut inner = String::new();
         let mut tg: Option<(String, i64, String)> = None;
-        let flush = |tg: &mut Option<(String, i64, String)>, inner: &mut String, w: &mut Writer| -> Result<(), Fail> {
+        let flush = |tg: &mut Option<(String, i64, String)>,
+                     inner: &mut String,
+                     w: &mut Writer|
+         -> Result<(), Fail> {
             if let Some((id, t, effects)) = tg.take() {
                 let t = t.to_string();
                 inner.push_str(&stencil::container(
-                        stencil::TIME_GROUP,
-                        &mut w.ids,
-                        &[("ID", id.as_str()), ("T", t.as_str()), ("BODY", effects.as_str())], (&cur_p, &cur_a))?);
+                    stencil::TIME_GROUP,
+                    &mut w.ids,
+                    &[
+                        ("ID", id.as_str()),
+                        ("T", t.as_str()),
+                        ("BODY", effects.as_str()),
+                    ],
+                    (&cur_p, &cur_a),
+                )?);
             }
             Ok(())
         };
@@ -1194,7 +1241,11 @@ fn write_main(
                 tg = Some((id, (e.start - e.delay).max(0), String::new()));
             }
             let text = match it {
-                Item::Reuse { cur: g, trig, delay } => match w.reused(*g, *trig, *delay) {
+                Item::Reuse {
+                    cur: g,
+                    trig,
+                    delay,
+                } => match w.reused(*g, *trig, *delay) {
                     Some(t) => t,
                     None => {
                         // No slot to set in place: rewritten from its stencil.
@@ -1216,7 +1267,11 @@ fn write_main(
             stencil::container(
                 stencil::ON_LOAD,
                 &mut w.ids,
-                &[("ID", gid.as_str()), ("MAIN", main_id.as_str()), ("BODY", inner.as_str())],
+                &[
+                    ("ID", gid.as_str()),
+                    ("MAIN", main_id.as_str()),
+                    ("BODY", inner.as_str()),
+                ],
                 (&cur_p, &cur_a),
             )?
         } else {
@@ -1256,9 +1311,7 @@ fn write_main(
             .is_some_and(|k| used_before.contains(k) && !used_after.contains(k))
             || drop == Some(b.spid.as_str());
         if !gone {
-            let sort = b
-                .grp
-                .and_then(|g| Some((b.spid.parse::<u64>().ok()?, g)));
+            let sort = b.grp.and_then(|g| Some((b.spid.parse::<u64>().ok()?, g)));
             entries.push((sort, xml[b.range.clone()].to_string()));
         }
     }
@@ -1288,14 +1341,22 @@ fn write_main(
         (None, false) => {}
         (None, true) => {
             let main = stencil::container(
-                    stencil::MAIN_SEQ,
-                    &mut w.ids,
-                    &[("ID", main_id.as_str()), ("BODY", body.as_str())], (&cur_p, &cur_a))?;
+                stencil::MAIN_SEQ,
+                &mut w.ids,
+                &[("ID", main_id.as_str()), ("BODY", body.as_str())],
+                (&cur_p, &cur_a),
+            )?;
             let root = root_id.unwrap_or(1).to_string();
             let tm = stencil::container(
-                    stencil::SKELETON,
-                    &mut w.ids,
-                    &[("ID", root.as_str()), ("MAIN", main.as_str()), ("BLD", bld_whole.as_str())], (&cur_p, &cur_a))?;
+                stencil::SKELETON,
+                &mut w.ids,
+                &[
+                    ("ID", root.as_str()),
+                    ("MAIN", main.as_str()),
+                    ("BLD", bld_whole.as_str()),
+                ],
+                (&cur_p, &cur_a),
+            )?;
             splices.push(Splice::insert(cur.timing_at, tm));
         }
         (Some(tm), false) if !inter => splices.push(Splice::new(tm.clone(), "")),
@@ -1306,9 +1367,11 @@ fn write_main(
                 (Some(seq), None, true) => {
                     // A main sequence with no child list: written anew.
                     let main = stencil::container(
-                            stencil::MAIN_SEQ,
-                            &mut w.ids,
-                            &[("ID", main_id.as_str()), ("BODY", body.as_str())], (&cur_p, &cur_a))?;
+                        stencil::MAIN_SEQ,
+                        &mut w.ids,
+                        &[("ID", main_id.as_str()), ("BODY", body.as_str())],
+                        (&cur_p, &cur_a),
+                    )?;
                     splices.push(Splice::new(seq.clone(), main));
                 }
                 (None, _, true) => {
@@ -1316,9 +1379,11 @@ fn write_main(
                         Fail::Bad("the slide's animation has no root to add to: change it in PowerPoint's Animation Pane".into())
                     })?;
                     let main = stencil::container(
-                            stencil::MAIN_SEQ,
-                            &mut w.ids,
-                            &[("ID", main_id.as_str()), ("BODY", body.as_str())], (&cur_p, &cur_a))?;
+                        stencil::MAIN_SEQ,
+                        &mut w.ids,
+                        &[("ID", main_id.as_str()), ("BODY", body.as_str())],
+                        (&cur_p, &cur_a),
+                    )?;
                     splices.push(Splice::insert(at, main));
                 }
                 (None, _, false) => {}
@@ -1425,7 +1490,9 @@ fn transition_xml(t: &Transition, p: &str) -> Result<String, Fail> {
         (_, None) => String::new(),
         ("push" | "wipe", Some(d @ ("l" | "r" | "u" | "d"))) => format!(" dir=\"{d}\""),
         ("push" | "wipe", Some(d)) => {
-            return Err(Fail::Bad(format!("dir={d}: push and wipe go dir=l, r, u or d")))
+            return Err(Fail::Bad(format!(
+                "dir={d}: push and wipe go dir=l, r, u or d"
+            )))
         }
         (k, Some(_)) => return Err(Fail::Bad(format!("{k} has no dir"))),
     };
@@ -1466,7 +1533,11 @@ fn transition_xml(t: &Transition, p: &str) -> Result<String, Fail> {
     stencil::container(
         stencil::TRANSITION,
         &mut ids,
-        &[("DUR", dur.as_str()), ("ADV", adv.as_str()), ("EL", el.as_str())],
+        &[
+            ("DUR", dur.as_str()),
+            ("ADV", adv.as_str()),
+            ("EL", el.as_str()),
+        ],
         (p, "a:"),
     )
 }
@@ -1484,7 +1555,10 @@ fn put_transition(xml: &str, t: Option<&Transition>) -> Result<String, Fail> {
                     .any(|b| el(b, name).is_some()))
     };
     let kids: Vec<Node> = sld.children().filter(|c| c.is_element()).collect();
-    let old = kids.iter().find(|c| holds(**c, "transition")).map(|c| c.range());
+    let old = kids
+        .iter()
+        .find(|c| holds(**c, "transition"))
+        .map(|c| c.range());
     let new = match t {
         Some(t) => transition_xml(t, &p)?,
         None => String::new(),
@@ -1567,10 +1641,14 @@ pub fn set_transition(slide_xml: &str, text: &str, from: Option<&str>) -> Result
 fn one_effect(text: &str) -> Result<(Effect, bool), Fail> {
     let t = text.trim();
     if t.is_empty() {
-        return Err(Fail::Bad("no effect given: like click: fade-in #5 0.5s".into()));
+        return Err(Fail::Bad(
+            "no effect given: like click: fade-in #5 0.5s".into(),
+        ));
     }
     if t.len() > EFFECT_TEXT_MAX || t.contains('\n') {
-        return Err(Fail::Bad("an effect is one short line, like click: fade-in #5 0.5s".into()));
+        return Err(Fail::Bad(
+            "an effect is one short line, like click: fade-in #5 0.5s".into(),
+        ));
     }
     // A `keep 2.3 with: …` line as deck_read prints it.
     let t = match t.strip_prefix("keep ") {
@@ -1599,7 +1677,11 @@ fn parse_at(at: &str) -> Result<(usize, Option<usize>), Fail> {
         (!v.is_empty() && v.len() <= 4 && v.bytes().all(|b| b.is_ascii_digit()))
             .then(|| v.parse().ok())?
     };
-    let bad = || Fail::Bad(format!("at {at:?}: a click (\"2\", \"0\" for on-load) or click.effect (\"2.1\")"));
+    let bad = || {
+        Fail::Bad(format!(
+            "at {at:?}: a click (\"2\", \"0\" for on-load) or click.effect (\"2.1\")"
+        ))
+    };
     match at.trim().split_once('.') {
         Some((k, i)) => {
             let i = num(i).filter(|i| *i >= 1).ok_or_else(bad)?;
@@ -1683,10 +1765,9 @@ pub fn add_effect(
     }
     // Where it goes: a click opens click k when it lands at a step's start.
     let opens = click && k >= 1 && (k > clicks || i == 0);
-    let label;
-    if opens {
+    let label = if opens {
         ask.steps.insert(k, vec![e]);
-        label = format!("{k}.1");
+        format!("{k}.1")
     } else {
         if click {
             return Err(Fail::Bad(if k == 0 {
@@ -1701,8 +1782,8 @@ pub fn add_effect(
             )));
         }
         ask.steps[k].insert(i, e);
-        label = format!("{k}.{}", i + 1);
-    }
+        format!("{k}.{}", i + 1)
+    };
     let inter = cur.tl.interactive.clone();
     let (out, mut stats) = write_main(slide_xml, shapes, &mut ask, None)?;
     check_back(&out, shapes, &ask, &inter)?;
@@ -1752,7 +1833,11 @@ pub fn remove_effect(
         let (fe, lead) = one_effect(f)?;
         let a = seg_of(&fe);
         let b = seg_of(&old);
-        let same = if lead { a == b } else { body_of(&a) == body_of(&b) };
+        let same = if lead {
+            a == b
+        } else {
+            body_of(&a) == body_of(&b)
+        };
         if !same {
             return Err(Fail::Gone(format!(
                 "effect {k}.{i} is now {}",
@@ -1912,7 +1997,9 @@ pub fn drop_shape(slide_xml: &str, spid: u32) -> Result<Option<String>, Fail> {
         s.trigger.as_deref() == Some(id.as_str())
             || s.clicks.iter().flatten().any(|e| {
                 e.target.as_ref().is_some_and(|t| t.spid() == id)
-                    || e.bhv.iter().any(|b| b.target.as_ref().is_some_and(|t| t.spid() == id))
+                    || e.bhv
+                        .iter()
+                        .any(|b| b.target.as_ref().is_some_and(|t| t.spid() == id))
             })
     });
     if hit_main.is_empty() && !hit_bld && !hit_inter {
@@ -1983,7 +2070,12 @@ fn drop_interactive(xml: &str, id: &str) -> Result<String, Fail> {
     };
     // Whether a container keeps anything once what targets `id` is gone,
     // with the spans to cut.
-    fn prune(n: Node, depth: usize, targets: &dyn Fn(Node) -> bool, cut: &mut Vec<Range<usize>>) -> bool {
+    fn prune(
+        n: Node,
+        depth: usize,
+        targets: &dyn Fn(Node) -> bool,
+        cut: &mut Vec<Range<usize>>,
+    ) -> bool {
         let Some(ctn) = el(n, "cTn") else { return true };
         if is_effect(ctn) {
             if targets(ctn) {
@@ -1995,7 +2087,9 @@ fn drop_interactive(xml: &str, id: &str) -> Result<String, Fail> {
         if depth > timing::NEST_MAX {
             return true;
         }
-        let Some(list) = el(ctn, "childTnLst") else { return true };
+        let Some(list) = el(ctn, "childTnLst") else {
+            return true;
+        };
         let kids: Vec<Node> = list.children().filter(|c| is_container(*c)).collect();
         if kids.is_empty() {
             return true;

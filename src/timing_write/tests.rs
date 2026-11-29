@@ -986,7 +986,7 @@ fn accept_timing_decks() {
                 "transparency #S",
                 "teeter #S",
                 "teeter #S 2s",
-                "fill-color #S",
+                "fill-color/2 #S",
                 "darken #S",
             ],
         ),
@@ -1115,7 +1115,12 @@ fn accept_timing_decks() {
         }
         let deck = pkg.deck().unwrap();
         let mut timelines = serde_map();
-        for s in &deck.slides {
+        // The slides the operations changed, as deck_read prints them.
+        for s in deck
+            .slides
+            .iter()
+            .filter(|s| applied.iter().any(|o| o["slide"] == json!(s.id)))
+        {
             timelines.insert(s.id.to_string(), json!(crate::read::timeline_lines(s)));
         }
         let file = format!("a3-timing-{name}.pptx");
