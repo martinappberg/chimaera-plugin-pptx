@@ -1023,6 +1023,16 @@ pub fn set_notes(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     Ok(Done::line(format!("slide {id}: {}", d.what)))
 }
 
+/// One line added at the end of a slide's notes, as its own paragraph,
+/// unless the notes already hold it (false then). The notes that are there
+/// are not rewritten.
+pub fn append_notes_line(cx: &mut Cx, slide: u32, line: &str) -> Result<bool, Fail> {
+    let at = slide_at(cx.pkg, slide)?;
+    let line = line.replace(['\n', '\r'], " ");
+    let paras = paras_arg(&Value::String(line.clone()), "text")?;
+    notes::append(cx, &at, &paras, &line)
+}
+
 /// A shape id in `pair`: `5`, `"5"`, `"#5"` or `"257/5"` (that slide).
 pub(crate) fn pair_id(v: &Value, slide: u32) -> Result<u32, Fail> {
     let bad = || {

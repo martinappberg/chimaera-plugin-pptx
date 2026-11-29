@@ -18,6 +18,7 @@ When the PowerPoint plugin is on (you have `deck_read`, `deck_edit`, `render_sli
 | Check a deck | `check_deck {path}` (the same list is under `render_slides`' pictures) | guessing from the XML |
 | Change a deck that exists | `deck_edit {path, ops}` (below), after `deck_read` | python-pptx (it cannot touch animation, refuses SVG, and can write over a deck open in PowerPoint), rebuilding the deck, or editing an unpacked copy |
 | Make a new deck | `deck_themes`, then the recipe below | pptxgenjs, blank slides with text boxes |
+| Find and place an icon | `deck_icons {query}` (a numbered picture of the matches from the installed icon packs), then `deck_edit`'s `add_icon` | an emoji, a picture from the web, drawing it from rectangles |
 | Add or change animation | `deck_edit`: `add_effect`, `set_timeline`, `remove_effect`, `set_transition`, `morph_from`, in the timeline text `deck_read` prints | writing `p:timing` yourself |
 
 - What `check_deck` lists "to fix" is to fix, at its cause (shorter text, another layout). What it lists under "Notes" is for you to know: change nothing for a note unless the person asks.
@@ -49,7 +50,7 @@ Read the deck first (`deck_read`; `deck_edit` refuses a deck you have not read),
 
 - A slide is its id; a shape is `"<slide id>/<shape id>"`; `"@2"` is what operation 2 of the same call made. Boxes are inches. The tool's description lists every operation.
 - Animation is written in the timeline text `deck_read` prints (one effect per paragraph, `¶1`, `¶2`, for bullets one per click). A `keep` line is an effect this tool does not write: leave it and it stays as PowerPoint made it. `morph_from` copies a slide with a Morph transition; then move and resize shapes on the copy freely; to reword a shape or change its picture across the Morph, list it in `pair` (or give both the same `!!` name with `rename`).
-- A plot drawn again: `replace_picture`, so it keeps its place, size and animation; across a Morph the new image pairs only by a `!!` name on both slides (`rename`). An SVG goes in as a real vector picture (`add_picture`).
+- A plot drawn again: `replace_picture`, so it keeps its place, size and animation; across a Morph the new image pairs only by a `!!` name on both slides (`rename`). An SVG goes in as a real vector picture (`add_picture`), or as native, editable shapes whose parts you can animate (`add_picture` with `"as": "shapes"`: a schematic or diagram; it stays a picture, and says why, when shapes would lose something visible). An icon: `add_icon` with the reference `deck_icons` lists.
 - The person's edits stand: an operation whose target they changed since your last look is left out and named; look at what is there now and decide with them. While PowerPoint has the deck open your changes are queued and apply when it closes: say so, don't send them again, and don't reach around the queue with python-pptx.
 - `dry_run: true` shows what would change; `undo: true` takes your last `deck_edit` back.
 - The one job left for python-pptx on such a deck is a native chart: open the file itself, add the chart, save under the same name, nothing else in that script, and not while PowerPoint has the deck open.
@@ -83,7 +84,7 @@ prs.save("deck.pptx")
 - Numbers you have: a native chart (`add_chart`). It stays editable and takes the theme's colours.
 - A PNG or JPG: `add_picture(slide, idx, path)` into a figure placeholder, or `add_picture(slide, (left, top, width, height), path)` with a box in inches on a slide that has no free figure box (take the free area from `deck_read`'s boxes; narrow the text box if you must; never over the text). The picture keeps its proportions.
 - An SVG: with the plugin, `deck_edit`'s `add_picture` places it as a real vector picture beside a PNG fallback (Changing an existing deck, above). Without the plugin, python-pptx has no call that places an SVG: it goes on the slide as a PNG made from it, 2000 px wide or more, with the SVG kept in the workspace beside the deck; tell the person it is a picture, not editable shapes. Make the PNG from the plot's own code (`savefig(..., dpi=300)`), take the one the drawing tool already wrote (schematic-figure leaves `figure/out/<name>.png`), or convert: `rsvg-convert -w 2400 fig.svg -o fig.png`, `magick -density 300 fig.svg fig.png`, or `pip install pymupdf` and `pymupdf.open("fig.svg")[0].get_pixmap(dpi=300).save("fig.png")`. Look at the PNG before placing it.
-- Coming: icons from icon packs as native shapes.
+- With the plugin, `add_picture` with `"as": "shapes"` places an SVG drawing as native PowerPoint shapes (editable, recolourable, parts named after the SVG's ids so they can be animated); `deck_icons` finds an icon in the installed icon packs and `add_icon` places it as shapes in the theme's colour, with its credit line in the notes where the licence asks for one.
 
 ## Elsewhere
 

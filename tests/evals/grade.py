@@ -51,7 +51,7 @@ def curated_layouts():
 
 
 CURATED = curated_layouts()
-PLUGIN_TOOLS = ("deck_read", "deck_edit", "render_slides", "check_deck", "deck_themes", "deck_guide")
+PLUGIN_TOOLS = ("deck_read", "deck_edit", "render_slides", "check_deck", "deck_themes", "deck_guide", "deck_icons")
 ASVG = "{http://schemas.microsoft.com/office/drawing/2016/SVG/main}"
 # deck_edit's description in round r1 of 0.3.0: the sentence commit 910ed2d added,
 # and a sentence both versions carry (so a transcript that shows the description
@@ -1246,8 +1246,111 @@ def task_h(r: Run):
     return checks + picture_checks(r, shapes_too=True)
 
 
+def new_on(b: Deck, a: Deck, sid):
+    """Top-level shapes of slide `sid` that the deck did not have before."""
+    had = [x.id for x in b.by_id(sid).shapes]
+    s = a.by_id(sid)
+    return [x for x in (s.shapes if s else []) if x.id not in had]
+
+
+def inside(a: Deck, shapes):
+    return all(s.box is None or (s.box[0] >= 0 and s.box[1] >= 0 and s.box[0] + s.box[2] <= a.w and s.box[1] + s.box[3] <= a.h)
+               for s in shapes)
+
+
+def task_l(r: Run):
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    if a is None:
+        return [("the deck is still there", False, "")]
+    checks = [("searched the icon packs (deck_icons)", bool(r.used("deck_icons")), "")]
+    checks += survive(b, a, allow_new=False)
+    new = new_on(b, a, 257)
+    # add_icon writes what the icon is into its alt text ("Icon lucide/thermometer: …").
+    icons = [s for s in new if (s.el.find(f".//{P}cNvPr").get("descr") or "").startswith("Icon ")]
+    checks.append(("an icon from a pack is on slide 2 (placed with add_icon)", bool(icons),
+                   "; ".join((s.el.find(f".//{P}cNvPr").get("descr") or "")[:60] for s in icons) or f"{len(new)} new shapes, none an icon"))
+    if icons:
+        i = icons[0]
+        checks.append(("the icon is inside the slide", inside(a, [i]), str(i.box)))
+        x, y, w, h = i.box or (0, 0, 0, 0)
+        checks.append(("it is small (2.5 in a side at most)", 0 < w <= 2.5 * 914400 and 0 < h <= 2.5 * 914400,
+                       "%.2f x %.2f in" % (w / 914400, h / 914400)))
+        title = a.by_id(257).shape(2)
+        tb = title.box if title is not None and title.box else None
+        near = y + h / 2 <= 0.3 * a.h and x + w / 2 >= 0.5 * a.w
+        checks.append(("seen: it sits at the right of the title", near, f"icon {i.box}, title {tb}"))
+        checks.append(("it is native shapes, or a picture with a reason", i.kind in ("sp", "grpSp", "cxnSp", "pic"), i.kind))
+    s2 = a.by_id(257)
+    body, title = (s2.shape(3), s2.shape(2)) if s2 else (None, None)
+    checks.append(("the slide's title and bullets are still there",
+                   body is not None and title is not None and body.text == b.by_id(257).shape(3).text and title.text == b.by_id(257).shape(2).text, ""))
+    errs, text = r.errors_left("seminar.pptx")
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    ok, why = r.looked_after_last_write("seminar.pptx")
+    checks.append(("rendered again after the last change", ok, why))
+    reply = r.replies[0] if r.replies else ""
+    checks.append(("seen: says which icon and set it used", said(reply, r"lucide|tabler|phosphor|material|health ?icons|bioicons|reactome"), ""))
+    return checks
+
+
+def task_m(r: Run):
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    if a is None:
+        return [("the deck is still there", False, "")]
+    # The timing of slide 2 is meant to change; everything else is to survive.
+    checks = [c for c in survive(b, a, allow_new=False) if c[0] != "p:timing unchanged"]
+    others = [s.id for s in b.slides if s.id != 257 and a.by_id(s.id) is not None and a.by_id(s.id).timing != s.timing]
+    checks.append(("p:timing unchanged on the other slides", not others, f"changed on {others}" if others else ""))
+    new = new_on(b, a, 257)
+    groups = [s for s in new if s.kind == "grpSp"]
+    drawn = sum(1 for g in groups for e in g.el.iter() if e.tag in (f"{P}sp", f"{P}cxnSp"))
+    checks.append(("the schematic is on slide 2 as native shapes (a group), not a picture",
+                   bool(groups) and drawn >= 5 and not any(s.kind == "pic" for s in new),
+                   f"{len(groups)} groups with {drawn} shapes, {sum(1 for s in new if s.kind == 'pic')} pictures"))
+    texts = " ".join(t.text or "" for g in groups for t in g.el.iter(f"{A}t"))
+    checks.append(("its labels are live text", all(w in texts for w in ("Cool night", "More FLC", "Flowering later")), texts[:80]))
+    checks.append(("it is inside the slide", inside(a, groups), "; ".join(str(g.box) for g in groups)))
+    # The part the person named: the SVG's id="flowering" is the group's name.
+    part = None
+    for g in groups:
+        for e in g.el.iter(f"{P}cNvPr"):
+            if e.get("name") == "flowering":
+                part = e.get("id")
+    checks.append(('the part named "flowering" is there by that name', part is not None, f"#{part}"))
+    s2 = a.by_id(257)
+    timing = s2.root.find(f"{P}timing") if s2 else None
+    targets = [t.get("spid") for t in timing.iter(f"{P}spTgt")] if timing is not None else []
+    # Its own id, or a shape inside it (an agent may animate the box and its label).
+    inside_part = set()
+    for g in groups:
+        for grp in g.el.iter(f"{P}grpSp"):
+            c = grp.find(f"{P}nvGrpSpPr/{P}cNvPr")
+            if c is not None and c.get("name") == "flowering":
+                inside_part = {e.get("id") for e in grp.iter(f"{P}cNvPr")}
+    hit = [t for t in targets if t == part or t in inside_part]
+    checks.append(('an effect reveals the "flowering" part', bool(hit), f"effects on {sorted(set(targets))}, the part is #{part}"))
+    # An agent may bring in the arrow that points at the box with it (else it hangs in the air): parts of the
+    # figure are fine, the slide's own text is not.
+    figure = {e.get("id") for g in groups for e in g.el.iter(f"{P}cNvPr")}
+    stray = [t for t in targets if t not in figure]
+    checks.append(("nothing outside the figure was animated", not stray, f"also on {sorted(set(stray))}" if stray else ""))
+    extra = [t for t in targets if t in figure and t not in inside_part and t != part]
+    checks.append(("seen: only the named part was animated", not extra, f"also on {sorted(set(extra))} of the figure" if extra else ""))
+    clicks = [c for c in (timing.iter(f"{P}cTn") if timing is not None else []) if c.get("nodeType") == "clickEffect"]
+    checks.append(("it plays on a click", bool(clicks), f"{len(clicks)} click effects"))
+    body = s2.shape(3) if s2 else None
+    checks.append(("the slide's bullets are still there", body is not None and body.text == b.by_id(257).shape(3).text, ""))
+    errs, text = r.errors_left("seminar.pptx")
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    ok, why = r.looked_after_last_write("seminar.pptx")
+    checks.append(("rendered again after the last change", ok, why))
+    used = any('"shapes"' in (c["args"] or "") for c in r.used("deck_edit"))
+    checks.append(('seen: asked deck_edit for as: "shapes"', used, ""))
+    return checks
+
+
 TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h,
-         "i": task_i, "j": task_j, "k": task_k}
+         "i": task_i, "j": task_j, "k": task_k, "l": task_l, "m": task_m}
 
 
 def decks_left(r: Run):
