@@ -2252,7 +2252,7 @@ mod tests {
         }
         // Every golden with `morphPairs` was compared above; the two decks
         // and the cases R34 added are among them.
-        assert_eq!((decks.len(), cases.len()), (20, 35));
+        assert_eq!((decks.len(), cases.len()), (21, 35));
     }
 
     /// R9: PowerPoint wrote every `after` to start when all before it ended.

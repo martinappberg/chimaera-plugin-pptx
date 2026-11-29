@@ -2953,14 +2953,16 @@ mod tests {
 
     /// The transitions the viewer plays as a fade come from the contract's
     /// `fallbacks.json` too: the `transitions` deck's checkerboard and the
-    /// `transition-kinds` deck's random bars, box and reveal are noted;
-    /// fade, push, wipe, cut, split, cover and uncover are not.
+    /// `transition-kinds` deck's reveal are noted; fade, push, wipe, cut,
+    /// split, cover, uncover, random bars and box are not.
     #[test]
     fn transitions_the_viewer_fades_are_noted() {
         let all =
             parse_transition_fallbacks(include_str!("../tests/fixtures/timing/fallbacks.json"))
                 .unwrap();
-        assert!(all.iter().any(|(k, r)| k == "checker" && !r.is_empty()));
+        let kinds: Vec<&str> = all.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(kinds, ["blinds", "checker", "random", "other"]);
+        assert!(all.iter().all(|(_, r)| !r.is_empty()));
         assert_eq!(viewer_transition_fallbacks(), all.as_slice());
         for bad in [
             "{",
@@ -2989,8 +2991,9 @@ mod tests {
             .into_iter()
             .map(|(n, _)| n)
             .collect();
-        // Slides 9 (random bars), 10 and 11 (box), 12 and 13 (reveal).
-        assert_eq!(k, [9, 10, 11, 12, 13], "{k:?}");
+        // Slides 12 and 13 (reveal); random bars (9) and box (10, 11) are
+        // drawn by the viewer since chimaera#424.
+        assert_eq!(k, [12, 13], "{k:?}");
         let reveal = noted("transition-kinds").pop().unwrap().1;
         assert!(reveal.contains("the other (reveal) transition"), "{reveal}");
     }

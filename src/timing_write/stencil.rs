@@ -76,6 +76,7 @@ pub static EFFECTS: &[Stencil] = &[
     st!("entr", 6, 32, "", Some(2000), "circle-in-entr-6-32.xml"),
     st!("entr", 4, 16, "", Some(2000), "box-in-entr-4-16.xml"),
     st!("entr", 3, 10, "", Some(500), "blinds-in-entr-3-10.xml"),
+    st!("entr", 3, 5, "", Some(500), "blinds-in-entr-3-5.xml"),
     st!("entr", 9, 0, "", Some(500), "dissolve-in-entr-9-0.xml"),
     st!("entr", 16, 26, "", Some(500), "split-in-entr-16-26.xml"),
     st!("entr", 16, 42, "", Some(500), "split-in-entr-16-42.xml"),
@@ -113,6 +114,7 @@ pub static EFFECTS: &[Stencil] = &[
     st!("exit", 4, 16, "", Some(2000), "box-out-exit-4-16.xml"),
     st!("exit", 4, 32, "", Some(2000), "box-out-exit-4-32.xml"),
     st!("exit", 3, 10, "", Some(500), "blinds-out-exit-3-10.xml"),
+    st!("exit", 3, 5, "", Some(500), "blinds-out-exit-3-5.xml"),
     st!("exit", 9, 0, "", Some(2000), "dissolve-out-exit-9-0.xml"),
     st!(
         "emph",
@@ -178,6 +180,7 @@ pub static CLICK: &str = include_str!("stencils/click.xml");
 pub static ON_LOAD: &str = include_str!("stencils/onload.xml");
 pub static TIME_GROUP: &str = include_str!("stencils/timegroup.xml");
 pub static TRANSITION: &str = include_str!("stencils/transition.xml");
+pub static TRANSITION_1S: &str = include_str!("stencils/transition-1s.xml");
 pub static MORPH: &str = include_str!("stencils/morph.xml");
 
 /// A stencil's XML without its first line (where it was recorded).
