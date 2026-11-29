@@ -82,11 +82,20 @@ pub fn report(deck: &Deck) -> Value {
 /// listed, never a failure. (name, does this line of the comparison match)
 type Normalization = (&'static str, fn(&str) -> bool);
 
-/// Empty on purpose: in run 1 PowerPoint 16.115.2 saved the corpus Morph
+/// In run 1 PowerPoint 16.115.2 saved the corpus Morph
 /// deck again with no difference the reader sees (what it does rewrite,
 /// dates and namespace placement, is below the reader). A rule joins only
 /// with evidence in `tests/acceptance/normalizations.md`.
-const NORMALIZATIONS: &[Normalization] = &[];
+const NORMALIZATIONS: &[Normalization] = &[("slide-number-field", slide_number_field)];
+
+/// A slide-number field's cached text: a deck python-pptx wrote carries the
+/// placeholder's `‹#›`, and PowerPoint writes the slide's number there on
+/// its first save (`text "‹#›" → "10"`).
+fn slide_number_field(line: &str) -> bool {
+    line.split_once("text \"‹#›\" → \"")
+        .and_then(|(_, rest)| rest.strip_suffix('"'))
+        .is_some_and(|n| !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()))
+}
 
 pub struct Compared {
     pub deck: String,

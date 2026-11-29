@@ -53,8 +53,11 @@ PREFIX = "a3-"
 DEFAULT_WORK = Path.home() / "dev/chimaera-pptx-harness/powerpoint-film/ppt"
 WORK = Path(os.environ.get("A3_WORK", str(DEFAULT_WORK)))
 
-OSA_WALL = 75  # seconds, around every osascript (AppleScript's own limit is 60)
+OSA_WALL = 200  # seconds, around every osascript (AppleScript's own limit is 180): a save took over 60 s with the Mac at load 60
 OPEN_WAIT = 45
+# PowerPoint's own start window (shown when it runs with no presentation, for
+# example after a person cancelled a prompt): not a dialog about a deck.
+START_WINDOWS = {"Open new and recent files"}
 FOREIGN_POLL = 20
 FOREIGN_MAX = 600
 
@@ -66,7 +69,7 @@ class Stop(Exception):
 def osa(lines: list[str], args: list[str] | None = None) -> str:
     """Run AppleScript (argv passed as `on run argv`) under a wall-clock limit."""
     cmd = ["osascript"]
-    for line in ["on run argv", "with timeout of 60 seconds", *lines, "end timeout", "end run"]:
+    for line in ["on run argv", "with timeout of 180 seconds", *lines, "end timeout", "end run"]:
         cmd += ["-e", line]
     cmd += args or []
     try:
@@ -125,7 +128,11 @@ def windows() -> list[str]:
 def stranger_windows(names: list[str]) -> list[str]:
     """Windows that are not an open presentation: a dialog, a prompt."""
     stems = {n.removesuffix(".pptx") for n in names}
-    return [w for w in windows() if w.removesuffix(".pptx") not in stems and w not in names]
+    return [
+        w
+        for w in windows()
+        if w.removesuffix(".pptx") not in stems and w not in names and w not in START_WINDOWS
+    ]
 
 
 def safe(log) -> list[str]:

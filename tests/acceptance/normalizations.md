@@ -23,6 +23,11 @@ Identical byte for byte: `[Content_Types].xml`, `_rels/.rels`, `docProps/app.xml
 
 So a part `deck_edit` touched may legitimately differ after PowerPoint saves it for these reasons; compare decks through `accept_compare`, never through part bytes.
 
-## Not yet measured
 
-`objects.pptx` (a chart with its embedded workbook, a picture, a table) and `paragraphs.pptx` were not saved in run 1: the open of the objects copy stopped at a "Grant File Access" prompt (see `README.md`). Their normalizations, if any, are still to be measured.
+## Run 2, 2026-11-28: decks python-pptx wrote (the curated themes' sample decks)
+
+Evidence: `results/run2-shapes/*.compare.json`. Six of the fifteen shapes decks are built on `themes/out/academic-sample.pptx`, which python-pptx wrote and PowerPoint never saved.
+
+- **A slide-number field's cached text.** Such a deck carries the placeholder's `‹#›` as the field's cached text; PowerPoint writes the slide's number there on its first save (`slide 265 #8 "Slide Number" text "‹#›" → "10"`, one line per slide with a slide-number placeholder, 14 or 15 a deck). It is the same on slides the edit did not touch, and decks PowerPoint saved before (the corpus, `a3-fixture-rich` after its first save) show none. `NORMALIZATIONS` lists it as `slide-number-field`; nothing else differed in those six decks.
+- `objects.pptx` (chart with embedded workbook, picture, table, SmartArt) and `paragraphs.pptx`, saved again: nothing the reader sees.
+- A text box, a table and the hand-written sections of `a3-fixture-rich.pptx`: accepted, nothing the reader sees.
