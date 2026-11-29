@@ -667,6 +667,12 @@ fn every_corpus_transition_is_written_as_powerpoint_saved_it() {
         set_transition(&plain.xml, "checker 2s", None).unwrap().xml
     );
     assert!(w.line.starts_with("checker 2s"), "{}", w.line);
+    // Only checker had that spelling: another named kind is refused in
+    // words naming it, not read with its options dropped.
+    let e = bad(set_transition(&plain.xml, "other:split dir=in 1s", None));
+    assert!(e.contains("other:split: write split"), "{e}");
+    assert!(timing::parse_text("transition: other:cover dir=lu 1s").is_err());
+    assert!(timing::parse_text("transition: other:checker 1s").is_ok());
     // Morph on a slide with animation goes before its timing.
     let s = slide("triggers", 1);
     let w = set_transition(&s.xml, "morph by-char 2s", None).unwrap();
@@ -691,7 +697,11 @@ fn every_corpus_transition_is_written_as_powerpoint_saved_it() {
         ("zoom dir=out 1s", "dir=in"),
         ("randomBar dir=horz 1s", "dir=vert"),
         ("push orient=vert 1s", "no orient"),
-        ("checker dir=l 1s", "no dir"),
+        (
+            "checker dir=vert 1s",
+            "no save of a checker with a direction",
+        ),
+        ("cut dir=l 1s", "cut has no dir"),
     ] {
         let got = bad(set_transition(&plain.xml, t, None));
         assert!(got.contains(m), "{t}: {got}");

@@ -1498,7 +1498,7 @@ fn parse_transition(text: &str) -> Result<Option<Transition>, Fail> {
 }
 
 /// The transition kinds the writer has PowerPoint's save of.
-const WRITTEN_TRANSITIONS: &str =
+pub(crate) const WRITTEN_TRANSITIONS: &str =
     "fade, fade-black, cut, cut-black, push, wipe, cover, pull, split, randomBar, zoom, checker, morph";
 
 fn transition_xml(t: &Transition, p: &str) -> Result<String, Fail> {
@@ -1562,6 +1562,13 @@ fn transition_xml(t: &Transition, p: &str) -> Result<String, Fail> {
         ("randomBar", Some(d)) => {
             return Err(Fail::Bad(format!(
                 "dir={d}: randomBar goes dir=vert, or no dir for horizontal bars"
+            )))
+        }
+        // `p:checker` has `dir` (horz, vert), but no corpus deck holds
+        // PowerPoint's save of one with it.
+        ("checker", Some(d)) => {
+            return Err(Fail::Bad(format!(
+                "dir={d}: the corpus holds no save of a checker with a direction: write checker with no dir (across), or set its direction in PowerPoint's Transitions tab"
             )))
         }
         (k, Some(_)) => return Err(Fail::Bad(format!("{k} has no dir"))),

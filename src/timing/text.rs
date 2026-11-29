@@ -921,9 +921,14 @@ fn parse_transition(t: &mut Toks) -> Result<Transition, String> {
     let kind = t.word().ok_or("transition: which?")?.to_string();
     t.next();
     match kind.split_once(':') {
-        // Before R14 named them, these kinds were written `other:checker`
-        // and so on: such a text still reads as the kind it names.
-        Some(("other", e)) if TRANSITION_KINDS.contains(&e) => tr.kind = e.to_string(),
+        // Before R14 named it, the writer took checkerboard as
+        // `other:checker`: that text still reads as `checker`. No other
+        // kind was written so; its options would be dropped, so say its
+        // name instead.
+        Some(("other", "checker")) => tr.kind = "checker".into(),
+        Some(("other", e)) if TRANSITION_KINDS.contains(&e) => {
+            return Err(format!("transition {kind}: write {e}, the name it has now"))
+        }
         Some(("other", e)) if !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()) => {
             tr.kind = "other".into();
             tr.element = Some(e.to_string());

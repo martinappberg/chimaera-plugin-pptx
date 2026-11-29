@@ -1,2 +1,2 @@
-<!-- recorded from transition-kinds.pptx slides 2-11 (a transition of 1 s, spd="slow" alone: no p14:dur and so no p14 Choice; EL: cover, pull, split, cut through black, randomBar, zoom; ADV: advTm as transition.xml's Fallback writes it) -->
+<!-- recorded from transition-kinds.pptx slides 2-11 (a transition of 1 s, spd="slow" alone: no p14:dur and so no p14 Choice; EL: cover, pull, split, cut through black, randomBar, zoom; ADV: advTm as transition.xml's Fallback writes it). Written by this same form without a recorded save: fade, fade through black, push, wipe, cut and checker at exactly 1 s (only the PowerPoint acceptance run covers those) -->
 <p:transition spd="slow"{ADV}>{EL}</p:transition>

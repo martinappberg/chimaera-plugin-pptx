@@ -1134,8 +1134,21 @@ fn transition_viewer_fade(slide: &Slide, out: &mut Vec<Finding>) {
         format!(
             "The slide arrives with the {what} transition, which Chimaera's viewer plays as a fade ({reason}); PowerPoint plays it as written."
         ),
-        "Nothing to fix for PowerPoint. For the same look in Chimaera, use another transition (fade, push, wipe, split, cover, uncover, cut, morph).",
+        &format!(
+            "Nothing to fix for PowerPoint. For the same look in Chimaera, use another transition ({}).",
+            drawn_and_written().join(", ")
+        ),
     ));
+}
+
+/// The transitions `deck_edit` writes that Chimaera's viewer draws as
+/// themselves (not as a fade), in the writer's order.
+fn drawn_and_written() -> Vec<&'static str> {
+    let fades = viewer_transition_fallbacks();
+    crate::timing_write::WRITTEN_TRANSITIONS
+        .split(", ")
+        .filter(|k| !fades.iter().any(|(f, _)| f == k))
+        .collect()
 }
 
 /// The entrances and exits on a slide whose filter the viewer plays as a
@@ -3036,6 +3049,33 @@ mod tests {
         assert_eq!(k, [12, 13], "{k:?}");
         let reveal = noted("transition-kinds").pop().unwrap().1;
         assert!(reveal.contains("the other (reveal) transition"), "{reveal}");
+        // Its advice names only kinds the writer writes and the viewer draws.
+        assert_eq!(
+            drawn_and_written(),
+            [
+                "fade",
+                "fade-black",
+                "cut",
+                "cut-black",
+                "push",
+                "wipe",
+                "cover",
+                "pull",
+                "split",
+                "randomBar",
+                "zoom",
+                "morph"
+            ]
+        );
+        let fix = static_checks(&corpus("transitions"))
+            .into_iter()
+            .find(|f| f.code == "transition-viewer-fade")
+            .unwrap()
+            .fix;
+        assert!(
+            fix.ends_with("(fade, fade-black, cut, cut-black, push, wipe, cover, pull, split, randomBar, zoom, morph)."),
+            "{fix}"
+        );
     }
 
     /// By hand: finding counts by code for the corpus and any decks named
