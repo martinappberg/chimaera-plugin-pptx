@@ -9,16 +9,16 @@ Good decks come from a theme's layouts, not from text boxes placed on blank slid
 
 ## Inside Chimaera
 
-When the PowerPoint plugin is on (you have `deck_read`, `render_slides`, `check_deck`, `deck_themes` and `deck_guide`, as `mcp__chimaera__…`; load them by name if they are deferred), call `deck_guide` first. It is the current version of this guidance, written by the plugin you are running; this file may be older. Use the plugin's tools instead of a generic pptx skill, unzipping the file, or rendering it yourself:
+When the PowerPoint plugin is on (you have `deck_read`, `deck_edit`, `render_slides`, `check_deck`, `deck_themes` and `deck_guide`, as `mcp__chimaera__…`; load them by name if they are deferred), call `deck_guide` first. It is the current version of this guidance, written by the plugin you are running; this file may be older. Use the plugin's tools instead of a generic pptx skill, unzipping the file, or rendering it yourself:
 
 | To | Use | Not |
 |---|---|---|
 | Read a deck | `deck_read {path}`: every slide by its id, titles, layouts, notes, transitions, the animation click by click; `slides: "3"` or `"id:257"` adds each shape by `#id` with its box and text | unzip, a text dump, python-pptx just to look |
 | See a deck | `render_slides {path}`; `slides: "3"` at full size; `builds: "3"` one picture per click, with what emphasis holds. Look at the pictures | your own `soffice` run |
 | Check a deck | `check_deck {path}` (the same list is under `render_slides`' pictures) | guessing from the XML |
-| Change a deck that exists | python-pptx, in place (below) | rebuilding it, or editing an unpacked copy |
+| Change a deck that exists | `deck_edit {path, ops}` (below), after `deck_read` | python-pptx (it cannot touch animation, refuses SVG, and can write over a deck open in PowerPoint), rebuilding the deck, or editing an unpacked copy |
 | Make a new deck | `deck_themes`, then the recipe below | pptxgenjs, blank slides with text boxes |
-| Add or change animation | not yet: say you can read animation but not change it, and give the steps in PowerPoint (Animations tab, Effect Options: By Paragraph, Animation Pane) | writing `p:timing` yourself |
+| Add or change animation | `deck_edit`: `add_effect`, `set_timeline`, `remove_effect`, `set_transition`, `morph_from`, in the timeline text `deck_read` prints | writing `p:timing` yourself |
 
 - What `check_deck` lists "to fix" is to fix, at its cause (shorter text, another layout). What it lists under "Notes" is for you to know: change nothing for a note unless the person asks.
 - When an answer from these tools starts with "Changed since your last look (… ago), by you or someone else", any of those changes you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them, build on them, and tell the person in a line that you saw them. Call `deck_read` again before each new change.
@@ -33,7 +33,30 @@ When the PowerPoint plugin is on (you have `deck_read`, `render_slides`, `check_
 
 ## Changing an existing deck
 
-Read it first (`deck_read`), then change the file itself in one script, and save under the same name:
+### With the plugin: `deck_edit`
+
+Read the deck first (`deck_read`; `deck_edit` refuses a deck you have not read), then send small operations addressed by its ids. Each one changes only what it names in the file itself, so the person opens the same file in PowerPoint and goes on:
+
+```json
+{"path": "deck.pptx", "ops": [
+  {"op": "set_text", "shape": "258/2", "text": "Warm days delay flowering"},
+  {"op": "add_slide", "layout": "Title and Content", "after": 258, "title": "What we do next", "body": ["One", "Two"]},
+  {"op": "add_picture", "slide": "@2", "file": "figs/fit.svg", "box": {"x": 6.2, "y": 1.6, "w": 6, "h": 4.5}},
+  {"op": "set_timeline", "slide": 258, "timeline": "1 click: fade-in #3 ¶1\n2 click: fade-in #3 ¶2"},
+  {"op": "morph_from", "slide": 259, "duration": 1.5}
+]}
+```
+
+- A slide is its id; a shape is `"<slide id>/<shape id>"`; `"@2"` is what operation 2 of the same call made. Boxes are inches. The tool's description lists every operation.
+- Animation is written in the timeline text `deck_read` prints (one effect per paragraph, `¶1`, `¶2`, for bullets one per click). A `keep` line is an effect this tool does not write: leave it and it stays as PowerPoint made it. `morph_from` copies a slide with a Morph transition; then move or reword shapes on the copy.
+- A plot drawn again: `replace_picture`, so it keeps its place, size, animation and Morph pairing. An SVG goes in as a real vector picture (`add_picture`).
+- The person's edits stand: an operation whose target they changed since your last look is left out and named; look at what is there now and decide with them. While PowerPoint has the deck open your changes are queued and apply when it closes: say so, don't send them again, and don't reach around the queue with python-pptx.
+- `dry_run: true` shows what would change; `undo: true` takes your last `deck_edit` back.
+- The one job left for python-pptx on such a deck is a native chart: open the file itself, add the chart, save under the same name, nothing else in that script, and not while PowerPoint has the deck open.
+
+### Without the plugin: python-pptx, in place
+
+Read it first, then change the file itself in one script, and save under the same name:
 
 ```python
 from pptx import Presentation

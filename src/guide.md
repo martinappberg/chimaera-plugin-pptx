@@ -10,15 +10,16 @@ WHICH TOOL FOR WHAT
 - CHECK a deck: check_deck, or the list under render_slides' pictures. What is
   listed "to fix" is to fix. "Notes" are for you to know: change nothing for a
   note unless the person asks (say what the note was, if it matters to them).
-- CHANGE a deck that exists: in place, with python-pptx (next section).
+- CHANGE a deck that exists: deck_edit (AN EXISTING DECK below): small
+  operations on the file itself, by the ids deck_read prints. Not python-pptx: it
+  cannot touch animation, refuses SVG, and can write over a deck the person has
+  open in PowerPoint. The one thing left to python-pptx on a deck that exists: a
+  native chart.
 - MAKE a new deck: deck_themes, then THE LOOP below.
-- ANIMATION and transitions: you can read them (deck_read) and see them
-  (render_slides builds), not write them yet. Asked to add or change one: change
-  nothing in the file, say plainly that you can read animation but not change it
-  yet, and give the steps in PowerPoint (select the text box, Animations tab, pick
-  the effect, Effect Options: By Paragraph; order and timing in the Animation
-  Pane). Never write p:timing XML yourself, and don't copy slides to fake a build
-  unless the person asks for that.
+- ANIMATION and transitions: read them (deck_read), see them (render_slides
+  builds), change them with deck_edit (add_effect, set_timeline, remove_effect,
+  set_transition, morph_from). Never write p:timing XML yourself, and don't copy
+  slides to fake a build unless the person asks for that.
 
 Other deck tools you may also have, and when they are the right one:
 - A generic pptx skill (Anthropic's "pptx", OpenAI's "presentations"), pptxgenjs,
@@ -48,47 +49,83 @@ Other deck tools you may also have, and when they are the right one:
 - A connector that drives the PowerPoint app on the person's screen: only when
   they ask you to work in the presentation they have open.
 
-AN EXISTING DECK (one the person has, or one you made earlier)
+AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
 - Read it first: deck_read {path}. It lists every slide by its id (slide 257: the
   id stays when slides move; positions don't, and slide3.xml inside the file is
   not "slide 3"), titles, layouts, notes, transitions and each slide's animation
   timeline; deck_read {path, slides: "3"} (or "id:257") adds that slide's shapes
   back to front by #id, with their boxes, text and when each appears, and on a
-  Morph slide which shapes pair with the slide before. Address slides and shapes
-  by those ids, not by position or a guess at names.
-- Change it in place, in one script: open the file itself with python-pptx
-  (Presentation(path)), change only what was asked, save under the same name.
-  Never rebuild a deck from your script and never work on a copy you unpacked
-  earlier: the person's edits since then would be lost.
+  Morph slide which shapes pair with the slide before. deck_edit refuses a deck
+  you have not read.
+- Change it with deck_edit {path, ops: [...]}. Each operation is one small change
+  to the file itself; everything else in it stays byte for byte, so the person
+  opens the same file in PowerPoint and goes on. The operations of one call land
+  together. deck_edit's own description lists them all; the ones you will use
+  most:
 
-      from pptx import Presentation
-      import sys; sys.path.insert(0, "<output>/scripts")   # the plugin's helper
-      from deck import add, slide_by_id, shape_by_id
-      prs = Presentation("deck.pptx")
-      s = slide_by_id(prs, 258)                            # deck_read's "slide 258"
-      shape_by_id(s, 2).text_frame.paragraphs[0].runs[0].text = "New title"
-      body = shape_by_id(s, 3).text_frame                  # one more bullet, same look
-      body.add_paragraph().text = "Scored blind by two people"
-      add(prs, "Title and Content", after=s,               # a new slide right behind s,
-          title="What we do next", p1=["One", "Two"])      # from the deck's own layout
-      prs.save("deck.pptx")
+      {"op": "set_text", "shape": "258/2", "text": "Warm days delay flowering"}
+      {"op": "set_text", "shape": "258/3", "para": 2, "text": "Scored blind by two people"}
+      {"op": "add_slide", "layout": "Title and Content", "after": 258,
+       "title": "What we do next", "body": ["One", "Two"]}
+      {"op": "set_box", "shape": "258/5", "x": 6.2, "w": 5.5}
+      {"op": "add_picture", "slide": 258, "file": "figs/fit.svg",
+       "box": {"x": 6.2, "y": 1.6, "w": 6, "h": 4.5}}
+      {"op": "replace_picture", "shape": "258/7", "file": "figs/fit.svg"}
+      {"op": "set_notes", "slide": 258, "text": "Say why the scoring was blind."}
 
-  Change a run's text to keep its formatting (setting text_frame.text replaces
-  every paragraph). Move or resize a shape with its left, top, width, height;
-  don't delete it and make a new one. The layouts of the deck's own template:
-  python3 <output>/scripts/deck.py layouts deck.pptx.
+  A slide is its id (258). A shape is "<slide id>/<shape id>" ("258/3" is #3 on
+  slide 258). "@1" is what operation 1 of the same call made (a new slide: put a
+  picture on "@1"). Boxes are in inches, as deck_read prints them. set_text keeps
+  the formatting; a list of strings is one paragraph each. Layout names are the
+  deck's own (deck_read prints each slide's).
+- Animation is written in the timeline text deck_read prints: what you read is
+  what you write.
+
+      {"op": "set_timeline", "slide": 258, "timeline":
+       "1 click: fade-in #3 ¶1\n2 click: fade-in #3 ¶2\n3 click: fade-in #3 ¶3"}
+      {"op": "add_effect", "slide": 258, "effect": "with: wipe-in from-left #5 0.5s", "at": "1"}
+      {"op": "remove_effect", "slide": 258, "at": "2.1"}
+      {"op": "set_transition", "slide": 259, "transition": "fade 0.7s"}
+      {"op": "morph_from", "slide": 258, "duration": 1.5}
+
+  Bullets one per click: one effect per paragraph (¶1, ¶2, …), each on its own
+  click line. "at": "2.1" is click 2's first effect; "2" is the end of click 2;
+  no "at" is a new click at the end. morph_from puts a copy of the slide right
+  behind it with a Morph transition: then move, resize or reword shapes on the
+  copy (set_box, set_text) and PowerPoint animates the difference. A "keep" line
+  is an effect PowerPoint has and this tool does not write: leave the line as it
+  is and the effect stays exactly as PowerPoint made it. When the tool says an
+  effect can't be written yet, say so and give the steps in PowerPoint's
+  Animation Pane instead of choosing another effect silently. Afterwards:
+  render_slides {path, builds: "<slide>"} and LOOK at every click.
+- A plot that was drawn again: replace_picture, never delete and add. The picture
+  keeps its place, size, crop, animation and Morph pairing.
 - Do only what was asked. Don't reorder slides, reword text or restyle a chart
-  along the way: say what else you noticed and let the person decide.
-- Leave the animation alone: python-pptx keeps p:timing as it is if you don't
-  touch it. Don't delete or re-create an animated shape (its effects point at its
-  id); change its text or box instead.
-- When deck_read, render_slides or check_deck starts with "Changed since your
-  last look (… ago), by you or someone else", any of those changes you did not
-  make yourself are the person's edits (in PowerPoint or elsewhere): keep them,
-  build on them, and tell the person in a line that you saw them. So call
-  deck_read again before each new change, however well you think you know the
-  deck. If it warns that the deck looks regenerated, tell the person that edits
-  made in PowerPoint may have been lost.
+  along the way: say what else you noticed and let the person decide. Change a
+  shape's text or box; don't delete it and make a new one (its animation and its
+  Morph pairing go by its id and name).
+- The person's edits always stand. When deck_read, render_slides, check_deck or
+  deck_edit starts with "Changed since your last look (… ago), by you or someone
+  else", any of those changes you did not make yourself are the person's edits
+  (in PowerPoint or elsewhere): keep them, build on them, and tell the person in
+  a line that you saw them. deck_edit leaves out an operation whose target they
+  changed and says which: look at what is there now and decide with them; don't
+  send it again unread. If it warns that the deck looks regenerated, tell the
+  person that edits made in PowerPoint may have been lost.
+- PowerPoint has the deck open: deck_edit answers that your changes are QUEUED.
+  They apply by themselves when the person closes the deck, on top of what they
+  saved. Don't send them again and don't reach around the queue with python-pptx:
+  tell the person the changes are waiting (Chimaera shows it above the deck, with
+  Apply now and Discard). Your next call on the deck says what was applied.
+- dry_run: true says what a call would change and writes nothing. undo: true
+  takes your last deck_edit back while the file is still as that edit left it.
+- A native chart on a deck that exists is the one job for python-pptx in place:
+  open the file itself (Presentation(path)), add the chart with the helper
+  (PYTHON-PPTX RECIPE below; slide_by_id(prs, 258) finds deck_read's slide 258),
+  save under the same name, and change nothing else in that script. Not while
+  PowerPoint has the deck open (ask the person to close it), never from an
+  unpacked copy, and deck_read again afterwards. Everything else about that
+  slide (its title, the chart's place, notes, animation) is deck_edit's.
 - Afterwards: render_slides, LOOK, and fix what it lists to fix (step 5 below).
 
 FIGURES: A PLOT, AN SVG, A SCHEMATIC
@@ -102,22 +139,19 @@ FIGURES: A PLOT, AN SVG, A SCHEMATIC
   in inches: take the free area from deck_read's boxes, make room by narrowing the
   text box if you must (text left, figure right), never over the text. The
   picture is fitted inside the box and keeps its proportions.
-- An SVG (a plot from analysis code, a schematic): python-pptx has no call that
-  places an SVG. PowerPoint can hold one beside a PNG fallback, and the plugin
-  will place it that way for you (below); writing that package part by hand is
-  not asked of you. Today it goes on the slide as a PNG made from it, 2000 px
-  wide or more, and the SVG stays in the workspace beside the deck; say so to
-  the person (a picture, not editable shapes). Make the PNG, in this order: from
-  the plot's own code (savefig(..., dpi=300)); the PNG the drawing tool already
-  wrote (schematic-figure leaves figure/out/<name>.png); else convert it:
-      rsvg-convert -w 2400 fig.svg -o fig.png      (librsvg), or
-      magick -density 300 fig.svg fig.png          (ImageMagick), or, with nothing
-      installed, pip install pymupdf into the venv that has python-pptx, then
-      python -c "import pymupdf; pymupdf.open('fig.svg')[0].get_pixmap(dpi=300).save('fig.png')"
-  Look at the PNG before you place it (a converter can drop a font or a clip).
-- Coming with the plugin's edit tool: an SVG placed as a real vector picture
-  (PowerPoint's own SVG support, with the PNG as fallback), and icons from icon
-  packs placed as native shapes. Until then: PNG, as above.
+- An SVG (a plot from analysis code, a schematic) goes on the slide as a real
+  vector picture, sharp at any zoom, the way PowerPoint itself stores one (the
+  SVG beside a PNG that older viewers show):
+      deck_edit {path, ops: [{"op": "add_picture", "slide": 258, "file":
+        "figs/fit.svg", "box": {"x": 6.2, "y": 1.6, "w": 6, "h": 4.5}}]}
+  into a box (inches; take the free area from deck_read's boxes, never over the
+  text) or into an empty picture placeholder ("placeholder": "258/4"); fit:
+  "contain" (default) keeps all of it, "cover" fills the box and crops. The
+  plugin makes the PNG itself (LibreOffice); a fig.png beside fig.svg is used
+  instead when it is there and not older. python-pptx has no call that places an
+  SVG. PNG and JPG go the same way. Draw a plot for its box: figure size = box
+  size, fonts at slide sizes.
+- Icons from icon packs placed as native shapes: not yet.
 
 THE LOOP (a new deck)
 1. Choose the look (deck_themes):
