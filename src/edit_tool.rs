@@ -16,6 +16,7 @@ use chimaera_plugin_api::{
 };
 
 use crate::edit::{self, Applied, Bytes, Changes, End, Listed, Made, Pkg};
+pub use crate::picture::host::Prep;
 use crate::pptx::Deck;
 use crate::queue::{self, Entry, Kept, Queue, Undo};
 use crate::snapshot::{self, Snapshot};
@@ -73,6 +74,12 @@ pub trait Host {
     fn setting(&self, key: &str) -> Option<Value>;
     /// The curated themes written into the output folder.
     fn ensure_themes(&self);
+    /// Every SVG's PNG fallback the operations need, found or being made
+    /// (`picture::host::prepare`).
+    fn prepare_pictures(&self, ops: &[Value]) -> Result<Prep, String>;
+    /// A picture job a queued replay waits for, remembered for this deck:
+    /// when it ends, what waits is replayed.
+    fn remember_job(&self, job: &str, path: &str);
 }
 
 /// The host itself, for one call.
@@ -155,6 +162,12 @@ impl Host for CxHost<'_> {
     }
     fn ensure_themes(&self) {
         crate::plugin::ensure_themes(self.cx)
+    }
+    fn prepare_pictures(&self, ops: &[Value]) -> Result<Prep, String> {
+        crate::picture::host::prepare(self.cx, ops)
+    }
+    fn remember_job(&self, job: &str, path: &str) {
+        crate::plugin::remember_job(self.cx, job, path, "edit")
     }
 }
 
@@ -444,17 +457,8 @@ pub fn pkg_of_zip(bytes: &[u8]) -> Result<Pkg, String> {
 
 // ---- pictures and workspace files ----
 
-/// What the pictures an edit needs are: ready (each SVG's PNG fallback,
-/// by the SVG's path), or a LibreOffice job to wait for.
-pub enum Prep {
-    Ready(BTreeMap<String, (Bytes, Vec<u8>)>),
-    Wait { job: String, text: String },
-}
-
-// integrator: wire picture::host::prepare
-fn prepare_pictures(_h: &dyn Host, _path: &str, _ops: &[Value]) -> Prep {
-    Prep::Ready(BTreeMap::new())
-}
+/// Each SVG's PNG fallback, by the SVG's path, for `Files::fallback`.
+type Prepared = BTreeMap<String, (Bytes, Vec<u8>)>;
 
 /// Where the package being edited is read from, for its parts that were
 /// not loaded (a chart's workbook a duplicate copies).
@@ -468,7 +472,7 @@ enum PartFrom<'a> {
 /// Workspace files for the operations, through the host.
 struct HostFiles<'a> {
     h: &'a dyn Host,
-    prepared: &'a BTreeMap<String, (Bytes, Vec<u8>)>,
+    prepared: &'a Prepared,
     from: PartFrom<'a>,
 }
 
@@ -739,9 +743,12 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
             "deck_edit changes a deck you have read: call deck_read {{\"path\": \"{path}\"}} first"
         ));
     };
-    let prepared = match prepare_pictures(h, path, &ops) {
-        Prep::Ready(m) => m,
-        Prep::Wait { job, text } => return Answer::Wait { job, text },
+    // An SVG's PNG fallback being made: this call waits for that job and
+    // runs again when it ends (`tool_resume`), one SVG per job.
+    let prepared = match h.prepare_pictures(&ops) {
+        Ok(Prep::Ready(m)) => m,
+        Ok(Prep::Wait { job, text }) => return Answer::Wait { job, text },
+        Err(e) => return Answer::Error(format!("Nothing was written. {e}")),
     };
     let mut block = String::new();
     for attempt in 0..2 {
@@ -1001,7 +1008,11 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
             return Answer::Error(format!("Nothing was written: {label} does not read ({e})"))
         }
     };
-    let prepared = BTreeMap::new();
+    let prepared = match h.prepare_pictures(ops) {
+        Ok(Prep::Ready(m)) => m,
+        Ok(Prep::Wait { job, text }) => return Answer::Wait { job, text },
+        Err(e) => return Answer::Error(format!("Nothing was written. {e}")),
+    };
     let files = HostFiles {
         h,
         prepared: &prepared,
@@ -1444,7 +1455,16 @@ fn replay_one(
     let Some(entry) = q.entries.first().cloned() else {
         return One::Later;
     };
-    let prepared = BTreeMap::new();
+    // No agent waits on a replay: a fallback being made leaves the entry
+    // queued, and the job's end (or the next settle) replays it.
+    let prepared = match h.prepare_pictures(&entry.ops) {
+        Ok(Prep::Ready(m)) => m,
+        Ok(Prep::Wait { job, .. }) => {
+            h.remember_job(&job, path);
+            return One::Later;
+        }
+        Err(e) => return One::Failed(e),
+    };
     for attempt in 0..2 {
         let loaded = match load(h, path) {
             Ok(l) => l,
@@ -1880,6 +1900,12 @@ mod tests {
         session: RefCell<Option<String>>,
         notes: RefCell<Vec<String>>,
         settings: RefCell<BTreeMap<String, Value>>,
+        /// Workspace files beside the decks: bytes and mtime.
+        ws: RefCell<BTreeMap<String, (Vec<u8>, u64)>>,
+        /// Picture jobs started (each makes one SVG's PNG fallback).
+        jobs: RefCell<Vec<String>>,
+        /// Jobs a queued replay waits for, with their deck.
+        remembered: RefCell<Vec<(String, String)>>,
     }
 
     fn unzip(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
@@ -1941,6 +1967,13 @@ mod tests {
             }
             self.bump(PATH);
         }
+        /// A workspace file written (again): a new mtime.
+        fn file(&self, path: &str, bytes: &[u8]) {
+            let (_, mtime) = self.next_sha();
+            self.ws
+                .borrow_mut()
+                .insert(path.into(), (bytes.to_vec(), mtime));
+        }
         fn last_chip(&self) -> Value {
             self.chips
                 .borrow()
@@ -1960,13 +1993,19 @@ mod tests {
         }
         fn log(&self, _: &str) {}
         fn stat(&self, path: &str) -> Result<(u64, u64, bool), String> {
+            if let Some((b, mtime)) = self.ws.borrow().get(path) {
+                return Ok((b.len() as u64, *mtime, false));
+            }
             let files = self.files.borrow();
             let f = files.get(path).ok_or(format!("{path}: no such file"))?;
             let size = f.parts.iter().map(|(_, b)| b.len() as u64).sum();
             Ok((size, f.mtime, false))
         }
-        fn read_at(&self, path: &str, _: u64, _: u32) -> Result<Vec<u8>, String> {
-            Err(format!("{path}: no such file"))
+        fn read_at(&self, path: &str, offset: u64, cap: u32) -> Result<Vec<u8>, String> {
+            let ws = self.ws.borrow();
+            let (b, _) = ws.get(path).ok_or(format!("{path}: no such file"))?;
+            let from = (offset as usize).min(b.len());
+            Ok(b[from..(from + cap as usize).min(b.len())].to_vec())
         }
         fn package_read(
             &self,
@@ -2061,7 +2100,12 @@ mod tests {
                         .get(p.trim_start_matches("output:"))
                         .cloned()
                         .ok_or(format!("{p}: no such output file")),
-                    PartSource::File(p) => Err(format!("{p}: no workspace files here")),
+                    PartSource::File(p) => self
+                        .ws
+                        .borrow()
+                        .get(p)
+                        .map(|(b, _)| b.clone())
+                        .ok_or(format!("{p}: no such workspace file")),
                 }
             };
             for w in &edit.replace {
@@ -2160,6 +2204,55 @@ mod tests {
                     .insert(format!("themes/{}.pptx", t.id), t.pptx.to_vec());
             }
         }
+        /// As `picture::host::prepare` does, with LibreOffice's job made
+        /// up: an SVG with no PNG made for this exact file starts a job
+        /// (one per call), and the PNG is there when it ends.
+        fn prepare_pictures(&self, ops: &[Value]) -> Result<Prep, String> {
+            use crate::picture::host::{cache_key, made_path, svgs};
+            let mut ready = BTreeMap::new();
+            for svg in svgs(ops) {
+                let Some((size, mtime)) = self
+                    .ws
+                    .borrow()
+                    .get(&svg)
+                    .map(|(b, m)| (b.len() as u64, *m))
+                else {
+                    continue;
+                };
+                let made = made_path(&cache_key(&svg, size, mtime), &svg);
+                if let Some(b) = self.output.borrow().get(&made) {
+                    ready.insert(svg, (Bytes::Output(made.clone()), b.clone()));
+                    continue;
+                }
+                let job = format!("job-{}", self.jobs.borrow().len() + 1);
+                self.jobs.borrow_mut().push(job.clone());
+                self.output.borrow_mut().insert(made, png(40, 30));
+                return Ok(Prep::Wait {
+                    job,
+                    text: format!("Making a PNG of {svg}"),
+                });
+            }
+            Ok(Prep::Ready(ready))
+        }
+        fn remember_job(&self, job: &str, path: &str) {
+            self.remembered
+                .borrow_mut()
+                .push((job.into(), path.into()));
+        }
+    }
+
+    /// A PNG of `w`×`h` pixels.
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = ::png::Encoder::new(&mut out, w, h);
+            enc.set_color(::png::ColorType::Rgb);
+            enc.set_depth(::png::BitDepth::Eight);
+            let mut wr = enc.write_header().unwrap();
+            wr.write_image_data(&vec![0x5a; (w * h * 3) as usize])
+                .unwrap();
+        }
+        out
     }
 
     /// Stand-ins under real operation names: `rename` renames (and is left
@@ -2887,5 +2980,272 @@ mod tests {
         }
         assert_eq!(schema()["required"], json!(["path"]));
         assert_eq!(schema()["properties"]["ops"]["items"]["type"], "object");
+    }
+
+
+    // ---- the real operations through the tool ----
+
+    const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\"><rect width=\"400\" height=\"300\" fill=\"#c00\"/></svg>";
+
+    fn real(f: &Fake, args: &Value) -> Answer {
+        deck_edit(f, args, &edit::apply)
+    }
+
+    fn job_of(a: Answer) -> String {
+        match a {
+            Answer::Wait { job, .. } => job,
+            other => panic!("not a wait: {other:?}"),
+        }
+    }
+
+    fn add_svg(file: &str, x: f64) -> Value {
+        json!({"op": "add_picture", "slide": 256, "file": file,
+               "box": {"x": x, "y": 1, "w": 4, "h": 3}})
+    }
+
+    /// The written deck's media parts with these bytes.
+    fn media_with(f: &Fake, ext: &str, bytes: &[u8]) -> Vec<String> {
+        f.parts(PATH)
+            .into_iter()
+            .filter(|(n, b)| n.starts_with("ppt/media/") && n.ends_with(ext) && b == bytes)
+            .map(|(n, _)| n)
+            .collect()
+    }
+
+    fn file_deck(f: &Fake) -> Deck {
+        load(f, PATH).unwrap().pkg.deck().unwrap()
+    }
+
+    #[test]
+    fn an_svg_waits_for_its_fallback_then_lands_with_both_parts() {
+        let f = Fake::new();
+        f.deck();
+        f.file("figs/plot.svg", SVG.as_bytes());
+        read_deck(&f, PATH);
+        let args = json!({"path": PATH, "ops": [add_svg("figs/plot.svg", 1.0)]});
+        // The first answer waits for the job that makes the PNG; the host
+        // runs the same call again when it ends.
+        assert_eq!(job_of(real(&f, &args)), "job-1");
+        assert_eq!(f.writes.get(), 0);
+        let t = ok(real(&f, &args));
+        assert!(t.starts_with("talk.pptx: 1 change written."), "{t}");
+        assert!(t.contains("PNG fallback (40×30)"), "{t}");
+        assert_eq!(f.jobs.borrow().len(), 1);
+        // Both parts: the SVG from the workspace, the PNG from the output
+        // folder; the picture carries the SVG beside its PNG blip.
+        assert_eq!(media_with(&f, ".svg", SVG.as_bytes()).len(), 1);
+        assert_eq!(media_with(&f, ".png", &png(40, 30)).len(), 1);
+        let xml = f.part(SLIDE);
+        assert!(xml.contains("<p:pic>"), "{xml}");
+        assert!(xml.contains("<asvg:svgBlip "), "{xml}");
+        assert_eq!(file_deck(&f).slides[0].shapes.len(), 3);
+        // Two SVGs: one job each, across two waits.
+        let f = Fake::new();
+        f.deck();
+        f.file("figs/a.svg", SVG.as_bytes());
+        f.file("figs/b.svg", SVG.replace("#c00", "#00c").as_bytes());
+        read_deck(&f, PATH);
+        let args =
+            json!({"path": PATH, "ops": [add_svg("figs/a.svg", 1.0), add_svg("figs/b.svg", 6.0)]});
+        assert_eq!(job_of(real(&f, &args)), "job-1");
+        assert_eq!(job_of(real(&f, &args)), "job-2");
+        let t = ok(real(&f, &args));
+        assert!(t.starts_with("talk.pptx: 2 changes written."), "{t}");
+        assert_eq!(f.part(SLIDE).matches("<asvg:svgBlip ").count(), 2);
+        // The made PNG is the same bytes for both: two parts or one shared,
+        // never none.
+        assert!(!media_with(&f, ".png", &png(40, 30)).is_empty());
+    }
+
+    #[test]
+    fn a_queued_svg_whose_fallback_is_not_made_yet_stays_queued() {
+        let f = Fake::new();
+        f.deck();
+        f.file("figs/plot.svg", SVG.as_bytes());
+        read_deck(&f, PATH);
+        f.held.borrow_mut().insert(PATH.into());
+        let args = json!({"path": PATH, "ops": [add_svg("figs/plot.svg", 1.0)]});
+        assert_eq!(job_of(real(&f, &args)), "job-1");
+        let t = ok(real(&f, &args));
+        assert!(t.starts_with("PowerPoint has talk.pptx open: 1 change is queued"), "{t}");
+        // While PowerPoint has it, the SVG is saved again: its PNG is made
+        // anew when the queued edit replays.
+        let newer = SVG.replace("#c00", "#0c0");
+        f.file("figs/plot.svg", newer.as_bytes());
+        f.held.borrow_mut().clear();
+        let r = replay(&f, PATH, &edit::apply, false);
+        assert_eq!((r.applied, r.unfit, r.waiting), (0, 0, 1));
+        assert_eq!(f.writes.get(), 0);
+        assert_eq!(
+            f.remembered.borrow().as_slice(),
+            [("job-2".to_string(), PATH.to_string())]
+        );
+        assert_eq!(queue::waiting_decks(&f.state_get(QUEUES)), [PATH]);
+        // The job's end replays what waits.
+        settle(&f, &edit::apply);
+        assert_eq!(f.writes.get(), 1);
+        assert_eq!(media_with(&f, ".svg", newer.as_bytes()).len(), 1);
+        assert!(queue::waiting_decks(&f.state_get(QUEUES)).is_empty());
+        let res = take_results(&f, PATH);
+        assert!(res.contains("add_picture"), "{res}");
+    }
+
+    /// One call of every kind of operation on objects.pptx: a slide from a
+    /// layout, a Morph copy, a picture's bytes, an animated group deleted
+    /// on the copy.
+    fn big_call(f: &Fake) -> String {
+        f.put(PATH, unzip(&corpus("objects")));
+        f.file("figs/new.png", &png(300, 220));
+        read_deck(f, PATH);
+        ok(real(
+            f,
+            &json!({"path": PATH, "ops": [
+                {"op": "add_slide", "layout": "Title and Content", "title": "Results",
+                 "body": ["First", "Second", "Third"]},
+                {"op": "morph_from", "slide": 256},
+                {"op": "replace_picture", "shape": "256/2", "file": "figs/new.png"},
+                {"op": "delete_shape", "shape": "@2/5"}
+            ]}),
+        ))
+    }
+
+    fn line_of(t: &str, n: usize) -> String {
+        let head = format!("  {n} ");
+        t.lines()
+            .find(|l| l.starts_with(&head))
+            .unwrap_or_else(|| panic!("no line {n} in {t}"))
+            .to_string()
+    }
+
+    fn timeline_in(t: &str, slide: u32) -> Vec<String> {
+        let head = format!("Slide {slide}'s timeline now:");
+        t.lines()
+            .skip_while(|l| *l != head)
+            .skip(1)
+            .take_while(|l| l.starts_with("  "))
+            .map(|l| l.trim().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_real_operations_through_the_tool_then_undo() {
+        let f = Fake::new();
+        let t = big_call(&f);
+        assert!(t.starts_with("talk.pptx: 4 changes written.\n"), "{t}");
+        let deck = file_deck(&f);
+        assert_eq!(
+            deck.slides.iter().map(|s| s.id).collect::<Vec<_>>(),
+            [256, 258, 257]
+        );
+        // The answer names every new id.
+        let added = deck.slides.iter().find(|s| s.id == 257).unwrap();
+        let l1 = line_of(&t, 1);
+        assert!(l1.starts_with("  1 add_slide: slide 257 added at position 2"), "{l1}");
+        for sh in &added.shapes {
+            assert!(l1.contains(&format!("#{} ", sh.id)), "{l1}");
+        }
+        assert!(line_of(&t, 2).starts_with("  2 morph_from: slide 258 added at position 2, a Morph copy of slide 256"), "{t}");
+        assert!(line_of(&t, 3).contains("slide 256 #2 \"Pic\": picture replaced"), "{t}");
+        assert!(line_of(&t, 4).starts_with("  4 delete_shape: slide 258 #5 \"Group\" deleted"), "{t}");
+        // The copy is a Morph slide without the group or its effects; the
+        // source keeps both.
+        let (src, copy) = (&deck.slides[0], &deck.slides[1]);
+        assert_eq!(
+            crate::timing::transition_text(copy.timeline.transition.as_ref().unwrap()),
+            "transition: morph by-object 2s"
+        );
+        assert!(src.shape(5).is_some() && copy.shape(5).is_none());
+        let on = |s: &crate::pptx::Slide, id: &str| {
+            s.timeline
+                .effects()
+                .filter(|(_, e)| e.target.as_ref().is_some_and(|t| t.spid() == id))
+                .count()
+        };
+        assert!(on(src, "5") > 0);
+        assert_eq!(on(copy, "5"), 0);
+        assert_eq!(timeline_in(&t, 258), read::timeline_lines(copy));
+        // The picture's bytes, in place.
+        assert_eq!(media_with(&f, ".png", &png(300, 220)).len(), 1);
+        let after_one = f.parts(PATH);
+
+        // The agent reads the new ids in the answer and animates the bullets
+        // by paragraph.
+        let body = added
+            .shapes
+            .iter()
+            .find(|s| s.text() == "First\nSecond\nThird")
+            .unwrap()
+            .id;
+        let ask = format!(
+            "1 click: fade-in #{body} ¶1\n2 click: fade-in #{body} ¶2\n3 click: fade-in #{body} ¶3"
+        );
+        let t = ok(real(
+            &f,
+            &json!({"path": PATH, "ops": [{"op": "set_timeline", "slide": 257, "timeline": ask}]}),
+        ));
+        assert!(t.starts_with("talk.pptx: 1 change written.\n"), "{t}");
+        let printed = timeline_in(&t, 257);
+        assert_eq!(printed.len(), 3, "{t}");
+        for (k, l) in printed.iter().enumerate() {
+            assert!(
+                l.starts_with(&format!("{} click: fade-in #{body} ", k + 1))
+                    && l.contains(&format!("¶{}", k + 1)),
+                "{l}"
+            );
+        }
+        let deck = file_deck(&f);
+        let s = deck.slides.iter().find(|s| s.id == 257).unwrap();
+        assert_eq!(printed, read::timeline_lines(s));
+        let paras: Vec<_> = s.timeline.effects().map(|(_, e)| e.target.clone()).collect();
+        let b = body.to_string();
+        assert_eq!(
+            paras,
+            (0..3)
+                .map(|k| Some(crate::timing::Target::Paras(b.clone(), k, k)))
+                .collect::<Vec<_>>()
+        );
+
+        // Undo takes back the timeline: every part as the first call left it.
+        let t = ok(real(&f, &json!({"path": PATH, "undo": true})));
+        assert!(t.starts_with("Undone: all "), "{t}");
+        assert_eq!(f.parts(PATH), after_one);
+
+        // And the big call undone on its own: every part as before it.
+        let f = Fake::new();
+        big_call(&f);
+        let t = ok(real(&f, &json!({"path": PATH, "undo": true})));
+        assert!(t.starts_with("Undone: all "), "{t}");
+        assert_eq!(
+            f.parts(PATH),
+            unzip(&corpus("objects")).into_iter().collect::<BTreeMap<_, _>>()
+        );
+    }
+
+    #[test]
+    fn a_persons_text_wins_over_the_real_set_text() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        f.person(SLIDE, "<a:t>First point</a:t>", "<a:t>The person's point</a:t>");
+        let t = ok(real(
+            &f,
+            &json!({"path": PATH, "ops": [
+                {"op": "set_text", "shape": "256/3", "text": "Agent body"},
+                {"op": "set_text", "shape": "256/2", "text": "Agent title"},
+                {"op": "add_slide", "layout": "Title Only", "title": "New"}
+            ]}),
+        ));
+        assert!(t.starts_with("Changed since your last look"), "{t}");
+        assert!(t.contains("talk.pptx: 2 changes written."), "{t}");
+        assert!(
+            t.contains("Not applied (the file changed since your last look; what a person changed stands):\n  1 set_text: slide 256 #3: its text changed since your last look (now \"The person's point"),
+            "{t}"
+        );
+        let xml = f.part(SLIDE);
+        assert!(xml.contains("The person's point"), "{xml}");
+        assert!(xml.contains("Agent title") && !xml.contains("Agent body"), "{xml}");
+        let deck = file_deck(&f);
+        assert_eq!(deck.slides.len(), 5);
+        assert_eq!(deck.slides[4].title().as_deref(), Some("New"));
     }
 }

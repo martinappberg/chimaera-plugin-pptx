@@ -240,7 +240,7 @@ fn read_deck(cx: &Context, path: &str, by: &str) -> Result<Read, String> {
     Ok(Read::Copying)
 }
 
-fn remember_job(cx: &Context, job: &str, path: &str, kind: &str) {
+pub(crate) fn remember_job(cx: &Context, job: &str, path: &str, kind: &str) {
     let mut jobs = get(cx, "jobs").as_object().cloned().unwrap_or_default();
     jobs.insert(job.to_string(), json!({"deck": path, "kind": kind}));
     while jobs.len() > 32 {
@@ -2441,7 +2441,9 @@ fn finished(cx: &Context, end: &JobEnd) {
         return;
     }
     if kind == "edit" {
-        // A deck_edit's picture job: its waiting call resumes on its own.
+        // A deck_edit's picture job: a waiting call resumes on its own; a
+        // queued edit that waited for it is replayed now.
+        edit_tool::settle(&edit_host(cx), &edit::apply);
         return;
     }
     if kind == "copy" {
