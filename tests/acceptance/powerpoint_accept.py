@@ -14,8 +14,12 @@ The rules it keeps (several sessions script the same PowerPoint):
 - Before every scripted step it lists the open presentation names; while any
   is not `a3-*` it waits (every 20 s, at most 10 minutes), then stops. A
   listing that fails is "not safe": it stops.
-- It opens with `tell application "Microsoft PowerPoint" to open POSIX file`,
-  one deck at a time, and closes only what it opened, by name, `saving no`.
+- It opens with `open -g -a "Microsoft PowerPoint" <file>` (LaunchServices
+  hands PowerPoint access to the file; a path sent by AppleScript made it ask
+  "Grant File Access"), one deck at a time, counts the deck as open only when
+  PowerPoint lists it and its `~$` owner file is there, opens once more if it
+  is not listed after half the wait, and closes only what it opened, by name,
+  `saving no`.
   It never quits PowerPoint, never starts a slide show and never clicks,
   dismisses or answers a dialog.
 - A deck that is not listed 45 s after the open, any window PowerPoint shows
@@ -205,10 +209,38 @@ def run(d: Path, only: str | None, limit: int | None) -> int:
             before = sha(work)
             log(f"open {name}")
             start = time.time()
-            osa(['tell application "Microsoft PowerPoint" to open POSIX file (item 1 of argv)'], [str(work)])
-            while not present(name):
-                if time.time() - start > OPEN_WAIT:
-                    raise Stop(f"{name} not listed {OPEN_WAIT} s after the open; windows: {windows()}")
+            # Through LaunchServices: it hands PowerPoint access to the file
+            # itself. A path sent by AppleScript does not, and PowerPoint then
+            # asks ("Grant File Access") and blocks every session. `-g` keeps
+            # it off the screen. The command can silently do nothing on this
+            # Mac, so the deck counts as open only when PowerPoint lists it
+            # AND its owner file is beside it; one retry, then a problem.
+            def is_open() -> bool:
+                return present(name) and (WORK / f"~${name}").exists()
+
+            def launch() -> None:
+                r = subprocess.run(
+                    ["open", "-g", "-a", "Microsoft PowerPoint", str(work)],
+                    capture_output=True,
+                    text=True,
+                    timeout=OSA_WALL,
+                )
+                if r.returncode != 0:
+                    raise Stop(f"open failed ({r.returncode}): {r.stderr.strip()}")
+
+            launch()
+            retried = False
+            while not is_open():
+                waited = time.time() - start
+                strange = stranger_windows(open_names())
+                if strange:
+                    raise Stop(f"while opening {name} PowerPoint shows {strange}: a prompt; not answered")
+                if waited > OPEN_WAIT:
+                    raise Stop(f"{name} not open {OPEN_WAIT} s after the open (retried: {retried}); windows: {windows()}")
+                if waited > OPEN_WAIT / 2 and not retried and not present(name):
+                    log(f"{name} not listed after {int(waited)} s: opening once more")
+                    launch()
+                    retried = True
                 time.sleep(1)
             rec["opened"] = True
             rec["seconds_to_open"] = round(time.time() - start, 1)
