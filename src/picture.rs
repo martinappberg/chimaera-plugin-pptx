@@ -1158,11 +1158,9 @@ fn holder(
         )));
     }
     s.alone(slide)?;
-    let deck = cx.model().map_err(Fail::Bad)?;
-    let m = deck
-        .slides
-        .iter()
-        .find(|x| x.id == slide)
+    let m = cx
+        .slide_model(slide)
+        .map_err(Fail::Bad)?
         .and_then(|x| x.shapes.iter().find(|y| y.id == s.id && y.name == s.name))
         .ok_or_else(|| Fail::Gone(format!("{who} is not in the deck")))?;
     if m.has_text() {
@@ -1587,9 +1585,9 @@ pub fn replace_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
 
     let mut notes: Vec<String> = orientation_note(&pic).into_iter().collect();
     let rect = cx
-        .model()
+        .slide_model(r.slide)
         .ok()
-        .and_then(|d| d.slides.iter().find(|x| x.id == r.slide))
+        .flatten()
         .and_then(|x| x.shapes.iter().find(|y| y.id == s.id && y.name == s.name))
         .and_then(|y| y.rect);
     if let Some(b) = rect.filter(|b| b.w > 0 && b.h > 0) {

@@ -18,7 +18,7 @@ use std::ops::Range;
 use chimaera_plugin_api::serde_json::Value;
 use roxmltree::{Document, Node};
 
-use crate::pptx::{self, Deck};
+use crate::pptx::{self, Deck, Slide};
 use crate::snapshot::{self, ShapeSnap, SlideSnap, Snapshot};
 use crate::timing;
 use crate::zip;
@@ -326,6 +326,19 @@ impl Pkg {
         Ok(deck)
     }
 
+    /// One slide as `deck` gives it, read with its layout, master and
+    /// theme from the parts as they are now, without the other slides
+    /// (`pptx::read_slide`). None: no such slide.
+    pub fn slide(&self, id: u32) -> Result<Option<Slide>, String> {
+        let mut slide = pptx::read_slide(self, id)?;
+        for sh in slide.iter_mut().flat_map(|s| s.shapes.iter_mut()) {
+            if let Some(name) = &sh.guard.image {
+                sh.guard.image_stamp = self.stamp_of(name);
+            }
+        }
+        Ok(slide)
+    }
+
     /// A part's size and CRC-32 on disk, while this edit has not replaced,
     /// removed or added it (names compared without case, as OPC does).
     pub fn stamp_of(&self, name: &str) -> Option<(u64, u32)> {
@@ -339,6 +352,45 @@ impl Pkg {
             || self.added.contains_key(n)
             || self.before.contains_key(n);
         (!touched).then_some((on_disk.1.size, on_disk.1.crc))
+    }
+}
+
+/// The package's loaded parts as `deck` hands them to the reader through
+/// a zip: a name looked up exactly, then without case; over
+/// `zip::PART_MAX` refused; media not there (`Pkg::slide` stamps them).
+impl pptx::Parts for Pkg {
+    fn text(&self, name: &str) -> Result<std::borrow::Cow<'_, str>, String> {
+        let b = self
+            .loaded(name)
+            .ok_or_else(|| format!("the package has no {name}"))?;
+        if b.len() as u64 > zip::PART_MAX {
+            return Err(format!("{name} is over {} MiB", zip::PART_MAX >> 20));
+        }
+        std::str::from_utf8(b)
+            .map(std::borrow::Cow::Borrowed)
+            .map_err(|_| format!("{name} is not UTF-8 text"))
+    }
+
+    fn stamp(&self, name: &str) -> Option<(u64, u32)> {
+        self.loaded(name).map(|b| (b.len() as u64, zip::crc32(b)))
+    }
+
+    fn size(&self, name: &str) -> Option<u64> {
+        self.loaded(name).map(|b| b.len() as u64)
+    }
+}
+
+impl Pkg {
+    /// A loaded part's bytes as `deck`'s zip finds them: by its exact
+    /// name, else by its name without case.
+    fn loaded(&self, name: &str) -> Option<&[u8]> {
+        let get = |n: &str| self.bytes(n).filter(|_| loaded_kind(n));
+        get(name).or_else(|| {
+            let want = lower(name);
+            self.names()
+                .find(|n| lower(n) == want && loaded_kind(n) && self.bytes(n).is_some())
+                .and_then(|n| get(n))
+        })
     }
 }
 
@@ -1177,8 +1229,15 @@ pub struct Cx<'a> {
     /// component is stopped at 5 s): `apply` then refuses the call in
     /// words instead of being cut off. None: no limit (tests).
     pub late: Option<&'a dyn Fn() -> bool>,
-    /// The model and the (`restores`, `pkg.gen`) it was built at.
-    model: Option<((u64, u64), Deck)>,
+    /// One slide's model, its id and the (`restores`, `pkg.gen`) it was
+    /// built at.
+    model: Option<((u64, u64), u32, Option<Slide>)>,
+    /// The Morph pairs of the slide last changed, as they are now
+    /// (`shapes::morph_watch` and `morph_notes`).
+    pub(crate) morph_seen: Option<shapes::MorphSeen>,
+    /// Morphs paired by `morph_watch` and `morph_notes` (tests count them).
+    #[cfg(test)]
+    pub(crate) pairings: usize,
     /// Bumped each time `apply` puts the package back after a failed
     /// operation: `pkg.gen` goes back then, so it alone can't say a model
     /// is stale. Only ever goes up.
@@ -1194,22 +1253,37 @@ impl<'a> Cx<'a> {
             made: Vec::new(),
             late: None,
             model: None,
+            morph_seen: None,
+            #[cfg(test)]
+            pairings: 0,
             restores: 0,
         }
     }
 
-    /// The deck as the reader sees it now (inherited boxes, layouts'
-    /// names, paragraph counts). Rebuilt only after a change: ask for it
-    /// when the XML alone doesn't say.
-    pub fn model(&mut self) -> Result<&Deck, String> {
-        let at = (self.restores, self.pkg.gen);
-        if self.model.as_ref().is_none_or(|(g, _)| *g != at) {
+    /// When the package is as it was: what a model or Morph pairs built
+    /// now are good for, until the next change or restore.
+    pub(crate) fn at(&self) -> (u64, u64) {
+        (self.restores, self.pkg.gen)
+    }
+
+    /// Slide `id` as the reader sees it now (inherited boxes and text
+    /// styles, paragraph looks), read with its layout, master and theme
+    /// but none of the other slides (`Pkg::slide`). Read again only after
+    /// a change: ask for it when the XML alone doesn't say. None: no such
+    /// slide.
+    pub fn slide_model(&mut self, id: u32) -> Result<Option<&Slide>, String> {
+        let at = self.at();
+        if self
+            .model
+            .as_ref()
+            .is_none_or(|(g, s, _)| *g != at || *s != id)
+        {
             self.model = None;
-            self.model = Some((at, self.pkg.deck()?));
+            self.model = Some((at, id, self.pkg.slide(id)?));
         }
         match &self.model {
-            Some((_, d)) => Ok(d),
-            None => Err("the deck could not be read".into()),
+            Some((_, _, s)) => Ok(s.as_ref()),
+            None => Err("the slide could not be read".into()),
         }
     }
 
@@ -1218,6 +1292,7 @@ impl<'a> Cx<'a> {
         *self.pkg = keep;
         self.restores += 1;
         self.model = None;
+        self.morph_seen = None;
     }
 
     /// The next pseudo-random number (xorshift), for ids.

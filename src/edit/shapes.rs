@@ -28,7 +28,9 @@ use crate::timing;
 
 pub use format::format_text;
 pub(crate) use format::{apply as format_apply, now_words, Fmt};
-pub(crate) use morph_note::{notes as morph_notes, watch as morph_watch, whose as morph_whose};
+pub(crate) use morph_note::{
+    notes as morph_notes, watch as morph_watch, whose as morph_whose, MorphSeen,
+};
 pub use new::{add_table, add_text};
 pub(crate) use text::para_count;
 pub use text::set_text;
@@ -317,10 +319,8 @@ pub fn set_box(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
             let inherited = if [x, y, w, h].iter().all(Option::is_some) {
                 None
             } else {
-                let deck = cx.model().map_err(Fail::Bad)?;
-                deck.slides
-                    .iter()
-                    .find(|sl| sl.id == t.r.slide)
+                cx.slide_model(t.r.slide)
+                    .map_err(Fail::Bad)?
                     .and_then(|sl| sl.shapes.iter().find(|m| m.id == s.id && m.name == s.name))
                     .and_then(|m| m.rect)
             };

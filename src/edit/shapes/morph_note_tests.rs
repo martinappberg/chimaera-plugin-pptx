@@ -258,3 +258,31 @@ fn accept_morph_note_deck() {
     )
     .unwrap();
 }
+
+/// R9: a slide's pairs are worked out once before its first change and
+/// once after each change, never again before the next one: three
+/// rewordings of one Morph slide in a call pair it four times (one's, two).
+/// The pairs kept are the ones after the change: a shape reworded twice
+/// gets its note once.
+#[test]
+fn a_morph_slide_changed_again_pairs_once_more_and_says_what_is_true_now() {
+    let pairings = |ops: Value| {
+        let mut pkg = pkg_of(&corpus("morph"));
+        let mut cx = Cx::new(&mut pkg, &NoFiles, 7);
+        let a = edit::apply(&mut cx, ops.as_array().unwrap(), None).unwrap();
+        (cx.pairings, a)
+    };
+    let s = ids(&pkg_of(&corpus("morph")));
+    let (one, _) =
+        pairings(json!([{"op": "set_text", "shape": format!("{}/2", s[1]), "text": "Crate"}]));
+    let (three, a) = pairings(json!([
+        {"op": "set_text", "shape": format!("{}/2", s[1]), "text": "Crate"},
+        {"op": "set_text", "shape": format!("{}/3", s[1]), "text": "Spot"},
+        {"op": "set_text", "shape": format!("{}/2", s[1]), "text": "Crate again"},
+    ]));
+    assert!(one > 0);
+    assert_eq!(three, 2 * one);
+    assert_eq!(morph_notes(done(&a, 0)).len(), 1, "{:?}", done(&a, 0));
+    assert_eq!(morph_notes(done(&a, 1)).len(), 1, "{:?}", done(&a, 1));
+    assert!(morph_notes(done(&a, 2)).is_empty(), "{:?}", done(&a, 2));
+}

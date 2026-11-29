@@ -773,7 +773,10 @@ fn the_model_is_built_again_after_a_restore() {
         .unwrap();
     let a = xml.replacen("</p:spTree>", WRAPPED, 1);
     cx.pkg.set(&part, a.into_bytes()).unwrap();
-    assert!(cx.model().unwrap().slides[0]
+    assert!(cx
+        .slide_model(id)
+        .unwrap()
+        .unwrap()
         .shapes
         .iter()
         .any(|s| s.id == 50));
@@ -781,7 +784,10 @@ fn the_model_is_built_again_after_a_restore() {
     // The next one changes it as often, to something else: same `gen`.
     cx.pkg.set(&part, xml.clone().into_bytes()).unwrap();
     cx.pkg.set(&part, xml.into_bytes()).unwrap();
-    assert!(!cx.model().unwrap().slides[0]
+    assert!(!cx
+        .slide_model(id)
+        .unwrap()
+        .unwrap()
         .shapes
         .iter()
         .any(|s| s.id == 50));
@@ -981,6 +987,194 @@ fn c15_a_large_slide_edited_64_and_64_times() {
             t.elapsed().as_millis()
         );
     }
+}
+
+/// R9: a deck of 100 slides, 40 of them a slide of 64 text shapes, and a
+/// Morph copy of that slide; 64 `format_text` (bullets, so the inherited
+/// indents are read, and the "now" words) and 64 `set_text` (a format
+/// property, and a Morph pair each breaks) on the copy, each batch in one
+/// `apply`, timed. `cargo test --release r9_ -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn r9_a_morph_copy_formatted_and_reworded_64_and_64_times_on_a_large_deck() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let a = slide_list(&pkg).unwrap()[0].id;
+    let part = part_of(&pkg, a);
+    let mut many = String::new();
+    for k in 1000..1064u32 {
+        many.push_str(&format!(
+            "<p:sp><p:nvSpPr><p:cNvPr id=\"{k}\" name=\"Box {k}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"914400\" cy=\"457200\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr wrap=\"square\"/><a:lstStyle/><a:p><a:r><a:rPr lang=\"en-US\" dirty=\"0\"/><a:t>Shape number {k}, some words</a:t></a:r></a:p><a:p><a:r><a:rPr lang=\"en-US\" b=\"1\"/><a:t>A second paragraph</a:t></a:r></a:p></p:txBody></p:sp>",
+            (k as u64 % 8) * 1_000_000,
+            (k as u64 / 8 % 8) * 600_000
+        ));
+    }
+    edit_part(
+        &mut pkg,
+        &part,
+        "</p:spTree>",
+        &format!("{many}</p:spTree>"),
+    );
+    let made = plain(&mut pkg, json!([{"op": "morph_from", "slide": a}]));
+    let b = match ran(&made, 0).made {
+        Some(Made::Slide(id)) => id,
+        ref m => panic!("{m:?}"),
+    };
+    // 39 more copies of the large slide, then the deck's other slides
+    // copied to 100 slides, each after the last.
+    let mut k = 0;
+    while slide_list(&pkg).unwrap().len() < 100 {
+        let list = slide_list(&pkg).unwrap();
+        let last = list.last().unwrap().id;
+        let from = if k < 39 {
+            a
+        } else {
+            list[2 + k % (list.len() - 2)].id
+        };
+        plain(
+            &mut pkg,
+            json!([{"op": "duplicate_slide", "slide": from, "after": last}]),
+        );
+        k += 1;
+    }
+    let deck = pkg.deck().unwrap();
+    let shapes: usize = deck.slides.iter().map(|s| s.shapes.len()).sum();
+    let mut fmt = Vec::new();
+    let mut set = Vec::new();
+    for i in 0..64u32 {
+        fmt.push(json!({"op": "format_text", "shape": format!("{b}/{}", 1000 + i), "bullets": "•", "bold": i % 2 == 0}));
+        set.push(json!({"op": "set_text", "shape": format!("{b}/{}", 1000 + i), "text": format!("new words {i}"), "italic": true}));
+    }
+    for (ops, what) in [(&fmt, "format_text"), (&set, "set_text")] {
+        let mut p = pkg.clone();
+        let t = std::time::Instant::now();
+        let mut cx = Cx::new(&mut p, &NoFiles, 7);
+        let done = apply(&mut cx, ops, None).unwrap();
+        let ms = t.elapsed().as_millis();
+        assert_eq!(done.done(), 64);
+        for i in 0..64 {
+            let d = ran(&done, i);
+            assert!(d.line.contains("now ") || what == "set_text", "{}", d.line);
+            if what == "set_text" {
+                assert!(
+                    d.notes.iter().any(|n| n.contains("Morph")),
+                    "{} {:?}",
+                    d.line,
+                    d.notes
+                );
+            }
+        }
+        println!(
+            "{} slides, {shapes} shapes: 64 {what} on the Morph copy: {ms} ms",
+            deck.slides.len()
+        );
+    }
+}
+
+/// R9: one slide read alone (`pptx::read_slide` from the zip, and
+/// `Pkg::slide` from an edit's parts) is the whole deck read's slide,
+/// shape for shape and paragraph for paragraph; and `morph_look` says
+/// what that slide says to Morph. Every corpus deck, every theme sample,
+/// before and after an edit.
+#[test]
+fn one_slide_read_alone_is_the_deck_reads_slide() {
+    let mut decks: Vec<(String, Vec<u8>)> = Vec::new();
+    for dir in ["tests/fixtures/timing/decks", "themes/out"] {
+        let at = format!("{}/{dir}", env!("CARGO_MANIFEST_DIR"));
+        let mut names: Vec<String> = std::fs::read_dir(&at)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| {
+                n.ends_with(".pptx") && (dir != "themes/out" || n.ends_with("-sample.pptx"))
+            })
+            .collect();
+        names.sort();
+        for n in names {
+            decks.push((n.clone(), std::fs::read(format!("{at}/{n}")).unwrap()));
+        }
+    }
+    assert!(decks.len() > 25, "{}", decks.len());
+    // Morph's shapes are kept by the deck read only where a Morph compares
+    // them; read alone they always are.
+    // The palette's maps are compared as maps (a `HashMap` prints in no
+    // fixed order), each shape on its own, then the rest.
+    let same = |what: &str, deck: &pptx::Slide, one: &pptx::Slide| {
+        assert_eq!(deck.palette, one.palette, "{what}");
+        assert_eq!(deck.shapes.len(), one.shapes.len(), "{what}");
+        for (a, b) in deck.shapes.iter().zip(&one.shapes) {
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "{what} #{}", a.id);
+        }
+        let mut one = one.clone();
+        one.palette = deck.palette.clone();
+        one.shapes = deck.shapes.clone();
+        if deck.morph == timing::morph::Shapes::default() {
+            one.morph = timing::morph::Shapes::default();
+        }
+        assert_eq!(format!("{deck:?}"), format!("{one:?}"), "{what}");
+    };
+    let mut slides = 0;
+    let mut edits = 0;
+    for (name, bytes) in &decks {
+        let z = zip::Zip::open(bytes).unwrap();
+        let parts = pptx::Zipped {
+            zip: &z,
+            src: bytes,
+        };
+        let deck = pptx::read(&z, bytes).unwrap();
+        let mut pkg = pkg_of(bytes);
+        for round in 0..2 {
+            let pdeck = pkg.deck().unwrap();
+            let list = pptx::slide_parts(&pkg).unwrap();
+            for (k, s) in pdeck.slides.iter().enumerate() {
+                let what = format!("{name} round {round} slide {}", s.id);
+                if round == 0 {
+                    let one = pptx::read_slide(&parts, s.id).unwrap().unwrap();
+                    same(&what, &deck.slides[k], &one);
+                }
+                same(&what, s, &pkg.slide(s.id).unwrap().unwrap());
+                let look = pptx::morph_look(&pkg, &list[k].1).unwrap();
+                assert_eq!(look.hidden, s.hidden, "{what}");
+                assert_eq!(
+                    look.morph,
+                    s.timeline
+                        .transition
+                        .as_ref()
+                        .is_some_and(|t| t.kind == "morph"),
+                    "{what}"
+                );
+                if s.morph != timing::morph::Shapes::default() {
+                    assert_eq!(look.shapes, s.morph, "{what}");
+                }
+                slides += 1;
+            }
+            // An edit: the first shape with text on each slide reworded.
+            let mut ops = Vec::new();
+            for s in &pdeck.slides {
+                if let Some(sh) = s
+                    .shapes
+                    .iter()
+                    .find(|x| x.has_text() && x.group.is_none() && x.elem == "sp")
+                {
+                    ops.push(json!({"op": "set_text", "shape": format!("{}/{}", s.id, sh.id), "text": "Changed words"}));
+                }
+            }
+            // One at a time: a shape set_text refuses (a repeated id) is
+            // left as it is.
+            for op in ops {
+                let mut p = pkg.clone();
+                let mut cx = Cx::new(&mut p, &NoFiles, 7);
+                if apply(&mut cx, &[op], None).is_ok() {
+                    pkg = p;
+                    edits += 1;
+                }
+            }
+        }
+        assert_eq!(
+            pptx::read_slide(&parts, u32::MAX).unwrap().map(|s| s.id),
+            None
+        );
+    }
+    assert!(edits > 200, "{edits}");
+    println!("{} decks, {slides} slides, {edits} edits", decks.len());
 }
 
 #[test]

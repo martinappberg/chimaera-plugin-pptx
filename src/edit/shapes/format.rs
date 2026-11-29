@@ -1128,10 +1128,8 @@ pub(crate) fn apply(
             )
         });
     let indents: Vec<i64> = if needs_model {
-        let deck = cx.model().map_err(Fail::Bad)?;
-        deck.slides
-            .iter()
-            .find(|sl| sl.id == r.slide)
+        cx.slide_model(r.slide)
+            .map_err(Fail::Bad)?
             .and_then(|sl| sl.shapes.iter().find(|m| m.id == s.id && m.name == s.name))
             .map(|m| m.paras.iter().map(|p| p.indent).collect())
             .unwrap_or_default()
@@ -1186,11 +1184,9 @@ fn span_words(from: usize, to: usize) -> String {
 /// words, neighbours that look alike together: `¶1-3 bullet • · 28 pt ·
 /// tx1`. None when the model does not hold the shape's paragraphs.
 pub(crate) fn now_words(cx: &mut Cx, r: &ShapeRef, picked: &[usize]) -> Option<String> {
-    let deck = cx.model().ok()?;
-    let sh = deck
-        .slides
-        .iter()
-        .find(|s| s.id == r.slide)?
+    let sh = cx
+        .slide_model(r.slide)
+        .ok()??
         .shapes
         .iter()
         .find(|s| s.id == r.id)?;

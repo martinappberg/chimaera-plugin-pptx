@@ -3,9 +3,11 @@
 //! name, `a16:creationId`, z-order, group), their boxes and text resolved
 //! through slide → layout → master → theme (sizes, typefaces, colours), the
 //! background, speaker notes, the animation timeline (`timing`), and the
-//! fonts the deck embeds. Pure: it reads parts through `zip::Zip`, never the
-//! host.
+//! fonts the deck embeds. Pure: it reads parts through `Parts` (a
+//! `zip::Zip`, or an edit's package), never the host. `read_slide` reads one
+//! slide with its layout, master and theme alone, as `read` reads it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -18,6 +20,36 @@ use crate::zip::{Source, Zip};
 const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 /// At most this many slides are read (a check of a larger deck says so).
 pub const SLIDES_MAX: usize = 400;
+
+/// Where the reader finds a package's parts: a zip file, or an edit's
+/// package as it is now (`edit::Pkg`), so one slide can be read without
+/// writing the whole deck out first.
+pub trait Parts {
+    /// A part as UTF-8 text (at most `zip::PART_MAX` bytes).
+    fn text(&self, name: &str) -> Result<Cow<'_, str>, String>;
+    /// A part's size and CRC-32, when the package holds it.
+    fn stamp(&self, name: &str) -> Option<(u64, u32)>;
+    /// A part's size alone (no CRC to work out).
+    fn size(&self, name: &str) -> Option<u64> {
+        self.stamp(name).map(|(size, _)| size)
+    }
+}
+
+/// A zip file's parts.
+pub struct Zipped<'a> {
+    pub zip: &'a Zip,
+    pub src: &'a dyn Source,
+}
+
+impl Parts for Zipped<'_> {
+    fn text(&self, name: &str) -> Result<Cow<'_, str>, String> {
+        self.zip.read_text(self.src, name).map(Cow::Owned)
+    }
+
+    fn stamp(&self, name: &str) -> Option<(u64, u32)> {
+        self.zip.entry(name).map(|e| (e.size, e.crc))
+    }
+}
 
 /// EMU: 914,400 an inch, 12,700 a point.
 pub const EMU_PT: f64 = 12_700.0;
@@ -709,9 +741,9 @@ pub fn rels_name(part: &str) -> String {
 }
 
 /// id → (type suffix, resolved target).
-fn rels(zip: &Zip, src: &dyn Source, part: &str) -> HashMap<String, (String, String)> {
+fn rels(parts: &dyn Parts, part: &str) -> HashMap<String, (String, String)> {
     let mut out = HashMap::new();
-    let Ok(text) = zip.read_text(src, &rels_name(part)) else {
+    let Ok(text) = parts.text(&rels_name(part)) else {
         return out;
     };
     let Ok(doc) = Document::parse(&text) else {
@@ -735,8 +767,8 @@ fn rels(zip: &Zip, src: &dyn Source, part: &str) -> HashMap<String, (String, Str
 
 /// A part's relationships as Morph reads them (R34): id → target as
 /// written, external ones too; a repeated id keeps its last target.
-fn raw_rels(zip: &Zip, src: &dyn Source, part: &str) -> HashMap<String, String> {
-    let Ok(text) = zip.read_text(src, &rels_name(part)) else {
+fn raw_rels(parts: &dyn Parts, part: &str) -> HashMap<String, String> {
+    let Ok(text) = parts.text(&rels_name(part)) else {
         return HashMap::new();
     };
     let Ok(doc) = Document::parse(&text) else {
@@ -1855,8 +1887,108 @@ struct Master {
 
 /// Everything read from the package, shared by its slides.
 pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
+    read_in(&Zipped { zip, src }, None)
+}
+
+/// One slide (by `p:sldId@id`) as `read` reads it, with its layout,
+/// master, theme and the presentation's text defaults, and nothing of the
+/// other slides: an edit asks this after each change instead of reading
+/// the whole deck again. Its Morph shapes are always read (`read` keeps
+/// them only where a Morph compares them). None: no such slide among the
+/// first `SLIDES_MAX`.
+pub fn read_slide(parts: &dyn Parts, id: u32) -> Result<Option<Slide>, String> {
+    Ok(read_in(parts, Some(id))?.slides.pop())
+}
+
+/// The slides `ppt/presentation.xml` lists, as `read` takes them: id and
+/// part, in the show's order (all of them; `read` reads `SLIDES_MAX`).
+pub fn slide_parts(parts: &dyn Parts) -> Result<Vec<(u32, String)>, String> {
     let pres_part = "ppt/presentation.xml";
-    let pres_text = zip.read_text(src, pres_part)?;
+    let pres_text = parts.text(pres_part)?;
+    let pres = Document::parse(&pres_text).map_err(|e| format!("presentation.xml: {e}"))?;
+    Ok(listed_slides(parts, pres.root_element()))
+}
+
+fn listed_slides(parts: &dyn Parts, root: Node) -> Vec<(u32, String)> {
+    let pres_rels = rels(parts, "ppt/presentation.xml");
+    child(root, "sldIdLst")
+        .map(|l| {
+            children(l, "sldId")
+                .filter_map(|s| {
+                    let id = s.attribute("id").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let part = pres_rels.get(s.attribute((NS_R, "id"))?)?.1.clone();
+                    Some((id, part))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What Morph needs of one slide, as `read` gives it: whether it is
+/// hidden, whether its transition is Morph, and its shapes as Morph
+/// compares them (always read). None when `read` would fail on it.
+pub struct MorphLook {
+    pub hidden: bool,
+    pub morph: bool,
+    pub shapes: timing::morph::Shapes,
+}
+
+/// `MorphLook` of the slide part `slide_part`, from its XML and
+/// relationships alone (no layout, master or theme is read).
+pub fn morph_look(parts: &dyn Parts, slide_part: &str) -> Option<MorphLook> {
+    let srels = rels(parts, slide_part);
+    let too_large = parts
+        .size(slide_part)
+        .is_some_and(|size| size > timing::PART_MAX as u64);
+    let laid_out = rel_of_kind(&srels, "slideLayout").is_some();
+    if too_large {
+        // `read`'s unread slide: shown, no transition.
+        return Some(MorphLook {
+            hidden: false,
+            morph: false,
+            shapes: timing::morph::Shapes::refused("part-too-large"),
+        });
+    }
+    let text = match parts.text(slide_part) {
+        Ok(t) => t,
+        Err(_) if !laid_out => {
+            return Some(MorphLook {
+                hidden: false,
+                morph: false,
+                shapes: timing::morph::Shapes::refused("unreadable"),
+            })
+        }
+        Err(_) => return None,
+    };
+    let doc = match Document::parse(&text) {
+        Ok(d) => d,
+        Err(_) if !laid_out => {
+            return Some(MorphLook {
+                hidden: false,
+                morph: false,
+                shapes: timing::morph::Shapes::refused("unreadable"),
+            })
+        }
+        Err(_) => return None,
+    };
+    let root = doc.root_element();
+    let hidden = matches!(root.attribute("show"), Some("0" | "false"));
+    // A slide without a layout is unread: no timeline, so no Morph.
+    let morph = laid_out
+        && timing::parse_sized(root, text.len())
+            .transition
+            .is_some_and(|t| t.kind == "morph");
+    Some(MorphLook {
+        hidden,
+        morph,
+        shapes: timing::morph::Shapes::of(root, &text, &raw_rels(parts, slide_part)),
+    })
+}
+
+/// `read`, of every slide or of slide `only`.
+fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
+    let pres_part = "ppt/presentation.xml";
+    let pres_text = parts.text(pres_part)?;
     let pres = Document::parse(&pres_text).map_err(|e| format!("presentation.xml: {e}"))?;
     let root = pres.root_element();
     let (w, h) = child(root, "sldSz")
@@ -1875,24 +2007,13 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let pres_rels = rels(zip, src, pres_part);
     let empty_theme = Theme::default();
     let default_colors = Colors {
         theme: &empty_theme,
         map: ClrMap::new(),
     };
     let defaults = list_style(child(root, "defaultTextStyle"), &default_colors);
-    let slide_parts: Vec<(u32, String)> = child(root, "sldIdLst")
-        .map(|l| {
-            children(l, "sldId")
-                .filter_map(|s| {
-                    let id = s.attribute("id").and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let part = pres_rels.get(s.attribute((NS_R, "id"))?)?.1.clone();
-                    Some((id, part))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let slide_parts = listed_slides(parts, root);
 
     let mut themes: HashMap<String, Theme> = HashMap::new();
     let mut masters: HashMap<String, Master> = HashMap::new();
@@ -1905,8 +2026,18 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
         ..Deck::default()
     };
 
+    // Morph's shapes are let go as the deck is read; one slide read alone
+    // keeps its own.
+    let release = |slides: &mut Vec<Slide>| {
+        if only.is_none() {
+            release_morph(slides)
+        }
+    };
     for (i, (slide_id, slide_part)) in slide_parts.iter().take(SLIDES_MAX).enumerate() {
-        let srels = rels(zip, src, slide_part);
+        if only.is_some_and(|o| o != *slide_id) {
+            continue;
+        }
+        let srels = rels(parts, slide_part);
         // A slide that can't be read keeps its place: positions are the
         // show's order everywhere.
         let unread = |why: &str| Slide {
@@ -1917,11 +2048,9 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             ..Slide::default()
         };
         // R21: a part over 4 MiB isn't handed to the XML parser.
-        let too_large = zip
-            .entries
-            .iter()
-            .find(|e| e.name == *slide_part)
-            .is_some_and(|e| e.size > timing::PART_MAX as u64);
+        let too_large = parts
+            .size(slide_part)
+            .is_some_and(|size| size > timing::PART_MAX as u64);
         let Some(layout_part) = rel_of_kind(&srels, "slideLayout") else {
             let mut s = unread("it has no layout");
             // Morph reads the slide's shapes all the same (R34), and skips
@@ -1932,17 +2061,16 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 "unreadable"
             });
             if !too_large {
-                if let Ok(t) = zip.read_text(src, slide_part) {
+                if let Ok(t) = parts.text(slide_part) {
                     if let Ok(doc) = Document::parse(&t) {
                         let root = doc.root_element();
                         s.hidden = matches!(root.attribute("show"), Some("0" | "false"));
-                        s.morph =
-                            timing::morph::Shapes::of(root, &t, &raw_rels(zip, src, slide_part));
+                        s.morph = timing::morph::Shapes::of(root, &t, &raw_rels(parts, slide_part));
                     }
                 }
             }
             deck.slides.push(s);
-            release_morph(&mut deck.slides);
+            release(&mut deck.slides);
             continue;
         };
         if too_large {
@@ -1950,24 +2078,25 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             s.timeline.skipped = Some("part-too-large");
             s.morph = timing::morph::Shapes::refused("part-too-large");
             deck.slides.push(s);
-            release_morph(&mut deck.slides);
+            release(&mut deck.slides);
             continue;
         }
         if !layouts.contains_key(&layout_part) {
-            let lrels = rels(zip, src, &layout_part);
+            let lrels = rels(parts, &layout_part);
             let master_part = rel_of_kind(&lrels, "slideMaster").unwrap_or_default();
             if !masters.contains_key(&master_part) {
-                let mrels = rels(zip, src, &master_part);
+                let mrels = rels(parts, &master_part);
                 let theme_part = rel_of_kind(&mrels, "theme").unwrap_or_default();
                 let theme = themes
                     .entry(theme_part.clone())
                     .or_insert_with(|| {
-                        zip.read_text(src, &theme_part)
+                        parts
+                            .text(&theme_part)
                             .map(|t| parse_theme(&t))
                             .unwrap_or_default()
                     })
                     .clone();
-                let mtext = zip.read_text(src, &master_part)?;
+                let mtext = parts.text(&master_part)?;
                 let mdoc = Document::parse(&mtext).map_err(|e| format!("{master_part}: {e}"))?;
                 let map = child(mdoc.root_element(), "clrMap")
                     .map(clr_map)
@@ -1996,18 +2125,17 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 );
             }
             let m = &masters[&master_part];
-            let theme_part =
-                rel_of_kind(&rels(zip, src, &master_part), "theme").unwrap_or_default();
+            let theme_part = rel_of_kind(&rels(parts, &master_part), "theme").unwrap_or_default();
             let colors = Colors {
                 theme: themes.get(&theme_part).unwrap_or(&empty_theme),
                 map: m.map.clone(),
             };
-            let ltext = zip.read_text(src, &layout_part)?;
+            let ltext = parts.text(&layout_part)?;
             layouts.insert(layout_part.clone(), (master_part, part(&ltext, &colors)?));
         }
         let (master_part, layout) = &layouts[&layout_part];
         let master = &masters[master_part];
-        let theme_part = rel_of_kind(&rels(zip, src, master_part), "theme").unwrap_or_default();
+        let theme_part = rel_of_kind(&rels(parts, master_part), "theme").unwrap_or_default();
         let theme = themes.get(&theme_part).unwrap_or(&empty_theme);
         let base_map = layout
             .map
@@ -2018,15 +2146,15 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             theme,
             map: base_map,
         };
-        let stext = zip.read_text(src, slide_part)?;
+        let stext = parts.text(slide_part)?;
         let sdoc = Document::parse(&stext).map_err(|e| format!("{slide_part}: {e}"))?;
         let hidden = matches!(sdoc.root_element().attribute("show"), Some("0" | "false"));
         let timeline = timing::parse_sized(sdoc.root_element(), stext.len());
         let morph =
-            timing::morph::Shapes::of(sdoc.root_element(), &stext, &raw_rels(zip, src, slide_part));
+            timing::morph::Shapes::of(sdoc.root_element(), &stext, &raw_rels(parts, slide_part));
         let slide_cid = slide_creation_id(sdoc.root_element());
         let (notes, notes_hash) = rel_of_kind(&srels, "notesSlide")
-            .map(|p| notes_text(zip, src, &p))
+            .map(|p| notes_text(parts, &p))
             .unwrap_or_else(|| (String::new(), crate::snapshot::hash("")));
         let slide = part(&stext, &colors)?;
         let colors = Colors {
@@ -2263,7 +2391,7 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                     // The blip's relationship id → the part, and its stamp.
                     if let Some(rid) = g.image.take() {
                         if let Some((_, part)) = srels.get(&rid) {
-                            g.image_stamp = zip.entry(part).map(|e| (e.size, e.crc));
+                            g.image_stamp = parts.stamp(part);
                             g.image = Some(part.clone());
                         }
                     }
@@ -2295,10 +2423,15 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             states_cache: std::sync::OnceLock::new(),
             morph,
         });
-        release_morph(&mut deck.slides);
+        release(&mut deck.slides);
     }
     // The last slide shown is no slide's "shown before" past the end.
-    if let Some(j) = deck.slides.iter().rposition(|s| !s.hidden) {
+    if let Some(j) = deck
+        .slides
+        .iter()
+        .rposition(|s| !s.hidden)
+        .filter(|_| only.is_none())
+    {
         if !morph_needed(&deck.slides, j) {
             if let Some(s) = deck.slides.get_mut(j) {
                 s.morph = timing::morph::Shapes::default();
@@ -2363,9 +2496,9 @@ fn release_morph(slides: &mut [Slide]) {
 
 /// The speaker notes: the notes slide's body placeholder, paragraph by
 /// paragraph, capped at `NOTES_MAX` characters; and the whole text's hash.
-fn notes_text(zip: &Zip, src: &dyn Source, part: &str) -> (String, u64) {
+fn notes_text(parts: &dyn Parts, part: &str) -> (String, u64) {
     let none = || (String::new(), crate::snapshot::hash(""));
-    let Ok(text) = zip.read_text(src, part) else {
+    let Ok(text) = parts.text(part) else {
         return none();
     };
     let Ok(doc) = Document::parse(&text) else {
