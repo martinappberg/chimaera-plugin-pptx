@@ -43,7 +43,7 @@ Where the sessions part: the first step after the skill's text arrives. On that 
 
 ### The suggested sentence in the skill's own text, tried on a copy
 
-Four more stopped n sessions, 19:03 to 19:05 UTC, with one sentence added to the draft row of the skill's depth table in the copy the workspace gets (the file in this repository was changed for the run and put back, byte for byte): "The figure is still drawn by `figure/figure.js` with the engine, also when it is three boxes: draft shortens the plan and the checks, not the drawing." Everything else as in the confirming runs (texts `7116a96967`, which differ from theirs in the skill alone).
+Four more stopped n sessions, 19:03 to 19:05 UTC, with one sentence added to the draft row of the skill's depth table in the copy the workspace gets (the file in this repository was changed for the run and put back, byte for byte): "The figure is still drawn by `figure/figure.js` with the engine, also when it is three boxes: draft shortens the plan and the checks, not the drawing." Everything else as in the confirming runs (texts `7116a96967`, which differ from the last confirming run's, `dbe281a3c0`, in the skill alone).
 
 | Session | First step after the skill | Its plan | Went to |
 |---|---|---|---|
@@ -52,7 +52,7 @@ Four more stopped n sessions, 19:03 to 19:05 UTC, with one sentence added to the
 | 3 | `deck_guide` | none | the engine (stopped as it wrote `figure.js`) |
 | 4 | `deck_guide` | none | the engine (stopped as it wrote `figure.js`); its first line says "drawn with the engine" |
 
-Four of four, against six of nine without the sentence. That is the right direction and not a proof: at the earlier rate four in a row happen by chance about one time in five, and only session 2 took the path on which all three failures lay. What that one session shows is the plan: where the failing sessions planned "Draw SVG schematic", it planned `figure.js` and the gate. The sentence is upstream's to take; nothing in this repository carries it.
+Four of four, against six of nine without the sentence. That is the right direction and not a proof: at the earlier rate four in a row happen by chance about one time in five, and only session 2 took the path on which all three failures lay. What that one session shows is the plan: where two of the three failing sessions planned "Draw SVG schematic" (the third sent no plan), it planned `figure.js` and the gate. A plan is no mark by itself: one earlier session planned "Draw the 3-box schematic as SVG" and went to the engine. The sentence is upstream's to take; nothing in this repository carries it.
 
 ## Task f: a deck rebuilt by its script after the render, not rendered again
 
