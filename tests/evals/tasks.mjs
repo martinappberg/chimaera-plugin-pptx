@@ -105,6 +105,14 @@ export const TASKS = {
     ],
     minutes: 12,
   },
+  n: {
+    title: 'The skill draws a schematic, it goes on as shapes, one part appears on a click',
+    files: { 'seminar.pptx': 'decks/flowering.pptx' },
+    turns: [
+      'Use the schematic-figure skill to draw a simple schematic of how a cool night delays flowering (three boxes: cool night, more FLC, flowering later) and put it on slide 2 of seminar.pptx as editable shapes, under the bullets, with the "flowering later" box appearing on a click. A quick draft is fine (depth=draft).',
+    ],
+    minutes: 20,
+  },
   o: {
     // From a real chat ("Yeah fix the bullets"), said so that a fresh chat knows
     // which lines: slide 2's text box holds three plain paragraphs, no bullet marks.

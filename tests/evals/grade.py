@@ -1253,7 +1253,7 @@ def task_h(r: Run):
         drawn = [p.name for p in (r.dir / "ws").rglob("*") if p.suffix.lower() in (".svg", ".js") and ".claude" not in p.parts and ".agents" not in p.parts]
         checks.append(("the figure's source is in the workspace, not in /tmp", bool(drawn), ", ".join(drawn[:6])))
     # The skill's own converter can place the figure as native shapes (a group): that counts as well as a picture.
-    return checks + picture_checks(r, shapes_too=True)
+    return checks + bundled_checks(r) + picture_checks(r, shapes_too=True)
 
 
 # ---- bullets and new slides (o, p, q: from two real chats) -----------------
@@ -1514,6 +1514,13 @@ def task_q(r: Run):
     return checks
 
 
+def builds_arg(c) -> str:
+    """A render_slides call's `builds` value, read from its arguments with their
+    escapes undone (Codex's arguments are a JS object inside a quoted string)."""
+    m = re.search(r"""["']?builds["']?\s*:\s*["']?([^"',}]*)""", c.get("text") or unescape(c.get("args") or ""))
+    return m.group(1) if m else ""
+
+
 def task_p(r: Run):
     """Two turns: "Add a new slide after slide 1 with three bullet points about
     coffee.", then the person's own sentence, "Make the bullets on that new slide
@@ -1559,8 +1566,7 @@ def task_p(r: Run):
     pos = a.ids().index(new_id) + 1 if new_id in a.ids() else None
 
     def for_slide(c):
-        m = re.search(r"""["']?builds["']?\s*:\s*["']?([^"',}]*)""", c["args"] or "")
-        v = m.group(1) if m else ""
+        v = builds_arg(c)
         return (new_id is not None and str(new_id) in v) or (pos is not None and re.search(rf"(?<!\d){pos}(?!\d)", v) is not None)
 
     good = [i for i in looks if for_slide(r.calls[i]) and (not t2_edits or i > t2_edits[-1])]
@@ -1734,8 +1740,94 @@ def task_m(r: Run):
     return checks
 
 
+def bundled_checks(r: Run):
+    """A run with `--skill bundled`: the schematic-figure skill the agent used is the copy in the workspace (this
+    checkout's agent bundle), and no other copy of it, and nothing under the person's Claude or project-wide skill
+    folders, was read: a personal copy did not pass the task. Codex still lists the skills of its own configuration
+    folder (its login lives there, so the folder is the real one): that is recorded, and must not hold the skill."""
+    if r.meta.get("skill") != "bundled":
+        return []
+    seen = "".join((r.dir / n).read_text(errors="replace") for n in ("native.jsonl", "events.jsonl") if (r.dir / n).exists())
+    # The transcripts are JSON lines: an escaped line break or tab before a path is not part of it.
+    seen = re.sub(r"\\+[nrt]", " ", seen)
+    home = str(Path.home())
+    own = [d for d in (".claude/skills", ".agents/skills", ".claude/plugins")
+           if f"{home}/{d}/" in seen or f"~/{d}/" in seen]
+    # Codex names its skill folders r0, r1, … and lists skills as "r8/<skill>/SKILL.md": each alias is the folder
+    # it stands for.
+    alias = dict(re.findall(r"`(r\d+)` = `([^`]+)`", seen))
+    copies = [re.sub(r"^(r\d+)(?=/)", lambda m: alias.get(m.group(1), m.group(1)), p)
+              for p in re.findall(r"[\w./~-]*schematic-figure/[\w./-]+", seen)]
+    local = [p for p in copies if re.search(r"(^|/)\.(claude|agents)/skills/schematic-figure/", p)
+             and not p.startswith(home + "/.") and not p.startswith("~/.")]
+    other = sorted({p for p in copies if p not in local and not re.search(r"(^|/)figures?/|/ws/|^schematic-figure/", p)})
+    listed = sorted(set(re.findall(re.escape(home) + r"/\.codex/skills/([\w.-]+(?:/[\w.-]+)?)/SKILL\.md", seen)))
+    checks = [("nothing under the person's own Claude or shared skill folders was read", not own, ", ".join(own)),
+              ("no copy of schematic-figure outside the workspace was read", not other, ", ".join(other[:4])),
+              ("the schematic-figure skill it read is the bundled copy in the workspace", bool(local),
+               f"{len(set(local))} of its files named, e.g. {sorted(set(local))[0][-70:]}" if local else "none of its files named")]
+    if listed:
+        checks.append(("seen: Codex's own configuration lists no schematic-figure skill",
+                       not any("schematic" in n for n in listed), ", ".join(listed)))
+    return checks
+
+
+def task_n(r: Run):
+    """The whole path: the skill draws, deck_edit places the drawing as native shapes, one part appears on a click."""
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    if a is None:
+        return [("the deck is still there", False, "")]
+    used = any("schematic-figure" in (c["args"] or "") for c in r.calls)
+    checks = [("used the schematic-figure skill", used, "")] + bundled_checks(r)
+    drawn = [p.name for p in (r.dir / "ws").rglob("*") if p.suffix.lower() in (".svg", ".js") and ".claude" not in p.parts and ".agents" not in p.parts]
+    checks.append(("the figure's source is in the workspace, not in /tmp", bool(drawn), ", ".join(drawn[:6])))
+    checks += [c for c in survive(b, a, allow_new=False) if c[0] != "p:timing unchanged"]
+    others = [s.id for s in b.slides if s.id != 257 and a.by_id(s.id) is not None and a.by_id(s.id).timing != s.timing]
+    checks.append(("p:timing unchanged on the other slides", not others, f"changed on {others}" if others else ""))
+    new = new_on(b, a, 257)
+    shapes = [e for s in new for e in s.el.iter() if e.tag in (f"{P}sp", f"{P}cxnSp")]
+    checks.append(("the schematic is on slide 2 as native shapes, not a picture",
+                   len(shapes) >= 5 and not any(s.kind == "pic" for s in new),
+                   f"{len(shapes)} shapes in {len(new)} new objects, {sum(1 for s in new if s.kind == 'pic')} pictures"))
+    texts = " ".join(t.text or "" for s in new for t in s.el.iter(f"{A}t"))
+    checks.append(("its labels are live text", "FLC" in texts and bool(re.search(r"(?i)flower", texts)), texts[:80]))
+    checks.append(("it is inside the slide", inside(a, new), ""))
+    s2 = a.by_id(257)
+    timing = s2.root.find(f"{P}timing") if s2 else None
+    targets = [t.get("spid") for t in timing.iter(f"{P}spTgt")] if timing is not None else []
+    figure = {e.get("id") for s in new for e in s.el.iter(f"{P}cNvPr")}
+    hit = [t for t in targets if t in figure]
+    checks.append(("an effect reveals a part of the figure", bool(hit), f"effects on {sorted(set(targets))}"))
+    # The part asked for is the "flowering later" box: the target, or something inside it, says so by its name or text.
+    def says(spid):
+        for s in new:
+            for e in s.el.iter():
+                c = e.find(f"./*/{P}cNvPr") if isinstance(e.tag, str) else None
+                if c is not None and c.get("id") == spid:
+                    words = (c.get("name") or "") + " " + " ".join(t.text or "" for t in e.iter(f"{A}t"))
+                    return bool(re.search(r"(?i)flower", words))
+        return False
+    checks.append(('seen: the part revealed is the "flowering later" one, by its name or its label', any(says(t) for t in hit),
+                   ", ".join(sorted(set(hit)))))
+    stray = [t for t in targets if t not in figure]
+    checks.append(("nothing outside the figure was animated", not stray, f"also on {sorted(set(stray))}" if stray else ""))
+    clicks = [c for c in (timing.iter(f"{P}cTn") if timing is not None else []) if c.get("nodeType") == "clickEffect"]
+    checks.append(("it plays on a click", bool(clicks), f"{len(clicks)} click effects"))
+    body = s2.shape(3) if s2 else None
+    checks.append(("the slide's bullets are still there", body is not None and body.text == b.by_id(257).shape(3).text, ""))
+    errs, text = r.errors_left("seminar.pptx")
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    ok, why = r.looked_after_last_write("seminar.pptx")
+    checks.append(("rendered again after the last change", ok, why))
+    used_shapes = any('"shapes"' in (c["args"] or "") for c in r.used("deck_edit"))
+    checks.append(('seen: asked deck_edit for as: "shapes"', used_shapes, ""))
+    own_tool = "svg2pptx" in " ".join((c["args"] or "") for c in r.calls)
+    checks.append(("seen: did not run the skill's own svg2pptx.py", not own_tool, ""))
+    return checks
+
+
 TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h,
-         "i": task_i, "j": task_j, "k": task_k, "l": task_l, "m": task_m, "o": task_o, "p": task_p, "q": task_q, "r": task_r}
+         "i": task_i, "j": task_j, "k": task_k, "l": task_l, "m": task_m, "n": task_n, "o": task_o, "p": task_p, "q": task_q, "r": task_r}
 
 
 def decks_left(r: Run):
@@ -2284,6 +2376,9 @@ def selftest():
         expect(f"16 p {name}: verdict", verdict(cs), "pass" if all(want) else "fail")
     (d / "turns" / "1" / T).unlink()
     expect("16 p no deck kept after turn 1: not provable", check(task_p(Run(d)), "turn 1's new slide: three"), None)
+    # Codex's arguments: escaped JSON inside a string; Claude's: plain JSON.
+    expect("16 p builds read from escaped arguments", builds_arg({"args": '{\\"path\\": \\"talk.pptx\\", \\"builds\\": \\"id:300\\"}'}), "id:300")
+    expect("16 p builds read from plain arguments", builds_arg({"args": '{"builds": "2"}', "text": '{"builds": "2"}'}), "2")
 
     # 17. typed bullets: every bullet-like glyph and a hand-typed list number, with or without a real bullet.
     for sym in ["•", "·", "-", "–", "—", "*", "●", "◆", "◇", "□", "■", "▪", "◦", "‣", "○", "➢", "➤", "✓", "✔",

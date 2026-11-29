@@ -152,9 +152,12 @@ pub fn surely_shapes(svg: &str, frame: Rect, tint: Option<&Tint>) -> bool {
 
 /// An SVG placed as shapes on a slide.
 pub struct Placed {
-    /// The top shape's id and name (a group, or the one shape there is).
+    /// The top shape's id and name (a group, or the one shape there is; the
+    /// first of them when the parts were placed loose).
     pub id: u32,
     pub name: String,
+    /// The top-level objects made: one, or with `loose` the figure's parts.
+    pub tops: usize,
     pub placed: Rect,
     pub choice: Choice,
     /// How `color` was used: `currentColor`, `single colour`, or not.
@@ -173,6 +176,7 @@ pub fn place(
     frame: Rect,
     name: Option<&str>,
     tint: Option<&Tint>,
+    loose: bool,
 ) -> Result<Result<Placed, Choice>, Fail> {
     let xml = cx.pkg.text(part).map_err(Fail::Bad)?.to_string();
     let first_id = edit::free_shape_id(part, &xml).map_err(Fail::Bad)?;
@@ -185,6 +189,7 @@ pub fn place(
     let mut opt = Options::new(frame_of(frame), first_id);
     opt.name = name.map(str::to_string);
     opt.tint = tint.cloned();
+    opt.loose = loose;
     opt.p = x.p.clone();
     opt.a = x.a.clone();
     opt.r = x.r.clone();
@@ -231,6 +236,7 @@ pub fn place(
     Ok(Ok(Placed {
         id: c.id,
         name: top,
+        tops: c.tops.len(),
         placed: Rect {
             x: placed.x,
             y: placed.y,
@@ -246,10 +252,12 @@ pub fn place(
 
 /// The parts an agent can address (animate, recolour, rename), one line:
 /// groups and the shapes the SVG named, by id. None for a single shape.
-pub fn parts_note(slide: u32, parts: &[Part]) -> Option<String> {
+pub fn parts_note(slide: u32, parts: &[Part], loose: bool) -> Option<String> {
     if parts.len() < 2 {
         return None;
     }
+    // In one group the first part is the group itself.
+    let skip = usize::from(!loose);
     // Names the SVG gave come first; made-up ones ("Freeform 12") say
     // nothing an agent can use to pick a part.
     let made_up = |n: &str| {
@@ -261,6 +269,7 @@ pub fn parts_note(slide: u32, parts: &[Part]) -> Option<String> {
             "Picture ",
             "Group ",
             "Marker ",
+            "Glow ",
         ]
         .iter()
         .any(|p| {
@@ -268,12 +277,16 @@ pub fn parts_note(slide: u32, parts: &[Part]) -> Option<String> {
                 .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
         })
     };
-    let mut named: Vec<&Part> = parts.iter().skip(1).filter(|p| !made_up(&p.name)).collect();
+    let mut named: Vec<&Part> = parts
+        .iter()
+        .skip(skip)
+        .filter(|p| !made_up(&p.name))
+        .collect();
     named.sort_by_key(|p| (p.depth, p.kind != "group"));
     if named.is_empty() {
         return Some(format!(
             "its {} parts have no names of their own in the SVG: deck_read lists them by id (slide {slide})",
-            parts.len() - 1
+            parts.len() - skip
         ));
     }
     let shown: Vec<String> = named

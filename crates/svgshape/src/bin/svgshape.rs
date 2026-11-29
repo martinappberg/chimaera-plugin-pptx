@@ -1,7 +1,7 @@
 //! The converter from the command line, for the measuring harness and for
 //! looking at one file. Not part of the plugin.
 //!
-//!     svgshape convert <in.svg> --frame x,y,w,h --first-id N [--tint tx1|RRGGBB] [--name NAME] [--media-dir DIR]
+//!     svgshape convert <in.svg> --frame x,y,w,h --first-id N [--tint tx1|RRGGBB] [--name NAME] [--loose yes] [--media-dir DIR]
 //!
 //!     svgshape survey <folder> [--tint tx1]
 //!
@@ -104,7 +104,7 @@ fn main() {
         return;
     }
     if args.first().map(String::as_str) != Some("convert") || args.len() < 2 {
-        fail("usage: svgshape convert <in.svg> --frame x,y,w,h --first-id N [--tint tx1|RRGGBB] [--name NAME] [--media-dir DIR]\n       svgshape survey <folder> [--tint tx1]");
+        fail("usage: svgshape convert <in.svg> --frame x,y,w,h --first-id N [--tint tx1|RRGGBB] [--name NAME] [--loose yes] [--media-dir DIR]\n       svgshape survey <folder> [--tint tx1]");
     }
     let input = PathBuf::from(&args[1]);
     let mut frame = Frame {
@@ -116,6 +116,7 @@ fn main() {
     let mut first_id = 2u32;
     let mut tint = None;
     let mut name = None;
+    let mut loose = false;
     let mut media_dir: Option<PathBuf> = None;
     let mut i = 2;
     while i < args.len() {
@@ -146,6 +147,7 @@ fn main() {
             }
             "--tint" => tint = Some(tint_of(&val)),
             "--name" => name = Some(val),
+            "--loose" => loose = val == "yes",
             "--media-dir" => media_dir = Some(PathBuf::from(val)),
             other => fail(&format!("unknown flag {other}")),
         }
@@ -158,6 +160,7 @@ fn main() {
     let mut opt = Options::new(frame, first_id);
     opt.tint = tint;
     opt.name = name;
+    opt.loose = loose;
     let c = convert(&svg, &opt);
     let choice = choose(&c.report, Prefer::Shapes, SHAPE_CAP);
 

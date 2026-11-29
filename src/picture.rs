@@ -1207,12 +1207,31 @@ fn as_shapes(
     let slide = cx.slide_arg(a, "slide")?;
     let frame = edit::box_arg(a, "box")?;
     let tint = svgshapes::tint_arg(a)?;
+    let loose = match &a["group"] {
+        Value::Null | Value::Bool(true) => false,
+        Value::Bool(false) => true,
+        _ => {
+            return Err(Fail::Bad(
+                "`group` is true (one group, the default) or false (the drawing's parts loose on the slide, for a Morph between two versions of it)".into(),
+            ))
+        }
+    };
+    if loose && alt.is_some() {
+        return Err(Fail::Bad(
+            "`alt` describes one object: with \"group\": false the drawing is several; leave out one of the two".into(),
+        ));
+    }
+    if loose && name.is_some() {
+        return Err(Fail::Bad(
+            "`name` names one object: with \"group\": false the parts keep the names the SVG gives them; leave out one of the two".into(),
+        ));
+    }
     let (at, _) = cx.slide_xml(slide)?;
     if let Some(why) = svgshapes::too_large(cx.files, file) {
         return Ok(Err(format!("kept as a picture, not shapes: {why}")));
     }
     let svg = svgshapes::read_svg(cx.files, file)?;
-    let placed = match svgshapes::place(cx, &at.part, &svg, frame, name, tint.as_ref())? {
+    let placed = match svgshapes::place(cx, &at.part, &svg, frame, name, tint.as_ref(), loose)? {
         Ok(p) => p,
         Err(choice) => {
             return Ok(Err(format!(
@@ -1224,23 +1243,41 @@ fn as_shapes(
     if let Some(alt) = alt {
         set_descr(cx, &at.part, placed.id, alt)?;
     }
-    let mut notes: Vec<String> = svgshapes::parts_note(slide, &placed.parts)
+    let mut notes: Vec<String> = svgshapes::parts_note(slide, &placed.parts, placed.tops > 1)
         .into_iter()
         .collect();
+    if placed.tops > 1 {
+        notes.push(format!(
+            "in later operations of this call \"@N\" is the first part only (#{}): address the others by the ids above",
+            placed.id
+        ));
+    }
     if tint.is_some() && placed.tinted.is_none() {
         notes.push(
             "`color` was not used: the SVG has colours of its own and no currentColor".into(),
         );
     }
     Ok(Ok(Done {
-        line: format!(
-            "slide {slide} #{} {}: SVG added as native shapes at {} ({}) from {}",
-            placed.id,
-            label(&placed.name),
-            box_text(placed.placed),
-            svgshapes::why(&placed.choice),
-            label(file)
-        ),
+        line: if placed.tops > 1 {
+            format!(
+                "slide {slide}: SVG added as {} loose parts (no group around them, first #{} {}) at {} ({}) from {}",
+                placed.tops,
+                placed.id,
+                label(&placed.name),
+                box_text(placed.placed),
+                svgshapes::why(&placed.choice),
+                label(file)
+            )
+        } else {
+            format!(
+                "slide {slide} #{} {}: SVG added as native shapes at {} ({}) from {}",
+                placed.id,
+                label(&placed.name),
+                box_text(placed.placed),
+                svgshapes::why(&placed.choice),
+                label(file)
+            )
+        },
         made: Some(Made::Shape {
             slide,
             id: placed.id,
@@ -1276,6 +1313,11 @@ pub fn add_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     // `as: "shapes"`: the SVG as native shapes when nothing visible is
     // lost; else it goes on as the picture it would have been, with why.
     let mut kept_as_picture = None;
+    if !a["group"].is_null() && a["as"] != "shapes" {
+        return Err(Fail::Bad(
+            "`group` goes with `as: \"shapes\"`: it says whether the drawing's shapes are one group or lie loose".into(),
+        ));
+    }
     match a["as"].as_str() {
         None if a["as"].is_null() => {}
         Some("picture") => {}

@@ -1637,6 +1637,7 @@ pub const OP_KEYS: &[(&str, &[&[&str]])] = &[
             "name",
             "alt",
             "as",
+            "group",
             "color",
         ]],
     ),

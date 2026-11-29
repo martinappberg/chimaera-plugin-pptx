@@ -79,6 +79,19 @@ As recorded when the change was made (not re-checked here, and not in the run fi
 - The three seed decks were not opened in PowerPoint on their own (above); the decks the runs left were.
 - The harness changes made with the re-grading (`person/`, `hashes.jsonl`, the texts hash in `meta.json`, k's deck named per run and agent, the stricter release, the bold edit in `person_edit.py`, timeouts on the PowerPoint batch and its cargo) have not run in a billed round; the runs here have none of their records, and `grade.py` falls back where they are missing (d derives the person's deck from `before/` and `person_edit.py`'s plain edit, which is exact for these runs because turn 1 changed only the title).
 
+## The bundled schematic-figure skill (tasks h and n, 2026-11-28)
+
+The agent bundle now carries the schematic-figure skill, and `--skill bundled` gives an agent only the bundle's skills (README). One run each on a debug daemon with plugin API 0.6; every run read the skill from the workspace copy and no other:
+
+| Task | Claude (`sonnet`) | Codex (`gpt-6.1-sol`) |
+|---|---|---|
+| h Draw a schematic and place it | 1 of 1 | 1 of 1 |
+| n The skill draws, it goes on as shapes, one part appears on a click | 1 of 1 | 1 of 1 |
+
+All four named their parts in `figure.js`, placed the SVG with `as: "shapes"` and got one group of native shapes with live labels; in n both put the entrance on the part they had named for the "flowering later" box. Codex's first grade failed on a grader fault (its skill-folder alias `r8/…` and JSON line breaks before a path read as other copies); the check now resolves both. What each agent did is in [docs/schematic-figure.md](../../docs/schematic-figure.md).
+
+Cost: Claude $0.79 for the two runs, Codex 3.84 million tokens.
+
 ## Runs and cost
 
 The `r1` folder holds 46 runs: Claude 24 (22 in the round's two-per-task grid, plus f runs 3 and 4), **$5.00** as the CLI reports cost, and Codex 22, **11.8 million tokens**, gpt-6.1-sol. One more Claude run, the proof run of task c before the round (`runs/proof/c-claude-1`, on the old text, the transcript not showing the description; it passes under the stricter graders), cost $0.16; with it Claude's runs of this round total $5.17 (rounded from $5.0015 and $0.1639). A Claude run takes 7 to 78 s, a Codex run 30 s to 3.3 min. The PowerPoint check of the 46 decks took about 4 minutes in two batches (27 decks at 02:46 to 02:48 UTC, 19 at 03:19 to 03:20; one deck at a time).

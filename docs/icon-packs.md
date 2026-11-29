@@ -202,7 +202,9 @@ The Install click was then run for every pack on an isolated daemon with plugin 
 | Bioicons 2026.11.18-30f1dd7 | 67,140,812 | 224,276,779 | 7.0 |
 | Reactome icon library 99-1515550 | 9,755,326 | 29,092,122 | 2.5 |
 
-All seven installed, each download the size the manifest names. `deck_icons` then searched all seven (310 ms for "dna"), and `add_icon` placed a Lucide and a Bioicons icon from them. With a manifest whose Lucide sha256 was changed by one digit the daemon answered "the download is not the file its plugin names (its checksum differs), so it wasn't installed", left nothing installed for that pack, and installed the pack beside it. Not exercised: an update from one pack version to the next, and Remove.
+All seven installed, each download the size the manifest names. `deck_icons` then searched all seven (310 ms for "dna"), and `add_icon` placed a Lucide and a Bioicons icon from them. With a manifest whose Lucide sha256 was changed by one digit the daemon answered "the download is not the file its plugin names (its checksum differs), so it wasn't installed", left nothing installed for that pack, and installed the pack beside it.
+
+**Update and Remove**, on the same kind of daemon with two packs (`EVAL_STALE_PACKS=lucide`, and a `DELETE` in the probe). An older copy of Lucide was put in place first (version `0.0.0`, another sha256, as an earlier release of the plugin would have left): the daemon listed it as installed and not current, and the plugin did not read it. Install then downloaded 1.83.0 and made it current; the old version's folder was still on disk beside the new one afterwards, which is the host's to clean up. Remove answered `removed: true`; the daemon then listed the pack as not installed, `deck_icons` with `set: "lucide"` answered "The Lucide icon pack is not installed" and who installs one, and a search without `set` went on over the pack that was left. The older copy was made by hand: no pack has two published versions yet, so a real update between two releases was not run.
 
 ## In the plugin
 
