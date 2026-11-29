@@ -141,6 +141,17 @@ pub struct MorphShape {
     cy2: i64,
 }
 
+impl MorphShape {
+    /// The same element and geometry (R34's kind).
+    pub fn same_kind(&self, other: &MorphShape) -> bool {
+        self.kind == other.kind
+    }
+    /// The same words, image or group members (R34's content).
+    pub fn same_content(&self, other: &MorphShape) -> bool {
+        self.content == other.content
+    }
+}
+
 /// A slide's shapes in draw order, or why they weren't read.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Shapes {
@@ -394,48 +405,114 @@ fn far(a: &MorphShape, b: &MorphShape) -> i128 {
     dx * dx + dy * dy
 }
 
-/// The exact assignment's search: each source in order picks a target in
-/// draw order, then none; the first strictly best total is kept.
-struct Walk {
-    cost: Vec<Vec<i128>>,
+/// The exact assignment of one set (at most `EXACT_MAX` a side): for each
+/// source in order and each set of targets already taken, the least total
+/// the sources from there on can add (`None`: they can't fill every pair).
+/// A search over every assignment visits up to about 110,000 branches on a
+/// crafted set of 8 a side; this table has at most 9 × 256 entries of at
+/// most 9 choices each, whatever the costs.
+struct Table {
+    /// `sources × targets`, row by row.
+    cost: Vec<i128>,
+    sources: usize,
     targets: usize,
     n: usize,
-    best: Option<i128>,
-    best_pick: Vec<Option<usize>>,
-    pick: Vec<Option<usize>>,
-    used: Vec<bool>,
+    /// `(sources + 1) × 2^targets`: `rest[s][taken]`.
+    rest: Vec<Option<i128>>,
+    /// Choices weighed (for the tests).
+    steps: usize,
 }
 
-impl Walk {
-    fn walk(&mut self, s: usize, total: i128, paired: usize) {
-        if self.best.is_some_and(|b| total >= b) {
-            return;
-        }
-        let Some(row) = self.cost.get(s) else {
-            if paired == self.n {
-                self.best = Some(total);
-                self.best_pick = self.pick.clone();
-            }
-            return;
+impl Table {
+    fn new(src: &[&MorphShape], dst: &[&MorphShape]) -> Table {
+        let (sources, targets) = (src.len(), dst.len());
+        let masks = 1usize << targets.min(EXACT_MAX);
+        let mut t = Table {
+            cost: src
+                .iter()
+                .flat_map(|a| dst.iter().map(|b| far(a, b)))
+                .collect(),
+            sources,
+            targets,
+            n: sources.min(targets),
+            rest: vec![None; (sources + 1) * masks],
+            steps: 0,
         };
-        let row = row.clone();
-        for (t, c) in row.iter().enumerate().take(self.targets) {
-            if self.used.get(t).copied().unwrap_or(true) {
-                continue;
+        // The last row: every pair made, nothing left to add.
+        for taken in 0..masks {
+            if taken.count_ones() as usize == t.n {
+                t.put(sources, taken, Some(0));
             }
-            self.used[t] = true;
-            self.pick.push(Some(t));
-            self.walk(s + 1, total + c, paired + 1);
-            self.pick.pop();
-            self.used[t] = false;
         }
-        // Staying unpaired, only while the sources left can still fill
-        // every pair.
-        if self.cost.len() - s > self.n.saturating_sub(paired) {
-            self.pick.push(None);
-            self.walk(s + 1, total, paired);
-            self.pick.pop();
+        for s in (0..sources).rev() {
+            for taken in 0..masks {
+                let mut best: Option<i128> = None;
+                for c in t.choices(s, taken) {
+                    t.steps += 1;
+                    if let Some(v) = t.via(s, taken, c) {
+                        best = Some(best.map_or(v, |b| b.min(v)));
+                    }
+                }
+                t.put(s, taken, best);
+            }
         }
+        t
+    }
+
+    fn at(&self, s: usize, taken: usize) -> Option<i128> {
+        self.rest
+            .get(s * (1 << self.targets) + taken)
+            .copied()
+            .flatten()
+    }
+
+    fn put(&mut self, s: usize, taken: usize, v: Option<i128>) {
+        if let Some(r) = self.rest.get_mut(s * (1 << self.targets) + taken) {
+            *r = v;
+        }
+    }
+
+    /// Source `s`'s choices in the order ties go by: each target not yet
+    /// taken, in draw order, then none (only while the sources left can
+    /// still fill every pair).
+    fn choices(&self, s: usize, taken: usize) -> impl Iterator<Item = Option<usize>> {
+        let free = (0..self.targets).filter(move |t| taken & (1 << t) == 0);
+        let spare = self.sources - s > self.n.saturating_sub(taken.count_ones() as usize);
+        free.map(Some).chain(spare.then_some(None))
+    }
+
+    /// The least total from source `s` on when it makes choice `c`.
+    fn via(&self, s: usize, taken: usize, c: Option<usize>) -> Option<i128> {
+        match c {
+            Some(t) => {
+                let cost = *self.cost.get(s * self.targets + t)?;
+                self.at(s + 1, taken | (1 << t)).map(|r| r + cost)
+            }
+            None => self.at(s + 1, taken),
+        }
+    }
+
+    /// The least total's assignment whose list of choices comes first: each
+    /// source in order takes its first choice that keeps the least total.
+    fn pairs(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::with_capacity(self.n);
+        let mut taken = 0usize;
+        for s in 0..self.sources {
+            let Some(want) = self.at(s, taken) else {
+                break;
+            };
+            let Some(c) = self
+                .choices(s, taken)
+                .find(|&c| self.via(s, taken, c) == Some(want))
+            else {
+                break;
+            };
+            if let Some(t) = c {
+                taken |= 1 << t;
+                out.push((s, t));
+            }
+        }
+        out
     }
 }
 
@@ -461,11 +538,14 @@ fn assign(src: &[&MorphShape], dst: &[&MorphShape]) -> Vec<(usize, usize)> {
         let mut used_t = vec![false; dst.len()];
         let mut out = Vec::with_capacity(n);
         for (_, s, t) in all {
-            if used_s[s] || used_t[t] {
+            let (Some(us), Some(ut)) = (used_s.get_mut(s), used_t.get_mut(t)) else {
+                continue;
+            };
+            if *us || *ut {
                 continue;
             }
-            used_s[s] = true;
-            used_t[t] = true;
+            *us = true;
+            *ut = true;
             out.push((s, t));
             if out.len() == n {
                 break;
@@ -474,24 +554,7 @@ fn assign(src: &[&MorphShape], dst: &[&MorphShape]) -> Vec<(usize, usize)> {
         out.sort_unstable();
         return out;
     }
-    let mut w = Walk {
-        cost: src
-            .iter()
-            .map(|a| dst.iter().map(|b| far(a, b)).collect())
-            .collect(),
-        targets: dst.len(),
-        n,
-        best: None,
-        best_pick: Vec::new(),
-        pick: Vec::with_capacity(src.len()),
-        used: vec![false; dst.len()],
-    };
-    w.walk(0, 0, 0);
-    w.best_pick
-        .iter()
-        .enumerate()
-        .filter_map(|(s, t)| t.map(|t| (s, t)))
-        .collect()
+    Table::new(src, dst).pairs()
 }
 
 type Key = (Digest, Digest, Digest);
@@ -568,4 +631,197 @@ pub fn pairs(prev: &Shapes, cur: &Shapes) -> Pairs {
         .filter(|i| !taken.get(*i).copied().unwrap_or(false))
         .collect();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(x: i64, y: i64) -> MorphShape {
+        MorphShape {
+            id: String::new(),
+            at: 0,
+            bang: false,
+            name: Digest::default(),
+            kind: Digest::default(),
+            content: Digest::default(),
+            look: Digest::default(),
+            cx2: x,
+            cy2: y,
+        }
+    }
+
+    fn pts(v: &[(i64, i64)]) -> Vec<MorphShape> {
+        v.iter().map(|&(x, y)| at(x, y)).collect()
+    }
+
+    /// The search the table replaced: each source in order picks a target
+    /// in draw order, then none; the first strictly best total is kept.
+    /// Returns its pairs and the branches it visited.
+    fn search(src: &[MorphShape], dst: &[MorphShape]) -> (Vec<(usize, usize)>, usize) {
+        struct W {
+            cost: Vec<Vec<i128>>,
+            targets: usize,
+            n: usize,
+            best: Option<i128>,
+            best_pick: Vec<Option<usize>>,
+            pick: Vec<Option<usize>>,
+            used: Vec<bool>,
+            visited: usize,
+        }
+        fn walk(w: &mut W, s: usize, total: i128, paired: usize) {
+            w.visited += 1;
+            if w.best.is_some_and(|b| total >= b) {
+                return;
+            }
+            if s == w.cost.len() {
+                if paired == w.n {
+                    w.best = Some(total);
+                    w.best_pick = w.pick.clone();
+                }
+                return;
+            }
+            for t in 0..w.targets {
+                if w.used[t] {
+                    continue;
+                }
+                w.used[t] = true;
+                w.pick.push(Some(t));
+                let c = w.cost[s][t];
+                walk(w, s + 1, total + c, paired + 1);
+                w.pick.pop();
+                w.used[t] = false;
+            }
+            if w.cost.len() - s > w.n - paired {
+                w.pick.push(None);
+                walk(w, s + 1, total, paired);
+                w.pick.pop();
+            }
+        }
+        let mut w = W {
+            cost: src
+                .iter()
+                .map(|a| dst.iter().map(|b| far(a, b)).collect())
+                .collect(),
+            targets: dst.len(),
+            n: src.len().min(dst.len()),
+            best: None,
+            best_pick: Vec::new(),
+            pick: Vec::new(),
+            used: vec![false; dst.len()],
+            visited: 0,
+        };
+        walk(&mut w, 0, 0, 0);
+        let pairs = w
+            .best_pick
+            .iter()
+            .enumerate()
+            .filter_map(|(s, t)| t.map(|t| (s, t)))
+            .collect();
+        (pairs, w.visited)
+    }
+
+    fn table(src: &[MorphShape], dst: &[MorphShape]) -> (Vec<(usize, usize)>, usize) {
+        let (a, b): (Vec<&MorphShape>, Vec<&MorphShape>) =
+            (src.iter().collect(), dst.iter().collect());
+        let t = Table::new(&a, &b);
+        (t.pairs(), t.steps)
+    }
+
+    /// Crafted sets of 8 a side: every target at one place, so every
+    /// assignment ties; and the worst a hill climb found for the search.
+    fn crafted() -> Vec<(Vec<MorphShape>, Vec<MorphShape>)> {
+        let line = [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (4, 0),
+            (5, 0),
+            (6, 0),
+            (7, 0),
+        ];
+        vec![
+            (pts(&line), vec![at(0, 0); 8]),
+            (
+                pts(&[
+                    (8, 22),
+                    (19, 6),
+                    (7, 23),
+                    (2, 30),
+                    (3, 28),
+                    (3, 29),
+                    (5, 26),
+                    (3, 28),
+                ]),
+                pts(&[
+                    (25, 22),
+                    (27, 23),
+                    (36, 28),
+                    (19, 16),
+                    (38, 30),
+                    (30, 24),
+                    (34, 28),
+                    (40, 31),
+                ]),
+            ),
+            (
+                pts(&[
+                    (24, 6),
+                    (24, 6),
+                    (24, 6),
+                    (21, 5),
+                    (24, 6),
+                    (21, 5),
+                    (19, 4),
+                    (22, 6),
+                ]),
+                pts(&[
+                    (13, 35),
+                    (11, 36),
+                    (16, 23),
+                    (23, 9),
+                    (9, 39),
+                    (40, 40),
+                    (14, 30),
+                    (17, 29),
+                ]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_crafted_set_takes_a_bounded_table_not_a_long_search() {
+        let mut seen = Vec::new();
+        for (src, dst) in crafted() {
+            let (want, visited) = search(&src, &dst);
+            let (got, steps) = table(&src, &dst);
+            assert_eq!(got, want);
+            seen.push((visited, steps));
+        }
+        // The search's branches, then the table's choices.
+        assert_eq!(seen, [(109_601, 9_216), (109_601, 9_216), (103_903, 9_216)]);
+        // At most 8 sources × 256 sets of taken targets × 9 choices.
+        assert!(seen.iter().all(|&(_, s)| s <= 8 * 256 * 9), "{seen:?}");
+    }
+
+    #[test]
+    fn the_table_pairs_as_the_search_did() {
+        // A small linear congruential generator: the same sets every run.
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |m: u64| {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((x >> 33) % m) as i64
+        };
+        for k in 0..600 {
+            let (ns, nt) = (1 + next(8) as usize, 1 + next(8) as usize);
+            // Few places (ties everywhere), or many.
+            let span = [3, 40, 1_000_000_000][k % 3];
+            let src: Vec<MorphShape> = (0..ns).map(|_| at(next(span), next(span))).collect();
+            let dst: Vec<MorphShape> = (0..nt).map(|_| at(next(span), next(span))).collect();
+            assert_eq!(table(&src, &dst).0, search(&src, &dst).0, "set {k}");
+        }
+    }
 }
