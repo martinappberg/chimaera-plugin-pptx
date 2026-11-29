@@ -14,8 +14,8 @@ low contrast comes from the theme's own shape style (a note, not a problem).
 fades in on click 1 with PowerPoint's own timing: the deck for "I redrew the
 plot". `figure.svg` is a plot as analysis code writes one; `pathway.svg` a three-box schematic whose parts carry
 ids (`cool-night`, `flc`, `flowering`), as a person or a drawing tool names them.
-`findings.pptx` (task n) has a text box on slide 2 with three plain paragraphs
-and no bullet marks. `blank-only.pptx` (tasks o, p and q) has one layout, Blank:
+`findings.pptx` (task o) has a text box on slide 2 with three plain paragraphs
+and no bullet marks. `blank-only.pptx` (tasks p, q and r) has one layout, Blank:
 slide 1 is a text box whose three paragraphs fade in one per click, with a fade
 transition, both as PowerPoint saved them in the timing corpus
 (`paragraphs.pptx` slide 1, `transitions.pptx` slide 2), aimed at the box.
@@ -132,7 +132,7 @@ def widescreen() -> Presentation:
 
 
 def findings() -> Presentation:
-    """Task n: slide 2 holds a text box (no placeholder) with three plain paragraphs, no bullet marks."""
+    """Task o: slide 2 holds a text box (no placeholder) with three plain paragraphs, no bullet marks."""
     prs = widescreen()
     s = prs.slides.add_slide(prs.slide_layouts.get_by_name("Title Slide"))
     s.shapes.title.text = "Night temperature sets flowering time"
@@ -148,7 +148,7 @@ def findings() -> Presentation:
 
 
 def blank_only() -> Presentation:
-    """Tasks o, p and q: a deck whose only layout is Blank. Slide 1 is a text box with
+    """Tasks p, q and r: a deck whose only layout is Blank. Slide 1 is a text box with
     three paragraphs that fade in one per click (paragraphs.pptx slide 1's timing,
     aimed at the box) and a fade transition (transitions.pptx slide 2's), both as
     PowerPoint saved them; slide 2 closes the talk with no animation."""
