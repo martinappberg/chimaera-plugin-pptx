@@ -82,8 +82,8 @@ prs.save("deck.pptx")
 
 - Numbers you have: a native chart (`add_chart`). It stays editable and takes the theme's colours.
 - A PNG or JPG: `add_picture(slide, idx, path)` into a figure placeholder, or `add_picture(slide, (left, top, width, height), path)` with a box in inches on a slide that has no free figure box (take the free area from `deck_read`'s boxes; narrow the text box if you must; never over the text). The picture keeps its proportions.
-- An SVG: python-pptx has no call that places an SVG (PowerPoint can hold one beside a PNG fallback, and the plugin's edit tool will place it that way). Today it goes on the slide as a PNG made from it, 2000 px wide or more, with the SVG kept in the workspace beside the deck; tell the person it is a picture, not editable shapes. Make the PNG from the plot's own code (`savefig(..., dpi=300)`), take the one the drawing tool already wrote (schematic-figure leaves `figure/out/<name>.png`), or convert: `rsvg-convert -w 2400 fig.svg -o fig.png`, `magick -density 300 fig.svg fig.png`, or `pip install pymupdf` and `pymupdf.open("fig.svg")[0].get_pixmap(dpi=300).save("fig.png")`. Look at the PNG before placing it.
-- Coming with the plugin's edit tool: SVG placed as a real vector picture, and icons from icon packs as native shapes.
+- An SVG: with the plugin, `deck_edit`'s `add_picture` places it as a real vector picture beside a PNG fallback (Changing an existing deck, above). Without the plugin, python-pptx has no call that places an SVG: it goes on the slide as a PNG made from it, 2000 px wide or more, with the SVG kept in the workspace beside the deck; tell the person it is a picture, not editable shapes. Make the PNG from the plot's own code (`savefig(..., dpi=300)`), take the one the drawing tool already wrote (schematic-figure leaves `figure/out/<name>.png`), or convert: `rsvg-convert -w 2400 fig.svg -o fig.png`, `magick -density 300 fig.svg fig.png`, or `pip install pymupdf` and `pymupdf.open("fig.svg")[0].get_pixmap(dpi=300).save("fig.png")`. Look at the PNG before placing it.
+- Coming: icons from icon packs as native shapes.
 
 ## Elsewhere
 
