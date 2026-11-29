@@ -1,7 +1,6 @@
 //! The shape operations on decks PowerPoint saved (the timing corpus) and
 //! on the curated themes' sample decks.
 
-use std::cell::RefCell;
 use std::ops::Range;
 
 use chimaera_plugin_api::serde_json::{json, Value};
@@ -9,13 +8,6 @@ use chimaera_plugin_api::serde_json::{json, Value};
 use crate::edit::testkit::{corpus, pkg_of, written};
 use crate::edit::{shapes_at, Cx, Done, Fail, Made, NoFiles, Pkg, ShapeRef};
 use crate::pptx::{self, Deck};
-
-type DropFn = fn(&str, u32) -> Result<Option<String>, Fail>;
-
-thread_local! {
-    /// Stands in for `timing_write::drop_shape` (another lane's) in tests.
-    pub(super) static DROP_SHAPE: RefCell<Option<DropFn>> = const { RefCell::new(None) };
-}
 
 fn theme(name: &str) -> Vec<u8> {
     std::fs::read(format!(
@@ -493,7 +485,7 @@ fn rename_sets_the_name_only() {
 #[test]
 fn delete_a_picture_drops_its_relationship() {
     let mut pkg = pkg_of(&corpus("objects"));
-    let d = with_cut(|| run(&mut pkg, &json!({"op": "delete_shape", "shape": "256/2"}))).unwrap();
+    let d = run(&mut pkg, &json!({"op": "delete_shape", "shape": "256/2"})).unwrap();
     assert_eq!(d.line, "slide 256 #2 \"Pic\" deleted");
     assert!(shape(&pkg.deck().unwrap(), 256, 2).is_none());
     assert_eq!(
@@ -530,7 +522,8 @@ fn delete_a_picture_drops_its_relationship() {
 #[test]
 fn delete_a_group_takes_its_children() {
     let mut pkg = pkg_of(&corpus("objects"));
-    let d = with_cut(|| run(&mut pkg, &json!({"op": "delete_shape", "shape": "256/5"}))).unwrap();
+    let before = effects(&pkg.deck().unwrap(), 256);
+    let d = run(&mut pkg, &json!({"op": "delete_shape", "shape": "256/5"})).unwrap();
     assert_eq!(
         d.line,
         "slide 256 #5 \"Group\" deleted, with the 2 shapes in it"
@@ -541,6 +534,10 @@ fn delete_a_group_takes_its_children() {
     }
     assert!(shape(&deck, 256, 8).is_some());
     assert_eq!(changed(&pkg), vec!["ppt/slides/slide1.xml"]);
+    // The group's effects went with it; the rest of the timeline stays.
+    assert_eq!(d.timelines, vec![256]);
+    assert_eq!(effects(&deck, 256), without(&before, &["5", "6", "7"]));
+    assert!(before.len() > effects(&deck, 256).len());
     // A shape in a group that nothing animates: the writer is not called.
     let mut pkg = pkg_of(&corpus("objects"));
     let d = run(&mut pkg, &json!({"op": "delete_shape", "shape": "256/7"})).unwrap();
@@ -553,42 +550,79 @@ fn delete_a_group_takes_its_children() {
     assert!(shape(&pkg.deck().unwrap(), 257, 3).is_none());
 }
 
+/// A slide's effects as what they do and to what (triggers and starts
+/// shift when a click's first effect goes, so they are left out).
+type Eff = (Option<String>, i64, i64, String, Option<crate::timing::Target>, Option<i64>);
+
+fn effects(deck: &Deck, slide: u32) -> Vec<Eff> {
+    deck.slides
+        .iter()
+        .find(|s| s.id == slide)
+        .unwrap()
+        .timeline
+        .effects()
+        .map(|(_, e)| {
+            (
+                e.class.clone(),
+                e.preset,
+                e.subtype,
+                e.name.clone(),
+                e.target.clone(),
+                e.dur,
+            )
+        })
+        .collect()
+}
+
+fn without(all: &[Eff], spids: &[&str]) -> Vec<Eff> {
+    all.iter()
+        .filter(|e| !e.4.as_ref().is_some_and(|t| spids.contains(&t.spid())))
+        .cloned()
+        .collect()
+}
+
 #[test]
 fn delete_an_animated_shape_goes_through_the_timeline_writer() {
-    let bytes = corpus("paragraphs");
-    // The writer is another lane's: here it is a stub, which refuses.
-    let mut pkg = pkg_of(&bytes);
-    let b = bad(&mut pkg, json!({"op": "delete_shape", "shape": "256/3"}));
-    assert!(b.contains("not built") || b.is_empty(), "{b}");
-    // A stand-in that drops the whole timing shows the call and its use.
-    let d = with_cut(|| run(&mut pkg, &json!({"op": "delete_shape", "shape": "256/3"}))).unwrap();
+    // The only animated shape of the slide: the timing goes with it.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    assert!(!effects(&pkg.deck().unwrap(), 256).is_empty());
+    let d = run(&mut pkg, &json!({"op": "delete_shape", "shape": "256/3"})).unwrap();
     assert_eq!(
         d.notes,
         vec!["its effects were taken off the slide's timeline"]
     );
     assert_eq!(d.timelines, vec![256]);
     assert!(!xml(&pkg, 256).contains("<p:timing>"));
-    assert!(shape(&pkg.deck().unwrap(), 256, 3).is_none());
-    // A shape nothing animates never calls it.
-    let mut pkg = pkg_of(&bytes);
-    run(&mut pkg, &json!({"op": "delete_shape", "shape": "256/2"})).unwrap();
-}
-
-/// A stand-in for the timeline writer's `drop_shape`: the slide's whole
-/// `p:timing` cut (None when it has none).
-fn cut_timing(xml: &str, _id: u32) -> Result<Option<String>, Fail> {
-    let Some(a) = xml.find("<p:timing>") else {
-        return Ok(None);
-    };
-    let b = xml.find("</p:timing>").unwrap() + "</p:timing>".len();
-    Ok(Some(format!("{}{}", &xml[..a], &xml[b..])))
-}
-
-fn with_cut<T>(f: impl FnOnce() -> T) -> T {
-    DROP_SHAPE.with(|c| *c.borrow_mut() = Some(cut_timing));
-    let out = f();
-    DROP_SHAPE.with(|c| *c.borrow_mut() = None);
-    out
+    let deck = pkg.deck().unwrap();
+    assert!(shape(&deck, 256, 3).is_none());
+    assert!(effects(&deck, 256).is_empty());
+    assert_eq!(changed(&pkg), vec!["ppt/slides/slide1.xml"]);
+    // One animated shape among several: its effects go, the others' stay
+    // as they were, in order.
+    let mut pkg = pkg_of(&corpus("entrances"));
+    let deck = pkg.deck().unwrap();
+    let sid = deck.slides[0].id;
+    let before = effects(&deck, sid);
+    assert!(before.iter().any(|e| e.4.as_ref().is_some_and(|t| t.spid() == "3")));
+    let d = run(
+        &mut pkg,
+        &json!({"op": "delete_shape", "shape": format!("{sid}/3")}),
+    )
+    .unwrap();
+    assert_eq!(d.timelines, vec![sid]);
+    let after = pkg.deck().unwrap();
+    assert!(shape(&after, sid, 3).is_none());
+    let left = effects(&after, sid);
+    assert_eq!(left, without(&before, &["3"]));
+    assert!(!left.is_empty());
+    assert!(!xml(&pkg, sid).contains("spid=\"3\""));
+    // A shape nothing animates leaves the timing alone.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let old = xml(&pkg, 256);
+    let d = run(&mut pkg, &json!({"op": "delete_shape", "shape": "256/2"})).unwrap();
+    assert!(d.timelines.is_empty());
+    let t = |x: &str| x[x.find("<p:timing>").unwrap()..].to_string();
+    assert_eq!(t(&xml(&pkg, 256)), t(&old));
 }
 
 // ---- z_order ----
@@ -883,7 +917,7 @@ fn accept_shapes_decks() {
             {"op": "delete_shape", "shape": "269/5"}])),
         ("delete-animated", "paragraphs", "an animated body deleted, its effects with it", json!([
             {"op": "delete_shape", "shape": "256/3"}])),
-        ("delete-group", "objects", "a group of two shapes deleted", json!([
+        ("delete-group", "objects", "an animated group of two shapes deleted, its effects with it", json!([
             {"op": "delete_shape", "shape": "256/5"}])),
         ("delete-placeholder", "academic-sample", "a body placeholder deleted", json!([
             {"op": "delete_shape", "shape": "257/3"}])),
@@ -908,7 +942,6 @@ fn accept_shapes_decks() {
     for (case, from, what, ops) in cases {
         let bytes = src(from);
         let mut pkg = pkg_of(&bytes);
-        let mut ok = true;
         {
             let mut cx = Cx::new(&mut pkg, &NoFiles, 7);
             for op in ops.as_array().unwrap() {
@@ -926,17 +959,9 @@ fn accept_shapes_decks() {
                     Ok(d) => {
                         cx.made.push(d.made);
                     }
-                    Err(e) if e.text().contains("not built") => {
-                        eprintln!("{case}: skipped ({})", e.text());
-                        ok = false;
-                        break;
-                    }
                     Err(e) => panic!("{case}: {e:?}"),
                 }
             }
-        }
-        if !ok {
-            continue;
         }
         pkg.deck().unwrap();
         let deck = format!("a3-shapes-{case}.pptx");

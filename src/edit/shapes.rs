@@ -429,16 +429,6 @@ pub fn rename(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
 
 // ---- delete_shape ----
 
-/// The effects that target a deleted shape taken off the slide's timeline.
-/// Tests replace the timeline writer here (another lane builds it).
-fn drop_effects(xml: &str, spid: u32) -> Result<Option<String>, Fail> {
-    #[cfg(test)]
-    if let Some(f) = tests::DROP_SHAPE.with(|c| *c.borrow()) {
-        return f(xml, spid);
-    }
-    crate::timing_write::drop_shape(xml, spid)
-}
-
 /// The slide's `p:timing` mentions shape `id` (an effect, a build entry,
 /// a trigger): `spid="id"` written in it.
 fn timing_mentions(xml: &str, id: u32) -> bool {
@@ -513,7 +503,7 @@ pub fn delete_shape(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
         if !timing_mentions(&xml, *id) {
             continue;
         }
-        if let Some(x) = drop_effects(&xml, *id)? {
+        if let Some(x) = crate::timing_write::drop_shape(&xml, *id)? {
             xml = x;
             animated = true;
         }
