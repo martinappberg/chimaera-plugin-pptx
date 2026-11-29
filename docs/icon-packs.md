@@ -2,7 +2,7 @@
 
 Agents search icon sets by words ("dna", "mouse", "arrow right") and insert an icon into a slide as native PowerPoint shapes. The sets cannot live in the component: the wasm is capped at 16 MiB. So each set is a **pack**, a version-pinned, sha256-pinned zip the host downloads when the user asks, carrying an offline search index, the SVGs and the licence texts. Science sets mix licences per icon (Bioicons: CC0, CC BY, MIT, each icon with its author), so licence and credit live per icon in the index.
 
-This document is the format, the packs built so far, how a pack reaches the plugin, and the search. The builder, readers, validator and search are in `icons/` (see [icons/README.md](../icons/README.md)); which sets may ship and on what terms is [icon-sets.md](icon-sets.md). The plugin side (reading a pack, the insert tool) is not built.
+This document is the format, the packs built so far, how a pack reaches the plugin, and the search. The builder, readers, validator and search are in `icons/` (see [icons/README.md](../icons/README.md)); which sets may ship and on what terms is [icon-sets.md](icon-sets.md). The plugin side (`deck_icons`, and `add_icon` in `deck_edit`) is in "How a pack reaches the plugin" and "In the plugin" below.
 
 ## Built packs
 
@@ -16,9 +16,11 @@ Built on 2026-11-28 into the session scratch folder (never in git), each twice w
 | Reactome icon library | 99-1515550 | 2,567 | 0 | 4 | 9,755,326 | 543,818 (212) | `c3abd2844062b12bcd3ce39d8a7dfaba1836a5da256a3d989774eb63ace81c9b` |
 | Tabler Icons | 3.53.0 | 5,101 (6,113 in 2 styles) | 408 | 0 | 2,742,512 | 788,448 (155) | `5eb2cabd0482549170f562043ea42c2ef427b03f5d27f3c5c8bad651d652ee95` |
 | Phosphor Icons | 2.1.1-2b75f3a | 1,430 (8,580 in 6 weights) | 82 | 0 | 3,562,325 | 171,338 (120) | `ad4e4271ce4881c64b68f4f4294b08643a1ef7fa97af296d6ec29b081e76b216` |
-| Material Symbols | 2026.10.23-10ecc14 | 4,118 (24,708 in 6 styles) | 39 | 0 | 10,390,099 | 225,272 (55) | `fe2989af0b59bc51b59cc14b572c7563163444e9a5b71a732a0b0c9e4a192199` |
+| Material Symbols | 2026.10.23-10ecc14.2 | 4,118 (24,708 in 6 styles) | 39 | 0 | 10,679,232 | 1,475,863 (358) | `98b405dc0b5ac340b3bc6ee62e023b81cc01dcda8b6d7a8de08a783e20f45c4d` |
 
-Seven packs, one set each, every index far under the 4 MiB cap: no set needs splitting. Seven packs fit the host's limit of 8 tools per plugin with one to spare.
+Material Symbols was rebuilt the same day with tags and categories from Google Fonts' icon metadata (below); its SVGs are the same bytes as in the first build (`2026.10.23-10ecc14`, 10,390,099 bytes, index 225,272 bytes or 55 per icon, sha256 `fe2989af0b59bc51b59cc14b572c7563163444e9a5b71a732a0b0c9e4a192199`), and only `index.json` and `pack.json` changed. The version gained `.2` because the builder's output changed for the same upstream commit; the other recipes have no bump yet, so `.2` (the second build of this upstream) starts the convention.
+
+Seven packs, one set each, every index under the 4 MiB cap: no set needs splitting. Seven packs fit the host's limit of 8 tools per plugin with one to spare.
 
 **Every SVG file is accounted for.** The builder lists every SVG file in the folders a set's reader answers for, and each ends up included, excluded (with a rule's reason), refused (with a reason) or skipped as deprecated; a file in none stops the build. Each report ends with "unaccounted: 0". Bioicons: 2,830 files seen, 2,569 included, 95 excluded, 166 refused (one of them, `cc-by-4.0/General_items/scientific-article.svg`, has no author folder and is refused as outside the layout); Lucide 2,140 (19 skipped); Health Icons 1,552; Reactome 2,571; Tabler 6,563; Phosphor 9,072; Material Symbols 24,942.
 
@@ -28,9 +30,11 @@ Seven packs, one set each, every index far under the 4 MiB cap: no set needs spl
 
 **Refused** icons fail the SVG check below. Bioicons: 110 embedded raster images (not vector), 45 larger than the 1 MiB cap after stripping, 4 not well-formed XML, 2 with `<script>`, 2 with more than 20,000 elements, 1 with `<color-profile>`, 1 with an HTML `<foreignObject>` a browser would draw (`fang-fangyang/intelligence`, no longer stripped), 1 outside the layout. Reactome: 3 larger than 1 MiB, 1 embedded raster. 518 Bioicons icons ship modified, with editor data stripped (see below): editor attributes 472, editor elements 444, Illustrator `<foreignObject>` branches 151, DTD text entities expanded 145, `<metadata>` 109, `@font-face` rules 30, `<flowRoot>` 6, transcoded from ISO-8859-1 3. Ids are made before the SVG check, so they never depend on which icons are refused: 46 Bioicons and 12 Reactome icons share a name with another and take the author (Bioicons) or the R-ICO number (Reactome) as an id suffix, and their display name stays the upstream name.
 
-**Search on ten science queries** (`mouse`, `mitochondria`, `neuron`, `antibody`, `pipette`, `dna`, `virus`, `t cell`, `petri dish`, `microscope`). Bioicons: good for all ten; `t cell` ranks `t-cell-receptor` first and does not reach `t-lymphocyte` (no shared word). Reactome: good for `neuron`, `antibody`, `dna`, `t cell` (exact `t-cell`), `mitochondria` (now the exact `mitochondrion`, since the Latin singular and plural fold together); `mouse` and `pipette` find nothing (a molecular library), `petri dish` and `microscope` return weak partial or fuzzy fills. Health Icons: good for `dna`, `virus`, `microscope`, `antibody`, `neuron` (via neurology tags); `mouse` finds only `animal-rat`; `mitochondria`, `pipette`, `petri dish` find nothing. Material Symbols carries names only (the repository has no tags; Google Fonts' metadata was not fetched), so `dna`, `virus` and `microscope` find nothing; `science`, `biotech`, `pill` work. `oedema` and `edema` find Bioicons' oedema drawings either way; `viruses` finds Health Icons' `virus` exactly.
+**Search on ten science queries** (`mouse`, `mitochondria`, `neuron`, `antibody`, `pipette`, `dna`, `virus`, `t cell`, `petri dish`, `microscope`). Bioicons: good for all ten; `t cell` ranks `t-cell-receptor` first and does not reach `t-lymphocyte` (no shared word). Reactome: good for `neuron`, `antibody`, `dna`, `t cell` (exact `t-cell`), `mitochondria` (now the exact `mitochondrion`, since the Latin singular and plural fold together); `mouse` and `pipette` find nothing (a molecular library), `petri dish` and `microscope` return weak partial or fuzzy fills. Health Icons: good for `dna`, `virus`, `microscope`, `antibody`, `neuron` (via neurology tags); `mouse` finds only `animal-rat`; `mitochondria`, `pipette`, `petri dish` find nothing. Material Symbols now carries Google Fonts' tags (see below): `dna` finds `biotech`, `genetics`, `immunology`; `microscope` finds `biotech`, `oncology`, `microbiology`; `antibody` finds `immunology`; `pipette` finds `dropper-eye`; `virus` finds 15 icons by tag, but `coronavirus` comes eleventh, because tag matches tie and the shorter id wins; `neuron` reaches `neurology` only through the shared synonym `brain`; `mitochondria` still finds nothing, `t cell` and `petri dish` only partial name matches. Name queries (`arrow right`, `warning`, `settings`, `download`, `heart`, `chart`, `lab`, `cell`) return the same top five as before. `oedema` and `edema` find Bioicons' oedema drawings either way; `viruses` finds Health Icons' `virus` exactly.
 
-**Measured** (Python 3.13, this Mac): loading and validating a pack with every SVG checked takes 69 ms (Lucide) to 3.5 s (Bioicons, large SVGs); preparing the index 8 to 66 ms; 100 queries 67 to 371 ms in all, slowest single query 13 ms (Tabler, 5,101 icons).
+**Material Symbols tags.** The repository has no tags, but its own update scripts (`update/update_symbols.py` at the pinned commit) build it from Google Fonts' icon metadata, `https://fonts.google.com/metadata/icons?incomplete=1&key=material_symbols`: a `)]}'` line, then JSON with one entry per icon and family set, each with `tags` (27 on average) and `categories`. Fetched 2026-11-29 02:07 UTC, 5,834,533 bytes, sha256 `6b798cf3f9162a3c55fad5ffcee3736acb2600433a647c780df90be3ca12e539`; it lists 3,944 names for the Material Symbols families and older entries for the classic Material Icons families. `icons/sets/make_material_tags.py` reduces it to `icons/sets/material-symbols-tags.json` (1,457,943 bytes, one icon per line, pinned by sha256 in the recipe): for each of the 4,118 icons the pack ships, the Material Symbols entry's tags and categories (3,895 icons), else the classic entry of the same name, tags only, since its categories are another vocabulary (113), else nothing (110). Tags are kept as the words search can use: search splits every tag into folded words, so each word is kept once (the shortest spelling of its folded form), words of the icon's own name and the stopwords are dropped, and a phrase adds only its words. Search results are the same as with the full tag lists (checked on 122 queries, the benchmark's 100 among them, top 20 each: identical ids, tiers and missed words); only a query of a stopword alone (`symbol`) would differ. The `styled` reader adds them as `t` and `c`, and the build stops if the file names an icon the source does not have. The licence reading is in icon-sets.md.
+
+**Measured** (Python 3.13, this Mac): loading and validating a pack with every SVG checked takes 69 ms (Lucide) to 3.5 s (Bioicons, large SVGs); preparing the index 8 to 137 ms (Material Symbols, with tags); 100 queries 67 to 593 ms in all (Material Symbols), slowest single query 22 ms (Material Symbols).
 
 ## The pack
 
@@ -115,7 +119,7 @@ An entry:
 
 Lists hold at most 64 strings of at most 200 characters; the validator refuses unknown keys, unsorted or duplicate ids, a licence key not in `lic`, an `l` equal to the default, a `v` equal to `vd`, and a `b` that is not two positive numbers. A style whose viewBox differs from the icon's first style is dropped from that icon and reported (none so far).
 
-**Budget.** The component's linear memory is capped at 64 MiB per instance. The design target is at most 1 MiB of JSON for 6,000 icons (about 175 bytes per icon); the hard cap is 4 MiB, which the builder and the validator enforce. The validator warns above the target: Bioicons (197 bytes per icon, mostly the upstream path `p` and the display name) and Reactome (212, gene synonyms and display names) are over it, and both are well under 0.6 MiB in all.
+**Budget.** The component's linear memory is capped at 64 MiB per instance. The design target is at most 1 MiB of JSON for 6,000 icons (about 175 bytes per icon); the hard cap is 4 MiB, which the builder and the validator enforce. The validator warns above the target: Bioicons (197 bytes per icon, mostly the upstream path `p` and the display name), Reactome (212, gene synonyms and display names) and Material Symbols (358, Google's tags: about 300 bytes per icon after the reduction below) are over it; the largest, Material Symbols, is 1.41 MiB.
 
 ### Licences and credit
 
@@ -152,43 +156,51 @@ Each set's layout has a reader in `icons/readers.py`; everything after it (exclu
 | `catalog` | Health Icons, Tabler | one JSON catalogue (a list, or an object of entries) with id, title, tags and category; SVGs per style; tag prefixes dropped (`dhis2:`) |
 | `reactome` | Reactome | `icons/R-ICO-<n>.svg` with `icons/R-ICO-<n>.xml`: name, description, categories, synonyms, designer (credited) |
 | `phosphor` | Phosphor | `assets/<weight>/<name>[-<weight>].svg` and `src/icons.ts` read as text: name, alias, tags (`*new*` dropped), categories |
-| `styled` | Material Symbols | one path pattern per style, names only |
+| `styled` | Material Symbols | one path pattern per style; tags and categories by name from an optional tags file the recipe pins by sha256 (`icons/sets/material-symbols-tags.json`) |
 
 ## How a pack reaches the plugin
 
-Facts from the host's code, `crates/chimaera-server/src/plugins/{platform,toolchain,capabilities,runtime,hostfns}.rs` at chimaera commit ba9fdc84: a plugin's `plugin.toml` declares side downloads as `[[tools]]`, at most 8 per plugin, each with a non-empty `programs` list, optional `setup` steps, and one `[[tools.artifacts]]` per platform (`linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-aarch64`; no "any") with an https `url` that names no moving release, a `sha256` checked while the download streams, a `size` cap (at most 2 GiB) and an `unpack` kind. The trusted unpacker extracts into a fresh folder under `<data dir>/tools/<plugin>/<tool>/<version>/` behind an atomic `current` link, refusing absolute paths, `..`, hard links, devices and FIFOs, stopping at 4 GiB or 200,000 entries. Tools install only on the user's click; `tool_state(tool)` reports `installed {version, bytes}`, `current`, `installing` and `progress`, not the folder's path. Every artifact adds a `download` atom to the plugin's capability set, whose digest a user's trust answer covers. The wasm component cannot read a tool's folder: it reads workspace files, its own output folder (`output_read`, at most 8 MiB per call), and starts jobs of declared programs.
+Plugin API 0.6 (chimaera commit f798a2ad, expected in v0.79.0) has data packs: a `[[tools]]` entry with `kind = "data"` holds `[[tools.packs]]`, each an archive the host downloads on the person's click, checks against the sha256 in the manifest while it streams, unpacks into the plugin's own folder and never runs. The component reads a pack through one bounded import, `tool_read(tool, pack, path, offset, cap)`: at most 8 MiB a call, 600 reads a minute, paths plain and relative inside that one pack, no link followed, and only a copy that is the one the manifest names. The host's limits (16 packs a plugin; unpacked, 512 MiB, 65,536 entries and 16 MiB a file) hold all seven packs: the largest unpacked is Bioicons at 224 MiB, the most files Material Symbols at 24,711.
 
-**The route: a host addition for data-only downloads.** A pack is delivered as a data-only download: a `[[tools]]` entry with no programs and one platform-independent artifact, sha256-pinned in the manifest like any other, plus a bounded `tool_read(tool, path, offset, cap)` in the host API, confined to the tool's installed folder with the unpacker's path rules. The plugin then reads `index.json` and the SVGs it inserts directly, and nothing in a pack ever runs.
+This is the route this document asked the host for; the request went to the session working on the plugin API on 2026-11-28 and landed the same day. A reader script inside each pack, run as a job, was the alternative and was rejected: it would make a data pack a program the daemon runs. The validator still refuses a pack with an executable file or anything outside `pack.json`, `index.json`, `LICENSES/` and `svg/`.
 
-A reader script inside each pack, declared as the tool's program and run as a job to copy files into the plugin's output folder, was considered and rejected: it would make a data pack a program the daemon runs, add "runs programs" lines to the card for something that only holds SVGs, and widen what a compromised pack could do. The builder no longer has that option, and the validator refuses a pack with an executable file or anything outside `pack.json`, `index.json`, `LICENSES/` and `svg/`.
-
-Until the host has this, packs are built, verified and documented but **not wired into the plugin**, and `plugin.toml` is unchanged. The request was passed to the session working on the host's plugin API on 2026-11-28. The pack format does not depend on how it is delivered.
-
-Open design questions for the host addition:
-
-- Which capability atom a data download is (still `download`, or a new kind) and what tier it implies; this plugin is privileged already through its programs, but a data-only plugin would not be.
-- Each pack version changes the capability digest, so every pack update is a plugin release and a trust prompt for every user.
-- Read bounds: `tool_read` per-call cap (8 MiB like `output_read`), total per call sequence, and whether the index may be read whole in one call (every index here is under 0.8 MiB).
-- Path confinement: no `..`, no absolute paths, no link followed outside the tool's `current` folder, and reads only of a version that finished installing.
-- The limit of 8 tools per plugin against seven planned packs leaves one slot.
-
-The builder prints the shape the host addition would take, which today's host does not accept:
+`plugin.toml` declares one data tool, `icons`, with the seven packs. The builder prints each pack's entry:
 
 ```toml
-# Proposed shape for the host's planned data-only tools; today's host does not accept it.
-[[tools]]
-id = "icons-lucide"
-name = "Lucide icons"
+# One pack of the data tool `icons` in plugin.toml (plugin API 0.6).
+[[tools.packs]]
+id = "lucide"
+name = "Lucide"
 version = "1.83.0"
-home = "https://lucide.dev"
-
-[[tools.artifacts]]
 platform = "any"
 url = "https://github.com/martinappberg/chimaera-plugin-pptx/releases/download/icons-lucide-1.83.0/pptx-icons-lucide-1.83.0.zip"
 sha256 = "bd04d578fe25d62f1560e866bdf850424dbf1bc91f1b098a60ef15cf59347772"
 size = 786022
 unpack = "zip"
 ```
+
+What follows from the host's rules:
+
+- **Each pack is one capability, sha256 included.** A new version of any pack is a plugin release that asks every user for trust again. Seven packs are seven lines on the plugin's card, each with its own Install.
+- **One release per pack**, tagged `icons-<set>-<version>`, so a pack's URL never moves. The plugin's release workflow runs on `v*` tags only, so these tags start nothing.
+- **Only a person installs.** An agent that searches with no pack installed is told which packs exist and that the person installs them from the plugin's card; it cannot fetch one.
+- **The plugin needs chimaera 0.79.0 or later** (`[requires]` in the manifest), where 0.6 ships.
+
+### Publishing
+
+The packs are **not published**. The seven archives, their `SHA256SUMS` and a `RELEASE.md` with one `gh release create` command per pack and the licence texts each carries are prepared outside git (`chimaera-pptx-harness/icon-packs/` beside the repository). They are byte for byte what `plugin.toml` pins, so the manifest needs no change when they are uploaded; until then Install fails for every pack with a 404. Publishing is the maintainer's step: the archives redistribute third-party work under its own licences ([icon-sets.md](icon-sets.md)).
+
+## In the plugin
+
+`crates/icons` (`deck-icons`) is the pack reader, the search (a port of `icons/search.py`, held to the 53 vectors), the credit line and the contact sheet; `src/icons.rs` is the two things an agent sees.
+
+**`deck_icons {query, set?, limit?}`** reads `pack.json` and `index.json` of every installed pack (or the one named), searches them together, and answers with at most 24 icons (12 unless asked): one line each with the number on the contact sheet, the reference to insert it by (`set/id`), its styles when it has more than one (`add_icon` takes one as `style`), its name, the licence, and the credit line when the licence asks for one. The contact sheet is one PNG of numbered thumbnails drawn in the component from the icons' own SVGs, written to the plugin's output folder (the newest 24 sheets are kept). Hits from several packs are ranked by the same comparator as within a pack; a full tie between icons of two packs goes to the set id earlier in byte order (`bioicons` before `lucide`), then the icon id. On a live daemon with all seven packs installed a search took 260 to 280 ms, 30 ms with one pack named; the indexes are read and prepared on every call, with no cache between calls.
+
+**`add_icon {slide, icon, box, color?, style?, name?}`** in `deck_edit` reads the icon's SVG from its pack and places it through the SVG converter ([svg-to-shapes.md](svg-to-shapes.md)): native shapes in the theme's text colour (`tx1`) unless `color` names another theme colour or a hex colour, for an icon drawn in `currentColor` or in one colour; an icon in several colours keeps them. When the rule keeps an icon a picture (a Bioicons or Reactome illustration with an effect shapes cannot draw, or over 800 objects), it goes in as an SVG picture with a 1,024-pixel PNG fallback drawn in the component, and the answer says why in one line.
+
+**Credit.** Every placed icon carries `Icon <set>/<id>: <name>` in its alternative text, with the credit line after it when the licence asks for one, so `deck_read` lists it as `icon:<set>/<id>` and a later reader can tell where a drawing came from. When the licence asks for credit, the credit line is also appended to the slide's notes, once per distinct line. Which licences ask is the recipes' `attribution` flag: CC BY and CC BY-SA do; MIT, ISC and Apache-2.0 are flagged too, because their notices travel "in all copies" and this document does not settle whether a slide is a copy; CC0 is not.
+
+**Tests without a pack.** The crate's tests read the fixture pack unpacked in `crates/icons/tests/data/fixture/` (25 icons drawn for the tests), which `icons/tests/rust_fixture.py` builds and a Python test keeps equal to the builder's output. The eval harness seeds real packs into its isolated daemon's data folder (`run.mjs --packs`), checking each archive's sha256 against the manifest, because the host downloads over https only and the packs have no public URL yet.
 
 ## Search
 
@@ -216,12 +228,15 @@ Each hit lists its `styles`, default first, so the insert tool uses the set's de
 
 ## Open
 
-- The plugin side: reading packs through the host addition, caching the prepared index, the insert tool (SVG paths to DrawingML), and how credit lines reach the slide or its notes.
-- Material Symbols has no tags: Google Fonts' icon metadata (tags, categories) is not in the repository and was not fetched; search finds Material icons by name only.
+- `deck_icons` has no filter by licence (the Python search has `licences=`); an agent sees each icon's licence and chooses.
+- Every search reads and prepares the indexes again (about 270 ms for all seven packs); the component keeps nothing between calls.
+- Material Symbols' tags come from Google Fonts' metadata fetched on 2026-11-29 (UTC), a month after the pinned commit; 151 of 4,118 icons still have no tags (110 have no entry in today's metadata, 41 only tags that repeat their name). The endpoint states no licence of its own; the tags are taken under the repository's Apache-2.0 reading (icon-sets.md). A refetch changes the tags file's sha256 and so the pack version.
+- Material Symbols' index (358 bytes per icon) is twice the design target. Keeping only the rarer tag words per icon would bring it under, at the cost of common words like `arrow` or `chart` on icons whose name lacks them; not done.
+- Among icons that match a query only by tag, search ranks by id length, so in a large tagged set the most specific icon can come late (`virus`: `coronavirus` eleventh). A better tie-break would change the search vectors and both implementations.
 - The marks excluded after review (Bioicons logo elements, Tabler `mickey`, Phosphor `lego`, Material Symbols' platform and product names) wait for a person to decide whether any comes back; Material's `reg_logo_ift` is kept because its drawing could not be tied to a company.
 - Licences read inside files are compared by a small table of known licence URLs; an unrecognised URL would be reported and kept (none occurred).
 - Bioicons' 24 drawings of named commercial instruments and the UNECE GHS pictograms are kept as icon-sets.md says, without the visual review it asks for; no icon was looked at one by one.
 - GitHub archive bytes (Bioicons, Health Icons, Reactome, Phosphor) are pinned by the sha256 downloaded on 2026-11-28; GitHub does not promise that a regenerated archive keeps the same bytes, so a later rebuild may need a re-pin after checking the content.
 - Reactome's `<skip>true</skip>` (314 icons) is not documented; those icons are in the pack, as they are in the 2,571 the icon library counts.
-- `state_changes` and `share_alike` are recorded; what the plugin does with them when an agent recolours an icon is not decided.
-- Packs are not published: no release or asset exists yet.
+- `state_changes` and `share_alike` are recorded. The credit line of a CC BY icon already says "modified: recoloured and converted to shapes"; nothing stops or warns when a share-alike icon goes into a deck.
+- Packs are not published (above), so no download through the host has been exercised: packs were put in place on disk for every live run.

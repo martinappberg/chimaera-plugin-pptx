@@ -1,6 +1,117 @@
 # SVG on a slide: native shapes or a picture
 
-Groundwork for stage A5 (icons and drawn figures as real PowerPoint shapes). Nothing here writes into a deck from the plugin yet: this is the measurement, the converter patches, and the rule the later insert tool applies. Measured on 2026-11-28 with LibreOffice 26.8.2, resvg 0.47 and PowerPoint for Mac 16.115.2.
+How an SVG gets onto a slide: as native PowerPoint shapes when nothing visible is lost, otherwise as a picture. The first part is what the plugin ships (a converter in Rust, inside the component, behind `deck_edit`'s `add_picture {as: "shapes"}` and `add_icon`). The rest is the groundwork it stands on: the measurement, the patches to the Python converter that is now its oracle, and the rule both obey. Measured on 2026-11-28 with LibreOffice 26.8.2, resvg 0.47 and PowerPoint for Mac 16.115.2.
+
+## The converter the plugin ships
+
+`crates/svgshape` (`deck-svgshape`) turns one SVG into one group for a slide's shape tree: rectangles, ovals and lines kept as such, freeforms for everything else, live text boxes, pictures for embedded images. It returns the same report the rule reads (made, dropped, approximated), so `svg/choose.py` and its Rust port (`crates/svgshape/src/choose.rs`, held to `svg/tests/choose_vectors.json`) are one rule.
+
+**Why Rust inside the component, and not the measured Python converter.** Three ways were open:
+
+| Way | What it costs |
+|---|---|
+| Run the patched Python converter as a program | Needs Python with lxml, numpy and python-pptx where the daemon runs: a cluster login node or a bare machine often has none. A new declared program changes the plugin's capabilities, so every user is asked for trust again. It writes a new deck, where the edit tool splices into the deck a person may have open. |
+| Port the Python converter line by line to Rust | 3,456 lines, a third of them an SVG reader (CSS, inheritance, units, `use`, path data) and a polygon boolean written for this one use. |
+| Rust on an SVG library, the Python converter as the oracle | The reading is `usvg` (the library under resvg, the harness's own reference renderer): CSS, inheritance, units, transforms, `use`, markers and paint servers arrive resolved. Polygon booleans are `i_overlay`. What is left to write is what this document is about: which PowerPoint form each thing takes, and counting what has none. |
+
+The third was taken. Evidence: the built component is 11.0 MB with the converter, its rasteriser and the icon search (8.8 MB without them; the cap is 16 MiB), a probe component holding only the converter and rasteriser is 2.2 MB; the converter needs nothing on the host; it converts all 48,188 SVGs of the seven icon packs without a panic, the slowest in 137 ms; and on the test set it decides as the Python converter does, file for file (below).
+
+**What reading through a library costs, and how it is paid.** `usvg` hands back a clean tree: it does not say what it left out, forgets what an element was called, and resolves `currentColor` before anyone can ask. So a pass over the source runs first (`prep.rs`): it refuses input over the limits before any expensive work, counts what the library will drop without a word (`foreignObject`, elements it does not know, a picture that is not PNG, JPEG or GIF bytes in a data URI, `var()`, `@media` and `@import` rules, `non-scaling-stroke`), gives every drawable element an id so a node in the tree can be traced back to its label, title or id, and gives the root a marker colour so a paint that was `currentColor` is known again. Text is kept as text by laying it out with a font that has no drawn glyphs (`assets/blank.ttf`, 828 bytes, made by `assets/make_blank_font.py`).
+
+**Bounds on hostile input** (`Limits`): 8 MiB of SVG, 400,000 XML nodes, nesting 128 deep, 200,000 elements once every `use` is expanded and every marker is copied onto its path's vertices (counted before anything is expanded, so a `use` bomb costs a few milliseconds), 5,000 objects, 40,000 points a path and 150,000 a figure (a path is refused by its segment count before it is flattened, and flattening, clipping and stroke outlines stop at a point budget), 20,000 points per polygon boolean and 400,000 per figure, 20,000 separately placed runs in one text, 16 MiB a picture. No files are read and no nested SVG is loaded. Every number written is a whole number inside its DrawingML range, checked again by the tests on every output; a number that is not finite drops its object and is counted. `tests/bounded.rs` holds three hostile inputs to a peak of 48 MiB with its own allocator (they took 68 to 466 MiB before the bounds were set where they are).
+
+**What it does that the Python converter does not.** A dashed stroke crossed by a clip is cut exactly (dashes first, then the outline); a stroke under an uneven scale is drawn as its outline instead of with one width; a fill and stroke under one opacity are cut apart so the stroke does not show the fill through it; group opacity over shapes that do not overlap is exact and not counted; a path with markers stays one group with its arrowheads.
+
+### Against the oracle, in LibreOffice and in real PowerPoint
+
+`svg/rust/svg2pptx_native.py` puts the Rust converter behind the interface `svg/measure.py` drives, so both converters make the same deck from the same 39 files and are scored against the same resvg render. "Graphics differ" as defined below; the PowerPoint column is the Rust converter's deck exported by PowerPoint itself.
+
+| File | Objects | Dropped, counted | Visible approximations | Graphics differ (%) | In PowerPoint, after (%) | Label offset in PowerPoint (px: x, y) | Rule |
+|---|---|---|---|---|---|---|---|
+| icons: 20 Lucide | 1 to 11 | 0 → 0 | 0 → 0 | 0 to 0.89 → 0 to 0.88 | 0 to 0.88 | no text | shapes → shapes |
+| control/labels | 6 | 0 → 0 | 0 → 0 | 0.08 → 0.08 | 0 | 0, -2 | shapes → shapes |
+| control/rects | 5 | 0 → 0 | 0 → 0 | 0 → 0 | 0 | no text | shapes → shapes |
+| icons-filled/cell | 8 | 0 → 0 | 0 → 0 | 0 → 0 | 0 | no text | shapes → shapes |
+| icons-filled/flask | 6 | 0 → 0 | 0 → 0 | 0.01 → 0.01 | 0 | no text | shapes → shapes |
+| icons-filled/mitochondrion | 3 | 0 → 0 | 0 → 0 | 0 → 0 | 0 | no text | shapes → shapes |
+| icons-filled/mouse | 7 | 0 → 0 | 0 → 0 | 0 → 0 | 0 | no text | shapes → shapes |
+| icons-filled/petri-dish | 9 | 0 → 0 | 0 → 0 | 0 → 0 | 0 | no text | shapes → shapes |
+| plots/grouped-bars | 123 | 0 → 0 | 0 → 0 | 3.48 → 4.12 | 2.49 | 0, 0 | shapes → shapes |
+| plots/heatmap | 113 | 0 → 0 | 0 → 0 | 2.22 → 1.26 | 1.28 | 0, 0 | shapes → shapes |
+| plots/kaplan-meier | 72 | 0 → 0 | 0 → 0 | 2.82 → 1.76 | 2.94 | 0, 0 | shapes → shapes |
+| plots/two-panel | 128 → 129 | 0 → 0 | 0 → 0 | 18.64 → 18.41 | 15.06 | -1, 0 | shapes → shapes |
+| plots/volcano | 1547 | 0 → 0 | 3 → 0 | 11.69 → 12.09 | 10.46 | 0, 0 | picture → picture |
+| schematics/clips | 55 | 1 → 1 | 0 → 0 | 23.51 → 23.51 | 23.5 | 0, -1 | picture → picture |
+| schematics/gradients-effects | 37 | 3 → 3 | 6 → 4 | 19.26 → 15.95 | 12.22 | 0, 0 | picture → picture |
+| schematics/illustrated-cell | 192 | 1 → 1 | 18 → 19 | 15.45 → 15.97 | 10.4 | 0, -1 | picture → picture |
+| schematics/markers | 60 | 0 → 0 | 0 → 0 | 0.34 → 0.36 | 0.02 | 0, 0 | shapes → shapes |
+| schematics/pathway | 82 | 0 → 0 | 0 → 0 | 0.23 → 0.26 | 0.03 | 0, -1 | shapes → shapes |
+| upstream-engine/bio-motors-trees | 1123 | 2 → 1 | 0 → 0 | 0.96 → 0.98 | 1.24 | 0, 0 | picture → picture |
+| upstream-engine/demo | 223 | 3 → 3 | 0 → 0 | 9.08 → 9.16 | 10.01 | 1, 0 | picture → picture |
+
+Each `a → b` is the Python converter, then the Rust one. The label offset is how far PowerPoint's text sits from the SVG's, in pixels of a 1,600-pixel-wide slide.
+
+The rule's answer is the same for all 39 files: 33 as shapes, 6 as pictures, for the same reasons (the Python converter counts `mask dropped` twice for the one mask in `bio-motors-trees`; `volcano` is over the cap in both and has no other reason in Rust, which cuts its dashed strokes exactly). The harness's independent column is the same in both, entry for entry.
+
+### Gradients: which box, and what shape
+
+Two probe decks with hard-edged gradient stops (`svg/make_gradient_probes.py`) were drawn by LibreOffice and exported by PowerPoint ([img/shapes-gradient-box-probes.png](img/shapes-gradient-box-probes.png)):
+
+- **A radial gradient is a circle.** Both draw `path="circle"` as a true circle that reaches the farthest corner of a box, whatever the box's shape. Neither stretches it with the box. The Python converter assumes PowerPoint does, and so calls a gradient exact when it is a circle in fractions of the box: on a box that is not square that is an ellipse on the slide, which neither program draws.
+- **The box differs for a freeform.** LibreOffice lays a gradient, linear or radial, over the shape's frame. PowerPoint lays it over the box of what the path draws: the curve itself, not its handles, and not a mark with no area. A stadium whose handles reach past its curve had its colour bands 0.14 inch apart in the two programs when its frame was the box of all its points, which is how the Python converter (and python-pptx's freeform builder) writes one.
+- **A frame set to the drawn curve's box agrees in both**, with the handles outside the path's own box (points below zero or past its width), which both programs read without complaint. So does a larger frame held open by two corner marks one EMU across.
+
+So the Rust converter gives every freeform the box of its drawn curve as its frame; writes a gradient that is a circle on the slide exactly in any box (stops placed by real distances to the far corner); gives a shape whose radial gradient is centred outside it a frame that holds the centre, held open by two corner marks; and counts a gradient that is an ellipse on the slide as approximated, which keeps the figure a picture.
+
+### All seven icon packs
+
+Every SVG of every pack, converted with `svgshape survey` (a one-inch frame, tinted `tx1`):
+
+| Pack | SVG files | Native shapes | Kept as pictures, and the main reasons |
+|---|---|---|---|
+| Lucide | 2,121 | 2,121 | |
+| Tabler | 6,113 | 6,113 | |
+| Phosphor | 8,580 | 8,580 | |
+| Material Symbols | 24,708 | 24,708 | |
+| Health Icons | 1,530 | 1,530 | |
+| Reactome | 2,567 | 2,127 (83%) | 440: an elliptical gradient 301, a mask that is a real fade 97, group opacity over overlapping shapes |
+| Bioicons | 2,569 | 2,208 (86%) | 361: over 800 objects 161, an elliptical gradient 89, text crossing the figure's edge 46, group opacity over overlapping shapes |
+
+Every icon of the five interface sets takes the theme's colour: they draw in `currentColor` or in one colour. A sample of 108 of them was also drawn and scored:
+
+| Pack | Sampled | Native | LibreOffice (%): median / 90th / worst | PowerPoint (%): median / 90th / worst | Kept as pictures because |
+|---|---|---|---|---|---|
+| Bioicons | 40 | 35 | 1.12 / 5.24 / 10.08 | 1.14 / 5.22 / 9.18 | 2 over the cap, 1 group opacity over overlapping shapes, 1 elliptical gradient, 1 gradient centred outside its shape |
+| Reactome | 30 | 25 | 0.06 / 0.77 / 3.03 | 0.02 / 0.29 / 0.97 | 2 a mask that is a real fade, 2 elliptical gradients, 1 group opacity over overlapping shapes |
+| Health Icons | 12 | 12 | 0 / 0 / 0 | 0 / 0 / 0 | |
+| Material Symbols | 12 | 12 | 0 / 0 / 0 | 0 / 0 / 0 | |
+| Tabler | 12 | 12 | 0 / 0.35 / 0.63 | 0 / 0.35 / 0.63 | |
+| Phosphor | 2 | 2 | 0 / 0 / 0 | 0 / 0 / 0 | |
+
+The scores are of the icons placed as shapes. Before a freeform's frame was set to its drawn curve, Reactome's worst in PowerPoint was 9.08% (`intron-lariat`, a linear gradient on a shape whose handles overhang); it is 0.08% now. Bioicons' two worst (`membrane-2d-bluered`, a banded gradient behind sixty outlined lipids, and `arrow-zigzag-up`) were looked at beside the original and are not told apart by eye at slide size; what the score counts there was not traced further.
+
+### In real PowerPoint, by hand of a script
+
+`svg/powerpoint_check.py` opens a deck with `open -g -a`, counts it as open only when PowerPoint lists it and its owner file is there, stops at any window that is not a presentation (a repair prompt), and never clicks.
+
+- **No repair prompt.** Every deck opened in about a second: the 39-figure deck (which holds the 1,551- and 1,123-object slides), decks written through `deck_edit`'s own package path (a figure as shapes, a figure with an embedded picture, icons as shapes, an icon kept as an SVG picture with the PNG drawn in the component, an icon with its credit in the notes), and the deck a live daemon wrote.
+- **Shapes ungroup and recolour, a part animates.** On six decks the script ungrouped the figure, set one shape's fill, added an Appear effect to it and saved in place; the saved file has the shapes at the top level, the new fill, and the effect's target is the part's id.
+- **PowerPoint saved the 39-figure deck** after ungrouping and recolouring a plot's 129 shapes: it serialised every slide without complaint.
+
+### The cap, measured: 800 objects
+
+Figures of 100 to 1,200 objects (curvy stroked blobs, ovals, rounded rectangles and labels in named groups of ten), converted and timed in PowerPoint by script:
+
+| Objects | Open (s) | Move the group (s) | Effect on the group (s) | Ungroup everything (s) | Recolour every shape (s) | Move every shape (s) | Save (s) |
+|---|---|---|---|---|---|---|---|
+| 100 | 1.2 | 0.25 | 0.14 | 1.1 | 1.0 | 1.6 | 0.34 |
+| 300 | 0.7 | 0.23 | 0.14 | 2.9 | 2.4 | 4.4 | 0.25 |
+| 400 | 0.5 | 0.21 | 0.14 | 3.8 | 2.9 | 5.7 | 0.22 |
+| 500 | 0.4 | 0.24 | 0.14 | 4.9 | 3.7 | 7.1 | 0.29 |
+| 800 | 0.6 | 0.30 | 0.15 | 8.6 | 6.6 | 12.8 | 0.48 |
+| 1,200 | 0.7 | 0.30 | 0.16 | 15.3 | 15.3 | 22.4 | 0.35 |
+
+Opening, saving and anything done to the whole group cost the same at every size. Work on each shape costs about 10 ms a shape (7 to 8 for a recolour) up to 800 objects and then more per shape: 12.7 ms a recolour at 1,200. So the cap is 800, the largest size measured before each shape starts to cost more, and no longer the plan's 400. What the script cannot time is a person's hand on the mouse; scripted moves and recolours are the stand-in. For an agent the cap was about its shape list: `deck_read` now sums up a group of more than 24 objects (its direct parts with counts, `group` to list one whole), so a placed figure does not push the slide's other shapes off the list.
 
 ## In short
 
@@ -105,16 +216,16 @@ c = choose({"stats": {...}, "warn": {...}, "approx": {...}})   # what build_slid
 c.mode      # "shapes" or "picture"
 c.reason    # "shapes: 57 shapes, 54 live text boxes, 2 pictures, nothing dropped"
             # "picture: native shapes would drop glow filter (blur + merge) dropped x2, mask dropped"
-            # "picture: 1,547 objects is over the 400 a slide stays easy to edit with"
+            # "picture: 1,547 objects is over the 800 a slide stays easy to edit with"
 ```
 
-Native shapes only when (1) the converter dropped nothing, (2) every approximation it made is on a short list of ones nobody sees, and (3) it made at least one object and no more than the cap. Otherwise the SVG is kept as a picture (`asvg:svgBlip` beside a PNG fallback). Asking for shapes never forces a lossy conversion; asking for a picture always gets one (plots default to a picture in the plan); a report that carries an error is a picture.
+Native shapes only when (1) the converter dropped nothing, (2) every approximation it made is on a short list of ones nobody sees, and (3) it made at least one object and no more than the cap (800). Otherwise the SVG is kept as a picture (`asvg:svgBlip` beside a PNG fallback). Asking for shapes never forces a lossy conversion; asking for a picture always gets one (plots default to a picture in the plan); a report that carries an error is a picture.
 
 The list in (2) is an allowlist of one (`SMALL_APPROX`: a dash pattern's phase). Every other approximation stops native shapes, including one the rule has never heard of, so a converter that learns a new shortcut cannot slip it past the rule. This is deliberately strict: group opacity pushed down to children, or a rounded rectangle with elliptic corners, sends a figure to a picture although it often looks the same. Loosening it is a later choice with examples in hand.
 
 **The rule is only as good as the converter's counting.** It reads the report and nothing else. On the unpatched upstream converter it says "shapes: nothing dropped" for all 20 Lucide icons, which are in fact drawn as black blobs, because upstream counts nothing there. The patches close every silent loss found so far: on this test set the harness's independent column is empty after them (apart from its two reading artefacts), and the review of this work found further ones (colour names drawn black, filter primitives beside a shadow, coordinates out of range, a crash on CSS custom properties) that patches 0009 to 0011 now count. That is evidence, not proof, that nothing else is dropped silently. So the rule ships with the patched converter or not at all, and a later insert tool should keep the harness's independent check as a test on the converter it bundles.
 
-**The cap: 400 objects** (shapes, text boxes and pictures; groups are not counted). On the test set, icons make 1 to 11 objects, flat schematics 37 to 82, plots 72 to 128, a shaded illustration 192 to 223, and two files are over 1,000 (a 1,500-point scatter, a dense figure from upstream's engine). PowerPoint opens and exports both, so the cap is about what stays pleasant to select, edit and animate, not about what PowerPoint can load. Nothing in the set lies between 223 and 1,123, so 400 is a choice inside that gap, taken from the plan's figure: it has not been tuned by editing figures of 300 to 800 shapes in PowerPoint.
+**The cap: 800 objects** (shapes, text boxes and pictures; groups are not counted), measured: see "The cap, measured" above. On the test set, icons make 1 to 11 objects, flat schematics 37 to 82, plots 72 to 128, a shaded illustration 192 to 223, and two files are over 1,000 (a 1,500-point scatter, a dense figure from upstream's engine).
 
 ## SVG as a picture
 
@@ -192,12 +303,14 @@ python svg/tables.py testset --before /tmp/svgm/before --after /tmp/svgm/after -
 
 ## Not verified
 
-- In PowerPoint the patched decks were checked through its PDF export and the harness's numbers, plus a look at the plots, two gradient sheets and the icons that scored worst. Text outlines and halos, flipped pictures and the radial gradient mapping were not each inspected by eye, and nothing was edited by hand in PowerPoint (ungrouping, recolouring, animating a part).
+- In PowerPoint the decks were checked through its PDF export and the harness's numbers, by ungrouping, recolouring and animating through its scripting (above), and by a look at the plots, the gradient probes and the icons that scored worst. Text outlines and halos and flipped pictures were not each inspected by eye, and no person edited a converted figure by hand.
 - What resvg takes for truth where renderers differ: a fragment written with percent-encoding (`url(#my%20grad)`) is resolved by the converter, as browsers do, and not by resvg, so such an icon scores as different although it is drawn as a browser draws it.
 - Very large paths: one object of more than 20,000 points, or a figure needing more than 100,000 in cuts, is left uncut and counted, so it becomes a picture; the budget keeps the slowest measured object under 3 s and was not tuned further.
 - Whether other out-of-range values also hang PowerPoint. One was found (negative line spacing); patch 0011 keeps every value it writes inside its DrawingML range, but only that one was tried in PowerPoint.
 - PowerPoint for Windows and PowerPoint on the web, for both the SVG picture and the converted shapes. PowerPoint's editing view as distinct from the slide show. "Convert to Shape" on an SVG picture.
 - Chimaera's own viewer on any of these decks.
-- The cap of 400 (see above).
+- The Rust converter against the Python one on anything but the 39-file test set and the 108 sampled icons; the 48,188 pack SVGs were converted and their reports read, not each rendered.
+- CSS `var()`: the Python converter resolves custom properties, the Rust one counts them as dropped, so such an SVG stays a picture (which PowerPoint's own SVG renderer draws black: see the list above).
+- The cap of 800 comes from scripted timings (above); nobody dragged an 800-shape figure by hand.
 - The test schematics were written for this measurement by the same session that wrote the patches. The pack icons are the independent check: the first eleven patches were not written against them, and the last seven were written from a sample of 108, so the other 18,000 icons in the packs are the untested ones.
 - Exporting from PowerPoint into a folder it has not been given access to raises a "Grant File Access" prompt and blocks it until someone answers; scripted checks must export into a folder that has already worked.

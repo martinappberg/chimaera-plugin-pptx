@@ -2,7 +2,7 @@
   "recipe": 1,
   "set": "material-symbols",
   "name": "Material Symbols",
-  "version": "2026.10.23-10ecc14",
+  "version": "2026.10.23-10ecc14.2",
   "home": "https://fonts.google.com/icons",
   "built": "2026-11-28",
   "upstream": {
@@ -14,6 +14,10 @@
   },
   "layout": {
     "reader": "styled",
+    "tags": {
+      "file": "material-symbols-tags.json",
+      "sha256": "b27b9acc956999fab6768a11ef53517c38d8afa10d41fc305513648c68bd83e8"
+    },
     "root": "",
     "base": "",
     "svg_styles": {

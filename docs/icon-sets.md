@@ -62,6 +62,8 @@ Redistribution: allowed. Apache-2.0 conditions for the pack: section 4(a) a copy
 
 Natural route: the repository (static SVGs), so no Google Fonts API terms apply; fetching from the Google Fonts API instead would bring in that API's terms, which were not read.
 
+Tags and categories (read 2026-11-29 UTC): the repository has none, but its update scripts at the pinned commit (`update/update_symbols.py`, `update/update_repo.py`) generate it from Google Fonts' icon metadata, `https://fonts.google.com/metadata/icons?incomplete=1&key=material_symbols`, which carries `tags` and `categories` per icon. That response states no licence and carries no terms. The pack takes its tags under the repository's Apache-2.0, on three facts: the README's licence section covers "these icons and documentation", the metadata is the data the repository is built from, and Google's [Material Symbols guide](https://developers.google.com/fonts/docs/material_symbols) says Material Symbols are available under Apache-2.0. The community npm package `@material-symbols/metadata` (marella, 0.49.0) also republishes this metadata as Apache-2.0. The metadata comes from fonts.google.com, not the Google Fonts API host (fonts.googleapis.com); the Google Fonts API terms page speaks of "this API" without saying whether it covers fonts.google.com. The tags file in the repository records the URL, fetch time, sha256, size and this licence reading.
+
 Credit line for a deck: `Icons: Material Symbols by Google (https://fonts.google.com/icons), Apache License 2.0. Recoloured.`
 
 Conclusion: PACK.
@@ -180,7 +182,7 @@ When the plugin inserts an icon it writes a credit line into the slide's speaker
 - Logo and mark exclusions for Tabler, Phosphor, Health Icons and Bioicons were found by file and author names in the saved trees, not by looking at the drawings; Tabler's `steam` (vapour or the Valve brand) and Health Icons' ICD and LOINC icons are the least certain.
 - Reactome: why the illustrations repository says Apache-2.0 while the License Agreement says CC BY 4.0; this document follows the License Agreement. The SVG archive link on the icon page returned 404 today.
 - Bioicons: the logo exclusion list was built from file and author names, not a review of every icon; `icons.json` lists 2,804 icons against 2,830 in the tree. Whether each third-party contributor had the right to licence what they submitted was not checked.
-- Material Symbols: Google Fonts API terms were not read, because the plan is to use the repository.
+- Material Symbols: the icon metadata the tags come from states no licence; the Apache-2.0 reading above rests on the repository's README and Google's guide, not on a statement about the metadata itself. Whether the Google Fonts API terms reach fonts.google.com/metadata was not settled; the terms page does not say.
 - Whether a slide that contains a recoloured CC BY-SA icon is itself an adaptation is a legal question this document does not settle; that is why BY-SA icons stay out.
 
 ## Downloaded for the packs

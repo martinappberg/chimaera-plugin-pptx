@@ -13,6 +13,7 @@ from pathlib import Path
 
 from icons import build_pack as B
 from icons import pack as P
+from icons import readers as R
 from icons import search as S
 from icons.tests import helpers as H
 
@@ -357,6 +358,120 @@ export const icons = (<const>[
 
 
 class MaterialSymbols(Temp):
+    def checkout(self, names=("add_circle", "biotech")) -> Path:
+        folder = self.tmp / "checkout"
+        for name in names:
+            for style in ("outlined", "rounded", "sharp"):
+                for fill in ("", "_fill1"):
+                    p = folder / f"symbols/web/{name}/materialsymbols{style}/{name}{fill}_24px.svg"
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(svg(960, 960))
+        (folder / "LICENSE").write_bytes(b"Apache")
+        return folder
+
+    def recipe_for(self, folder: Path, tags: dict | None) -> dict:
+        """The committed recipe, re-pinned to the folder, with a made-up tags file (or none)."""
+        r = copy.deepcopy(B.load_recipe(SETS / "material-symbols.json"))
+        digest, size = P.dir_manifest(folder)
+        r["upstream"].update(sha256=digest, size=size)
+        r["exclude"] = []
+        r["layout"].pop("tags", None)
+        if tags is not None:
+            data = json.dumps({"source": {"url": "https://example.org/meta"}, "icons": tags}).encode()
+            (self.tmp / "tags.json").write_bytes(data)
+            # an absolute path, so the recipe's own folder still serves its licence files
+            r["layout"]["tags"] = {"file": str(self.tmp / "tags.json"), "sha256": hashlib.sha256(data).hexdigest()}
+        return r
+
+    def test_tag_words_keep_only_what_search_can_use(self):
+        tags = ["add", "Circles", "plus", "items", "new item", "the", "symbol", "item", "test tube", "tube"]
+        # name words (add, circle), stopwords and repeated folded words go; phrases become their words
+        self.assertEqual(R.tag_words("add_circle", tags), ["item", "new", "plus", "test", "tube"])
+        self.assertEqual(R.tag_words("x", []), [])
+
+    def test_tags_file_gives_tags_and_categories(self):
+        folder = self.checkout()
+        tags = {
+            "biotech": {"t": ["microscope", "Science lab", "biotech", "sciences"], "c": ["Activities"]},
+            "add_circle": {"c": ["UI actions"]},
+        }
+        rep = B.build(self.recipe_for(folder, tags), folder, self.tmp / "out")
+        self.assertEqual(rep["tags_file"], {"file": str(self.tmp / "tags.json"), "tagged": 1, "categorised": 2, "untagged": 1})
+        pack = P.load_pack(rep["path"])
+        by_id = {e["i"]: e for e in pack.index["icons"]}
+        self.assertEqual(by_id["biotech"]["t"], ["lab", "microscope", "science"])
+        self.assertEqual(by_id["biotech"]["c"], ["Activities"])
+        self.assertNotIn("t", by_id["add-circle"])
+        self.assertEqual(by_id["add-circle"]["c"], ["UI actions"])
+        prepared = S.Prepared(pack.index)
+        self.assertEqual(S.search(prepared, "microscope")[0]["id"], "biotech")
+        self.assertEqual(S.search(prepared, "lab")[0]["tier"], S.TAG)
+
+    def test_tags_file_is_pinned_and_must_name_icons_in_the_source(self):
+        folder = self.checkout()
+        r = self.recipe_for(folder, {"biotech": {"t": ["microscope"]}, "gone_icon": {"t": ["x"]}})
+        with self.assertRaisesRegex(P.PackError, "not icons in the source"):
+            B.build(r, folder, self.tmp / "out")
+        r = self.recipe_for(folder, {"biotech": {"t": ["microscope"]}})
+        r["layout"]["tags"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(P.PackError, "the recipe pins"):
+            B.build(r, folder, self.tmp / "out")
+        for bad in ({"biotech": {"t": ["x"] * 65}}, {"biotech": {"t": ["x" * 201]}}, {"biotech": {"z": []}}):
+            r = self.recipe_for(folder, bad)
+            with self.assertRaisesRegex(P.PackError, "tags file"):
+                B.build(r, folder, self.tmp / "out")
+
+    def test_make_material_tags(self):
+        from icons.sets import make_material_tags as M
+
+        folder = self.checkout(("biotech", "add_circle", "old_name", "untagged", "google_home"))
+        sym = ["Material Icons", "Material Icons Outlined"]
+        icons_only = ["Material Symbols Outlined", "Material Symbols Rounded", "Material Symbols Sharp"]
+        meta = {
+            "host": "example.org",
+            "icons": [
+                {"name": "biotech", "unsupported_families": sym, "tags": ["Microscope", "biotech", "lab", "labs"], "categories": ["Activities"]},
+                {"name": "biotech", "unsupported_families": icons_only, "tags": ["older"], "categories": ["content"]},
+                {"name": "add_circle", "unsupported_families": sym, "tags": ["add", "circle"], "categories": ["UI actions"]},
+                {"name": "old_name", "unsupported_families": icons_only, "tags": ["classic word"], "categories": ["action"]},
+                {"name": "google_home", "unsupported_families": sym, "tags": ["speaker"], "categories": ["Home"]},
+                {"name": "not_in_source", "unsupported_families": sym, "tags": ["x"], "categories": ["Text"]},
+            ],
+        }
+        raw = self.tmp / "meta.txt"
+        raw.write_bytes(b")]}'\n" + json.dumps(meta).encode())
+        recipe = json.loads((SETS / "material-symbols.json").read_text())
+        recipe["exclude"] = [{"reason": "mark", "name_prefix": "google_"}]
+        (self.tmp / "recipe.json").write_text(json.dumps(recipe))
+        out = self.tmp / "tags.json"
+        args = [str(raw), "--source", str(folder), "--url", "https://example.org/meta", "--fetched", "2026-01-01T00:00:00Z"]
+        args += ["--recipe", str(self.tmp / "recipe.json"), "--out", str(out)]
+        import contextlib
+        import io
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(M.main(args), 0)
+        first = out.read_bytes()
+        doc = json.loads(first)
+        self.assertEqual(doc["source"]["sha256"], hashlib.sha256(raw.read_bytes()).hexdigest())
+        self.assertEqual(doc["source"]["bytes"], raw.stat().st_size)
+        self.assertEqual(doc["source"]["licence"], "Apache-2.0")
+        self.assertEqual(
+            doc["icons"],
+            {
+                "add_circle": {"c": ["UI actions"]},  # its only tags repeat its name
+                "biotech": {"c": ["Activities"], "t": ["lab", "microscope"]},  # the Symbols entry, not the classic one
+                "old_name": {"t": ["classic", "word"]},  # classic entry: tags only
+            },
+        )
+        self.assertEqual(doc["counts"], {"icons": 4, "symbols_entry": 2, "material_icons_entry": 1, "no_entry": 1, "tagged": 2})
+        with contextlib.redirect_stdout(io.StringIO()):
+            M.main(args)
+        self.assertEqual(out.read_bytes(), first)  # deterministic
+        raw.write_bytes(json.dumps(meta).encode())  # no ")]}'" line
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(M.main(args), 1)
+
     def test_material_symbols_pack_from_a_folder(self):
         folder = self.tmp / "checkout"
         files = {}
@@ -378,6 +493,7 @@ class MaterialSymbols(Temp):
         r["upstream"].update(sha256=digest, size=size)
         r["max_rejected"] = 6
         r["exclude"] = []
+        r["layout"].pop("tags", None)  # names only, as without a tags file
         rep = B.build(r, folder, self.tmp / "out")
         # weights the recipe does not take are in scope, so they are accounted for as refused
         self.assertEqual(len(rep["rejected"]["SVG file outside the set's layout"]), 6)

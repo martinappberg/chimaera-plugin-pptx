@@ -77,7 +77,7 @@ class Chooses(unittest.TestCase):
         self.assertEqual(at.mode, "shapes")
         over = choose(report({"shapes": SHAPE_CAP - 10, "text boxes": 10, "pictures": 1}))
         self.assertEqual(over.mode, "picture")
-        self.assertEqual(over.reason, "picture: 401 objects is over the 400 a slide stays easy to edit with")
+        self.assertEqual(over.reason, "picture: 801 objects is over the 800 a slide stays easy to edit with")
         self.assertEqual(over.lost, ("over the cap",))
 
     def test_a_big_figure_is_written_with_thousands(self):
@@ -129,6 +129,16 @@ class Chooses(unittest.TestCase):
             self.assertIsInstance(c, Choice)
             self.assertNotIn("\n", c.reason.replace("x\ny", "xy"))
 
+
+
+
+class Vectors(unittest.TestCase):
+    def test_the_vectors_the_rust_port_is_held_to_are_what_this_rule_decides(self):
+        from pathlib import Path
+
+        from svg.tests.make_choose_vectors import text
+        on_disk = Path(__file__).with_name("choose_vectors.json").read_text(encoding="utf-8")
+        self.assertEqual(on_disk, text(), "run: python -m svg.tests.make_choose_vectors")
 
 if __name__ == "__main__":
     unittest.main()

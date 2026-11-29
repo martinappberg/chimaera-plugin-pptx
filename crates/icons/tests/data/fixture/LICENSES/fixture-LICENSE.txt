@@ -1,0 +1,12 @@
+Fixture icons for the chimaera-plugin-pptx icon pack tests, drawn for this
+repository. The drawings and their metadata are made up. To the extent
+possible under law, the authors dedicate them to the public domain under
+CC0 1.0 Universal: https://creativecommons.org/publicdomain/zero/1.0/
+
+---
+
+The following fixture icons ask for a courtesy credit line:
+
+dna, alert-triangle, arrow-right
+
+End of list.

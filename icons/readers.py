@@ -16,10 +16,12 @@ ids, licences, the index) is common, in build_pack.py.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import xml.etree.ElementTree as ET
 
 from icons import pack as P
+from icons import search as S
 
 
 def fail(msg: str) -> None:
@@ -524,16 +526,78 @@ class Phosphor(Reader):
         return out
 
 
-class Styled(Reader):
-    """SVGs only, one pattern per style, no metadata beyond the name (Material Symbols).
+def tag_words(name: str, tags: list[str]) -> list[str]:
+    """The words of `tags` a search can use beyond the icon's name, sorted.
 
-    layout: svg_styles ({style: "symbols/web/{name}/materialsymbolsoutlined/{name}_24px.svg"}).
-    The name's underscores read as spaces; search finds icons by name only.
+    Search splits tags into folded words (icons/search.py), so this keeps
+    exactly what search can match: each word once by its folded form (the
+    shortest spelling wins: "pill" over "pills"), none of the name's own words
+    (a name word already matches at a better tier), and no stopwords ("symbol",
+    "icon"). A phrase whose words all survive elsewhere adds nothing.
+    """
+    drop = set(S.words(name.replace("_", " "))) | S.STOP
+    seen: dict[str, str] = {}
+    for tag in tags:
+        if not isinstance(tag, str):
+            continue
+        for raw, folded in zip(S.tokens(tag), S.words(tag)):
+            if folded in drop:
+                continue
+            if folded not in seen or (len(raw), raw) < (len(seen[folded]), seen[folded]):
+                seen[folded] = raw
+    return sorted(set(seen.values()))
+
+
+def load_tags_file(recipe: dict, spec: dict) -> dict[str, dict]:
+    """A recipe's tags file (Material Symbols): {"source": {...}, "icons": {name: {"t": [...], "c": [...]}}}.
+
+    Pinned by sha256 like a licence file, read as JSON only, and checked for
+    shape and the index's list limits before anything uses it.
+    """
+    if not isinstance(spec, dict) or not isinstance(spec.get("file"), str) or not isinstance(spec.get("sha256"), str):
+        fail("layout.tags needs file and sha256")
+    path = (recipe["_dir"] / spec["file"]).resolve()
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        fail(f"tags file {spec['file']}: {e}")
+    got = hashlib.sha256(data).hexdigest()
+    if got != spec["sha256"]:
+        fail(f"tags file {spec['file']}: sha256 {got}, the recipe pins {spec['sha256']}")
+    try:
+        doc = json.loads(data)
+    except (ValueError, RecursionError) as e:
+        fail(f"tags file {spec['file']}: not JSON ({e})")
+    if not isinstance(doc, dict) or not isinstance(doc.get("source"), dict) or not isinstance(doc.get("icons"), dict):
+        fail(f"tags file {spec['file']}: needs a source object and an icons object")
+    for name, e in doc["icons"].items():
+        if not isinstance(e, dict) or set(e) - {"t", "c"}:
+            fail(f"tags file {spec['file']}: {name}: an object with t and c only")
+        for k in ("t", "c"):
+            v = e.get(k, [])
+            if not isinstance(v, list) or len(v) > P.LIST_MAX or not all(
+                isinstance(s, str) and s.strip() and len(s) <= P.TEXT_MAX for s in v
+            ):
+                fail(f"tags file {spec['file']}: {name}.{k}: at most {P.LIST_MAX} strings of at most {P.TEXT_MAX} characters")
+    return doc["icons"]
+
+
+class Styled(Reader):
+    """SVGs only, one pattern per style, metadata from an optional tags file (Material Symbols).
+
+    layout: svg_styles ({style: "symbols/web/{name}/materialsymbolsoutlined/{name}_24px.svg"}),
+    tags ({"file": beside the recipe, "sha256"}: tags and categories by upstream
+    name, made by icons/sets/make_material_tags.py from Google Fonts' metadata).
+    The name's underscores read as spaces. Every name in the tags file must be
+    an icon in the source, so a stale file stops the build.
     """
 
     def __init__(self, recipe: dict):
         super().__init__(recipe)
         self.styles = {s: Pattern(self.root + p) for s, p in recipe["layout"]["svg_styles"].items()}
+        spec = recipe["layout"].get("tags")
+        self.tags = load_tags_file(recipe, spec) if spec is not None else None
+        self.tags_report = None
 
     def want(self, name: str) -> bool:
         return self.in_scope(name) or any(p.match(name) is not None for p in self.styles.values())
@@ -545,8 +609,19 @@ class Styled(Reader):
                 m = pat.match(member)
                 if m is not None:
                     found.setdefault(m["name"], {})[style] = member
+        if self.tags is not None:
+            stale = sorted(set(self.tags) - set(found))
+            if stale:
+                fail(f"tags file: {len(stale)} names are not icons in the source: {stale[:5]}")
+            self.tags_report = {
+                "file": self.r["layout"]["tags"]["file"],
+                "tagged": sum(1 for n in found if self.tags.get(n, {}).get("t")),
+                "categorised": sum(1 for n in found if self.tags.get(n, {}).get("c")),
+                "untagged": sum(1 for n in found if not self.tags.get(n, {}).get("t")),
+            }
         out = []
         for name in sorted(found):
+            extra = (self.tags or {}).get(name, {})
             out.append(
                 {
                     "name": name,
@@ -554,9 +629,9 @@ class Styled(Reader):
                     "files": found[name],
                     "meta": {
                         "name": None,
-                        "tags": [],
+                        "tags": tag_words(name, extra.get("t", [])),
                         "aliases": [],
-                        "categories": [],
+                        "categories": list(extra.get("c", [])),
                         "licence": None,
                         "author": None,
                         "author_url": None,

@@ -1,0 +1,20 @@
+[package]
+name = "deck-icons"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Icon packs for decks: reading a pack, offline search, credit lines and numbered contact sheets."
+
+[lib]
+name = "deck_icons"
+
+[dependencies]
+# Parses index.json straight into compact structs (no serde_json::Value tree,
+# several times the input's size, for a 4 MiB index in a 64 MiB component), and
+# reads the synonym table in file order, which ranking depends on. serde and its
+# derive are already in the plugin's build through chimaera-plugin-api.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = "0.18"
+deck-svgshape = { path = "../svgshape", features = ["raster"] }
