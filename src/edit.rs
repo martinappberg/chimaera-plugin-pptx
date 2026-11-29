@@ -1875,22 +1875,64 @@ pub fn apply(
 
 // ---- animation operations: thin wrappers over timing_write ----
 
-/// What the timeline writer needs to know of a slide's shapes.
-fn shape_infos(cx: &mut Cx, slide: u32) -> Result<Vec<crate::timing_write::ShapeInfo>, Fail> {
-    let deck = cx.model().map_err(Fail::Bad)?;
-    let s = deck
-        .slides
-        .iter()
-        .find(|s| s.id == slide)
-        .ok_or_else(|| Fail::Gone(format!("slide {slide} is not in the deck")))?;
-    Ok(s.shapes
-        .iter()
-        .map(|sh| crate::timing_write::ShapeInfo {
-            id: sh.id,
-            name: sh.name.clone(),
-            paras: sh.paras.len() as u32,
-        })
-        .collect())
+/// What the timeline writer needs to know of a slide's shapes, as the
+/// reader lists them (`pptx::read`), from the slide's XML alone: building
+/// the whole deck's model after every change made a large slide's 64
+/// effects take minutes.
+fn shape_infos(part: &str, xml: &str) -> Result<Vec<crate::timing_write::ShapeInfo>, Fail> {
+    // A part the reader does not parse lists no shapes (R21).
+    if xml.len() > timing::PART_MAX {
+        return Ok(Vec::new());
+    }
+    let doc = parse(part, xml).map_err(Fail::Bad)?;
+    let mut out = Vec::new();
+    if let Some(tree) = sp_tree(&doc) {
+        infos_in(tree, 0, &mut out);
+    }
+    Ok(out)
+}
+
+/// `shapes_in`'s walk with the reader's limits: a group past
+/// `GROUP_DEPTH_MAX` is not listed, nor a `contentPart`; paragraphs are the
+/// `a:p` of the shape's own `txBody`.
+fn infos_in(tree: Node, depth: u32, out: &mut Vec<crate::timing_write::ShapeInfo>) {
+    fn child<'a, 'i>(n: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+        n.children()
+            .find(|c| c.is_element() && c.tag_name().name() == name)
+    }
+    for n in tree.children().filter(|c| c.is_element()) {
+        let tag = n.tag_name().name();
+        if tag == "AlternateContent" {
+            let before = out.len();
+            if let Some(c) = n.children().find(|c| c.tag_name().name() == "Choice") {
+                infos_in(c, depth, out);
+            }
+            if out.len() == before {
+                if let Some(f) = child(n, "Fallback") {
+                    infos_in(f, depth, out);
+                }
+            }
+            continue;
+        }
+        if !is_shape(n) || tag == "contentPart" || (tag == "grpSp" && depth >= pptx::GROUP_DEPTH_MAX)
+        {
+            continue;
+        }
+        let s = shape_of(n, n.range(), None);
+        let paras = child(n, "txBody").map_or(0, |b| {
+            b.children()
+                .filter(|c| c.is_element() && c.tag_name().name() == "p")
+                .count() as u32
+        });
+        out.push(crate::timing_write::ShapeInfo {
+            id: s.id,
+            name: s.name,
+            paras: if tag == "grpSp" { 0 } else { paras },
+        });
+        if tag == "grpSp" {
+            infos_in(n, depth + 1, out);
+        }
+    }
 }
 
 fn timing_op(
@@ -1900,8 +1942,8 @@ fn timing_op(
     f: impl FnOnce(&str, &[crate::timing_write::ShapeInfo]) -> Result<crate::timing_write::Wrote, Fail>,
 ) -> Result<Done, Fail> {
     let id = cx.slide_arg(a, "slide")?;
-    let infos = shape_infos(cx, id)?;
     let (at, xml) = cx.slide_xml(id)?;
+    let infos = shape_infos(&at.part, &xml)?;
     let wrote = f(&xml, &infos)?;
     cx.pkg
         .set(&at.part, wrote.xml.into_bytes())

@@ -877,6 +877,31 @@ fn picture_uses_count_to_the_safe_side() {
 
 // ---- C15 ----
 
+#[test]
+fn shape_infos_from_the_xml_are_the_readers() {
+    for name in [
+        "objects", "paragraphs", "morph", "transitions", "triggers", "emphasis", "filters",
+        "entrances", "exits-emphasis", "interactive", "order", "paths", "autofit", "colours",
+        "agent-written", "agent-written-raw",
+    ] {
+        let pkg = pkg_of(&corpus(name));
+        let deck = pkg.deck().unwrap();
+        for s in &deck.slides {
+            let model: Vec<_> = s
+                .shapes
+                .iter()
+                .map(|sh| crate::timing_write::ShapeInfo {
+                    id: sh.id,
+                    name: sh.name.clone(),
+                    paras: sh.paras.len() as u32,
+                })
+                .collect();
+            let xml = pkg.text(&s.part).unwrap();
+            assert_eq!(shape_infos(&s.part, xml).unwrap(), model, "{name} slide {}", s.id);
+        }
+    }
+}
+
 /// A slide of about 4 MiB (many shapes), 64 `set_text` and 64 `add_effect`
 /// through `apply`, timed. `cargo test --release c15 -- --ignored
 /// --nocapture`.

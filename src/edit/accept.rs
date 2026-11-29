@@ -145,7 +145,9 @@ fn lines_diff(label: &str, a: &[String], b: &[String], out: &mut Vec<String>) {
 
 /// `written` (as the plugin wrote it) against `saved` (as PowerPoint saved
 /// it): slide ids and order, shape ids, names and order, creation ids where
-/// both have one, text, boxes, transitions and timelines.
+/// both have one, text, boxes, transitions and timelines, and what the
+/// snapshot guards (rotation, table text, pictures, run formatting, whole
+/// notes).
 pub fn compare(deck: &str, written: &Deck, saved: &Deck) -> Compared {
     let (a, b) = (Snapshot::of(written, ""), Snapshot::of(saved, ""));
     let differences = snapshot::changes(&a, &b);
@@ -212,6 +214,11 @@ pub fn compare(deck: &str, written: &Deck, saved: &Deck) -> Compared {
             }
             if x.kind != y.kind {
                 strict.push(format!("{who} kind {} → {}", x.kind, y.kind));
+            }
+            // The snapshot's guarded run formatting (rotation, table text
+            // and pictures are in `differences`): a plain save keeps it.
+            if snapshot::ShapeSnap::format_changed(x, y) {
+                strict.push(format!("{who} run formatting changed"));
             }
         }
     }

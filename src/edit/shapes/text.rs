@@ -531,11 +531,18 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     };
     let mut timelines = Vec::new();
     if cell.is_none() && para.is_none() && count < olds.len() {
-        if let Some(note) = lost_targets(&new_xml, s.id, count as u32) {
+        // The slide's timing is the old XML's: set_text changes no timing.
+        if let Some(note) = lost_targets(doc.root_element(), xml.len(), s.id, count as u32) {
             notes.push(note);
             timelines.push(t.r.slide);
         }
     }
+    // Relationships only a replaced run used (a hyperlink): looked for
+    // only when the shape refers to any (each look parses the slide).
+    let had_refs = node
+        .descendants()
+        .flat_map(|n| n.attributes())
+        .any(|at| at.namespace() == Some(crate::edit::NS_R) && !at.value().is_empty());
     drop(doc);
     let line = match (para, cell) {
         (Some(n), Some(_)) => format!("{me}: {what_set} ¶{n} set"),
@@ -550,7 +557,9 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
         ),
     };
     // A hyperlink only a replaced run had: its relationship goes.
-    drop_unused_rels(cx, &t.slide.part, &t.xml, &new_xml)?;
+    if had_refs {
+        drop_unused_rels(cx, &t.slide.part, &t.xml, &new_xml)?;
+    }
     store(cx, &t, new_xml)?;
     Ok(Done {
         line,
@@ -562,9 +571,8 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
 
 /// Effects on paragraphs of shape `id` at or past `count` (0-based): the
 /// note that they now point at nothing.
-fn lost_targets(xml: &str, id: u32, count: u32) -> Option<String> {
-    let doc = roxmltree::Document::parse(xml).ok()?;
-    let tl = timing::parse_sized(doc.root_element(), xml.len());
+fn lost_targets(root: roxmltree::Node, size: usize, id: u32, count: u32) -> Option<String> {
+    let tl = timing::parse_sized(root, size);
     let spid = id.to_string();
     let mut lo = u32::MAX;
     let mut hi = 0u32;
