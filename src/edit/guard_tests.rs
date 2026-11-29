@@ -1822,3 +1822,39 @@ fn a_linked_run_split_in_two_is_no_change() {
     let o = &seen.slides[0].shapes.iter().find(|s| s.id == 3).unwrap();
     assert_eq!(s.text_links, o.text_links);
 }
+
+/// `at` as a number means what its text means. It was read as text only, so
+/// `"at": 1` was dropped without a word and the effect opened a new click.
+#[test]
+fn at_as_a_number_places_an_effect_like_its_text() {
+    let line = |at: Value| -> String {
+        let mut pkg = pkg_of(&corpus("paragraphs"));
+        let seen = snap(&pkg);
+        let a = agent(
+            &mut pkg,
+            json!([{"op": "add_effect", "slide": 256, "effect": "with: fade-in #2 0.5s", "at": at}]),
+            &seen,
+        )
+        .unwrap();
+        match &a.ends[0].1 {
+            End::Done(d) => d.line.clone(),
+            End::Left(w) => panic!("left out: {w}"),
+        }
+    };
+    let (text, number, none) = (line(json!("1")), line(json!(1)), line(Value::Null));
+    assert_eq!(text, number);
+    assert!(text.contains("effect 1.2 added"), "{text}");
+    assert_ne!(text, none, "no at: the effect joins the last step");
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    let e = agent(
+        &mut pkg,
+        json!([{"op": "add_effect", "slide": 256, "effect": "click: fade-in #2 0.5s", "at": [1]}]),
+        &seen,
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("at: a click (\"2\") or click.effect (\"2.1\")"),
+        "{e}"
+    );
+}

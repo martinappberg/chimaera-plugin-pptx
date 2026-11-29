@@ -2819,18 +2819,32 @@ fn set_transition(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
 /// `add_effect {slide, effect, at?}`.
 fn add_effect(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     let effect = text_arg(a, "effect")?;
-    let at = a["at"].as_str();
+    let at = at_arg(a)?;
     timing_op(cx, a, "", |xml, shapes| {
-        crate::timing_write::add_effect(xml, shapes, at, effect)
+        crate::timing_write::add_effect(xml, shapes, at.as_deref(), effect)
     })
+}
+
+/// `at`: a click ("2") or click.effect ("2.1"), as text or as the number an
+/// agent may send in its place (2, 2.1). A number used to be dropped without
+/// a word, and the effect landed at the end.
+fn at_arg(a: &Value) -> Result<Option<String>, Fail> {
+    match &a["at"] {
+        Value::Null => Ok(None),
+        Value::String(s) if s.len() <= 32 => Ok(Some(s.clone())),
+        Value::Number(n) => Ok(Some(n.to_string())),
+        _ => Err(Fail::Bad(
+            "at: a click (\"2\") or click.effect (\"2.1\"); leave it out to add at the end".into(),
+        )),
+    }
 }
 
 /// `remove_effect {slide, at, from?}`.
 fn remove_effect(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
-    let at = text_arg(a, "at")?;
+    let at = at_arg(a)?.ok_or_else(|| Fail::Bad("give `at` (text)".into()))?;
     let from = from_arg(a)?;
     timing_op(cx, a, "", |xml, shapes| {
-        crate::timing_write::remove_effect(xml, shapes, at, from)
+        crate::timing_write::remove_effect(xml, shapes, &at, from)
     })
 }
 
