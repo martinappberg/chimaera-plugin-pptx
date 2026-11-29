@@ -579,7 +579,21 @@ fn pairs_powerpoint_saved_change_no_guarded_field() {
                 continue;
             }
             pairs += 1;
-            let (a, b) = (read(&written), read(&dir.join(format!("{n}-saved.pptx"))));
+            let (mut a, b) = (read(&written), read(&dir.join(format!("{n}-saved.pptx"))));
+            // `slide-number-field` (tests/acceptance/normalizations.md): a
+            // slide number's cached text "‹#›" becomes the number on the
+            // first save of a deck python-pptx wrote.
+            for sa in a.slides.iter_mut() {
+                let Some(sb) = b.slides.iter().find(|x| x.id == sa.id) else {
+                    continue;
+                };
+                for x in sa.shapes.iter_mut().filter(|x| x.text == "‹#›") {
+                    if let Some(y) = sb.shapes.iter().find(|y| y.id == x.id) {
+                        x.text_hash = y.text_hash;
+                        x.text = y.text.clone();
+                    }
+                }
+            }
             let mut said = Vec::new();
             for sa in &a.slides {
                 let Some(sb) = b.slides.iter().find(|x| x.id == sa.id) else {
@@ -616,6 +630,9 @@ fn pairs_powerpoint_saved_change_no_guarded_field() {
                 .collect();
             guarded += said.len();
             other += conflicts.len();
+            if said.is_empty() && conflicts.is_empty() {
+                continue;
+            }
             println!(
                 "{n}: {} guarded-field differences, {} conflicts{}",
                 said.len(),
@@ -639,6 +656,7 @@ fn pairs_powerpoint_saved_change_no_guarded_field() {
     println!("{pairs} pairs: {guarded} guarded-field differences, {other} conflicts in all");
     assert!(pairs > 0, "no pairs found");
     assert_eq!(guarded, 0, "a guarded field changed on a plain save");
+    assert_eq!(other, 0, "a plain save would leave an operation out");
 }
 
 // ---- C9, C10 ----
