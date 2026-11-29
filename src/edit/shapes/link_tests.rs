@@ -392,6 +392,54 @@ fn deck_read_names_every_kind_of_link_and_bounds_them() {
     );
 }
 
+// ---- review findings ----
+
+/// Replace `from` by `to` once in a part.
+fn edit_part(pkg: &mut Pkg, part: &str, from: &str, to: &str) {
+    let t = pkg.text(part).unwrap().to_string();
+    assert!(t.contains(from), "{from} is not in {part}");
+    pkg.set(part, t.replacen(from, to, 1).into_bytes()).unwrap();
+}
+
+/// Finding 1: a new relationship id is never one the slide already refers
+/// to with no relationship behind it (a dangling picture or link).
+#[test]
+fn a_new_link_never_takes_an_id_the_slide_refers_to_already() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let part = part_of(&pkg, 256);
+    // rId2 is the lowest free id; the slide refers to it twice, dangling.
+    edit_part(
+        &mut pkg,
+        &part,
+        "<a:rPr sz=\"2800\"/><a:t>Third point",
+        "<a:rPr sz=\"2800\"><a:hlinkClick r:id=\"rId2\"/></a:rPr><a:t>Third point",
+    );
+    assert!(inventory(&pkg, 256).contains("link (its relationship is missing)"));
+    ok(
+        &mut pkg,
+        json!({"op": "format_text", "shape": "256/3", "paras": 1, "link": "https://example.org/new"}),
+    );
+    let l = links(&pkg, 256);
+    assert_eq!(l.len(), 1);
+    assert_ne!(l[0].0, "rId2", "{l:?}");
+    // The dangling one is still dangling, not the agent's link.
+    let inv = inventory(&pkg, 256);
+    assert!(inv.contains("¶3 \"Third point\" link (its relationship is missing)"), "{inv}");
+    // A dangling picture id, on a shape link.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    edit_part(
+        &mut pkg,
+        &part,
+        "<p:cNvPr id=\"2\" name=\"Title\"/>",
+        "<p:cNvPr id=\"2\" name=\"Title\"><a:hlinkClick r:id=\"rId2\" action=\"ppaction://hlinksldjump\"/></p:cNvPr>",
+    );
+    ok(
+        &mut pkg,
+        json!({"op": "set_link", "shape": "256/3", "link": "https://example.org/x"}),
+    );
+    assert_ne!(links(&pkg, 256)[0].0, "rId2");
+}
+
 // ---- decks for PowerPoint's acceptance run ----
 
 fn theme(name: &str) -> Vec<u8> {

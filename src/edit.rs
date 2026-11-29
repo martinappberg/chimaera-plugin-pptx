@@ -702,9 +702,18 @@ pub fn add_rel_as(
 ) -> Result<String, String> {
     let name = pptx::rels_name(part);
     let have = rels(pkg, part)?;
+    // Nor an id the part already refers to with no relationship behind it:
+    // a dangling picture or link would take the new target as its own.
+    let used = match pkg.text(part) {
+        Ok(xml) if pkg.has(part) => rel_refs(part, xml).unwrap_or_default(),
+        _ => BTreeSet::new(),
+    };
     let id = (1u32..)
         .map(|n| format!("rId{n}"))
-        .find(|id| have.iter().all(|r| !r.id.eq_ignore_ascii_case(id)))
+        .find(|id| {
+            have.iter().all(|r| !r.id.eq_ignore_ascii_case(id))
+                && used.iter().all(|u| !u.eq_ignore_ascii_case(id))
+        })
         .unwrap_or_default();
     let mode = if external {
         " TargetMode=\"External\""
