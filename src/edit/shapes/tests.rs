@@ -357,7 +357,7 @@ fn set_text_gives_a_placeholder_without_text_a_body() {
 
 /// A hyperlink on the runs of 256/3's ¶2 and ¶3 (`paragraphs`), and its
 /// relationship.
-fn linked_paras(pkg: &mut Pkg) {
+pub(super) fn linked_paras(pkg: &mut Pkg) {
     let part = part_of(pkg, 256);
     let mut x = xml(pkg, 256);
     for p in ["Second point", "Third point"] {

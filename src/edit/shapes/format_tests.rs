@@ -1155,28 +1155,88 @@ fn accept_format_decks() {
             {"op": "duplicate_slide", "slide": 256}])),
         ("duplicate-plain", "paragraphs", "the same slide duplicated without its animation and transition", json!([
             {"op": "duplicate_slide", "slide": 256, "keep_animation": false}])),
+        ("chars-no-paras", "paragraphs", "format_text with text and no paras: the paragraphs holding \"point\" italic, \"Second\" bold, \"ir\" underlined", json!([
+            {"op": "format_text", "shape": "256/3", "text": "point", "italic": true},
+            {"op": "format_text", "shape": "256/3", "text": "Second", "bold": true},
+            {"op": "format_text", "shape": "256/3", "text": "ir", "underline": true}])),
+        ("set-text-top", "paragraphs", "set_text with formatting at its top for every paragraph (a paragraph object's own bullet wins), then an insert taking its own", json!([
+            {"op": "set_text", "shape": "256/3", "text": ["A", {"text": "B", "bullets": "–"}, "C"],
+             "bullets": "•", "bold": true, "level": 1, "color": "accent2"},
+            {"op": "set_text", "shape": "256/3", "para": 2, "insert": true, "text": "Inserted",
+             "bullets": "none", "italic": true, "align": "center"},
+            {"op": "set_text", "shape": "257/2", "text": "One\nTwo", "size": 24, "space_after": 6}])),
+        ("insert-by-link", "paragraphs (¶2 and ¶3 of 256/3 linked to https://example.com/ in the test)", "paragraphs inserted next to a paragraph whose runs carry a hyperlink: the new ones take its look but no link", json!([
+            {"op": "set_text", "shape": "256/3", "para": 3, "insert": true, "text": "Inserted before a link"},
+            {"op": "set_text", "shape": "256/3", "para": 5, "insert": true, "text": "Inserted after a link"}])),
+        ("append-empty", "academic-sample", "a new slide's body placeholder left with one empty paragraph, then text appended to it (it replaces the empty paragraph)", json!([
+            {"op": "add_slide", "layout": "Title and Content", "title": "Empty body"},
+            {"op": "set_text", "shape": "@1/3", "para": 2, "text": "Appended into the empty body"}])),
+        ("built-append", "paragraphs", "a paragraph appended to a shape built by paragraph, then the add_effect the answer suggests", json!([
+            {"op": "set_text", "shape": "256/3", "para": 4, "text": "Fourth point"},
+            {"op": "add_effect", "slide": 256, "effect": "click: fade-in #3 ¶4 0.5s"}])),
     ];
     let mut list = Vec::new();
     for (case, from, what, ops) in cases {
-        let bytes = src(from);
+        let bytes = src(from.split(' ').next().unwrap());
         let mut pkg = pkg_of(&bytes);
-        {
-            let mut cx = Cx::new(&mut pkg, &NoFiles, 7);
-            for op in ops.as_array().unwrap() {
-                match crate::edit::apply_one(&mut cx, op) {
-                    Ok(d) => cx.made.push(d.made),
-                    Err(e) => panic!("{case}: {e:?}"),
-                }
-            }
+        if case == "insert-by-link" {
+            super::tests::linked_paras(&mut pkg);
         }
-        pkg.deck().unwrap();
+        let lines: Vec<String> = {
+            let mut cx = Cx::new(&mut pkg, &NoFiles, 7);
+            // Through `apply`, so every operation passes the key table.
+            let done = crate::edit::apply(&mut cx, ops.as_array().unwrap(), None)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(done.left(), 0, "{case}");
+            done.ends
+                .iter()
+                .flat_map(|(_, e)| match e {
+                    crate::edit::End::Done(d) => std::iter::once(d.line.clone())
+                        .chain(d.notes.clone())
+                        .collect(),
+                    crate::edit::End::Left(w) => vec![w.clone()],
+                })
+                .collect()
+        };
+        let deck_now = pkg.deck().unwrap();
+        match case {
+            // R17: the answer to the append names the add_effect run next.
+            "built-append" => assert!(
+                lines.iter().any(|l| l.contains(
+                    "add_effect {\"slide\": 256, \"effect\": \"click: fade-in #3 ¶4 0.5s\"}"
+                )),
+                "{lines:#?}"
+            ),
+            // R7: the two linked paragraphs keep their link, the new ones have none.
+            "insert-by-link" => {
+                let x = xml(&pkg, 256);
+                assert_eq!(x.matches("<a:hlinkClick").count(), 2, "{x}");
+                let s = deck_now.slides[0]
+                    .shapes
+                    .iter()
+                    .find(|s| s.id == 3)
+                    .unwrap();
+                assert_eq!(
+                    s.text(),
+                    "First point\nSecond point\nInserted before a link\nThird point\nInserted after a link"
+                );
+            }
+            // R16: one paragraph, the appended one.
+            "append-empty" => {
+                let s = deck_now.slides.last().unwrap();
+                let body = s.shapes.iter().find(|s| s.id == 3).unwrap();
+                assert_eq!(body.paras.len(), 1, "{lines:#?}");
+                assert_eq!(body.text(), "Appended into the empty body");
+            }
+            _ => {}
+        }
         let deck = format!("a3f-format-{case}.pptx");
         std::fs::write(
             format!("{out}/{deck}"),
             crate::edit::testkit::written(&bytes, &pkg, &|_| Vec::new()),
         )
         .unwrap();
-        list.push(json!({"deck": deck, "from": from, "what": what, "ops": ops}));
+        list.push(json!({"deck": deck, "from": from, "what": what, "ops": ops, "lines": lines}));
     }
     std::fs::write(
         format!("{out}/a3f-format.json"),

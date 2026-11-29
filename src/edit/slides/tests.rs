@@ -1536,14 +1536,36 @@ fn accept_slides_decks() {
                 {"op": "delete_slide", "slide": 258}
             ]),
         ),
+        (
+            "duplicate-interactive-plain",
+            corpus("interactive"),
+            "interactive, its slide's timing the case interactive-trigger's (a click effect and a sequence a shape click plays), spliced in by the test",
+            "a slide with clicks and an on-shape-click sequence duplicated with keep_animation: false: the copy has no p:timing at all",
+            json!([
+                {"op": "duplicate_slide", "slide": 256, "keep_animation": false}
+            ]),
+        ),
     ];
     let mut index = Vec::new();
     for (case, bytes, from, what, ops) in cases {
-        let mut pkg = pkg_of(&bytes);
+        let mut pkg = if case == "duplicate-interactive-plain" {
+            with_case_timing("interactive-trigger", true)
+        } else {
+            pkg_of(&bytes)
+        };
         let files = ZipFiles(bytes.clone());
         let mut cx = Cx::new(&mut pkg, &files, 0x5eed_0000 + index.len() as u64);
         let done = apply(&mut cx, ops.as_array().unwrap(), None).unwrap();
         assert_eq!(done.left(), 0);
+        if case == "duplicate-interactive-plain" {
+            // R4: the source keeps both sequences, the copy has no timing.
+            let (src, copy) = (
+                pkg.text("ppt/slides/slide1.xml").unwrap(),
+                pkg.text("ppt/slides/slide2.xml").unwrap(),
+            );
+            assert!(src.contains("interactiveSeq") && src.contains("mainSeq"));
+            assert!(!copy.contains("timing"), "{copy}");
+        }
         pkg.deck().unwrap();
         let deck = format!("a3-slides-{case}.pptx");
         std::fs::write(
