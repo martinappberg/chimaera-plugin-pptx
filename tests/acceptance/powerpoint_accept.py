@@ -114,6 +114,11 @@ def windows() -> list[str]:
             'repeat with w in (every window of process "Microsoft PowerPoint")',
             "set n to name of w",
             'if n is missing value or n is "" then set n to "(untitled)"',
+            # A dialog (a repair prompt has no name at all) is never a deck's
+            # window, whatever it is called.
+            'try',
+            'if subrole of w is "AXDialog" then set n to "(dialog) " & n',
+            'end try',
             "set end of nms to n",
             "end repeat",
             "end tell",
@@ -122,7 +127,10 @@ def windows() -> list[str]:
         ]
     )
     # An untitled window is a dialog, or PowerPoint's stuck state: never ours.
-    return [n for n in text.split("\n") if n]
+    # Names are trimmed: the repair prompt's name was whitespace only, and
+    # run 2 took it for no window at all and went on to a save that did
+    # nothing.
+    return [n.strip() or "(untitled)" for n in text.split("\n") if n]
 
 
 def stranger_windows(names: list[str]) -> list[str]:
