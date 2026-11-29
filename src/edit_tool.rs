@@ -2315,8 +2315,13 @@ fn mail_hint(ops: &[Value], refusal: &str) -> String {
     });
     let low = refusal.to_ascii_lowercase();
     if mails && low.contains("mailto:") && !low.contains("a mail link may hold") {
+        let stop = if refusal.trim_end().ends_with('.') {
+            ""
+        } else {
+            "."
+        };
         format!(
-            " This Chimaera does not take mail links yet (Chimaera {MAIL_LINKS_FROM} or later does): send the operations again without the mail link, or with a web link, or update Chimaera."
+            "{stop} This Chimaera does not take mail links yet (Chimaera {MAIL_LINKS_FROM} or later does): send the operations again without the mail link, or with a web link, or update Chimaera."
         )
     } else {
         String::new()
@@ -3468,6 +3473,7 @@ mod tests {
         let old = "deck.pptx: the write adds active content Office could run or open: a link to \"mailto:a@example.org\" (\"hyperlink\" relationship in ppt/slides/_rels/slide1.xml.rels). A write may change …; nothing was written";
         let new = "… a link to \"mailto:a@example.org\" (hyperlink relationship in …; a mail link may hold plain addresses and one subject, cc, bcc and body of one line, nothing else) …";
         let h = mail_hint(&mail, old);
+        assert!(h.starts_with(". This Chimaera"), "{h}");
         assert!(
             h.contains(
                 "This Chimaera does not take mail links yet (Chimaera 0.79.0 or later does)"
