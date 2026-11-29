@@ -740,10 +740,16 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
             if count == 1 { "" } else { "s" }
         ),
     };
-    // A Morph this shape paired across before its words change.
-    let watch = match (cell, s.group) {
-        (None, None) => super::morph_watch(cx, t.r.slide, s.id, &s.name),
-        _ => None,
+    // A Morph this shape (or, for a group's member, its top-level group)
+    // paired across before its words change. A table cell gets none: R34
+    // gives a `p:graphicFrame` empty content, so tables pair whatever their
+    // cells say (`m6` 3) and a cell's words never change a pair.
+    let (watch, what) = match cell {
+        None => match super::morph_whose(cx, t.r.slide, &s, "words") {
+            Some((id, name, what)) => (super::morph_watch(cx, t.r.slide, id, &name), what),
+            None => (None, String::new()),
+        },
+        Some(_) => (None, String::new()),
     };
     // A hyperlink only a replaced run had: its relationship goes.
     if had_refs {
@@ -776,7 +782,7 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
             }
         }
     }
-    notes.extend(super::morph_notes(cx, watch, "its words changed"));
+    notes.extend(super::morph_notes(cx, watch, &what));
     Ok(Done {
         line,
         notes,

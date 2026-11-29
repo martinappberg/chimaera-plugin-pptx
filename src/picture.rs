@@ -1466,10 +1466,15 @@ pub fn replace_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     };
     let added = room_for(cx.pkg, if new_svg { 2 } else { 1 })?;
 
-    // A Morph this picture paired across before its image changes.
-    let watch = match s.group {
-        None => crate::edit::shapes::morph_watch(cx, r.slide, s.id, &s.name),
-        Some(_) => None,
+    // A Morph this picture (or, in a group, its top-level group: R34 pairs
+    // a group by its members' contents) paired across before its image
+    // changes.
+    let (watch, what) = match crate::edit::shapes::morph_whose(cx, r.slide, &s, "picture") {
+        Some((id, name, what)) => (
+            crate::edit::shapes::morph_watch(cx, r.slide, id, &name),
+            what,
+        ),
+        None => (None, String::new()),
     };
     // Everything is checked: change the package.
     let x = Pfx::at(blip);
@@ -1605,11 +1610,7 @@ pub fn replace_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
             notes.push(n);
         }
     }
-    notes.extend(crate::edit::shapes::morph_notes(
-        cx,
-        watch,
-        "its picture changed",
-    ));
+    notes.extend(crate::edit::shapes::morph_notes(cx, watch, &what));
     Ok(Done {
         line: format!(
             "{who}: picture replaced by {} ({}), {}",

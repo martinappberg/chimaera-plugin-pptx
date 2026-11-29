@@ -125,6 +125,58 @@ fn appending_a_paragraph_breaks_the_pair_too() {
     assert!(morph_notes(done(&a, 0)).is_empty());
 }
 
+/// The pairs (by shape id) Morph makes from slide `k - 1` to slide `k`.
+fn pairs_at(pkg: &Pkg, k: usize) -> Vec<(String, String)> {
+    let deck = pkg.deck().unwrap();
+    let (a, b) = (&deck.slides[k - 1].morph, &deck.slides[k].morph);
+    crate::timing::morph::pairs(a, b)
+        .pairs
+        .iter()
+        .map(|(i, j, _)| (a.shapes[*i].id.clone(), b.shapes[*j].id.clone()))
+        .collect()
+}
+
+/// R13: a group pairs by its members' contents (R34), so rewording a
+/// member breaks its top-level group's pair: the note names the group.
+#[test]
+fn rewording_a_group_member_names_the_group_that_fades() {
+    let mut pkg = pkg_of(&corpus("morph-pairs"));
+    let s = ids(&pkg);
+    // Slide 6 is a Morph from slide 5: group #6 "g4" pairs with "g1" (#4).
+    let pair = ("4".to_string(), "6".to_string());
+    assert!(pairs_at(&pkg, 5).contains(&pair));
+    let a = run(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": format!("{}/7", s[5]), "text": "Left"}]),
+    );
+    assert!(!pairs_at(&pkg, 5).contains(&pair));
+    let n = morph_notes(done(&a, 0));
+    assert_eq!(
+        n,
+        vec![&format!(
+            "across the Morph with slide {}, #6 no longer pairs (the words of #7 in it changed): it fades. To morph it, give it and its partner the same !! name: {{\"op\": \"rename\", \"shape\": \"{}/6\", \"to\": \"!!g4\"}} on both slides (its partner is slide {} #4)",
+            s[4], s[5], s[4]
+        )]
+    );
+}
+
+/// R13: a table pairs whatever its cells say (R34 gives a graphic frame
+/// empty content), so a cell's new words keep the pair and get no note.
+#[test]
+fn rewording_a_table_cell_keeps_the_table_pair_and_says_nothing() {
+    let mut pkg = pkg_of(&corpus("morph-pairs"));
+    let s = ids(&pkg);
+    // Slide 6's table #9 "tb2" pairs with slide 5's #7 "tb1".
+    let pair = ("7".to_string(), "9".to_string());
+    assert!(pairs_at(&pkg, 5).contains(&pair));
+    let a = run(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": format!("{}/9", s[5]), "cell": [1, 1], "text": "Other words"}]),
+    );
+    assert!(pairs_at(&pkg, 5).contains(&pair));
+    assert!(morph_notes(done(&a, 0)).is_empty(), "{:?}", done(&a, 0));
+}
+
 #[test]
 fn a_morph_from_copy_reworded_says_so_unless_the_shape_is_in_pair() {
     // Without pair: the reworded copy's label fades, and the answer says so.

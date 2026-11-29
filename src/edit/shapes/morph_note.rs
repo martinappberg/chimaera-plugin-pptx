@@ -137,8 +137,42 @@ pub(crate) fn watch(cx: &mut Cx, slide: u32, shape: u32, name: &str) -> Option<W
     })
 }
 
+/// The shape Morph pairs for `s` and what the note says changed: `s`
+/// itself, or, for a member of a group, its top-level group (R34: a
+/// group's content is its members' kinds and contents, so a member's new
+/// words or picture can stop the whole group pairing). `thing`: "words"
+/// or "picture"; the note's words come back with the shape's id and name:
+/// "its words changed", or "the words of #7 in it changed".
+pub(crate) fn whose(
+    cx: &Cx,
+    slide: u32,
+    s: &crate::edit::ShapeAt,
+    thing: &str,
+) -> Option<(u32, String, String)> {
+    let Some(mut g) = s.group else {
+        return Some((s.id, s.name.clone(), format!("its {thing} changed")));
+    };
+    let (at, xml) = cx.slide_xml(slide).ok()?;
+    let all = crate::edit::shapes_at(&at.part, &xml).ok()?;
+    // Each step goes one group up; the reader nests no deeper.
+    for _ in 0..=crate::pptx::GROUP_DEPTH_MAX {
+        let up = all.iter().find(|x| x.id == g && x.elem == "grpSp")?;
+        match up.group {
+            Some(next) => g = next,
+            None => {
+                return Some((
+                    up.id,
+                    up.name.clone(),
+                    format!("the {thing} of #{} in it changed", s.id),
+                ))
+            }
+        }
+    }
+    None
+}
+
 /// After the change: a note for each Morph the shape paired across before
-/// and no longer does. `what`: "its words changed" or "its picture changed".
+/// and no longer does. `what`: the words `whose` gave ("its words changed").
 pub(crate) fn notes(cx: &Cx, w: Option<Watch>, what: &str) -> Vec<String> {
     let Some(w) = w else {
         return Vec::new();
