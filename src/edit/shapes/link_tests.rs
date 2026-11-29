@@ -424,7 +424,10 @@ fn a_new_link_never_takes_an_id_the_slide_refers_to_already() {
     assert_ne!(l[0].0, "rId2", "{l:?}");
     // The dangling one is still dangling, not the agent's link.
     let inv = inventory(&pkg, 256);
-    assert!(inv.contains("¶3 \"Third point\" link (its relationship is missing)"), "{inv}");
+    assert!(
+        inv.contains("¶3 \"Third point\" link (its relationship is missing)"),
+        "{inv}"
+    );
     // A dangling picture id, on a shape link.
     let mut pkg = pkg_of(&corpus("paragraphs"));
     edit_part(
@@ -459,7 +462,9 @@ fn a_link_over_a_soft_break_is_one_link_and_goes_whole() {
     let rid = links(&pkg, 256)[0].0.clone();
     let x = xml(&pkg, 256);
     assert!(
-        x.contains(&format!("<a:br><a:rPr sz=\"2800\"><a:hlinkClick r:id=\"{rid}\"/></a:rPr></a:br>")),
+        x.contains(&format!(
+            "<a:br><a:rPr sz=\"2800\"><a:hlinkClick r:id=\"{rid}\"/></a:rPr></a:br>"
+        )),
         "{x}"
     );
     let s = shape(&pkg, 256, 3);
@@ -478,7 +483,9 @@ fn a_link_over_a_soft_break_is_one_link_and_goes_whole() {
         json!({"op": "format_text", "shape": "256/3", "paras": 2, "link": "https://example.org/br"}),
     );
     let rid2 = links(&pkg2, 256)[0].0.clone();
-    assert!(xml(&pkg2, 256).contains(&format!("<a:br><a:rPr><a:hlinkClick r:id=\"{rid2}\"/></a:rPr></a:br>")));
+    assert!(xml(&pkg2, 256).contains(&format!(
+        "<a:br><a:rPr><a:hlinkClick r:id=\"{rid2}\"/></a:rPr></a:br>"
+    )));
     assert_eq!(shape(&pkg2, 256, 3).links.len(), 1);
     // Taken off: from the break too, and the relationship goes.
     ok(
@@ -526,14 +533,11 @@ fn a_link_is_written_in_drawingml_where_the_slide_declares_it_below_its_root() {
     assert_eq!(shape(&pkg, 256, 2).links.len(), 1, "{x}");
     // And with no relationships prefix in scope at all: declared inline.
     let mut pkg = pkg_of(&corpus("paragraphs"));
-    let t = pkg
-        .text(&part)
-        .unwrap()
-        .replacen(
-            " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"",
-            "",
-            1,
-        );
+    let t = pkg.text(&part).unwrap().replacen(
+        " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"",
+        "",
+        1,
+    );
     pkg.set(&part, t.into_bytes()).unwrap();
     ok(
         &mut pkg,
@@ -574,7 +578,8 @@ fn a_replaced_or_removed_link_is_named_in_the_answer() {
         json!({"op": "set_link", "shape": "256/2", "link": "https://example.org/new"}),
     );
     assert!(
-        d.line.ends_with("(it replaced: jumps to another slide (\"slide2.xml\"))"),
+        d.line
+            .ends_with("(it replaced: jumps to another slide (\"slide2.xml\"))"),
         "{}",
         d.line
     );
@@ -591,7 +596,12 @@ fn a_replaced_or_removed_link_is_named_in_the_answer() {
         &mut pkg,
         json!({"op": "format_text", "shape": "256/3", "text": "Second", "link": "https://example.org/w"}),
     );
-    assert!(d.line.ends_with("; it replaced: jumps to another slide (\"slide2.xml\")"), "{}", d.line);
+    assert!(
+        d.line
+            .ends_with("; it replaced: jumps to another slide (\"slide2.xml\")"),
+        "{}",
+        d.line
+    );
     let d = ok(
         &mut pkg,
         json!({"op": "format_text", "shape": "256/3", "paras": 2, "link": "none"}),
@@ -616,7 +626,12 @@ fn a_change_far_into_a_long_address_is_seen() {
     );
     let before = shape(&pkg, 256, 3).guard.text_links;
     let rels_part = crate::pptx::rels_name(&part_of(&pkg, 256));
-    edit_part(&mut pkg, &rels_part, &format!("{long}1"), &format!("{long}2"));
+    edit_part(
+        &mut pkg,
+        &rels_part,
+        &format!("{long}1"),
+        &format!("{long}2"),
+    );
     let after = shape(&pkg, 256, 3);
     assert_eq!(
         after.links[0].rel.as_ref().unwrap().1.chars().count(),

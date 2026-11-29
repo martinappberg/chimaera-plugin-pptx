@@ -1015,7 +1015,8 @@ fn links_of(
     }
     let digest = |own: bool| {
         let mut h = Fnv::new();
-        for (l, from, end, (target, action)) in joined.iter().filter(|j| j.0.para.is_none() == own) {
+        for (l, from, end, (target, action)) in joined.iter().filter(|j| j.0.para.is_none() == own)
+        {
             h.byte(0x1e);
             if let Some((r, c)) = l.cell {
                 h.num(r as u64);
