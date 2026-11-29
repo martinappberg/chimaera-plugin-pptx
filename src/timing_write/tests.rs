@@ -19,6 +19,8 @@ const DECKS: &[&str] = &[
     "transitions",
     "morph",
     "agent-written",
+    "exits-options",
+    "paths-more",
 ];
 
 /// A corpus slide: its id, XML and shapes.
@@ -124,6 +126,12 @@ fn written_from_scratch_a_slide_is_what_powerpoint_saved() {
         ("order", 2),
         ("order", 3),
         ("objects", 1),
+        ("exits-options", 1),
+        ("exits-options", 2),
+        ("exits-options", 3),
+        ("exits-options", 4),
+        ("exits-options", 5),
+        ("paths-more", 1),
     ];
     let mut same = Vec::new();
     for deck in DECKS {
@@ -244,16 +252,16 @@ fn every_stencil_writes_the_effect_it_was_recorded_from() {
 #[test]
 fn effects_the_corpus_holds_no_save_of_are_refused_in_words() {
     let s = slide("paragraphs", 4);
+    // Options PowerPoint's scripting can't set (blinds' vertical) or that
+    // no corpus deck has (zoom's older variants, wheel spokes it doesn't
+    // offer, fly's diagonals).
     for e in [
-        "click: fly-out to-top #3",
-        "click: wipe-out to-left #3",
-        "click: float-out #3",
-        "click: split-out #3",
-        "click: wheel-out #3",
-        "click: circle-out #3",
-        "click: box-out #3",
-        "click: blinds-out #3",
+        "click: blinds-in/5 #3",
+        "click: blinds-out/5 #3",
         "click: zoom-in/32 #3",
+        "click: zoom-out/32 #3",
+        "click: wheel-in/5 #3",
+        "click: fly-in/9 #3",
     ] {
         let m = bad(add_effect(&s.xml, &s.shapes, None, e));
         assert!(m.contains("can't be written yet"), "{e}: {m}");
@@ -265,7 +273,15 @@ fn effects_the_corpus_holds_no_save_of_are_refused_in_words() {
         None,
         "click: path [M 0 0 L 0.1 0 E] #3",
     ));
-    assert!(m.contains("path:63"), "{m}");
+    assert!(m.contains("path:63 (line right)"), "{m}");
+    assert!(m.contains("path:24 (loop de loop)"), "{m}");
+    let m = bad(add_effect(
+        &s.xml,
+        &s.shapes,
+        None,
+        "click: path:2 [M 0 0 L 0.1 0 E] #3",
+    ));
+    assert!(m.contains("path:2 can't be written"), "{m}");
     let m = bad(add_effect(&s.xml, &s.shapes, None, "click: entr 25/0 #3"));
     assert!(m.contains("keep line"), "{m}");
     let m = bad(add_effect(&s.xml, &s.shapes, None, "click: fill-color #3"));
@@ -977,6 +993,52 @@ fn accept_timing_decks() {
             ],
         ),
         (
+            "exit-sides",
+            &[
+                "fly-out to-top #S",
+                "fly-out to-right #S",
+                "fly-out to-bottom #S 1s",
+                "wipe-out to-right #S",
+                "wipe-out to-bottom #S",
+                "wipe-out to-left #S 1s",
+            ],
+        ),
+        (
+            "exit-filters",
+            &[
+                "float-out #S",
+                "split-out #S",
+                "split-out/26 #S",
+                "split-out/42 #S",
+                "split-out/37 #S",
+                "wheel-out #S",
+                "wheel-out/2 #S",
+                "wheel-out/3 #S",
+                "wheel-out/4 #S",
+                "wheel-out/8 #S 1s",
+                "circle-out #S",
+                "circle-out/32 #S",
+                "box-out #S",
+                "box-out/32 #S",
+                "blinds-out #S",
+                "zoom-out/544 #S",
+            ],
+        ),
+        (
+            "entrance-options",
+            &[
+                "split-in/26 #S",
+                "split-in/42 #S",
+                "split-in/37 #S 1s",
+                "wheel-in/2 #S",
+                "wheel-in/3 #S",
+                "wheel-in/4 #S",
+                "wheel-in/8 #S",
+                "box-in/32 #S",
+                "zoom-in/528 #S",
+            ],
+        ),
+        (
             "emphasis",
             &[
                 "grow-shrink #S",
@@ -1000,13 +1062,29 @@ fn accept_timing_decks() {
                 "path:1 [M 0 0 L 0.1 0.1 Z] #S",
             ],
         ),
+        (
+            "paths-more",
+            &[
+                "path:35 [M 0 0 L -0.25 0 E] #S",
+                "path:64 [M 0 0 L 0 -0.25 E] #S",
+                "path:56 [M 0 0 L 0.25 -0.25 E] #S",
+                "path:37 [M 0 0 L 0.067 0.04 C 0.081 0.049 0.102 0.054 0.124 0.054 C 0.149 0.054 0.169 0.049 0.183 0.04 L 0.25 0 E] #S",
+                "path:51 [M 0 0 L -0.04 0.067 C -0.049 0.081 -0.054 0.102 -0.054 0.124 C -0.054 0.149 -0.049 0.169 -0.04 0.183 L 0 0.25 E] #S",
+                "path:58 [M 0 0 L 0.04 0.067 C 0.049 0.081 0.054 0.102 0.054 0.124 C 0.054 0.149 0.049 0.169 0.04 0.183 L 0 0.25 E] #S",
+                "path:36 [M 0 0 L 0 0.125 C 0 0.181 0.069 0.25 0.125 0.25 L 0.25 0.25 E] #S",
+                "path:43 [M 0 0 L 0.125 0 C 0.181 0 0.25 -0.069 0.25 -0.125 L 0.25 -0.25 E] #S",
+                "path:50 [M 0 0 L 0.125 0 C 0.181 0 0.25 0.069 0.25 0.125 L 0.25 0.25 E] #S",
+                "path:57 [M 0 0 L 0 -0.125 C 0 -0.181 0.069 -0.25 0.125 -0.25 L 0.25 -0.25 E] #S",
+                "path:24 [M 0 0 L 0.05 0.05 L 0 0.1 L -0.05 0.05 Z] #S 1s",
+            ],
+        ),
     ];
     for (fam, names) in families {
         let mut ops = Vec::new();
         for n in names.iter() {
             let effect = format!("click: {}", n.replace("#S", "#2"));
             // An exit gets an entrance before it, so it has something to hide.
-            if *fam == "exits" {
+            if fam.starts_with("exit") {
                 ops.push((4, json!({"op": "add_effect", "effect": "click: appear #2"})));
             }
             ops.push((4, json!({"op": "add_effect", "effect": effect})));
@@ -1147,4 +1225,40 @@ fn accept_timing_decks() {
 fn serde_map(
 ) -> chimaera_plugin_api::serde_json::Map<String, chimaera_plugin_api::serde_json::Value> {
     chimaera_plugin_api::serde_json::Map::new()
+}
+
+/// `paths-more` slide 2: its four turns written from their text are
+/// PowerPoint's own save; its loop (preset 24) is a path of 520 characters,
+/// past what the timeline text carries (`PATH_TEXT_MAX`), so it reads as a
+/// keep line, and the preset written with a path of its own is PowerPoint's
+/// effect but for that path.
+#[test]
+fn turns_and_the_loop_preset_write_powerpoints_own_effects() {
+    let s = slide("paths-more", 2);
+    let text = text_of(&s, &s.xml);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines[4].starts_with("keep 5.1 click: path 24/0 #6"),
+        "{text}"
+    );
+    let bare = set_timeline(&s.xml, &s.shapes, "", None).unwrap().xml;
+    let w = set_timeline(&bare, &s.shapes, &lines[..4].join("\n"), None).unwrap();
+    let (got, want) = (effect_blocks(&w.xml), effect_blocks(&s.xml));
+    assert_eq!(got.len(), 4);
+    assert_eq!(got[..], want[..4]);
+    let no_path = |b: &str| {
+        let a = b.find(" path=\"").unwrap() + 7;
+        let z = a + b[a..].find('"').unwrap();
+        slotted(&format!("{}{}", &b[..a], &b[z..]))
+    };
+    let w = add_effect(
+        &bare,
+        &s.shapes,
+        None,
+        "click: path:24 [M 0 0 C 0.05 0.05 0.1 0 0.05 -0.05 Z] #6 2s",
+    )
+    .unwrap();
+    let got = effect_blocks(&w.xml);
+    assert_eq!(got.len(), 1);
+    assert_eq!(no_path(&got[0]), no_path(&want[4]));
 }

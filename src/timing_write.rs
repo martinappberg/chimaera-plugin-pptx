@@ -639,10 +639,15 @@ fn complete(e: &mut Effect, shapes: &[ShapeInfo], xml: &str) -> Result<(), Fail>
                     .into(),
             ));
         }
-        if !stencil::PATH_PRESETS.contains(&e.preset) {
+        if !stencil::path_preset(e.preset) {
+            let presets: Vec<String> = stencil::PATHS
+                .iter()
+                .map(|(p, n)| format!("path:{p} ({n})"))
+                .collect();
             return Err(Fail::Bad(format!(
-                "path{} can't be written: name one of PowerPoint's saved presets, path:63 (line right), path:42 (line down), path:49 (diagonal), path:44 (arc) or path:1 (circle), with any [path]",
-                if e.preset == 0 { String::new() } else { format!(":{}", e.preset) }
+                "path{} can't be written: name one of PowerPoint's saved presets, {}, with any [path]",
+                if e.preset == 0 { String::new() } else { format!(":{}", e.preset) },
+                presets.join(", ")
             )));
         }
     }
