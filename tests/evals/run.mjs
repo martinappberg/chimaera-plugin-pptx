@@ -84,6 +84,54 @@ const PROBE = arg('probe', '');
 // and saved (packs.json under the label); a pack that fails stays missing.
 const PACKS = arg('packs', process.env.EVAL_PACKS ?? '');
 
+// ---- the browser a skill starts -------------------------------------------
+
+// The bundled schematic-figure skill starts a headless Chromium itself, and
+// takes the CHROME variable before it looks anywhere else (its
+// foundation/tools/lib/cdp.mjs). In an eval that browser must never reach for
+// the person's keychain. Started under the stand-in home of `--skill bundled`
+// (an empty folder: no login keychain) Chrome asks macOS for a keychain to
+// keep its "Chrome Safe Storage" key in, and macOS answers with a "Keychain
+// Not Found" dialog on the person's screen, once per browser start. So every
+// agent of a run is given, as CHROME, a wrapper that starts the real browser
+// with the person's home folder (for the browser's process only: the agent
+// and everything else it runs keep the stand-in home) and with Chrome's mock
+// keychain, which keeps it away from any keychain at all.
+const shq = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
+
+// The browser the skill would find, by its own search (macOS and Linux).
+function realBrowser() {
+  const named = process.env.CHROME;
+  if (named && existsSync(named)) return named;
+  const apps = ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'];
+  const dirs = (process.env.EVAL_PATH ?? process.env.PATH ?? '').split(':').filter(Boolean);
+  const onPath = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge'].flatMap((n) => dirs.map((d) => join(d, n)));
+  return [...apps, ...onPath].find((c) => existsSync(c)) ?? null;
+}
+
+// Writes the wrapper to `file`; null when this machine has no Chromium (the
+// skill then says so itself, as it does outside an eval).
+function writeBrowserWrapper(file) {
+  const real = realBrowser();
+  if (!real) return null;
+  writeFileSync(
+    file,
+    `#!/bin/sh\n# Evals only (tests/evals/run.mjs): the real browser, with the person's home folder and a mock keychain.\nHOME=${shq(homedir())} exec ${shq(real)} --use-mock-keychain --password-store=basic "$@"\n`,
+    { mode: 0o755 },
+  );
+  return real;
+}
+
+// --browser-wrapper FILE: write that wrapper to FILE, say which browser it
+// starts, and start nothing else (to look at it, or to try it by hand).
+if (process.argv.includes('--browser-wrapper')) {
+  const file = resolve(arg('browser-wrapper', ''));
+  const real = writeBrowserWrapper(file);
+  console.log(real ? `${file} starts ${real}` : 'no Chromium browser found on this machine');
+  process.exit(real ? 0 : 1);
+}
+
 if (!BIN || !existsSync(BIN)) {
   console.error('Set CHIMAERA_BIN to a chimaera daemon binary (see tests/evals/README.md).');
   process.exit(2);
@@ -187,6 +235,12 @@ async function startDaemon() {
     }
     log(`before the daemon starts:\n${toolsOnDisk()}`);
   }
+  // Every agent the daemon starts inherits this: the browser a skill starts
+  // is the wrapper (above), never a bare Chrome under a stand-in home.
+  const browser = join(HOME, 'browser-for-evals.sh');
+  const real = writeBrowserWrapper(browser);
+  if (real) ENV.CHROME = browser;
+  log(real ? `a skill's browser is ${real}, through ${browser}` : 'no Chromium browser on this machine: a skill that needs one will say so');
   daemon = spawn(BIN, ['serve'], { env: ENV, stdio: ['ignore', 'ignore', 'ignore'] });
   const manifest = join(HOME, 'data/manifest.json');
   for (let i = 0; i < 100 && !existsSync(manifest); i++) await sleep(100);
@@ -315,17 +369,21 @@ async function startInspector() {
 // under the person's own skill folders was read.
 async function onlyBundledSkills() {
   const which = (name) => execFileSync('/usr/bin/which', [name], { env: ENV, encoding: 'utf8' }).trim();
-  const q = (v) => `'${v.replace(/'/g, `'\\''`)}'`;
+  const q = shq;
   // Only the agent this invocation runs: the other CLI need not be installed.
   const wrapper = join(HOME, `${AGENT}-bundled.sh`);
+  // The browser wrapper is named here as well as in the daemon's own
+  // environment: this is the mode with the stand-in home, where a bare
+  // Chrome would put the keychain dialog on the person's screen.
+  const chrome = ENV.CHROME ? `CHROME=${q(ENV.CHROME)} ` : '';
   if (AGENT === 'claude') {
-    writeFileSync(wrapper, `#!/bin/sh\nexec ${q(which('claude'))} --setting-sources project,local "$@"\n`, { mode: 0o755 });
+    writeFileSync(wrapper, `#!/bin/sh\n${chrome}exec ${q(which('claude'))} --setting-sources project,local "$@"\n`, { mode: 0o755 });
   } else {
     const empty = join(HOME, 'agent-home');
     mkdirSync(empty, { recursive: true });
     writeFileSync(
       wrapper,
-      `#!/bin/sh\nCODEX_HOME=${q(process.env.CODEX_HOME ?? join(homedir(), '.codex'))} HOME=${q(empty)} exec ${q(which('codex'))} "$@"\n`,
+      `#!/bin/sh\n${chrome}CODEX_HOME=${q(process.env.CODEX_HOME ?? join(homedir(), '.codex'))} HOME=${q(empty)} exec ${q(which('codex'))} "$@"\n`,
       { mode: 0o755 },
     );
   }
