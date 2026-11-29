@@ -322,6 +322,9 @@ impl snapshot::Store for HostStore<'_> {
             }
         }
     }
+    fn writers(&self) -> Value {
+        get(self.cx, edit_tool::WRITERS)
+    }
 }
 
 /// This agent session's look at the deck: the change block, if any.
@@ -926,7 +929,50 @@ fn at(f: &Finding, path: &str) -> String {
         .unwrap_or_default()
 }
 
+/// `slides` with ids ("id:257", as deck_read and the answers of deck_edit
+/// name a slide) as the positions the pictures are filed under. An id stays
+/// when another agent adds a slide before it; a position does not.
+fn slides_by_position(cx: &Context, path: &str, spec: &str) -> Result<String, String> {
+    let (deck, stamp) = match read_stamped(cx, path, "agent")? {
+        (Read::Deck(d), s) => (d, s),
+        (Read::Copying, _) => {
+            return Err(format!(
+                "{path} is large and is being copied to be read: call again in a moment"
+            ))
+        }
+    };
+    // The pictures are of the file the render was started for. When another
+    // agent wrote meanwhile, a slide's place in the deck now need not be its
+    // page there: not shown, rather than another slide under this one's id.
+    let r = render_of(cx, path);
+    let drawn = r["stamp"].as_str().and_then(file_of);
+    if r["state"] == "done" && drawn.is_some() && drawn != stamp.as_deref() {
+        return Err(format!(
+            "{path} changed while it was being drawn (someone wrote to it): call render_slides again with the same slides"
+        ));
+    }
+    let at = read::pick(spec, &deck)?;
+    Ok(at
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
 fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
+    let by_id;
+    let args = match args["slides"].as_str().filter(|s| s.contains("id:")) {
+        Some(spec) => match slides_by_position(cx, path, spec) {
+            Ok(at) => {
+                let mut a = args.clone();
+                a["slides"] = json!(at);
+                by_id = a;
+                &by_id
+            }
+            Err(e) => return ToolResult::error(format!("render_slides: {e}")),
+        },
+        None => args,
+    };
     let r = render_of(cx, path);
     let k = key(path);
     let pages = r["pages"].as_u64().unwrap_or(0) as usize;
@@ -2268,7 +2314,7 @@ impl Plugin for Pptx {
                 "SEE a .pptx deck slide by slide AND click by click (builds: \"2\" or \"id:262\" draws every state of that slide's animation; use this, never a copy of the deck or your own soffice or PDF conversion): renders it with LibreOffice and answers with pictures (a contact sheet of all slides, or chosen slides at full size), every problem the deck checker finds (text overflowing its box, shapes off the slide, fonts, contrast, inconsistent type, animation), each shown slide's animation timeline, and the paths of every slide's PNG. Waits for LibreOffice (up to about 45 s). The pictures are for you; with slides or builds the answer ends with references to write in your reply to SHOW the person those slides or clicks (![slide 262 after click 1](deck.pptx#slide=id:262&click=1), one per line), which the chat draws live from the deck.",
                 json!({"type": "object", "properties": {
                     "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
-                    "slides": {"type": "string", "description": "Slides to show at full size, e.g. \"3\" or \"2-5,9\" (at most 6). Leave out for the contact sheet."},
+                    "slides": {"type": "string", "description": "Slides to show at full size: positions like \"3\" or \"2-5,9\", or ids like \"id:257\" (at most 6). Leave out for the contact sheet."},
                     "full": {"type": "boolean", "description": "Every slide at full size (the first 6)"},
                     "builds": {"type": "string", "description": "Show these slides' builds instead: one picture per state (before click 1, after click 1, …), what is on screen at each click. Positions \"5\", \"2-4\" or ids \"id:257\"; 3 slides at most."},
                     "clicks": {"type": "string", "description": "With builds: the states to show at full size, e.g. \"3-6\" (0 is before click 1). Leave out to see them all (a contact sheet when they don't fit)."},

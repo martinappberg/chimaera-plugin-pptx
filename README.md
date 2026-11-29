@@ -27,6 +27,8 @@ An agent meets this plugin through four texts: the paragraph the host puts at th
 
 Two more places speak at the moment a deck has changed and not been looked at: a written `deck_edit` answer and `check_deck` end with the `render_slides` call to make, and the build kit `deck.py` prints one such line on stderr each time a script saves a `.pptx` (a deck built or rebuilt by a script passes through no tool that could say it).
 
+Several agents may change one deck at the same time, each on its own slides: `deck_edit` takes their calls in turn, tells each of them of the others' work in one line, and lets only the agent that made the deck's last edit take it back. `tests/writers/` runs 2, 6 and 12 sessions against one deck with no agent and checks that nothing is lost ([what it found](tests/writers/RESULTS.md)); the guide's SEVERAL AGENTS ON ONE DECK says what agents are told.
+
 `tests/evals/` runs real agents (Claude Code, Codex) against those texts through an isolated daemon and grades what they did. Billed, by hand, never in CI: [tests/evals/README.md](tests/evals/README.md), results in [tests/evals/RESULTS.md](tests/evals/RESULTS.md).
 
 ## Build

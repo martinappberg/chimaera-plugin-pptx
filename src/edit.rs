@@ -2006,6 +2006,10 @@ fn seen_paras(seen: &Snapshot, r: &ShapeRef, a: &Value) -> Option<usize> {
 /// `set_text`'s `para` is one past the last paragraph the agent saw (with
 /// `insert`, or after at least one paragraph): an append.
 fn appends_seen(seen: &Snapshot, r: &ShapeRef, a: &Value) -> bool {
+    // "end" is an append by its word, whatever was seen.
+    if a["para"].as_str().is_some_and(|p| p.trim() == "end") {
+        return a["insert"] == Value::Bool(true);
+    }
     let (Some(n), Some(c)) = (a["para"].as_u64(), seen_paras(seen, r, a)) else {
         return false;
     };

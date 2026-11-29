@@ -143,7 +143,7 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
   takes it off. Give a mail link as {"mail", "subject"?, "cc"?, "bcc"?,
   "body"?} (one line) and the tool writes it. deck_read shows every link.
 - To add a bullet or a line: set_text with para and insert: true (para = the
-  count + 1 appends after the last). Never retype a whole shape to add one line:
+  count + 1, or "end", appends after the last). Never retype a whole shape to add one line:
   that rewrites paragraphs the person may just have changed.
 - A slide for NEW content: add_slide from a layout. When the deck's layouts
   cannot hold it (a deck with only a Blank layout): add_slide "Blank", then
@@ -194,8 +194,9 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
   saved. Don't send them again and don't reach around the queue with python-pptx:
   tell the person the changes are waiting (Chimaera shows it above the deck, with
   Apply now and Discard). Your next call on the deck says what was applied.
-- dry_run: true says what a call would change and writes nothing. undo: true
-  takes your last deck_edit back while the file is still as that edit left it.
+- dry_run: true says what a call would change and writes nothing. To take an
+  edit back, send the Undo line its answer gave you ({path, undo: true, edit:
+  "…"}): it works while that edit is still the deck's last one.
 - A native chart on a deck that exists is the one job for python-pptx in place:
   open the file itself (Presentation(path)), add the chart with the helper
   (PYTHON-PPTX RECIPE below; slide_by_id(prs, 258) finds deck_read's slide 258),
@@ -204,6 +205,43 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
   unpacked copy, and deck_read again afterwards. Everything else about that
   slide (its title, the chart's place, notes, animation) is deck_edit's.
 - Afterwards: render_slides, LOOK, and fix what it lists to fix (step 5 below).
+
+SEVERAL AGENTS ON ONE DECK (subagents of one chat, or several chats)
+A long deck goes faster when several agents write it at the same time, and
+deck_edit is made for that: it takes the calls one after another, each on the
+file as it is then, so no change is lost. The rule is ONE AGENT, ITS OWN
+SLIDES: nobody changes a slide that is another's.
+- First ONE agent makes the frame, alone: the deck (create) and one slide for
+  each part to hang the rest on (a section's first slide). It gives each agent
+  the ids of its slides (deck_read prints them). Then the others start.
+- Each agent: deck_read first. Name slides and shapes by id, never by position:
+  positions move while the others add slides, ids stay. Add your slides after
+  one of your own (add_slide with after: the id of your slide) and fill the
+  new slide in the same call: "@3/2" is shape 2 on the slide that OPERATION 3
+  of the call made (the number of the operation, not of the new slide). Put
+  many operations in one call (64 at most) rather than many small calls.
+- NOT while others write: move_slide, delete_slide, anything on a slide that
+  is not yours (the title slide, an agenda), and a build or a chart by a script
+  (python-pptx saves the whole file and would write over what the others wrote
+  meanwhile). The order of the slides, deletes, shared slides and such a
+  script belong to ONE agent, when the others are done.
+- What an answer tells you. "Changed since your last look … by other agents
+  working on this deck" is their work on their slides: nothing to do, nothing
+  to tell the person. A change listed in full is on one of YOUR slides (the
+  answer says when another agent made it), or is the person's, or could not
+  be told from the person's: read it. An operation "left out" means its target changed
+  under you: deck_read that slide and decide. "the file keeps changing;
+  nothing was written": deck_read, then send the same call again.
+- undo takes back only the deck's LAST edit, and only when you name it: send
+  the Undo line exactly as your answer gave it (undo: true alone is refused).
+  Refused ("another one followed it")? Change it back with deck_edit.
+- Look at YOUR slides, by id, as the last line of each answer says:
+  render_slides {path, slides: "id:261,id:262"}, and builds: "id:261" for a
+  slide with clicks. The whole deck (render_slides {path}, check_deck {path})
+  is looked at once, at the end, by the agent that made the frame.
+- PowerPoint has the deck open: every agent's changes queue, in the order they
+  were sent, and apply when the person closes it. The ids of slides you add
+  are final only then: read the deck again before you build on them.
 
 FIGURES: A PLOT, AN SVG, A SCHEMATIC
 - Numbers you have (a table, a CSV): a native chart, add_chart. It stays editable

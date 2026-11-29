@@ -1,0 +1,41 @@
+# Several writers on one deck
+
+Can several agent sessions change ONE PowerPoint deck at the same time through the plugin's tools, and what is each of them told? This test answers that without any agent: it starts an isolated Chimaera daemon the way the agent evals do (`tests/evals/run.mjs`), makes one workspace with the plugin on, and makes N sessions in it whose "agent" is a script that only sleeps. Each session has its own MCP endpoint (`<daemon home>/run/agents/<session id>-mcp.json`), so a JSON-RPC `tools/call` to it calls the plugin as that session: N separate callers, each with its own memory of what it last read of the deck. Nothing is billed, no `claude` or `codex` runs.
+
+```sh
+CHIMAERA_BIN=/path/to/chimaera node tests/evals/run.mjs --writers tests/writers/rounds.mjs --n 2,6,12 --label writers
+python3 tests/writers/table.py tests/evals/runs/writers       # the tables
+```
+
+`--no-powerpoint` skips round 9 and the PowerPoint acceptance of the final decks. `WRITERS_ROUNDS=r1,r7` runs only those rounds. With `EVAL_CARGO` set to a cargo command, the acceptance also compares the plugin's reading of each deck before and after PowerPoint's save (that builds the plugin's tests).
+
+## The mechanism
+
+`run.mjs --writers SCRIPT.mjs --n 2,6,12` starts the daemon and the inspector as the other modes do, then for each N: makes the workspace (in PowerPoint's folder, `~/dev/chimaera-pptx-harness/powerpoint-film/ppt/a3e-<label>-n<N>/`, unless `--no-powerpoint`; the deck held in PowerPoint must be named `a3e-*` and sit where PowerPoint may save), makes N sleeper sessions in it, and calls the script's default export with a toolkit: `writers[i].call(tool, args)` (returns the answer's text, `isError`, its milliseconds, and what the answer told: written, queued or refused, the first line, how many lines of the "Changed since your last look" block it carries, whether it ends with "Not rendered since this change"), `root` (the workspace folder), `log`, `hold(file)` and `release(file)` (`tests/evals/powerpoint.py`), `verdict(file)` (render, `check_deck` and `deck_read` through the inspector's own session), `roundDir(round)` and `python(script, …)`. An answer that says to call again (an SVG's PNG being made, slides still rendering) is called again until it is final; the waits are counted. Every call and its full answer are saved under `tests/evals/runs/<label>/n<N>/` (`calls.jsonl`, `answers/`, `log.txt`); every round's final deck, what the writers were told and the checks under `tests/evals/runs/<label>/n<N>-<round>/` (`ws/<deck>`, `expect.json`, `check.json`, `plugin.json`, `round.json`, `meta.json`). Those folders are where `powerpoint.py accept` finds the decks afterwards (`powerpoint.json` per round). `runs/` is ignored by git.
+
+## The rounds (`rounds.mjs`)
+
+Every round makes its own synthetic deck with `deck_edit` (`create` from the Academic theme, a shared title slide, then slides "Writer i A" and "Writer i B" for each writer, each with a body of three paragraphs), and every writer calls `deck_read` on it first, as an agent must. Then all writers call at the same moment (`Promise.all`), each only on its own slides, in several bursts. Every write carries a unique marker text or name, `[W03-R1-B02]` (writer 3, round 1, burst 2; a suffix says what kind), so the file says whether each write is there.
+
+| Round | What each writer does, at the same moment as the others |
+|---|---|
+| r0 | The r1 writes, four bursts back to back with no pacing: what the daemon's write limit does to N writers |
+| r1 | One call: append a marked paragraph to A's body (`set_text` with `insert`), set it in bold at a size (`format_text`), move B's body (`set_box`), retitle B (`set_text`); 8 bursts |
+| r2 | `add_slide` right after its own A, with `set_text` on `@1/3` in the same call; 3 bursts |
+| r3 | `add_picture` of an SVG of its own (a PNG job; the call waits and resumes) on A and `add_picture` with `"as": "shapes"` on B; 2 bursts |
+| r4 | `add_effect` on A and `set_timeline` (b clicks in burst b) on B; 3 bursts |
+| r5 | `duplicate_slide` of B (`keep_animation: false`) with `set_text` on `@1/2`; 2 bursts |
+| r6 | Writer 0 deletes its B, then moves its A to the end, then to the start, while the others append to their A |
+| r7 | `undo` by writer 0: (a) after writer 1 wrote; (b) after all others wrote; (c) racing the others' writes; (d) when only writer 1 wrote since; (e) after its own write alone. Which markers the undo took away, and whose |
+| r8 | Writer 0 calls `render_slides`, `deck_read` and `check_deck` while the others do the r1 writes |
+| r9 | Real PowerPoint holds the deck (`powerpoint.py hold`); the r1 writes (and an `add_slide` in the last burst) must answer queued; a read while held; `release`; the queue must apply by itself, in order |
+
+A writer that is refused does what the refusal says: "the file keeps changing … Read it again (deck_read) and send your changes again" is followed by `deck_read` and the same call again; "too many package writes … try again shortly" by the same call 5 s later once the minute has room; "… jobs waiting; try again when one has run" (the host's job queue for SVG pictures is full) by the same call 3 s later; "call deck_read first" by `deck_read` and the call again (that one should not happen to a writer that has read). In r9 an append refused because the file, with the writer's own earlier changes still queued, has fewer paragraphs ("insert at ¶1 to ¶4 (¶4, or "para": "end", appends after the last)") is sent again as the refusal says, at `"para": "end"` where it offers that (with the look in the same operation), else at the paragraph it names; the order the queue then applies is checked. In r7 an undo refused with "Read the deck first …, then undo" is followed the same way (`deck_read`, undo again), and which writer's change that undo took back is recorded. Ten tries at most. The daemon admits at most 30 package writes a minute per plugin and workspace, counted per attempt (chimaera's `plugins/package.rs`), so the bursts of every round but r0 are paced: a burst starts once the last minute has room for all of its writes. Without that the limit, not the race, would decide which writes land.
+
+## The checks (`check.py`)
+
+After each round the final deck is checked from the file alone: no duplicate zip entries; every part has a content type and no override names a missing part; every internal relationship's target exists; no part is left over that no relationship reaches (an orphan); `ppt/presentation.xml`'s slide list has unique ids and r:ids and names exactly the slide parts in the file; shape ids are unique per slide; every shape an animation targets exists. Then against what the writers were told: every marker answered as written (or queued) is in the file exactly once, none answered as refused is in it, no marker is in it that no answer accounts for, and per round: each new slide holds its marker and sits where the answers say (right after its anchor, newest first), each writer's appended paragraphs are in the order it wrote them, bold and at the size it set, B's title and box are the last written ones, the click counts match the effects answered as written, a deleted slide is gone and a moved one is where it was moved, an SVG picture carries the SVG byte for byte beside a PNG. The plugin itself then renders, checks (`check_deck`) and reads (`deck_read`) each final deck through a session that wrote nothing.
+
+`table.py` prints, per N and round, the calls, what `deck_edit` answered (written, queued, refused by its first line), how many tries a refused write needed until it landed, the bursts' wall time and the checks; and across the rounds: how often a writer was told "the file keeps changing", how many tries it then needed, how large the "Changed since your last look" block got on the answers of writes that landed (and whether it was cut at its 40 lines), whether written answers end with the "Not rendered since this change" line, and, per burst, the wall time of the writers' first calls over the sum of their times: near 1/N when the daemon runs the plugin's calls at the same time, near 1 when it runs them one after another.
+
+What the test found when it was first run, before and after the fixes it led to: [RESULTS.md](RESULTS.md).

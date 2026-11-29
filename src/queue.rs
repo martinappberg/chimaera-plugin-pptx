@@ -9,7 +9,7 @@
 use chimaera_plugin_api::serde_json::{json, Value};
 
 /// Edits waiting per deck.
-pub const ENTRIES_MAX: usize = 8;
+pub const ENTRIES_MAX: usize = 24;
 /// Decks with something waiting (or results to hand back).
 pub const DECKS_MAX: usize = 16;
 /// Results kept per deck until their session's next call.
@@ -562,6 +562,9 @@ pub struct Undo {
     /// (name, size, crc) of every part before the edit.
     pub list: Vec<(String, u64, u32)>,
     pub at: u64,
+    /// The agent session that made the edit (None: a call with no session,
+    /// or a record kept before sessions were).
+    pub session: Option<String>,
 }
 
 /// A part's old bytes, kept as an output file.
@@ -590,9 +593,19 @@ impl Undo {
             "removed": kept(&self.removed),
             "list": self.list.iter().map(|(n, s, c)| json!([n, s, c])).collect::<Vec<_>>(),
             "at": self.at,
+            "session": self.session,
         })
         .to_string()
         .into_bytes()
+    }
+
+    /// The short name of the edit this record takes back, as its answer's
+    /// Undo line gives it: the last 8 hex digits of the sha256 the edit
+    /// produced.
+    pub fn edit(&self) -> &str {
+        self.sha
+            .get(self.sha.len().saturating_sub(8)..)
+            .unwrap_or("")
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Undo> {
@@ -635,6 +648,7 @@ impl Undo {
                 })
                 .collect(),
             at: v["at"].as_u64().unwrap_or(0),
+            session: v["session"].as_str().map(str::to_string),
         })
     }
 }
@@ -858,6 +872,7 @@ mod tests {
             removed: vec![k("ppt/notesSlides/n.xml", "edits/k/undo-1/1.bin", 3)],
             list: vec![("a".into(), 3, 7), ("b".into(), 4, u32::MAX)],
             at: 9,
+            session: Some("s-1".into()),
         };
         assert_eq!(Undo::from_bytes(&u.to_bytes()), Some(u.clone()));
         let mut after = u.list.clone();
