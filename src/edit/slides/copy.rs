@@ -43,7 +43,10 @@ fn plan_rels(
 ) -> Result<Vec<(String, Plan)>, String> {
     let rs = rels(pkg, part)?;
     if rs.len() > RELS_MAX {
-        return Err(format!("{part} has over {RELS_MAX} relationships"));
+        return Err(format!(
+            "{} has over {RELS_MAX} relationships",
+            crate::edit::q(part)
+        ));
     }
     rs.iter().map(|r| Ok((r.id.clone(), what(r)?))).collect()
 }
@@ -170,14 +173,14 @@ pub fn copy_part(
             Plan::Data(sub) => {
                 let bytes = data
                     .get(sub)
-                    .ok_or_else(|| format!("{sub} was not read"))?
+                    .ok_or_else(|| format!("{} was not read", crate::edit::q(sub)))?
                     .clone();
                 let name = free_like(pkg, sub);
                 pkg.add(&name, Bytes::Mem(bytes))?;
                 match content_type_of(pkg, sub)? {
                     Some(ct) => ensure_override(pkg, &name, &ct)?,
                     None if has_default(pkg, &name)? => {}
-                    None => return Err(format!("{sub} has no content type")),
+                    None => return Err(format!("{} has no content type", crate::edit::q(sub))),
                 }
                 made.insert(sub.clone(), name);
             }

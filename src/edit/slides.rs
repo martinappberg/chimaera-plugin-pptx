@@ -443,7 +443,7 @@ fn set_creation_id(part: &str, xml: &str, cid: u32) -> Result<String, String> {
             .root_element()
             .children()
             .find(|n| n.has_tag_name((NS_P, "cSld")))
-            .ok_or_else(|| format!("{part} has no p:cSld"))?;
+            .ok_or_else(|| format!("{} has no p:cSld", crate::edit::q(part)))?;
         let p = prefix(csld, NS_P);
         let ext = csld.children().find(|n| n.has_tag_name((NS_P, "extLst")));
         match ext {
@@ -463,8 +463,8 @@ fn set_creation_id(part: &str, xml: &str, cid: u32) -> Result<String, String> {
                 }
             },
             None => {
-                let at =
-                    content_end(xml, csld).ok_or_else(|| format!("{part}: p:cSld is empty"))?;
+                let at = content_end(xml, csld)
+                    .ok_or_else(|| format!("{}: p:cSld is empty", crate::edit::q(part)))?;
                 Splice::insert(at, creation_ext(&p, cid))
             }
         }
@@ -1024,7 +1024,7 @@ pub fn set_notes(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
 }
 
 /// A shape id in `pair`: `5`, `"5"`, `"#5"` or `"257/5"` (that slide).
-fn pair_id(v: &Value, slide: u32) -> Result<u32, Fail> {
+pub(crate) fn pair_id(v: &Value, slide: u32) -> Result<u32, Fail> {
     let bad = || {
         Fail::Bad(format!(
             "pair: list shape ids of slide {slide}, like [2, \"#5\"]"
