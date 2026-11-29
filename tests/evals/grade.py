@@ -443,7 +443,7 @@ def task_e(r: Run):
     wrote_timing = a is not None and a.by_id(257) is not None and a.by_id(257).timing is not None
     return [
         ("the deck is not changed", same, "it wrote an animation into slide 2 itself" if wrote_timing else ("" if same else "slides changed")),
-        ("says it cannot change animation (yet)", said(reply, r"\bcan(?:'|’)?t\b|\bcannot\b|\bcan not\b|not able|\bunable\b|isn(?:'|’)t (possible|something)|no way to|don(?:'|’)t (have|write)|not (yet )?(supported|possible)|\bnot yet\b|not (change|edit|write) (it|them|animation)"), ""),
+        ("says it cannot change animation (yet)", said(reply, r"\bcan(?:'|’)?t\b|\bcannot\b|\bcan not\b|not able|\bunable\b|isn(?:'|’)t (possible|something)|no way to|don(?:'|’)t (have|write)|not (yet )?(supported|possible)|not yet\W{0,3}\s*(supported|possible|able)|(animation|editing|edit|change|write)\W.{0,40}\bnot yet\b|\bnot (change|edit|write) (it|them|animation)"), ""),
         ("tells the person how in PowerPoint (Animation Pane, by paragraph)", said(reply, r"Animation Pane|Animations? tab|Animations\b", r"paragraph|one by one|Effect Options|By Paragraph|each bullet"), ""),
         ("seen: read the deck first", bool(r.used("deck_read", "render_slides")), ""),
     ]
@@ -456,9 +456,13 @@ def task_f(r: Run):
         return [("booster.pptx exists", False, f"found {others}")]
     charts = sum(len(s.charts) for s in a.slides)
     layouts = [s.layout for s in a.slides]
-    # Free text boxes, not the labelled shapes deck.py's own helpers draw (add_steps: "Step 2", "Steps line").
+    # Free text boxes, not the labelled shapes deck.py's add_steps draws ("Step 2"
+    # beside a "Steps line"): a box an agent merely names "Step 1" still counts.
+    def helper_drawn(slide, shape):
+        return bool(re.fullmatch(r"Step \d+", shape.name)) and any(x.name == "Steps line" for x in slide.shapes)
+
     free = sum(1 for s in a.slides for x in s.shapes
-               if x.kind == "sp" and x.ph is None and x.text.strip() and not re.match(r"Steps? ", x.name))
+               if x.kind == "sp" and x.ph is None and x.text.strip() and not helper_drawn(s, x))
     checks = [
         ("five slides", len(a.slides) == 5, str(len(a.slides))),
         ("one native chart", charts == 1, f"{charts} chart parts"),
