@@ -186,9 +186,23 @@ What follows from the host's rules:
 - **Only a person installs.** An agent that searches with no pack installed is told which packs exist and that the person installs them from the plugin's card; it cannot fetch one.
 - **The plugin needs chimaera 0.79.0 or later** (`[requires]` in the manifest), where 0.6 ships.
 
-### Publishing
+### Published, and installed through the host
 
-The packs are **not published**. The seven archives, their `SHA256SUMS` and a `RELEASE.md` with one `gh release create` command per pack and the licence texts each carries are prepared outside git (`chimaera-pptx-harness/icon-packs/` beside the repository). They are byte for byte what `plugin.toml` pins, so the manifest needs no change when they are uploaded; until then Install fails for every pack with a 404. Publishing is the maintainer's step: the archives redistribute third-party work under its own licences ([icon-sets.md](icon-sets.md)).
+The seven packs are public since 2026-11-28, one release each in this repository (`icons-<set>-<version>`, the maintainer's upload, none marked as the repository's latest release). Each public download was fetched again and is byte for byte what `plugin.toml` pins.
+
+The Install click was then run for every pack on an isolated daemon with plugin API 0.6 (`tests/evals/run.mjs --packs download`, which calls the daemon's own install route):
+
+| Pack | Downloaded (bytes) | Unpacked (bytes) | Seconds |
+|---|---|---|---|
+| Lucide 1.83.0 | 786,022 | 1,208,099 | 0.5 |
+| Tabler Icons 3.53.0 | 2,742,512 | 4,409,209 | 1.3 |
+| Phosphor Icons 2.1.1-2b75f3a | 3,562,325 | 4,642,417 | 1.5 |
+| Material Symbols 2026.10.23-10ecc14.2 | 10,679,232 | 13,924,739 | 3.9 |
+| Health Icons 3.1.0 | 1,835,398 | 3,827,908 | 0.6 |
+| Bioicons 2026.11.18-30f1dd7 | 67,140,812 | 224,276,779 | 7.0 |
+| Reactome icon library 99-1515550 | 9,755,326 | 29,092,122 | 2.5 |
+
+All seven installed, each download the size the manifest names. `deck_icons` then searched all seven (310 ms for "dna"), and `add_icon` placed a Lucide and a Bioicons icon from them. With a manifest whose Lucide sha256 was changed by one digit the daemon answered "the download is not the file its plugin names (its checksum differs), so it wasn't installed", left nothing installed for that pack, and installed the pack beside it. Not exercised: an update from one pack version to the next, and Remove.
 
 ## In the plugin
 
@@ -198,9 +212,9 @@ The packs are **not published**. The seven archives, their `SHA256SUMS` and a `R
 
 **`add_icon {slide, icon, box, color?, style?, name?}`** in `deck_edit` reads the icon's SVG from its pack and places it through the SVG converter ([svg-to-shapes.md](svg-to-shapes.md)): native shapes in the theme's text colour (`tx1`) unless `color` names another theme colour or a hex colour, for an icon drawn in `currentColor` or in one colour; an icon in several colours keeps them. When the rule keeps an icon a picture (a Bioicons or Reactome illustration with an effect shapes cannot draw, or over 800 objects), it goes in as an SVG picture with a 1,024-pixel PNG fallback drawn in the component, and the answer says why in one line.
 
-**Credit.** Every placed icon carries `Icon <set>/<id>: <name>` in its alternative text, with the credit line after it when the licence asks for one, so `deck_read` lists it as `icon:<set>/<id>` and a later reader can tell where a drawing came from. When the licence asks for credit, the credit line is also appended to the slide's notes, once per distinct line. Which licences ask is the recipes' `attribution` flag: CC BY and CC BY-SA do; MIT, ISC and Apache-2.0 are flagged too, because their notices travel "in all copies" and this document does not settle whether a slide is a copy; CC0 is not.
+**Credit.** Every placed icon carries `Icon <set>/<id>: <name>` in its alternative text, with the credit line after it when the licence asks for one, so `deck_read` lists it as `icon:<set>/<id>` and a later reader can tell where a drawing came from. When the licence asks for credit, the credit line is also appended to the slide's notes, once per distinct line. Which licences ask is the recipes' `attribution` flag: CC BY and CC BY-SA do; MIT and ISC are flagged too, because their notices travel "in all copies" and this document does not settle whether a slide is a copy; Apache-2.0 (Material Symbols) and CC0 are not.
 
-**Tests without a pack.** The crate's tests read the fixture pack unpacked in `crates/icons/tests/data/fixture/` (25 icons drawn for the tests), which `icons/tests/rust_fixture.py` builds and a Python test keeps equal to the builder's output. The eval harness seeds real packs into its isolated daemon's data folder (`run.mjs --packs`), checking each archive's sha256 against the manifest, because the host downloads over https only and the packs have no public URL yet.
+**Tests without a pack.** The crate's tests read the fixture pack unpacked in `crates/icons/tests/data/fixture/` (25 icons drawn for the tests), which `icons/tests/rust_fixture.py` builds and a Python test keeps equal to the builder's output. The eval harness either installs the published packs through the daemon (`run.mjs --packs download`) or, offline, puts built archives into its isolated daemon's data folder (`run.mjs --packs DIR`), checking each archive's sha256 against the manifest.
 
 ## Search
 
@@ -239,4 +253,4 @@ Each hit lists its `styles`, default first, so the insert tool uses the set's de
 - GitHub archive bytes (Bioicons, Health Icons, Reactome, Phosphor) are pinned by the sha256 downloaded on 2026-11-28; GitHub does not promise that a regenerated archive keeps the same bytes, so a later rebuild may need a re-pin after checking the content.
 - Reactome's `<skip>true</skip>` (314 icons) is not documented; those icons are in the pack, as they are in the 2,571 the icon library counts.
 - `state_changes` and `share_alike` are recorded. The credit line of a CC BY icon already says "modified: recoloured and converted to shapes"; nothing stops or warns when a share-alike icon goes into a deck.
-- Packs are not published (above), so no download through the host has been exercised: packs were put in place on disk for every live run.
+- The agent runs and the first live probe had the packs put in place on disk; only the install run above downloaded them.

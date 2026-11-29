@@ -73,6 +73,10 @@ const PROBE = arg('probe', '');
 // --packs DIR (or EVAL_PACKS): built icon pack zips (icons/build_pack.py) to
 // put where the daemon keeps installed packs, as the person's Install click
 // would, for the packs the manifest declares. Nothing is downloaded.
+// --packs download: the Install click itself, for every pack the manifest
+// declares: the daemon downloads each from its public URL, checks the
+// sha256 as it streams and unpacks it. What each install answered is logged
+// and saved (packs.json under the label); a pack that fails stays missing.
 const PACKS = arg('packs', process.env.EVAL_PACKS ?? '');
 
 if (!BIN || !existsSync(BIN)) {
@@ -135,7 +139,32 @@ async function startDaemon() {
   token = m.token;
   cli('plugin', 'add', '--path', DIST, '--trust');
   log(`daemon pid ${daemon.pid} on ${m.port}, plugin from ${DIST}`);
-  if (PACKS) seedPacks();
+  if (PACKS === 'download') await installPacks();
+  else if (PACKS) seedPacks();
+}
+
+// The person's Install click, pack by pack, through the daemon's own route.
+async function installPacks() {
+  const manifest = readFileSync(join(DIST, 'plugin.toml'), 'utf8');
+  const ids = manifest.split('[[tools.packs]]').slice(1).map((b) => /^id = "([^"]*)"/m.exec(b)?.[1]).filter(Boolean);
+  const rowOf = async (id) => ((await api('GET', '/api/v1/plugins/pptx/tools')).tools ?? []).find((r) => r.pack === id) ?? {};
+  const results = [];
+  for (const id of ids) {
+    const t = Date.now();
+    let asked;
+    try { asked = await api('POST', `/api/v1/plugins/pptx/tools/icons/packs/${id}/install`); } catch (err) { asked = { refused: err.message }; }
+    let row = await rowOf(id);
+    for (let i = 0; i < 600 && !asked.refused && (row.installing || !row.installed) && !row.error && !row.failed; i++) {
+      await sleep(500);
+      row = await rowOf(id);
+    }
+    const ok = !!row.installed && row.current === true;
+    results.push({ pack: id, ok, seconds: (Date.now() - t) / 1000, asked, row });
+    log(`install ${id}: ${ok ? `installed ${row.installed.version}, ${row.installed.bytes} bytes` : `NOT installed: ${JSON.stringify(asked.refused ?? row).slice(0, 300)}`} (${((Date.now() - t) / 1000).toFixed(1)} s)`);
+  }
+  mkdirSync(OUT, { recursive: true });
+  writeFileSync(join(OUT, 'packs.json'), JSON.stringify(results, null, 1));
+  log(`icon packs installed by download: ${results.filter((r) => r.ok).length} of ${ids.length} declared`);
 }
 
 // An installed data pack on disk, as the daemon's installer leaves it
