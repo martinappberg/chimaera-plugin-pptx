@@ -1,0 +1,2 @@
+<!-- recorded from entrances.pptx slide 1: the main sequence with its prev/next conditions -->
+<p:seq concurrent="1" nextAc="seek"><p:cTn id="{ID}" dur="indefinite" nodeType="mainSeq"><p:childTnLst>{BODY}</p:childTnLst></p:cTn><p:prevCondLst><p:cond evt="onPrev" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt="onNext" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq>

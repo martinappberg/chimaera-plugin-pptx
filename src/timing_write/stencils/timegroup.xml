@@ -1,0 +1,2 @@
+<!-- recorded from triggers.pptx slide 3: a group of effects that start together (cTn ids 4, 7, 11; T: when, in ms after the click) -->
+<p:par><p:cTn id="{ID}" fill="hold"><p:stCondLst><p:cond delay="{T}"/></p:stCondLst><p:childTnLst>{BODY}</p:childTnLst></p:cTn></p:par>
