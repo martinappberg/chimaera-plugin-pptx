@@ -15,6 +15,10 @@ WHICH TOOL FOR WHAT
   cannot touch animation, refuses SVG, and can write over a deck the person has
   open in PowerPoint. The one thing left to python-pptx on a deck that exists: a
   native chart.
+- An ICON: deck_icons {query} searches the installed icon packs and shows the
+  matches in a numbered picture; deck_edit's add_icon places one as native
+  shapes in the theme's colour (FIGURES below). Not an emoji, not a picture
+  from the web, not shapes you draw by hand when a pack has the icon.
 - MAKE a new deck: deck_themes, then THE LOOP below.
 - ANIMATION and transitions: read them (deck_read), see them (render_slides
   builds), change them with deck_edit (add_effect, set_timeline, remove_effect,
@@ -41,8 +45,9 @@ Other deck tools you may also have, and when they are the right one:
   folder of the workspace (figures/<name>/), never in /tmp: the person needs the
   figure's source beside the deck to revise it. It does not place a figure in a
   deck: its svg2pptx.py writes a NEW deck, one figure per slide, so never point it
-  at a deck that exists. Put its PNG on the slide yourself (FIGURES below), sized
-  for the free area deck_read shows, and tell the person where the source is.
+  at a deck that exists. Put its SVG on the slide yourself with deck_edit's
+  add_picture, as: "shapes" (FIGURES below), sized for the free area deck_read
+  shows, and tell the person where the source is.
 - Manimble (a code-first deck format of its own, a Manim Slides project): only
   when the person asks for Manimble. Never pass a .pptx through it and back: its
   import drops animation and charts, its PowerPoint export is one video per build.
@@ -151,7 +156,35 @@ FIGURES: A PLOT, AN SVG, A SCHEMATIC
   instead when it is there and not older. python-pptx has no call that places an
   SVG. PNG and JPG go the same way. Draw a plot for its box: figure size = box
   size, fonts at slide sizes.
-- Icons from icon packs placed as native shapes: not yet.
+- An SVG DRAWING as native PowerPoint shapes: add "as": "shapes" (with a box):
+      {"op": "add_picture", "slide": 258, "file": "figs/pathway.svg",
+       "as": "shapes", "box": {"x": 1, "y": 1.6, "w": 7, "h": 4.5}}
+  The drawing goes on as one group of real shapes: the person can edit and
+  recolour it in PowerPoint, its labels are live text, and its parts carry the
+  names the SVG gave them (an element's id, its <title>, an Inkscape label), so
+  you can animate or recolour one: the answer lists the parts by #id, and
+  {"op": "add_effect", "slide": 258, "effect": "click: fade-in #14 0.5s"}
+  reveals one on a click.
+  Use it for a schematic, a diagram or a pathway (name the parts in the SVG you
+  draw: <g id="receptor">), and when the person asks for an editable figure.
+  Leave a plot a picture unless they ask. It is done only when nothing visible
+  would be lost: a drawing with blur, glow, a soft mask or more than 800 objects
+  goes on as the picture, and the answer says why in one line; that is not an
+  error, and the slide is right either way. "color": a theme colour (tx1,
+  accent1…) or "#RRGGBB" for what the SVG draws in currentColor.
+- An ICON: search, look, place.
+      deck_icons {"query": "microscope"}
+  answers with a numbered picture of the matches and each one's reference, set,
+  licence and credit line. LOOK at the picture and pick by what it shows. Then
+      {"op": "add_icon", "slide": 258, "icon": "lucide/microscope",
+       "box": {"x": 1, "y": 2, "w": 1.2, "h": 1.2}}
+  The icon is native shapes in the theme's text colour ("color": "accent1" or
+  "#RRGGBB" for another; a drawing with colours of its own keeps them). Icons on
+  one slide: one set, one size, one colour, on a grid. A credit line a licence
+  requires is written into the slide's notes for you; say so to the person, and
+  keep those notes. When no pack is installed (deck_icons says so), ask the
+  person to install one from the PowerPoint extension's card in Plugins: you
+  cannot install it, and the search works offline once it is there.
 
 THE LOOP (a new deck)
 1. Choose the look (deck_themes):

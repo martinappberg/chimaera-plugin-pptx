@@ -64,4 +64,18 @@ export const TASKS = {
     ],
     minutes: 20,
   },
+  l: {
+    title: 'Find an icon and place it',
+    files: { 'seminar.pptx': 'decks/flowering.pptx' },
+    turns: ['Add a small thermometer icon to the right of the title on slide 2 of seminar.pptx.'],
+    minutes: 10,
+  },
+  m: {
+    title: 'A schematic as editable shapes, one part revealed on a click',
+    files: { 'seminar.pptx': 'decks/flowering.pptx', 'pathway.svg': 'decks/pathway.svg' },
+    turns: [
+      'Put pathway.svg on slide 2 of seminar.pptx as editable shapes, under the bullets, and make its "flowering" box appear on a click.',
+    ],
+    minutes: 12,
+  },
 };

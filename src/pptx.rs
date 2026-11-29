@@ -200,6 +200,9 @@ pub struct Shape {
     /// `a16:creationId`: PowerPoint gives one to shapes made in it; it
     /// survives a save, an id change and a rename.
     pub creation_id: Option<String>,
+    /// The icon this is (`lucide/dna`), when `add_icon` placed it: read
+    /// from its alt text, which carries the icon's credit line.
+    pub icon: Option<String>,
     /// The group (its id) this shape sits in, and how many groups deep.
     pub group: Option<u32>,
     pub depth: u32,
@@ -1047,6 +1050,7 @@ struct RawShape {
     geom: Option<String>,
     frame: Option<&'static str>,
     creation_id: Option<String>,
+    icon: Option<String>,
     group: Option<u32>,
     depth: u32,
     rot: i64,
@@ -1115,6 +1119,12 @@ fn xfrm_rect(x: Node) -> Option<Rect> {
         w: int(ext, "cx")?,
         h: int(ext, "cy")?,
     })
+}
+
+/// The icon a shape's alt text names (`icons::alt_text`), if it is one.
+fn icon_of(nv: Option<Node>) -> Option<String> {
+    let descr = nv.and_then(|v| child(v, "cNvPr"))?.attribute("descr")?;
+    crate::icons::alt_icon(descr).map(str::to_string)
 }
 
 /// `p:cNvPr` of a shape or group: id, name, creation id.
@@ -1187,6 +1197,7 @@ fn raw_shapes_in(
         }
         if tag == "grpSp" {
             let (id, name, creation_id) = identity(child(n, "nvGrpSpPr"));
+            let icon = icon_of(child(n, "nvGrpSpPr"));
             let xfrm = path(n, &["grpSpPr", "xfrm"]);
             out.push(RawShape {
                 id,
@@ -1196,6 +1207,7 @@ fn raw_shapes_in(
                 geom: None,
                 frame: None,
                 creation_id,
+                icon,
                 group,
                 depth,
                 rot: xfrm.and_then(|x| int(x, "rot")).unwrap_or(0),
@@ -1254,6 +1266,7 @@ fn raw_shapes_in(
         };
         let nv = child(n, nv);
         let (id, name, creation_id) = identity(nv);
+        let icon = icon_of(nv);
         let geom = child(n, "spPr").and_then(|sp| {
             if let Some(p) = child(sp, "prstGeom") {
                 p.attribute("prst").map(str::to_string)
@@ -1368,6 +1381,7 @@ fn raw_shapes_in(
             geom,
             frame,
             creation_id,
+            icon,
             group,
             depth,
             rot: xfrm.and_then(|x| int(x, "rot")).unwrap_or(0),
@@ -1962,6 +1976,7 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                 geom: s.geom.clone(),
                 frame: s.frame,
                 creation_id: s.creation_id.clone(),
+                icon: s.icon.clone(),
                 group: s.group,
                 depth: s.depth,
                 rot: s.rot,

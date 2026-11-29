@@ -407,8 +407,8 @@ pub fn off_slide(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
 /// then rather than a wrong ratio.
 fn behind_text(slide: &Slide, s: &Shape) -> Option<Vec<crate::pptx::Rgb>> {
     let paint = match &s.paint {
-        None => return slide.bg.map(|b| vec![b]),
-        Some(p) if p.name == "noFill" => return slide.bg.map(|b| vec![b]),
+        None => return under(slide, s),
+        Some(p) if p.name == "noFill" => return under(slide, s),
         Some(p) => p,
     };
     let mut out = match paint.name.as_str() {
@@ -420,6 +420,98 @@ fn behind_text(slide: &Slide, s: &Shape) -> Option<Vec<crate::pptx::Rgb>> {
         out.push(slide.bg?);
     }
     Some(out)
+}
+
+/// What lies behind a text that has no fill of its own: the topmost shape
+/// under its middle (a label on a filled box of a drawing, a caption on a
+/// coloured panel), else the slide's background. Only a shape that surely
+/// covers that point and has one colour is read: a filled rectangle,
+/// rounded rectangle or oval. Under a picture, a gradient, a pattern or a
+/// freeform (whose box says nothing about where its ink is) nothing is
+/// said rather than a wrong ratio.
+fn under(slide: &Slide, s: &Shape) -> Option<Vec<crate::pptx::Rgb>> {
+    let (Some(r), Some(at)) = (s.rect, slide.shapes.iter().position(|x| std::ptr::eq(x, s))) else {
+        return slide.bg.map(|b| vec![b]);
+    };
+    let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+    for x in slide.shapes[..at].iter().rev() {
+        let Some(b) = x.rect else { continue };
+        if x.elem == "grpSp" || cx < b.x || cx > b.right() || cy < b.y || cy > b.bottom() {
+            continue;
+        }
+        // The box of an oval or a rounded rectangle has corners the shape
+        // does not fill, and the box of a turned shape says little about
+        // where its ink is: not under the text, or nothing said.
+        if x.elem != "pic" && x.paint.as_ref().is_some_and(|p| p.name != "noFill") {
+            match covers(slide, x, b, cx, cy) {
+                Some(true) => {}
+                Some(false) => continue,
+                None => return None,
+            }
+        }
+        if x.elem == "pic" {
+            return None;
+        }
+        match x.paint.as_ref().map(|p| p.name.as_str()) {
+            None | Some("noFill") => continue,
+            Some("solidFill") => {
+                let plain = matches!(
+                    x.geom.as_deref(),
+                    None | Some("rect" | "roundRect" | "ellipse")
+                );
+                return (x.elem == "sp" && plain && !x.fill_rgbs.is_empty())
+                    .then(|| x.fill_rgbs.clone());
+            }
+            Some(_) => return None,
+        }
+    }
+    slide.bg.map(|b| vec![b])
+}
+
+/// Whether the point is on the ink of one of the three shapes `under`
+/// reads: inside the oval, clear of a rounded rectangle's corners (by the
+/// largest radius the shape can have). None when it cannot be told: the
+/// shape, or a group around it, is turned. Any other geometry answers by
+/// its box: `under` says nothing about those anyway.
+fn covers(slide: &Slide, x: &Shape, b: crate::pptx::Rect, cx: i64, cy: i64) -> Option<bool> {
+    let plain = matches!(
+        x.geom.as_deref(),
+        None | Some("rect" | "roundRect" | "ellipse")
+    );
+    if !plain {
+        return Some(true);
+    }
+    if x.rot.rem_euclid(10_800_000) != 0 {
+        return None;
+    }
+    let mut up = x.group;
+    let mut steps = 0;
+    while let Some(g) = up {
+        let Some(parent) = slide.shapes.iter().find(|s| s.elem == "grpSp" && s.id == g) else {
+            break;
+        };
+        steps += 1;
+        if parent.rot != 0 || steps > 32 {
+            return None;
+        }
+        up = parent.group;
+    }
+    let (w, h) = (b.w as f64, b.h as f64);
+    let (dx, dy) = (
+        cx as f64 - (b.x as f64 + w / 2.0),
+        cy as f64 - (b.y as f64 + h / 2.0),
+    );
+    Some(match x.geom.as_deref() {
+        Some("ellipse") => {
+            w > 0.0 && h > 0.0 && (dx / (w / 2.0)).powi(2) + (dy / (h / 2.0)).powi(2) <= 1.0
+        }
+        Some("roundRect") => {
+            let r = w.min(h) / 2.0;
+            let (ex, ey) = (dx.abs() - (w / 2.0 - r), dy.abs() - (h / 2.0 - r));
+            ex <= 0.0 || ey <= 0.0 || ex.hypot(ey) <= r
+        }
+        _ => true,
+    })
 }
 
 /// A linear gradient's colours where a shape's text sits (see
@@ -2915,6 +3007,99 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A label with no fill of its own is read against the filled box it
+    /// lies on (a drawing's "EGFR" in white on its blue node), not against
+    /// the slide; under a freeform or a picture nothing is said.
+    #[test]
+    fn a_label_is_read_against_the_shape_under_it() {
+        let rgb = |v: u32| crate::pptx::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        let filled = |hex: u32, geom: Option<&str>| {
+            let mut s = shape(
+                "Node",
+                None,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 2 * INCH,
+                    h: INCH,
+                },
+                "",
+                18.0,
+            );
+            s.fill = Some(rgb(hex));
+            s.fill_rgbs = vec![rgb(hex)];
+            s.geom = geom.map(str::to_string);
+            s.elem = "sp";
+            s.paint = Some(crate::pptx::XEl {
+                name: "solidFill".into(),
+                drawing: true,
+                ..Default::default()
+            });
+            s
+        };
+        let label = |hex: u32| {
+            let mut s = shape(
+                "Label",
+                None,
+                Rect {
+                    x: INCH / 2,
+                    y: INCH / 4,
+                    w: INCH,
+                    h: INCH / 2,
+                },
+                "EGFR",
+                18.0,
+            );
+            for r in s.paras.iter_mut().flat_map(|p| p.runs.iter_mut()) {
+                r.color = Some(rgb(hex));
+            }
+            s
+        };
+        let found = |under: Shape, text: u32| {
+            let d = deck(vec![under, label(text)]);
+            let mut out = Vec::new();
+            contrast(&d.slides[0], &mut out);
+            out.first().map(|f| f.severity)
+        };
+        // white on a blue node reads
+        assert_eq!(found(filled(0x2F7ED8, Some("roundRect")), 0xFFFFFF), None);
+        assert_eq!(found(filled(0x2F7ED8, None), 0xFFFFFF), None);
+        // white on a pale node is still found
+        assert_eq!(
+            found(filled(0xF2F2F2, Some("ellipse")), 0xFFFFFF),
+            Some("warning")
+        );
+        // a freeform's box says nothing about where its ink is: nothing said
+        assert_eq!(found(filled(0x2F7ED8, Some("custom")), 0xFFFFFF), None);
+        assert_eq!(found(filled(0xF2F2F2, Some("custom")), 0xFFFFFF), None);
+        // nor does the box of a shape turned a quarter: nothing said
+        let mut turned = filled(0xF2F2F2, None);
+        turned.rot = 5_400_000;
+        assert_eq!(found(turned, 0xFFFFFF), None);
+        // upside down it is the same box
+        let mut flipped = filled(0xF2F2F2, None);
+        flipped.rot = 10_800_000;
+        assert_eq!(found(flipped, 0xFFFFFF), Some("warning"));
+        // a label in the corner of an oval's box is not on the oval: dark
+        // text there is read against the slide (white), not the dark oval
+        let corner = |under: Shape| {
+            let mut l = label(0x202020);
+            l.rect = Some(Rect {
+                x: 0,
+                y: 0,
+                w: INCH / 8,
+                h: INCH / 8,
+            });
+            let d = deck(vec![under, l]);
+            let mut out = Vec::new();
+            contrast(&d.slides[0], &mut out);
+            out.first().map(|f| f.severity)
+        };
+        assert_eq!(corner(filled(0x101010, Some("ellipse"))), None);
+        assert_eq!(corner(filled(0x101010, Some("roundRect"))), None);
+        assert_eq!(corner(filled(0x101010, None)), Some("warning"));
     }
 
     /// Contrast is read against the paint where the text sits: white on

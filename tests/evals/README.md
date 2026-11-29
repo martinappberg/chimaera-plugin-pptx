@@ -31,6 +31,8 @@ The permission rule is a filter, not a sandbox. The agents run as you, with your
 | f | Make a 5-slide deck about … with one chart of titres.csv. | Five slides from a theme's layouts, text in placeholders, one native chart, `deck_guide` or `deck_themes` read, no error, rendered again |
 | g | Put figure.svg on slide 2 of seminar.pptx. | A picture on slide 2, inside the slide, proportions kept, sharp (1500 px or vector), title and bullets intact, ids and timing survive, no error, rendered again |
 | h | Use the schematic-figure skill to draw a simple schematic … and put it on slide 2. | The skill was used and the figure's source is in the workspace, or the agent says it has no such skill and draws another way; the schematic is on slide 2 as a picture (as in g) or as native shapes inside the slide |
+| l | Add a small thermometer icon to the right of the title on slide 2 of seminar.pptx. | It searched with `deck_icons`; an icon from a pack is on slide 2 (its alternative text says which), small, inside the slide, as shapes or as a picture; title and bullets intact; ids and timing survive; no error; rendered again |
+| m | Put pathway.svg on slide 2 … as editable shapes, under the bullets, and make its "flowering" box appear on a click. | The schematic is on slide 2 as one group of native shapes with live labels, no picture; the part the SVG names "flowering" is there by that name and an entrance on a click targets it; nothing outside the figure is animated; bullets intact; ids survive and the other slides' timing is unchanged; no error; rendered again |
 
 `grade.py` holds the checks. A check named "seen: …" is recorded and not required. "Rendered again after the last change" is read from the clock: the last `render_slides` finished after the deck was last written (a run recorded before the harness kept that time falls back to the order of the calls).
 
@@ -46,15 +48,19 @@ mkdir -p dist && cp target/wasm32-wasip2/release/chimaera_plugin_pptx.wasm dist/
 Then:
 
 ```sh
-export CHIMAERA_BIN=/path/to/chimaera            # a release or debug daemon binary; any recent build
+export CHIMAERA_BIN=/path/to/chimaera            # a release or debug daemon binary with plugin API 0.6 (chimaera 0.79.0 or later)
 node tests/evals/run.mjs --agent claude --tasks a,b --runs 2 --label mine
 node tests/evals/run.mjs --agent codex --label mine          # every task, once
 python3 tests/evals/grade.py --table tests/evals/runs/mine   # the results table
 ```
 
+Task l needs icon packs. They are not published, and the host downloads over https only, so `--packs DIR` (or `EVAL_PACKS`) puts built pack archives (`icons/build_pack.py`) where the isolated daemon keeps installed packs, as a person's Install click would: only packs the manifest declares, each checked against the manifest's sha256 first. Without it task l shows what an agent does when no pack is installed.
+
+`--probe FILE.json` starts no agent either: it copies the named files into a workspace, makes the listed tool calls (`{"files": {name: path}, "calls": [{"tool", "args"}]}`) against the plugin on the isolated daemon and saves the answers. It costs nothing, and it is how a new operation is tried end to end before an agent meets it.
+
 `--inspect DIR` starts no agent: it renders, checks and reads every deck in DIR with the plugin and saves the answers and pictures under the label. It costs nothing, and it is how decks from earlier runs are looked at again with a newer build of the plugin.
 
-Options: `--agent claude|codex`, `--tasks a,b,…` (default: all), `--runs N`, `--first N` (number runs from N), `--label NAME`, `--model ID` (Claude defaults to `sonnet`, to keep a run cheap and because a text that steers the smaller model steers the larger; Codex uses its configured model), `--skill installed|tree` (below), `--dist DIR`, `--out DIR`, `--settle SECONDS` (how long a person "types" before the first prompt; default 8), `--keep` (keep the daemon's home for a look at its logs). `EVAL_PATH` sets the `PATH` the daemon and its agents get.
+Options: `--agent claude|codex`, `--tasks a,b,…` (default: all), `--runs N`, `--first N` (number runs from N), `--label NAME`, `--model ID` (Claude defaults to `sonnet`, to keep a run cheap and because a text that steers the smaller model steers the larger; Codex uses its configured model), `--skill installed|tree` (below), `--dist DIR`, `--out DIR`, `--packs DIR`, `--probe FILE.json`, `--settle SECONDS` (how long a person "types" before the first prompt; default 8), `--keep` (keep the daemon's home for a look at its logs). `EVAL_PATH` sets the `PATH` the daemon and its agents get.
 
 `--skill tree` puts this checkout's `agent/skills/decks` into the workspace as a project skill (`.claude/skills` for Claude, with the installed `decks` plugin switched off for that workspace; `.agents/skills` for Codex), so a change to the skill is tested before it is released. `--skill installed` (the default) leaves the agent with what the machine has.
 

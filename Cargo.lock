@@ -120,8 +120,8 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chimaera-plugin-api"
-version = "0.5.0"
-source = "git+https://github.com/martinappberg/chimaera.git?rev=eae1583b9d56e5730fe67d2dbe87049cd8d6e576#eae1583b9d56e5730fe67d2dbe87049cd8d6e576"
+version = "0.6.0"
+source = "git+https://github.com/martinappberg/chimaera.git?rev=f798a2ad9504e90d7f15f625e7c073e66cf56956#f798a2ad9504e90d7f15f625e7c073e66cf56956"
 dependencies = [
  "serde",
  "serde_json",
@@ -133,6 +133,8 @@ name = "chimaera-plugin-pptx"
 version = "0.3.0"
 dependencies = [
  "chimaera-plugin-api",
+ "deck-icons",
+ "deck-svgshape",
  "hayro",
  "miniz_oxide 0.8.9",
  "png",

@@ -9,7 +9,8 @@ changed, so an agent that rewrites or drops them is caught byte for byte.
 `flowering-flawed.pptx` is the same talk on the Dark theme with three things for check_deck to
 find: a body that overflows, an animated label off the slide, and a callout whose
 low contrast comes from the theme's own shape style (a note, not a problem).
-`figure.svg` is a plot as analysis code writes one.
+`figure.svg` is a plot as analysis code writes one; `pathway.svg` a three-box schematic whose parts carry
+ids (`cool-night`, `flc`, `flowering`), as a person or a drawing tool names them.
 """
 import re
 import sys
@@ -41,6 +42,34 @@ def corpus_timing(slide: int, spid: int) -> etree._Element:
 def graft(slide, corpus_slide: int, shape) -> None:
     slide._element.append(corpus_timing(corpus_slide, shape.shape_id))
 
+
+
+PATHWAY = '''<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="200" viewBox="0 0 720 200">
+ <title>Cool nights delay flowering</title>
+ <defs>
+  <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+   <path d="M0 0L10 5L0 10z" fill="#333333"/>
+  </marker>
+ </defs>
+ <g font-family="Arial, Helvetica, sans-serif" font-size="20" text-anchor="middle">
+  <g id="cool-night">
+   <rect x="20" y="60" width="180" height="80" rx="12" fill="#2f6f9f"/>
+   <text x="110" y="107" fill="#ffffff">Cool night</text>
+  </g>
+  <g id="flc">
+   <rect x="270" y="60" width="180" height="80" rx="12" fill="#e3a23a"/>
+   <text x="360" y="107" fill="#1a1a1a">More FLC</text>
+  </g>
+  <g id="flowering">
+   <rect x="520" y="60" width="180" height="80" rx="12" fill="#5a9a4a"/>
+   <text x="610" y="107" fill="#ffffff">Flowering later</text>
+  </g>
+  <path id="arrow-1" d="M204 100H264" fill="none" stroke="#333333" stroke-width="3" marker-end="url(#arrow)"/>
+  <path id="arrow-2" d="M454 100H514" fill="none" stroke="#333333" stroke-width="3" marker-end="url(#arrow)"/>
+ </g>
+</svg>
+'''
 
 def talk(flawed: bool) -> Presentation:
     # The flawed talk is on Dark: there a styled shape gets the theme-look note.
@@ -124,4 +153,5 @@ if __name__ == "__main__":
     talk(False).save(OUT / "flowering.pptx")
     talk(True).save(OUT / "flowering-flawed.pptx")
     (OUT / "figure.svg").write_text(SVG, encoding="utf-8")
+    (OUT / "pathway.svg").write_text(PATHWAY, encoding="utf-8")
     print("wrote", *(p.name for p in sorted(OUT.iterdir())))

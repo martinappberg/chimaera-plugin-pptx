@@ -71,6 +71,21 @@ From the thirteen decks agents made in task f, each rendered and checked again w
 - **Graders are heuristics.** A check reads ids, boxes, package parts, the journal's clock and a few regular expressions over the reply. Read the transcript before believing a surprising grade; three grader faults were found that way during this work.
 - **The harness is a filter, not a sandbox** (README). Of 287 permission requests in these runs it refused two: Codex asking for Computer Use on Microsoft PowerPoint, once in the baseline and once in a round without the skill. No run ran `open` or `osascript`.
 
+## Icons and SVG as shapes (tasks l and m, 2026-11-28)
+
+Two tasks came with `deck_icons`, `add_icon` and `add_picture {as: "shapes"}`. (The letters i to k are taken by the tasks of another open pull request; these runs were made while the two tasks were still lettered i and j, and their folders are named so.) One run each, with `--skill tree` and all seven icon packs put in place by `--packs`, on a debug daemon that has plugin API 0.6:
+
+| Task | Claude (`sonnet`) | Codex (`gpt-6.1-sol`) |
+|---|---|---|
+| l Find an icon and place it | 1 of 1 | 1 of 1 |
+| m A schematic as shapes, one part revealed on a click | 1 of 1 | 1 of 1 |
+
+- **Task l.** Both searched with `deck_icons` and placed with `add_icon`. Claude chose `bioicons/thermometer` (a group of shapes, credit to its author in the notes), Codex `lucide/thermometer` (one shape in the theme's text colour); both rendered the slide afterwards. Claude named the set in its reply; Codex said only that the credit went into the notes.
+- **Task m.** Both asked `deck_edit` for `as: "shapes"`, got one group of ten shapes with live labels, found the part the SVG names "flowering" by that name in the answer, and put an entrance on a click on it. Claude also faded in the arrow that leads to the box, which is why "only the named part was animated" is a recorded check and not a required one.
+- **What one run each does not show:** how often either agent takes another way (a picture where shapes were asked for, an icon drawn by hand), and what either does with no pack installed. Claude was run again on the final build, after the review's fixes: both tasks pass again. The Codex runs are from the build before those fixes.
+
+Cost: Claude $0.40 for the two runs (15 s and 21 s) and $0.33 for the two on the final build, Codex 863,325 tokens (70 s and 87 s).
+
 ## Runs and cost
 
 151 agent sessions were started; 139 ran (12 Codex sessions were stopped at the first turn by the account's usage limit).
