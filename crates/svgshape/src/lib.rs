@@ -111,6 +111,11 @@ pub struct Options {
     /// Namespace declarations for the top element, when the slide's root
     /// does not declare a prefix used here (` xmlns:r="…"`).
     pub decl: String,
+    /// The figure's parts as top-level objects, not inside one group: what
+    /// a Morph between two versions of a figure needs. Each part the SVG
+    /// named is called `!!<name>` (PowerPoint's Morph pairs a `!!` shape
+    /// with its namesake), the names made different from one another.
+    pub loose: bool,
     pub limits: Limits,
 }
 
@@ -125,6 +130,7 @@ impl Options {
             a: "a:".into(),
             r: "r:".into(),
             decl: String::new(),
+            loose: false,
             limits: Limits::default(),
         }
     }
@@ -234,13 +240,19 @@ pub struct Part {
 
 #[derive(Debug, Clone, Default)]
 pub struct Converted {
-    /// One group element for the shape tree; empty when nothing was drawn.
+    /// One element for the shape tree (a group, or the one shape there
+    /// is), or with `loose` the top-level elements one after another; empty
+    /// when nothing was drawn.
     pub xml: String,
-    /// The top element's id, and how many ids were written: every id from
-    /// `first_id` to `first_id + ids - 1` is used once. The top group (when
-    /// there is one) takes the last of them.
+    /// The top element's id (the first of them with `loose`), and how many
+    /// ids were taken: every id written lies from `first_id` to
+    /// `first_id + ids - 1` and is used once. Without `loose` every one of
+    /// them is written, the top group (when there is one) taking the last;
+    /// with `loose` the ids of groups that were opened up are left out.
     pub id: u32,
     pub ids: u32,
+    /// The ids of the top-level elements, in drawing order.
+    pub tops: Vec<u32>,
     pub media: Vec<Media>,
     pub report: Report,
     /// Where the figure sits (EMU), inside the frame asked for.

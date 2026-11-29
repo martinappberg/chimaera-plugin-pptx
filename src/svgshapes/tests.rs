@@ -10,7 +10,9 @@ use crate::edit::testkit::{corpus, pkg_of, written};
 use crate::edit::{self, Applied, Bytes, Cx, Done, End, Files, Pkg};
 
 const FLAT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><title>Pathway</title><g id="receptor"><rect x="10" y="30" width="60" height="40" rx="8" fill="#2f7ed8"/><text x="40" y="55" font-size="12" text-anchor="middle" fill="#ffffff" font-family="Arial">EGFR</text></g><g id="kinase"><ellipse cx="150" cy="50" rx="35" ry="22" fill="#f28f43"/><text x="150" y="54" font-size="12" text-anchor="middle" font-family="Arial">RAF</text></g><path id="activation" d="M72 50 H112" fill="none" stroke="currentColor" stroke-width="2"/></svg>"##;
-const GLOW: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><filter id="f"><feGaussianBlur stdDeviation="3"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter><circle cx="50" cy="50" r="30" fill="#c00" filter="url(#f)"/></svg>"##;
+/// A blur merged over its shape (not under it, which would be a glow
+/// PowerPoint can draw): nothing native draws it.
+const GLOW: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><filter id="f"><feGaussianBlur stdDeviation="3" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="b"/></feMerge></filter><circle cx="50" cy="50" r="30" fill="#c00" filter="url(#f)"/></svg>"##;
 /// A 1 × 1 PNG.
 const DOT: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
@@ -435,4 +437,105 @@ fn a_large_group_inside_a_large_group_can_be_listed() {
     assert_eq!(whole.matches("\"Oval ").count(), 30, "{whole}");
     assert_eq!(whole.matches("\"Rectangle ").count(), 26, "{whole}");
     assert!(!whole.contains("to list them all"), "{whole}");
+}
+
+/// `"group": false`: the drawing's parts go on the slide loose, by the
+/// names the SVG gave them, so PowerPoint's Morph pairs them with the same
+/// parts of another version on the next slide.
+#[test]
+fn loose_parts_pair_by_name_with_another_version_on_the_next_slide() {
+    let version = |y: u32, colour: &str| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><g data-part="cool-night"><rect x="10" y="30" width="50" height="30" fill="#2f6f9f"/><text x="35" y="50" font-size="8" text-anchor="middle" fill="#fff">Cool night</text></g><g data-part="flowering"><rect x="130" y="{y}" width="60" height="30" fill="{colour}"/><text x="160" y="{}" font-size="8" text-anchor="middle" fill="#fff">Flowering later</text></g><g data-part="arrow"><path d="M62 45H125" stroke="#333" fill="none"/></g><g data-part="arrow"><path d="M62 55H125" stroke="#333" fill="none"/></g></svg>"##,
+            y + 20
+        )
+    };
+    let original = corpus("morph");
+    let mut pkg = pkg_of(&original);
+    let slides = edit::slide_list(&pkg).unwrap();
+    let (first, second) = (slides[0].id, slides[1].id);
+    let f = files()
+        .with("figs/v1.svg", version(30, "#5a9a4a").as_bytes())
+        .with("figs/v2.svg", version(60, "#b0392e").as_bytes());
+    let a = run(
+        &mut pkg,
+        &f,
+        json!([
+            {"op": "add_picture", "slide": first, "file": "figs/v1.svg", "as": "shapes", "group": false, "box": {"x": 1, "y": 1, "w": 6, "h": 3}},
+            {"op": "add_picture", "slide": second, "file": "figs/v2.svg", "as": "shapes", "group": false, "box": {"x": 1, "y": 1, "w": 6, "h": 3}}
+        ]),
+    )
+    .unwrap();
+    let d = done(&a, 0);
+    assert!(d.line.contains("as 4 loose parts"), "{}", d.line);
+    let note = d.notes.join(" | ");
+    assert!(
+        note.contains("\"!!cool-night\" (group)") && note.contains("\"!!arrow 2\""),
+        "{note}"
+    );
+    let deck = pkg.deck().unwrap();
+    let slide = |id: u32| deck.slides.iter().find(|s| s.id == id).unwrap();
+    let ours = ["!!cool-night", "!!flowering", "!!arrow", "!!arrow 2"];
+    let tops = |id: u32| -> Vec<String> {
+        slide(id)
+            .shapes
+            .iter()
+            .filter(|s| s.group.is_none())
+            .map(|s| s.name.clone())
+            .filter(|n| ours.contains(&n.as_str()))
+            .collect()
+    };
+    assert_eq!(tops(first), ours);
+    assert_eq!(tops(second), ours);
+    // Morph's pairing as deck_read reports it (the timing contract): each
+    // part with its namesake, by its `!!` name, though one moved and
+    // changed colour.
+    let pairs = crate::read::morph_pairs(slide(first), slide(second));
+    let mut by_name = Vec::new();
+    for ((p, _), (c, _), rule) in &pairs.pairs {
+        let (Some(p), Some(c)) = (p, c) else { continue };
+        let (a, b) = (&slide(first).shapes[*p], &slide(second).shapes[*c]);
+        if ours.contains(&b.name.as_str()) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(*rule, crate::timing::morph::Rule::Name, "{}", b.name);
+            by_name.push(b.name.clone());
+        }
+    }
+    by_name.sort();
+    assert_eq!(
+        by_name,
+        ["!!arrow", "!!arrow 2", "!!cool-night", "!!flowering"]
+    );
+    // one alt text cannot describe several objects
+    let refused = run(
+        &mut pkg,
+        &f,
+        json!([{"op": "add_picture", "slide": first, "file": "figs/v1.svg", "as": "shapes", "group": false, "alt": "A pathway", "box": {"x": 1, "y": 4, "w": 6, "h": 3}}]),
+    );
+    assert!(refused.is_err());
+}
+
+/// `group` and `name` are refused where they would be ignored.
+#[test]
+fn group_and_name_are_refused_where_they_would_do_nothing() {
+    let original = corpus("objects");
+    let mut pkg = pkg_of(&original);
+    let (slide, _) = first_slide(&pkg);
+    let f = files().with("figs/flat.svg", FLAT.as_bytes());
+    let bad = |pkg: &mut edit::Pkg, op: Value| -> String {
+        match run(pkg, &f, json!([op])) {
+            Err(e) => format!("{e:?}"),
+            Ok(_) => "accepted".into(),
+        }
+    };
+    let no_shapes = bad(
+        &mut pkg,
+        json!({"op": "add_picture", "slide": slide, "file": "figs/flat.svg", "group": false, "box": {"x": 1, "y": 1, "w": 3, "h": 3}}),
+    );
+    assert!(no_shapes.contains("`group` goes with"), "{no_shapes}");
+    let named = bad(
+        &mut pkg,
+        json!({"op": "add_picture", "slide": slide, "file": "figs/flat.svg", "as": "shapes", "group": false, "name": "Figure", "box": {"x": 1, "y": 1, "w": 3, "h": 3}}),
+    );
+    assert!(named.contains("`name` names one object"), "{named}");
 }

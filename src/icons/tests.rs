@@ -368,7 +368,7 @@ fn the_credit_is_added_after_long_notes_without_rewriting_them() {
 
 #[test]
 fn an_icon_shapes_would_lose_goes_on_as_an_svg_picture() {
-    let glow = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><filter id="f"><feGaussianBlur stdDeviation="1"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter><circle cx="12" cy="12" r="7" fill="#7a3" filter="url(#f)"/></svg>"##;
+    let glow = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><filter id="f"><feGaussianBlur stdDeviation="1" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="b"/></feMerge></filter><circle cx="12" cy="12" r="7" fill="#7a3" filter="url(#f)"/></svg>"##;
     let original = corpus("objects");
     let mut pkg = pkg_of(&original);
     let (slide, part) = first_slide(&pkg);

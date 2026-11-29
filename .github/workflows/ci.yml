@@ -38,5 +38,7 @@ jobs:
       # Without the submodule the converter tests would skip: here that is a failure, so a patch that no longer
       # applies to the pinned upstream cannot pass unnoticed. Tests that need resvg or LibreOffice skip here.
       - run: test -f third_party/schematic-figure/.claude/skills/schematic-figure/foundation/tools/svg2pptx_native.py
+      # The schematic-figure skill in the agent bundle is the pinned upstream, byte for byte: never an edited copy.
+      - run: python third_party/sync_schematic_figure.py --check
       - run: python third_party/schematic-figure-patches/apply.py "$RUNNER_TEMP/patched"
       - run: python -m unittest discover -s svg/tests -t .

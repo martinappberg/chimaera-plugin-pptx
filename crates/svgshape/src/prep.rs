@@ -109,7 +109,8 @@ const NAMED: &[&str] = &[
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Named {
-    /// A label meant for people: `data-name`, Inkscape's label, `aria-label`
+    /// A label meant for people: `data-name`, `data-part` (what the
+    /// schematic-figure engine calls a part), Inkscape's label, `aria-label`
     /// or a `<title>` child.
     pub label: Option<String>,
     /// The id the SVG itself gave the element.
@@ -206,7 +207,7 @@ fn label_of(n: roxmltree::Node) -> Option<String> {
     for a in n.attributes() {
         let hit = matches!(
             (a.namespace(), a.name()),
-            (None, "data-name" | "aria-label") | (Some(INKSCAPE_NS), "label")
+            (None, "data-name" | "data-part" | "aria-label") | (Some(INKSCAPE_NS), "label")
         );
         if hit {
             if let Some(v) = clean(a.value()) {
@@ -214,10 +215,25 @@ fn label_of(n: roxmltree::Node) -> Option<String> {
             }
         }
     }
-    n.children()
+    if let Some(t) = n
+        .children()
         .find(|c| c.is_element() && c.tag_name().name() == "title")
         .and_then(|t| t.text())
         .and_then(clean)
+    {
+        return Some(t);
+    }
+    // The page a drawing tool lays under its figure says so by its role.
+    (n.attribute("data-role") == Some("background")).then(|| "background".to_string())
+}
+
+/// An id that says only where an element sits, not what it is: the group a
+/// drawing tool wraps its whole figure in (`<g id="root">` directly under
+/// the `<svg>`). Named, it would stand between the figure and its parts.
+fn wrapper_id(n: roxmltree::Node, root: roxmltree::Node) -> bool {
+    n.tag_name().name() == "g"
+        && n.attribute("id") == Some("root")
+        && n.parent().is_some_and(|p| p.id() == root.id())
 }
 
 fn href<'a>(n: roxmltree::Node<'a, '_>) -> Option<&'a str> {
@@ -326,11 +342,13 @@ pub(crate) fn prepare(svg: &str, limits: &Limits) -> Result<Prepped, String> {
     }
 
     let mut out = Prepped::default();
+    // The figure's own name: its <title>, or what the root is labelled.
     out.names.title = root
         .children()
         .find(|c| c.is_element() && c.tag_name().name() == "title")
         .and_then(|t| t.text())
-        .and_then(clean);
+        .and_then(clean)
+        .or_else(|| label_of(root).filter(|_| root.attribute("data-role").is_none()));
 
     // ids by element, for `use` targets and so injected ids clash with none
     let mut by_id: HashMap<&str, roxmltree::NodeId> = HashMap::new();
@@ -472,7 +490,10 @@ pub(crate) fn prepare(svg: &str, limits: &Limits) -> Result<Prepped, String> {
             let orig = n.attribute("id").map(str::to_string);
             let named = Named {
                 label: label_of(n),
-                orig: orig.clone().and_then(|s| clean(&s)),
+                orig: orig
+                    .clone()
+                    .filter(|_| !wrapper_id(n, root))
+                    .and_then(|s| clean(&s)),
                 tag: tag.to_string(),
                 round: if tag == "rect" {
                     round_of(n)

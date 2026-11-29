@@ -41,13 +41,24 @@ Other deck tools you may also have, and when they are the right one:
   render_slides and check_deck here. A new talk when nobody named that skill:
   build it here from a theme; its story method (one claim per slide, stated in
   the title) still holds.
-- schematic-figure (draws a schematic as SVG, PDF and PNG): use it to DRAW, in a
-  folder of the workspace (figures/<name>/), never in /tmp: the person needs the
-  figure's source beside the deck to revise it. It does not place a figure in a
-  deck: its svg2pptx.py writes a NEW deck, one figure per slide, so never point it
-  at a deck that exists. Put its SVG on the slide yourself with deck_edit's
+- schematic-figure (draws a schematic as SVG, PDF and PNG; it comes with the
+  decks agent plugin, and needs Node.js 22 or later and Chrome, Edge or
+  Chromium: without them it cannot draw, say so): use it to DRAW, in a folder of
+  the workspace (figures/<name>/), never in /tmp: the person needs the figure's
+  source beside the deck to revise it. It does not place a figure in a deck: its
+  svg2pptx.py writes a NEW deck, one figure per slide, so never point it at a
+  deck that exists. Put its SVG on the slide yourself with deck_edit's
   add_picture, as: "shapes" (FIGURES below), sized for the free area deck_read
   shows, and tell the person where the source is.
+  For a figure whose parts you will animate, or the person will edit, write
+  figure.js for that: give each thing a group of its own with a name and draw
+  into it,
+      const box = L.group(panel, {part: "flowering"}); L.rect(box, …); L.text(box, …)
+  (the name becomes the shape's name on the slide; the engine's own parts are
+  only called "arrow", "cell"…), render with --transparent (no white page
+  under the figure), and keep the finish flat: plain fills and straight
+  (linear) gradients. A shaded oval, a blur, a blend mode or a soft
+  mask keep the whole figure a picture, and the answer says which.
 - Manimble (a code-first deck format of its own, a Manim Slides project): only
   when the person asks for Manimble. Never pass a .pptx through it and back: its
   import drops animation and charts, its PowerPoint export is one video per build.
@@ -164,15 +175,29 @@ FIGURES: A PLOT, AN SVG, A SCHEMATIC
        "as": "shapes", "box": {"x": 1, "y": 1.6, "w": 7, "h": 4.5}}
   The drawing goes on as one group of real shapes: the person can edit and
   recolour it in PowerPoint, its labels are live text, and its parts carry the
-  names the SVG gave them (an element's id, its <title>, an Inkscape label), so
-  you can animate or recolour one: the answer lists the parts by #id, and
+  names the SVG gave them (an element's id, its <title>, an Inkscape label,
+  schematic-figure's part names), so you can animate or recolour one: the
+  answer lists the parts by #id, and
   {"op": "add_effect", "slide": 258, "effect": "click: fade-in #14 0.5s"}
   reveals one on a click.
+  A MORPH between two versions of a drawing (a part moves, grows or changes
+  colour): add "group": false. The drawing's top-level parts then lie loose
+  on the slide (a drawing that is one group is opened into its parts), and
+  each of them the SVG named is called "!!<name>": PowerPoint's Morph pairs a
+  "!!" shape with its namesake on the other slide whatever else changed. A
+  drawing in one group fades as a whole, and a part inside another part
+  stays inside it and moves with it: draw each thing that is to move on its
+  own directly under the figure, not inside another named group. Either place version 1 loose,
+  morph_from that slide and move or recolour the named parts on the copy; or
+  place version 1 on one slide and version 2 on the next, both loose and in
+  the same box, and give the second slide the transition:
+  {"op": "set_transition", "slide": 259, "transition": "morph 1.5s"}
+  Draw both versions with the same part names in the same order.
   Use it for a schematic, a diagram or a pathway (name the parts in the SVG you
   draw: <g id="receptor">), and when the person asks for an editable figure.
   Leave a plot a picture unless they ask. It is done only when nothing visible
-  would be lost: a drawing with blur, glow, a soft mask or more than 800 objects
-  goes on as the picture, and the answer says why in one line; that is not an
+  would be lost: a drawing with blur, a blend mode, a soft mask, a shaded oval
+  or more than 800 objects goes on as the picture, and the answer says why in one line; that is not an
   error, and the slide is right either way. "color": a theme colour (tx1,
   accent1…) or "#RRGGBB" for what the SVG draws in currentColor.
 - An ICON: search, look, place.
