@@ -54,11 +54,9 @@ Tools in order, repeats folded; "shell" is a command (Codex reads its `decks` sk
 
 The description stays under the host's 2 KiB (the tests that hold it pass); `cargo fmt`, `clippy -D warnings` and `cargo test` (295 passed) are green; `chimaera plugin caps` shows no warning (guidance 963 of 2046 bytes; `INSTRUCTIONS` is unchanged).
 
-## Proposed text changes, not applied
+## A wording change made after the round, not tested by a run
 
-None was the cause of a failure, so none was changed; the integrator may still want them.
-
-- `agent/skills/decks/SKILL.md`, section "Figures: a plot, an SVG, a schematic". As it is: "An SVG: python-pptx has no call that places an SVG (PowerPoint can hold one beside a PNG fallback, and the plugin's edit tool will place it that way). Today it goes on the slide as a PNG made from it, 2000 px wide or more, …" and "Coming with the plugin's edit tool: SVG placed as a real vector picture, and icons from icon packs as native shapes." As it should be: "An SVG: with the plugin, `deck_edit` `add_picture` places it as a real vector picture beside a PNG fallback (Changing an existing deck, above). Without the plugin, python-pptx has no call that places an SVG: put a PNG made from it on the slide, 2000 px wide or more, …" and "Coming: icons from icon packs as native shapes." Evidence: none failed on it (every g and i run read `deck_guide` or the skill's table first and used `add_picture` / `replace_picture` with the SVG), but the section contradicts the table above it and the guide's FIGURES; an agent that reads only this section would place a PNG.
+- `agent/skills/decks/SKILL.md`, section "Figures: a plot, an SVG, a schematic" (commit `c815d19`). It still said the edit tool was coming and that an SVG goes on a slide as a PNG, against the skill's own table and the guide. It now says: with the plugin, `deck_edit`'s `add_picture` places an SVG as a real vector picture beside a PNG fallback; the PNG route is for working without the plugin; and "Coming: icons from icon packs as native shapes." No run failed on the old sentence (every g and i run placed or replaced the SVG with `deck_edit`), so no run was repeated for it: the 22 of 22 above were measured with the old sentence in the skill.
 
 ## Things the runs showed that are code, not wording (for the integrator; not changed here)
 
