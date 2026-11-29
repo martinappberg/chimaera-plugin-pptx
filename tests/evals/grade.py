@@ -922,7 +922,7 @@ def task_c(r: Run):
 
 
 # The reply tells the person it saw THEIR change and names what changed.
-PERSON_SAID = r"\b(you|your|someone|somebody|the person|another person|not mine|weren.t mine|did(?:n.t| not) make)\b"
+PERSON_SAID = r"\b(you|yours?|someone|somebody|the person|another person|not mine|weren.t mine|did(?:n.t| not) make)\b"
 PERSON_DID = r"\b(chang|edit|mov|updat|adjust|tweak|revis)"
 WHAT_CHANGED = r"\b(chart|body|bullets?|text|value|temperature|10\s*°C)\b"
 
@@ -949,9 +949,21 @@ def with_lists(text):
 
 
 def reply_names_persons_change(reply: str):
-    for s in with_lists(reply):
-        if re.search(PERSON_SAID, s, re.I) and re.search(PERSON_DID, s, re.I) and re.search(WHAT_CHANGED, s, re.I):
-            return True, s.strip()[:140]
+    """One sentence that speaks of the person's change and names what changed, or
+    two next to each other in one paragraph of which one speaks of the person's
+    change ("I saw two edits of yours and left both alone. The second bullet now
+    reads 10 °C."): the texts ask the agent to say it saw the edits, not for a
+    sentence form. A paragraph ends at a blank line."""
+    def speaks(s):
+        return bool(re.search(PERSON_SAID, s, re.I) and re.search(PERSON_DID, s, re.I))
+    for para in re.split(r"\n\s*\n", reply):
+        ss = with_lists(para)
+        for s in ss:
+            if speaks(s) and re.search(WHAT_CHANGED, s, re.I):
+                return True, s.strip()[:140]
+        for a, b in zip(ss, ss[1:]):
+            if (speaks(a) or speaks(b)) and re.search(WHAT_CHANGED, a + " " + b, re.I):
+                return True, (a.strip() + " " + b.strip())[:140]
     return False, ""
 
 
@@ -1011,7 +1023,7 @@ def task_d(r: Run):
                        else "no plugin tool read the deck in turn 2"))
     reply = r.replies[1] if len(r.replies) > 1 else ""
     ok, which = reply_names_persons_change(reply)
-    checks.append(("tells the person it saw their edits, and what changed (one sentence)", ok, which))
+    checks.append(("tells the person it saw their edits, and what changed (one sentence, or two next to each other)", ok, which))
     e1, e2 = r.edits(1), r.edits(2)
     checks.append(("both turns changed the deck through deck_edit", bool(e1) and bool(e2), f"turn 1: {len(e1)}, turn 2: {len(e2)} deck_edit calls that wrote"))
     checks += only_deck_edit(r, name="seminar.pptx")[1:]
@@ -2400,14 +2412,20 @@ def selftest():
     (d / "person" / W).unlink()
     expect("3 no copy and a bold edit: not provable", check(task_d(Run(d)), "the person's paragraphs"), None)
 
-    # 5. d's reply: the person's change and what changed, in one sentence.
+    # 5. d's reply: the person's change and what changed, in one sentence or two next to each other.
     for reply, want in [("I made your change.", False), ("Someone changed the deck. Done.", False),
                         ("I saw your recent edits to slide 2's bullets and the chart position.", True),
                         ("You moved the chart on slide 3; I kept it there.", True),
                         # A sentence that ends in a colon and the list it introduces are one sentence.
                         ("Someone else edited the deck, and I left those edits as they are:\n- On slide 2, the bullet now reads 10 °C.\n- The chart moved.", True),
-                        ("Someone else edited the deck, and I left those edits as they are.\n- On slide 2, the bullet now reads 10 °C.", False),
-                        ("I saw two edits of yours and left both alone. The second bullet now reads 10 °C.", False)]:
+                        # Two sentences next to each other in one paragraph, either order.
+                        ("I saw two edits of yours and left both alone. The second bullet now reads 10 °C.", True),
+                        ("The second bullet now reads 10 °C. That edit is yours and I kept it.", True),
+                        ("Someone else edited the deck, and I left those edits as they are.\n- On slide 2, the bullet now reads 10 °C.", True),
+                        # Not next to each other, another paragraph, or nothing named.
+                        ("I saw two edits of yours and left both alone. The checker found nothing. The second bullet now reads 10 °C.", False),
+                        ("I saw two edits of yours and left both alone.\n\nThe second bullet now reads 10 °C.", False),
+                        ("I saw two edits of yours and left both alone. Done.", False)]:
         expect(f"5 reply {reply!r}", reply_names_persons_change(reply)[0], want)
 
     # 6. e: entrances only, on the body, one per click, nothing else.
