@@ -4,7 +4,9 @@
 named `a3e-*.pptx`. Standard library only; macOS with PowerPoint for Mac.
 
     powerpoint.py hold <file.pptx>        task k: PowerPoint opens the deck before the turn
-    powerpoint.py release <file.pptx>     ... and closes it, by name, saving no
+    powerpoint.py release <file.pptx>     ... and closes it, by name, saving no; ok only when
+                                          this close happened (listed before, gone after, owner
+                                          file gone, no dialog after it)
     powerpoint.py accept <runs/LABEL> [--compare CARGO]
                                           every deck the runs left, one at a time: opened with
                                           no prompt, saved, closed; per run `powerpoint.json`
@@ -105,19 +107,27 @@ def release(path: Path) -> int:
     try:
         names = pa.safe(log)
         if name not in names:
-            say(ok=True, closed=True, note=f"{name} was not open")
-            return 0
+            # Something else closed it (or it never opened): this harness's close
+            # did not happen, and the run that relies on it is invalid, not passed.
+            say(ok=False, closed=False, listed_before=False, problem=f"{name} was not open: this harness closed nothing")
+            return 1
         strange = pa.stranger_windows(names)
         if strange:
             raise pa.Stop(f"PowerPoint shows {strange}: a prompt; not answered, {name} left open")
+        owner = path.parent / f"~${name}"
         pa.osa(['tell application "Microsoft PowerPoint" to close presentation (item 1 of argv) saving no'], [name])
         for _ in range(40):
-            if name not in pa.open_names() and not (path.parent / f"~${name}").exists():
+            if name not in pa.open_names() and not owner.exists():
                 break
             time.sleep(0.5)
         closed = name not in pa.open_names()
-        say(ok=closed, closed=closed, owner_left=(path.parent / f"~${name}").exists())
-        return 0 if closed else 1
+        time.sleep(1)  # a dialog the close raised comes up just after
+        dialog = pa.stranger_windows(pa.open_names())
+        ok = closed and not owner.exists() and not dialog
+        say(ok=ok, closed=closed, listed_before=True, owner_left=owner.exists(), dialog=dialog or None,
+            **({} if ok else {"problem": f"after the close: {'still open' if not closed else ''} "
+                                        f"{'owner file left' if owner.exists() else ''} {dialog or ''}".strip()}))
+        return 0 if ok else 1
     except pa.Stop as e:
         say(ok=False, problem=str(e))
         return 1
@@ -150,9 +160,12 @@ def accept(runs: Path, cargo: str | None) -> int:
     records = {r["deck"]: r for r in json.loads((batch / "acceptance.json").read_text())}
     if cargo and code == 0:
         env = dict(os.environ, A3_COMPARE=str(batch))
-        r = subprocess.run([cargo, "test", "accept_compare", "--", "--ignored", "--nocapture"],
-                           cwd=HERE.parents[1], env=env, capture_output=True, text=True)
-        log(r.stdout[-2000:] + r.stderr[-1000:])
+        try:
+            r = subprocess.run([cargo, "test", "accept_compare", "--", "--ignored", "--nocapture"],
+                               cwd=HERE.parents[1], env=env, capture_output=True, text=True, timeout=30 * 60)
+            log(r.stdout[-2000:] + r.stderr[-1000:])
+        except subprocess.TimeoutExpired:
+            log("accept_compare: no answer in 30 minutes; the decks are recorded without a comparison")
     per_run: dict[Path, list] = {}
     for name, (run, deck) in todo.items():
         rec = dict(records.get(name) or {"deck": name, "opened": False, "problem": "not reached (the batch stopped)"})

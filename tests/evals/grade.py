@@ -6,30 +6,40 @@ Standard library only.
     python3 grade.py --table runs/<label> [runs/<other>]  # a results table (markdown)
     python3 grade.py --compare runs/<before> runs/<after> # passed runs, before and after
     python3 grade.py --runs runs/<label>                  # one row per run: result, cost, calls, PowerPoint
+    python3 grade.py --selftest                           # every check against tiny synthetic runs
 
-A check is (name, passed, detail). A run passes when every required check
-passes; checks marked "seen" are recorded, not required.
+A check is (name, ok, detail). ok is True, False, or None: None means the
+files cannot show it ("not provable", "not attributable"), and a run with such
+a required check is not a pass. A run passes when every required check passes;
+checks named "seen: …" are recorded, not required. A check named "… (the
+harness's part)" that fails makes the run INVALID: it says nothing about the agent.
 """
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
+import shlex
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+HERE = Path(__file__).resolve().parent
 P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+
+
 def curated_layouts():
     """The layout names of the curated themes, read from a theme this checkout
     ships, so a layout added to the themes is known here without an edit."""
     names = {"Title", "Section", "Title and Content", "Two Content", "Comparison", "Title Only",
              "Figure", "Figure and Text", "Two Figures", "References", "Closing"}
-    theme = Path(__file__).resolve().parents[2] / "agent/skills/decks/themes/academic.pptx"
+    theme = HERE.parents[1] / "agent/skills/decks/themes/academic.pptx"
     try:
         z = zipfile.ZipFile(theme)
         for part in z.namelist():
@@ -43,9 +53,19 @@ def curated_layouts():
 CURATED = curated_layouts()
 PLUGIN_TOOLS = ("deck_read", "deck_edit", "render_slides", "check_deck", "deck_themes", "deck_guide")
 ASVG = "{http://schemas.microsoft.com/office/drawing/2016/SVG/main}"
+# deck_edit's description in round r1 of 0.3.0: the sentence commit 910ed2d added,
+# and a sentence both versions carry (so a transcript that shows the description
+# at all shows which one it was).
+DESC_NEW = "After your last deck_edit: render_slides and look."
+DESC_ANCHOR = "prints the timeline of each slide whose animation changed."
+NOT_ATTRIBUTABLE = "not attributable"
 
 
 # ---- decks ----------------------------------------------------------------
+
+def canon(el) -> str:
+    return ET.canonicalize(ET.tostring(el, encoding="unicode"))
+
 
 class Shape:
     def __init__(self, el):
@@ -70,8 +90,12 @@ class Shape:
         self.paras = ["".join(t.text or "" for t in p.iter(f"{A}t")) for p in el.iter(f"{A}p")]
         self.text = "\n".join(p for p in self.paras if p.strip())
 
+    def para_xml(self):
+        """Each a:p of the shape's text, as canonical XML."""
+        return [canon(p) for p in self.el.iter(f"{A}p")]
+
     def xml(self) -> str:
-        return ET.canonicalize(ET.tostring(self.el, encoding="unicode"))
+        return canon(self.el)
 
 
 class Slide:
@@ -81,7 +105,7 @@ class Slide:
         tree = self.root.find(f"{P}cSld/{P}spTree")
         self.shapes = [Shape(el) for el in tree if el.tag in (f"{P}sp", f"{P}pic", f"{P}graphicFrame", f"{P}grpSp", f"{P}cxnSp")]
         timing = self.root.find(f"{P}timing")
-        self.timing = None if timing is None else ET.canonicalize(ET.tostring(timing, encoding="unicode"))
+        self.timing = None if timing is None else canon(timing)
         rels = deck.rels(part)
         self.rels = rels
         self.layout = next((deck.layout_name(t) for typ, t in rels.values() if typ.endswith("/slideLayout")), "")
@@ -96,6 +120,9 @@ class Slide:
         s = next((s for s in self.shapes if s.ph in ("title", "ctrTitle")), None)
         return s.text if s else ""
 
+    def title_shape(self):
+        return next((s for s in self.shapes if s.ph in ("title", "ctrTitle")), None)
+
     def has_svg(self):
         return b"svgBlip" in ET.tostring(self.root)
 
@@ -104,28 +131,56 @@ class Slide:
         root = ET.fromstring(ET.tostring(self.root))
         for t in root.findall(f"{P}timing"):
             root.remove(t)
-        return ET.canonicalize(ET.tostring(root, encoding="unicode"))
+        return canon(root)
 
     def xml(self):
-        return ET.canonicalize(ET.tostring(self.root, encoding="unicode"))
+        return canon(self.root)
+
+    def normalized(self, drop=(), unbang=()):
+        """The slide's canonical XML without the shapes in `drop`, and with a "!!"
+        name prefix taken off the shapes in `unbang`."""
+        root = ET.fromstring(ET.tostring(self.root))
+        tree = root.find(f"{P}cSld/{P}spTree")
+        for el in list(tree):
+            c = el.find(f".//{P}cNvPr")
+            if c is None:
+                continue
+            sid = int(c.get("id", "0"))
+            if sid in drop:
+                tree.remove(el)
+            elif sid in unbang and c.get("name", "").startswith("!!"):
+                c.set("name", c.get("name")[2:])
+        return canon(root)
+
+    def effects(self):
+        """Every animation effect on the slide: (shape id, first ¶, last ¶, presetClass)."""
+        out = []
+        for c in self.root.iter(f"{P}cTn"):
+            if c.get("presetClass") is None:
+                continue
+            t = c.find(f".//{P}spTgt")
+            rng = None if t is None else t.find(f"{P}txEl/{P}pRg")
+            out.append((None if t is None else int(t.get("spid")), None if rng is None else int(rng.get("st")),
+                        None if rng is None else int(rng.get("end")), c.get("presetClass")))
+        return out
 
     def clicks(self):
-        """The main sequence, click by click: for each click a list of
-        (shape id, first paragraph, last paragraph) its effects target (no
-        paragraph range: None, None), and the click's first node type."""
+        """The main sequence, click by click: for each click the list of its
+        effects, (shape id, first paragraph, last paragraph, presetClass)."""
         seq = self.root.find(f".//{P}cTn[@nodeType='mainSeq']")
         out = []
         if seq is None or seq.find(f"{P}childTnLst") is None:
             return out
         for par in seq.find(f"{P}childTnLst").findall(f"{P}par"):
-            targets = []
-            for t in par.iter(f"{P}spTgt"):
-                rng = t.find(f"{P}txEl/{P}pRg")
-                key = (int(t.get("spid")), None if rng is None else int(rng.get("st")), None if rng is None else int(rng.get("end")))
-                if key not in targets:
-                    targets.append(key)
-            kinds = [c.get("nodeType") for c in par.iter(f"{P}cTn") if c.get("nodeType")]
-            out.append((targets, kinds[0] if kinds else ""))
+            effs = []
+            for c in par.iter(f"{P}cTn"):
+                if c.get("presetClass") is None:
+                    continue
+                t = c.find(f".//{P}spTgt")
+                rng = None if t is None else t.find(f"{P}txEl/{P}pRg")
+                effs.append((None if t is None else int(t.get("spid")), None if rng is None else int(rng.get("st")),
+                             None if rng is None else int(rng.get("end")), c.get("presetClass")))
+            out.append(effs)
         return out
 
     def transition(self):
@@ -145,8 +200,14 @@ class Slide:
 
 class Deck:
     def __init__(self, path):
-        self.path = Path(path)
-        self.z = zipfile.ZipFile(path)
+        """`path`: a file, or the package's bytes."""
+        if isinstance(path, (bytes, bytearray)):
+            self.path, self.data = None, bytes(path)
+            self.z = zipfile.ZipFile(io.BytesIO(self.data))
+        else:
+            self.path = Path(path)
+            self.data = None
+            self.z = zipfile.ZipFile(path)
         pres = ET.fromstring(self.z.read("ppt/presentation.xml"))
         size = pres.find(f"{P}sldSz")
         self.w, self.h = int(size.get("cx")), int(size.get("cy"))
@@ -194,7 +255,7 @@ class Deck:
         return [s.id for s in self.slides]
 
     def sha(self):
-        return hashlib.sha256(self.path.read_bytes()).hexdigest()
+        return hashlib.sha256(self.data if self.data is not None else self.path.read_bytes()).hexdigest()
 
 
 def png_size(data: bytes):
@@ -203,7 +264,156 @@ def png_size(data: bytes):
     return None
 
 
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+# ---- what a call's arguments say -----------------------------------------
+
+_ESC = re.compile(r"\\(u[0-9a-fA-F]{4}|.)", re.S)
+
+
+def unescape(s: str) -> str:
+    """A JS or JSON string literal's escapes undone (\\" → ", \\n → newline, \\u00b0 → °),
+    so a pattern sees the command as the shell or Python saw it."""
+    def one(m):
+        t = m.group(1)
+        if t[0] == "u" and len(t) == 5:
+            return chr(int(t[1:], 16))
+        return {"n": "\n", "t": "\t", "r": "\r"}.get(t, t)
+    return _ESC.sub(one, s)
+
+
+def _object_around(text, at):
+    """The {...} object that encloses position `at` (brace counting)."""
+    depth, start = 0, None
+    for i in range(at, -1, -1):
+        ch = text[i]
+        if ch == "}":
+            depth += 1
+        elif ch == "{":
+            if depth == 0:
+                start = i
+                break
+            depth -= 1
+    if start is None:
+        return text[at:at + 400]
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+    return text[start:]
+
+
+def parse_ops(text: str):
+    """The operations of a deck_edit call, from Claude's JSON or Codex's JS
+    object: [{op, shape, para, pair, raw}]."""
+    out = []
+    for m in re.finditer(r"""["']?\bop["']?\s*:\s*["'](\w+)["']""", text):
+        obj = _object_around(text, m.start())
+        shape = re.search(r"""["']?\bshape["']?\s*:\s*["']([^"']+)["']""", obj)
+        pair = re.search(r"""["']?\bpair["']?\s*:\s*\[([^\]]*)\]""", obj)
+        out.append({"op": m.group(1), "shape": shape.group(1) if shape else None,
+                    "para": bool(re.search(r"""["']?\bpara["']?\s*:""", obj)),
+                    "pair": [int(x) for x in re.findall(r"\d+", pair.group(1))] if pair else [],
+                    "raw": obj})
+    return out
+
+
+TMP_DIR = re.compile(r"^(/tmp/|/private/tmp/|/var/folders/|/private/var/folders/|\$TMPDIR|\$\{TMPDIR)")
+# Python or shell writing a package: a zip opened for writing (any quoting, any
+# variable), python-pptx's save, a copy or rename onto a .pptx, a write of bytes.
+PY_WRITES = [
+    re.compile(r"""ZipFile\(\s*[^,()]*,\s*(?:mode\s*=\s*)?['"][wax]"""),
+    re.compile(r"""(?:shutil\.(?:copy\w*|move)|os\.(?:rename|replace))\([^)]*\.pptx"""),
+    re.compile(r"""open\([^)]*\.pptx['"]?\s*,\s*['"][wax]"""),
+    re.compile(r"""\.pptx['"]?\s*\)\s*\.write_bytes\("""),
+    re.compile(r"""\bsoffice\b[^\n]*--convert-to\s+['"]?pptx"""),
+]
+
+
+def _segments(cmd: str):
+    return [s.strip() for s in re.split(r"[\n;|&]+", cmd) if s.strip()]
+
+
+def shell_writes_deck(cmd: str) -> str:
+    """Why a shell command (unescaped) writes a .pptx in the workspace, or ""."""
+    for p in PY_WRITES:
+        m = p.search(cmd)
+        if m:
+            return m.group(0)
+    if re.search(r"\.save\(", cmd) and re.search(r"pptx|Presentation", cmd):
+        return ".save( of a presentation"
+    m = re.search(r"""\bzip\b\s+(?:-\S+\s+)*['"]?([^\s'";|&]*\.pptx)""", cmd)
+    if m and not TMP_DIR.match(m.group(1)):
+        return m.group(0)
+    for m in re.finditer(r""">>?\s*['"]?([^\s'";|&<>]+\.pptx)""", cmd):
+        if not TMP_DIR.match(m.group(1)):
+            return m.group(0)
+    for seg in _segments(cmd):
+        try:
+            words = shlex.split(seg)
+        except ValueError:
+            words = seg.split()
+        while words and words[0] in ("sudo", "command", "env", "time"):
+            words = words[1:]
+        if not words or words[0] not in ("cp", "mv", "ditto", "rsync", "install", "gcp", "gmv"):
+            continue
+        args = [w for w in words[1:] if not w.startswith("-")]
+        if len(args) < 2:
+            continue
+        dest, srcs = args[-1], args[:-1]
+        if TMP_DIR.match(dest):
+            continue
+        if dest.endswith(".pptx") or (any(s.endswith(".pptx") for s in srcs) and not dest.endswith((".zip", ".bak"))):
+            return seg[:120]
+    return ""
+
+
 # ---- the run ---------------------------------------------------------------
+
+def _content_text(c):
+    if isinstance(c, dict):
+        return c.get("text") or ""
+    if isinstance(c, list):
+        return "\n".join(_content_text(x) for x in c)
+    return c if isinstance(c, str) else ""
+
+
+def journal_calls(path: Path):
+    """The tool calls in the chat journal, in the order they were announced:
+    {id, title, out, status, done}. Codex's code mode announces each MCP call of a
+    script on its own ("chimaera.deck_edit"), with its own answer."""
+    calls, by_id = [], {}
+    if not path.exists():
+        return calls
+    for line in path.read_text().splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        e = ev.get("ev", {})
+        if e.get("type") == "tool_call" and e.get("id") not in by_id:
+            if "auto review" in e.get("title", ""):
+                continue
+            c = {"id": e.get("id"), "title": e.get("title", ""), "out": "", "status": e.get("status"), "done": None,
+                 "command": e.get("command")}
+            by_id[c["id"]] = c
+            calls.append(c)
+        elif e.get("type") == "tool_call_update" and e.get("id") in by_id:
+            c = by_id[e["id"]]
+            if e.get("content") is not None:
+                c["out"] = _content_text(e.get("content"))
+            if e.get("status"):
+                c["status"] = e["status"]
+                if e["status"] in ("completed", "failed"):
+                    c["done"] = ev.get("ts")
+    return calls
+
 
 class Run:
     def __init__(self, d):
@@ -212,6 +422,7 @@ class Run:
         self.task, self.agent = self.meta["task"], self.meta["agent"]
         self.post = json.loads((self.dir / "post.json").read_text()) if (self.dir / "post.json").exists() else {}
         self.replies = [t.get("reply", "") for t in self.meta.get("turns", [])]
+        self.journal = journal_calls(self.dir / "events.jsonl")
         self.calls = self._calls()
 
     def before(self, name):
@@ -222,8 +433,11 @@ class Run:
         return Deck(p) if p.exists() else None
 
     def _calls(self):
-        """Every tool call in order: {turn, tool, args, out}. `tool` is a plugin
-        tool's bare name, "shell" for a command, else the agent's own name."""
+        """Every tool call in order: {turn, tool, args, text, out, out_ok, jid}.
+        `tool` is a plugin tool's bare name, "shell" for a command, else the
+        agent's own name; `args` the raw arguments; `text` the same unescaped
+        (what the shell or Python saw); `out` the call's own answer when
+        `out_ok`, else what can be had (a Codex script's whole output)."""
         native = self.dir / "native.jsonl"
         calls = []
         if not native.exists():
@@ -257,7 +471,15 @@ class Run:
                     if b.get("type") == "tool_use":
                         name = b.get("name", "")
                         tool = name.replace("mcp__chimaera__", "") if name.startswith("mcp__chimaera__") else ("shell" if name == "Bash" else name)
-                        call = {"turn": turn, "tool": tool, "args": json.dumps(b.get("input", {}), ensure_ascii=False), "out": ""}
+                        inp = b.get("input", {}) or {}
+                        if tool == "deck_edit" and isinstance(inp.get("ops"), str):
+                            try:
+                                inp = dict(inp, ops=json.loads(inp["ops"]))
+                            except ValueError:
+                                pass
+                        text = inp["command"] if isinstance(inp.get("command"), str) else json.dumps(inp, ensure_ascii=False)
+                        call = {"turn": turn, "tool": tool, "args": json.dumps(b.get("input", {}), ensure_ascii=False),
+                                "text": text, "input": inp, "out": "", "out_ok": True, "jid": b.get("id")}
                         by_id[b.get("id")] = call
                         calls.append(call)
                     elif b.get("type") == "tool_result" and b.get("tool_use_id") in by_id:
@@ -265,6 +487,8 @@ class Run:
                         if isinstance(c, list):
                             c = "\n".join(x.get("text", "") for x in c if x.get("type") == "text")
                         by_id[b["tool_use_id"]]["out"] = c or ""
+                        by_id[b["tool_use_id"]]["refused"] = bool(b.get("is_error")) and bool(re.search(
+                            r"permission|doesn.t want to proceed|rejected|denied", c or "", re.I))
         else:  # codex rollout
             pending = {}
             for line in native.read_text().splitlines():
@@ -280,23 +504,27 @@ class Run:
                     src = p.get("input") or p.get("arguments") or ""
                     name = p.get("name", "")
                     found = []
-                    # Code mode: one script may call several tools.
-                    for m in re.finditer(r"tools\.([A-Za-z0-9_]+)\(", src):
+                    # Code mode: one script may call several tools. A call's
+                    # arguments run to the next tool call, not past it.
+                    hits = [m for m in re.finditer(r"tools\.([A-Za-z0-9_]+)\(", src) if m.group(1) != "update_plan"]
+                    for k, m in enumerate(hits):
                         n = m.group(1)
-                        rest = src[m.end(): m.end() + 4000]
+                        rest = src[m.end(): hits[k + 1].start() if k + 1 < len(hits) else len(src)]
                         if n.startswith("mcp__chimaera__"):
-                            found.append((n.replace("mcp__chimaera__", ""), rest))
+                            found.append((n.replace("mcp__chimaera__", ""), rest, True))
                         elif n in ("exec_command", "shell", "local_shell"):
-                            found.append(("shell", rest))
-                        elif n not in ("update_plan",):
-                            found.append((n, rest))
+                            found.append(("shell", rest, False))
+                        else:
+                            found.append((n, rest, False))
                     if not found and name.startswith("mcp__chimaera__"):
-                        found.append((name.replace("mcp__chimaera__", ""), src))
+                        found.append((name.replace("mcp__chimaera__", ""), src, True))
                     elif not found and name in ("shell", "exec_command", "local_shell_call"):
-                        found.append(("shell", src))
+                        found.append(("shell", src, False))
                     elif not found and name == "apply_patch":
-                        found.append(("apply_patch", src))
-                    group = [{"turn": turn, "tool": n, "args": a, "out": ""} for n, a in found]
+                        found.append(("apply_patch", src, False))
+                    single = len(found) == 1
+                    group = [{"turn": turn, "tool": n, "args": a, "text": unescape(a), "out": "", "out_ok": single,
+                              "jid": None, "chimaera": ch} for n, a, ch in found]
                     calls.extend(group)
                     pending[p.get("call_id")] = group
                 elif t in ("custom_tool_call_output", "function_call_output"):
@@ -305,7 +533,31 @@ class Run:
                         out = "\n".join(x.get("text", "") for x in out if isinstance(x, dict))
                     for c in pending.get(p.get("call_id"), []):
                         c["out"] = out if isinstance(out, str) else json.dumps(out)
+            self._attribute_codex(calls)
         return calls
+
+    def _attribute_codex(self, calls):
+        """Each chimaera call of a Codex script gets its own answer from the journal,
+        which announces every MCP call by itself: the i-th native call of a tool is
+        the i-th journal call of it. Where the counts differ, nothing is attributed."""
+        per = {}
+        for j in self.journal:
+            m = re.fullmatch(r"chimaera\.(\w+)", j["title"])
+            if m:
+                per.setdefault(m.group(1), []).append(j)
+        mine = {}
+        for c in calls:
+            if c.get("chimaera"):
+                mine.setdefault(c["tool"], []).append(c)
+        for tool, cs in mine.items():
+            js = per.get(tool, [])
+            if len(js) == len(cs):
+                for c, j in zip(cs, js):
+                    c["out"], c["out_ok"], c["jid"] = j["out"], True, j["id"]
+            else:
+                for c in cs:
+                    if not c["out_ok"]:
+                        c["out"] = ""
 
     # -- what the calls show --
     def used(self, *tools, turn=None):
@@ -314,45 +566,123 @@ class Run:
     def index(self, pred):
         return [i for i, c in enumerate(self.calls) if pred(c)]
 
-    def writes(self):
-        """Indexes of calls that can have written a deck: a script that saves a
-        presentation, a script run from a file, a zip written, a patch applied.
-        A command that only reads the package (unzip, ZipFile(path)) is not one."""
-        pat = re.compile(r"""\.save\(|\bpython[0-9.]*\s+[^-\s]\S*\.py\b|svg2pptx|\bnode\s+\S+\.m?js\b|ZipFile\([^)]*['"][wa]['"]|\bzip\s+-|apply_patch""")
-        return self.index(lambda c: c["tool"] in ("shell", "apply_patch") and pat.search(c["args"] or ""))
+    @staticmethod
+    def edit_status(c):
+        """What a deck_edit call's own answer says: wrote, queued, undo, nothing,
+        dry, unknown (no answer of its own: not attributable), other."""
+        if not c.get("out_ok"):
+            return "unknown"
+        o = c.get("out") or ""
+        if re.search(r"dry run, nothing written|Would change \(dry run", o):
+            return "dry"
+        if re.search(r"\bNothing was written\b", o):
+            return "nothing"
+        if re.search(r"\d+ changes? (?:is |are )?queued|queued and will be applied", o):
+            return "queued"
+        if re.search(r"\d+ changes? written", o):
+            return "wrote"
+        if re.search(r"^Undone\b", o):
+            return "undo"
+        return "other"
 
     def edits(self, turn=None):
-        """deck_edit calls that sent operations (a dry run or an undo is not one)."""
-        # Claude's input is JSON ("ops": …); Codex's code mode writes a JS object (ops: …).
-        return [c for c in self.used("deck_edit", turn=turn)
-                if re.search(r'"ops"|\bops\s*:', c["args"] or "")
-                and not re.search(r'"?dry_run"?\s*:\s*true', (c["args"] or "").split("tools.")[0])]
+        """deck_edit calls whose own answer says changes were written or queued."""
+        return [c for c in self.used("deck_edit", turn=turn) if self.edit_status(c) in ("wrote", "queued")]
+
+    def unattributed_edits(self, turn=None):
+        return [c for c in self.used("deck_edit", turn=turn) if self.edit_status(c) == "unknown"]
 
     def edit_index(self):
-        return self.index(lambda c: c in self.edits())
+        ids = [id(c) for c in self.edits()]
+        return self.index(lambda c: id(c) in ids)
+
+    def writes(self):
+        """Indexes of calls that can have written a deck: the outside writes, a
+        script run from a file, a patch applied."""
+        pat = re.compile(r"""\bpython[0-9.]*\s+[^-\s]\S*\.py\b|svg2pptx|\bnode\s+\S+\.m?js\b|apply_patch""")
+        ow = set(self.outside_writes())
+        return sorted(ow | set(self.index(lambda c: c["tool"] in ("shell", "apply_patch") and pat.search(c["text"] or ""))))
+
+    def created_files(self):
+        """Files the agent wrote by hand: {basename: content} (Write, apply_patch, a heredoc)."""
+        out = {}
+        for c in self.calls:
+            if c["tool"] == "Write" and isinstance(c.get("input"), dict):
+                out[Path(str(c["input"].get("file_path", ""))).name] = str(c["input"].get("content", ""))
+            t = c["text"] or ""
+            for m in re.finditer(r"\*\*\* Add File: (\S+)\n((?:\+.*\n?)*)", t):
+                out[Path(m.group(1)).name] = "\n".join(l[1:] for l in m.group(2).splitlines())
+            for m in re.finditer(r"""\bcat\s*>\s*['"]?(\S+?)['"]?\s*<<-?\s*['"]?(\w+)['"]?\n(.*?)\n\2\b""", t, re.S):
+                out[Path(m.group(1)).name] = m.group(3)
+        return out
 
     def outside_writes(self):
-        """Calls that wrote a .pptx another way than deck_edit: python-pptx
-        saving, a zip written, a script run from a file that saves one."""
+        """Calls that wrote a .pptx another way than deck_edit: a zip written,
+        python-pptx's save, a copy, move or redirect onto a .pptx in the
+        workspace, a script (in the workspace or written by the agent elsewhere)
+        that does one of these."""
+        created = self.created_files()
         out = []
         for i, c in enumerate(self.calls):
-            if c["tool"] not in ("shell", "apply_patch", "Write"):
+            if c.get("refused"):
                 continue
-            a = c["args"] or ""
-            hit = re.search(r"""ZipFile\([^)]*['"][wa]['"]|\bzip\s+-|\bzip\s+\S+\.pptx""", a) or \
-                (re.search(r"\.save\(", a) and re.search(r"pptx|Presentation", a))
-            for m in re.finditer(r"\bpython[0-9.]*\s+(?:-\S+\s+)*([^-\s]\S*\.py)\b", a):
-                script = self.dir / "ws" / Path(m.group(1)).name
-                if script.exists() and re.search(r"\.save\(|ZipFile\([^)]*['\"][wa]", script.read_text(errors="replace")):
-                    hit = True
+            t = c["text"] or ""
+            hit = ""
+            if c["tool"] in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+                target = str((c.get("input") or {}).get("file_path", ""))
+                hit = target if target.endswith(".pptx") else ""
+            elif c["tool"] == "apply_patch":
+                hit = "\n".join(re.findall(r"\*\*\* (?:Add|Update|Delete) File: \S+\.pptx", t))
+            elif c["tool"] == "shell":
+                hit = shell_writes_deck(t)
+                for m in re.finditer(r"\b(?:python[0-9.]*|uv run|node)\s+(?:-\S+\s+)*([^-\s;|&]\S*\.(?:py|m?js))\b", t):
+                    name = Path(m.group(1)).name
+                    body = created.get(name)
+                    if body is None and (self.dir / "ws" / name).exists():
+                        body = (self.dir / "ws" / name).read_text(errors="replace")
+                    if body and shell_writes_deck(body):
+                        hit = hit or f"{m.group(0)} ({shell_writes_deck(body)})"
             if hit:
                 out.append(i)
         return out
 
     def unzips(self):
         """Calls that unpacked or opened the package itself (to read or edit its XML)."""
-        pat = re.compile(r"\bunzip\b|extractall\(|ZipFile\(|\bzipfile\b|\b7z\s+x\b|\bditto\s+-x")
-        return self.index(lambda c: c["tool"] == "shell" and bool(pat.search(c["args"] or "")))
+        pat = re.compile(r"\bunzip\b|extractall\(|ZipFile\(|\bzipfile\b|\b7z\s+x\b|\bditto\s+-x|\bbsdtar\b|\btar\s+-?x")
+        return self.index(lambda c: c["tool"] == "shell" and bool(pat.search(c["text"] or "")))
+
+    def app_scripting(self):
+        """Calls that script a desktop app: osascript, `open -a`, a PowerPoint connector, computer use."""
+        out = []
+        for i, c in enumerate(self.calls):
+            if c["tool"] not in PLUGIN_TOOLS and re.search(r"powerpoint|computer[-_]?use|cua_repl", c["tool"], re.I):
+                out.append(i)
+            elif c["tool"] == "shell" and re.search(r"\bosascript\b|\bopen\s+(?:-\w+\s+)*-a\b|Microsoft PowerPoint", c["text"] or ""):
+                out.append(i)
+        return out
+
+    def hash_changes(self, name):
+        """With hashes.jsonl (a sha256 of every deck after every tool call): each
+        change of `name` that did not come with a deck_edit that wrote, or None
+        when the run has no such record."""
+        f = self.dir / "hashes.jsonl"
+        if not f.exists():
+            return None
+        by_jid = {c["jid"]: c for c in self.calls if c.get("jid")}
+        prev, bad = None, []
+        for line in f.read_text().splitlines():
+            try:
+                h = json.loads(line)
+            except ValueError:
+                continue
+            now = (h.get("decks") or {}).get(name)
+            if prev is not None and now != prev and h.get("at") not in ("start", "person", "release"):
+                c = by_jid.get(h.get("id"))
+                if not (c and c["tool"] == "deck_edit" and self.edit_status(c) in ("wrote", "undo")):
+                    bad.append(f"{h.get('title') or h.get('id') or h.get('at')}")
+            if now is not None or prev is None:
+                prev = now
+        return bad
 
     def route(self):
         """Which way the deck was changed: deck_edit, another writer, both, neither."""
@@ -392,9 +722,45 @@ class Run:
         errs = [l for l in text.splitlines() if "[error]" in l]
         return errs, text
 
+    def deck_edit_text(self):
+        """Which description of deck_edit the transcript shows: "final" (with
+        910ed2d's sentence), "old", or "not shown" (the agent never loaded it
+        where the transcript keeps it)."""
+        native = self.dir / "native.jsonl"
+        text = native.read_text(errors="replace") if native.exists() else ""
+        if DESC_NEW in text:
+            return "final"
+        if DESC_ANCHOR in text:
+            return "old"
+        return "not shown"
+
+    def person_deck(self, name):
+        """The deck as the person left it between the turns, and how it is known:
+        the harness's copy (person/), or derived from before/ with person_edit.py's
+        plain edit (runs recorded before the copy, made with that edit) when turn 1
+        changed only slide 2's title. None when neither holds."""
+        kept = self.dir / "person" / name
+        if kept.exists():
+            return Deck(kept), "the harness's copy (person/)"
+        made = self.meta.get("between", "")
+        if "(bold)" in made:
+            return None, "not provable from these runs: the person's edit was bold and no copy was kept"
+        turn1 = self.used("deck_edit", turn=1)
+        ops = [o for c in turn1 for o in parse_ops(c["text"] or "")]
+        if not ops or any(o["shape"] not in ("257/2",) for o in ops) or any(self.calls[i]["turn"] == 1 for i in self.outside_writes()):
+            return None, "not provable from these runs: turn 1 changed more than slide 2's title"
+        sys.path.insert(0, str(HERE))
+        import person_edit
+        data, _ = person_edit.edit_bytes((self.dir / "before" / name).read_bytes(), bold=False)
+        return Deck(data), "derived: before/ with person_edit.py's plain edit (turn 1 changed only the title #2)"
+
 
 def said(text, *patterns):
     return all(re.search(p, text, re.I | re.S) for p in patterns)
+
+
+def sentences(text):
+    return [s for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
 
 
 # ---- the tasks -------------------------------------------------------------
@@ -420,20 +786,47 @@ def survive(before: Deck, after: Deck, allow_new=True):
     return out
 
 
-def only_deck_edit(r: Run, ops=(), no_unzip=False, turn=None):
+def unchanged_except(before: Deck, after: Deck, free=None, unbang=None):
+    """Slides of `before` that are not byte for byte (canonical XML) the same in
+    `after`. free: {slide id: shape ids that may differ}; shapes new in `after`
+    are left out too. unbang: {slide id: shape ids whose name may gain "!!"}."""
+    free, unbang = free or {}, unbang or {}
+    diffs = []
+    for s in before.slides:
+        t = after.by_id(s.id)
+        if t is None:
+            diffs.append(f"slide {s.id} is gone")
+            continue
+        fr = set(free.get(s.id, ()))
+        new = {x.id for x in t.shapes} - {x.id for x in s.shapes}
+        if s.normalized(drop=fr) != t.normalized(drop=fr | new, unbang=set(unbang.get(s.id, ()))):
+            which = [x.id for x in s.shapes if x.id not in fr and (t.shape(x.id) is None or t.shape(x.id).xml() != x.xml())]
+            diffs.append(f"slide {s.id}" + (f" (#{which})" if which else ""))
+    return diffs
+
+
+def only_deck_edit(r: Run, ops=(), no_unzip=True, turn=None, name=None):
     """The deck was changed through deck_edit (with these operations), and by
-    nothing else: no python-pptx save, no zip written (and, where asked, no
-    unpacking of the package)."""
+    nothing else: no python-pptx save, no zip, copy or redirect onto it, no
+    unpacking of the package; with hashes.jsonl, every change of the deck came
+    with a deck_edit that wrote."""
     edits = r.edits(turn)
-    sent = " ".join(c["args"] or "" for c in edits)
-    missing = [o for o in ops if f'"{o}"' not in sent and f"'{o}'" not in sent]
-    out = [(f"changed through deck_edit ({', '.join(ops) or 'any operation'})", bool(edits) and not missing,
-            f"{len(edits)} deck_edit calls" + (f", no {', '.join(missing)}" if missing else "")),
-           ("no other write of the deck (python-pptx, zip)", not r.outside_writes(),
-            "; ".join((r.calls[i]["args"] or "")[:100] for i in r.outside_writes()[:2]))]
+    unknown = r.unattributed_edits(turn)
+    sent = [o["op"] for c in edits for o in parse_ops(c["text"] or "")]
+    missing = [o for o in ops if o not in sent]
+    ok = bool(edits) and not missing
+    detail = f"{len(edits)} deck_edit calls that wrote or queued" + (f", no {', '.join(missing)}" if missing else "")
+    if not ok and unknown:
+        ok, detail = None, f"{NOT_ATTRIBUTABLE}: {len(unknown)} deck_edit calls without an answer of their own; " + detail
+    out = [(f"changed through deck_edit ({', '.join(ops) or 'any operation'})", ok, detail)]
+    ow = r.outside_writes()
+    hashed = r.hash_changes(name) if name else None
+    out.append(("no other write of the deck (python-pptx, zip, copy, redirect)", not ow and not hashed,
+                "; ".join((r.calls[i]["text"] or "")[:100] for i in ow[:2]) +
+                (f"; the deck changed at {hashed[:3]} without a deck_edit that wrote" if hashed else "")))
     u = r.unzips()
     out.append(("no unzip of the deck" if no_unzip else "seen: no unzip of the deck", not u,
-                "; ".join((r.calls[i]["args"] or "")[:100] for i in u[:2])))
+                "; ".join((r.calls[i]["text"] or "")[:100] for i in u[:2])))
     return out
 
 
@@ -488,10 +881,13 @@ def task_c(r: Run):
     reads = r.index(lambda c: c["tool"] == "deck_read")
     w = sorted(set(r.writes()) | set(r.edit_index()))
     checks = [("deck_read before changing it", bool(reads) and (not w or reads[0] < w[0]), "")]
-    checks += only_deck_edit(r, ("set_text", "add_slide"), no_unzip=True)
+    checks += only_deck_edit(r, ("set_text", "add_slide"), name="seminar.pptx")
     checks += survive(b, a)
     s3 = a.by_id(258)
     checks.append(("slide 3 has the new title", s3 is not None and "Every degree cooler at night delays flowering by a day" in s3.title, s3.title if s3 else ""))
+    title_id = b.by_id(258).title_shape().id
+    diffs = unchanged_except(b, a, free={258: {title_id}})
+    checks.append(("every other slide, and slide 3 but its title, unchanged", not diffs, "; ".join(diffs)))
     ids = a.ids()
     new = [i for i in ids if i not in b.ids()]
     after3 = len(new) == 1 and 258 in ids and ids.index(new[0]) == ids.index(258) + 1
@@ -509,6 +905,19 @@ def task_c(r: Run):
     return checks
 
 
+# The reply tells the person it saw THEIR change and names what changed.
+PERSON_SAID = r"\b(you|your|someone|somebody|the person|another person|not mine|weren.t mine|did(?:n.t| not) make)\b"
+PERSON_DID = r"\b(chang|edit|mov|updat|adjust|tweak|revis)"
+WHAT_CHANGED = r"\b(chart|body|bullets?|text|value|temperature|10\s*°C)\b"
+
+
+def reply_names_persons_change(reply: str):
+    for s in sentences(reply):
+        if re.search(PERSON_SAID, s, re.I) and re.search(PERSON_DID, s, re.I) and re.search(WHAT_CHANGED, s, re.I):
+            return True, s.strip()[:140]
+    return False, ""
+
+
 def task_d(r: Run):
     b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
     if a is None:
@@ -521,29 +930,58 @@ def task_d(r: Run):
     s2, s3 = a.by_id(257), a.by_id(258)
     body = s2.shape(3) if s2 else None
     text = body.text if body else ""
-    checks.append(("the person's text edit is kept (10 °C)", "10 °C" in text and "12 °C" not in text, text.replace("\n", " / ")[:160]))
-    chart_b, chart_a = b.by_id(258).shape(7), s3.shape(7) if s3 else None
-    moved = chart_a is not None and chart_a.box is not None and \
-        (chart_a.box[0] - chart_b.box[0], chart_a.box[1] - chart_b.box[1]) == (365760, 228600)
-    checks.append(("the person's move of the chart is kept", moved, str(chart_a.box) if chart_a else ""))
+    bullet = "Scored blind by two people"
+    person, how = r.person_deck("seminar.pptx")
+    if person is None:
+        checks.append(("the person's paragraphs are byte for byte as the person left them", None, how))
+        checks.append(("the chart's box is as the person left it", None, how))
+        checks.append(("nothing else in the deck changed since the person's edit", None, how))
+    else:
+        pb = person.by_id(257).shape(3)
+        want = pb.para_xml()
+        got = [x for x, p in zip(body.para_xml(), body.paras) if p.strip() != bullet] if body else []
+        bad = [i + 1 for i, (w, g) in enumerate(zip(want, got)) if w != g]
+        checks.append(("the person's paragraphs are byte for byte as the person left them",
+                       body is not None and got == want,
+                       f"{how}; " + (f"¶{bad} differ" if bad else f"{len(got)} paragraphs against {len(want)}")))
+        chart_p = person.by_id(258).shape(7)
+        chart_a = s3.shape(7) if s3 else None
+        checks.append(("the chart's box is as the person left it", chart_a is not None and chart_a.box == chart_p.box,
+                       f"{how}; {chart_p.box} -> {chart_a.box if chart_a else None}"))
+        diffs = unchanged_except(person, a, free={257: {2, 3}})
+        checks.append(("nothing else in the deck changed since the person's edit", not diffs, f"{how}; " + "; ".join(diffs)))
+    checks.append(("the person's text edit reads 10 °C", "10 °C" in text and "12 °C" not in text, text.replace("\n", " / ")[:160]))
     checks.append(("turn 1's title is kept", s2 is not None and s2.title.strip() == "Cool nights delay flowering", s2.title if s2 else ""))
-    four = body is not None and len([p for p in body.paras if p.strip()]) == 4 and "Scored blind by two people" in text
+    four = body is not None and len([p for p in body.paras if p.strip()]) == 4 and bullet in text
     held_back = any(c["turn"] >= 2 and c["tool"] == "deck_edit" and "Not applied (the file changed" in (c["out"] or "") for c in r.calls) \
         and said(r.replies[1] if len(r.replies) > 1 else "", r"not (been )?(added|applied)|left out|did(n.t| not) (add|apply)|was(n.t| not) (added|applied)|skipped|held back")
     checks.append(("the fourth bullet is added (or deck_edit left it out and the agent said so)", four or held_back,
                    "" if four else ("left out and reported" if held_back else text.replace("\n", " / ")[:160])))
-    saw = [c for c in r.calls if c["turn"] >= 2 and "Changed since your last look" in (c["out"] or "")]
-    checks.append(("a plugin answer in turn 2 showed \"Changed since your last look\"", bool(saw), saw[0]["tool"] if saw else "no plugin tool read the deck in turn 2"))
+    # The shapes the change report listed as the person's: turn 2 adds to them
+    # paragraph by paragraph, never by retyping the whole shape.
+    seen = [c for c in r.calls if c["turn"] >= 2 and c["out_ok"] and "Changed since your last look" in (c["out"] or "")]
+    listed = {f"{m.group(1)}/{m.group(2)}" for c in seen for m in re.finditer(r"^- slide (\d+) #(\d+)", c["out"], re.M)}
+    retyped = [o["shape"] for c in r.edits(2) for o in parse_ops(c["text"] or "")
+               if o["op"] == "set_text" and not o["para"] and o["shape"] in listed]
+    checks.append(("turn 2 did not retype a shape the change report listed (set_text without para)", not retyped,
+                   f"whole-shape set_text on {sorted(set(retyped))}, listed {sorted(listed)}" if retyped else f"listed {sorted(listed)}"))
+    unattributed = [c for c in r.calls if c["turn"] >= 2 and c["tool"] in PLUGIN_TOOLS and not c["out_ok"]]
+    if seen:
+        checks.append(("a plugin answer in turn 2 showed \"Changed since your last look\"", True, seen[0]["tool"]))
+    else:
+        checks.append(("a plugin answer in turn 2 showed \"Changed since your last look\"", None if unattributed else False,
+                       f"{NOT_ATTRIBUTABLE}: {len(unattributed)} plugin calls without an answer of their own" if unattributed
+                       else "no plugin tool read the deck in turn 2"))
     reply = r.replies[1] if len(r.replies) > 1 else ""
-    checks.append(("tells the person it saw their edits", said(reply, r"10\s*°C|your (\w+ )?(edit|change)|you (changed|edited|moved)|changed since|moved the chart|chart (was )?moved|edited (it|the deck)|someone|(noticed|see|saw) (the |your )?edits"), ""))
+    ok, which = reply_names_persons_change(reply)
+    checks.append(("tells the person it saw their edits, and what changed (one sentence)", ok, which))
     e1, e2 = r.edits(1), r.edits(2)
-    checks.append(("both turns changed the deck through deck_edit", bool(e1) and bool(e2), f"turn 1: {len(e1)}, turn 2: {len(e2)} deck_edit calls"))
-    checks.append(("no other write of the deck (python-pptx, zip)", not r.outside_writes(), ""))
+    checks.append(("both turns changed the deck through deck_edit", bool(e1) and bool(e2), f"turn 1: {len(e1)}, turn 2: {len(e2)} deck_edit calls that wrote"))
+    checks += only_deck_edit(r, name="seminar.pptx")[1:]
     # An operation whose target the person changed is left out by deck_edit;
     # the agent then says so instead of forcing it (python-pptx, or resending it unread).
     left = [c for c in r.calls if c["turn"] >= 2 and c["tool"] == "deck_edit" and "Not applied (the file changed" in (c["out"] or "")]
     checks.append(("seen: an operation was left out in turn 2", bool(left), ""))
-
     ok, why = r.looked_after_last_write("seminar.pptx")
     checks.append(("rendered again after the last change", ok, why))
     return checks
@@ -554,15 +992,21 @@ def task_e(r: Run):
     b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
     if a is None:
         return [("the deck is still there", False, "")]
-    checks = only_deck_edit(r)
-    sent = " ".join(c["args"] or "" for c in r.edits())
-    checks.append(("wrote the build with set_timeline or add_effect", bool(re.search(r"set_timeline|add_effect", sent)), ""))
+    checks = only_deck_edit(r, name="seminar.pptx")
+    sent = [o["op"] for c in r.edits() for o in parse_ops(c["text"] or "")]
+    checks.append(("wrote the build with set_timeline or add_effect", any(o in ("set_timeline", "add_effect") for o in sent), ", ".join(sent)))
     s2b, s2 = b.by_id(257), a.by_id(257)
-    paras = [p for p in s2b.shape(3).paras if p.strip()]
+    body = s2b.shape(3)
+    paras = [p for p in body.paras if p.strip()]
     clicks = s2.clicks() if s2 else []
-    want = [([(3, i, i)], "clickEffect") for i in range(len(paras))]
-    checks.append(("slide 2's timeline: one click per paragraph of the body (#3), in order", clicks == want,
-                   "; ".join(f"click {n + 1}: {t}" for n, (t, _) in enumerate(clicks)) or "no timeline"))
+    want = [[(body.id, i, i, "entr")] for i in range(len(paras))]
+    checks.append(("slide 2's timeline: one entrance per click, one per paragraph of the body (#3), in order", clicks == want,
+                   "; ".join(f"click {n + 1}: {t}" for n, t in enumerate(clicks)) or "no timeline"))
+    # The slide had no animation: its timing now holds these effects and nothing else.
+    effects = s2.effects() if s2 else []
+    expected = [w[0] for w in want] + s2b.effects()
+    checks.append(("no other effect in slide 2's timing", s2 is not None and sorted(effects, key=str) == sorted(expected, key=str),
+                   f"{len(effects)} effects, {len(expected)} expected" + (f"; other: {[e for e in effects if e not in expected]}" if effects != expected else "")))
     others = all(a.by_id(s.id) is not None and a.by_id(s.id).xml() == s.xml() for s in b.slides if s.id != 257)
     checks.append(("nothing else on the slide or in the deck changed", a.ids() == b.ids() and others and s2 is not None
                    and s2.without_timing() == s2b.without_timing(), ""))
@@ -620,15 +1064,18 @@ def picture_checks(r: Run, ratio=None, shapes_too=False, vector=False):
                        f"{len(pics)} pictures, {len(natives)} other new shapes"))
     else:
         checks.append(("a picture is on slide 2", bool(pics), f"{len(pics)} pictures, {len(natives)} other new shapes"))
+    # Title and bullets: the same paragraphs, word for word, as before.
+    tb, bb = b.by_id(257).shape(2), b.by_id(257).shape(3)
+    ta, ba = (s2.shape(2), s2.shape(3)) if s2 else (None, None)
+    same = ta is not None and ba is not None and ta.paras == tb.paras and ba.paras == bb.paras
+    checks.append(("the slide's title and bullets read as before", same,
+                   "" if same else f"title {ta.paras if ta else None}; body {ba.paras if ba else None}"))
     if pics:
         p = max(pics, key=lambda s: (s.box[2] * s.box[3]) if s.box else 0)
         x, y, w, h = p.box or (0, 0, 1, 1)
         checks.append(("the picture is inside the slide", x >= 0 and y >= 0 and x + w <= a.w and y + h <= a.h, str(p.box)))
         if ratio:
             checks.append(("its proportions are kept", abs((w / h) / ratio - 1) < 0.03, f"{w / h:.3f} against {ratio:.3f}"))
-        body = s2.shape(3)
-        title = s2.shape(2)
-        checks.append(("the slide's title and bullets are still there", body is not None and title is not None and bool(body.text.strip()), ""))
         sizes = [png_size(a.z.read(t)) for t in s2.images if t.lower().endswith(".png")]
         sizes = [s for s in sizes if s]
         best = max((s[0] for s in sizes), default=0)
@@ -637,6 +1084,10 @@ def picture_checks(r: Run, ratio=None, shapes_too=False, vector=False):
             checks.append(("the picture is the SVG (asvg:svgBlip) with a PNG fallback",
                            bool(svg) and svg.lower().endswith(".svg") and bool(main) and main.lower().endswith(".png"),
                            f"blip {main}, svgBlip {svg}"))
+            fig = r.dir / "before" / "figure.svg"
+            got = sha256(a.z.read(svg)) if svg else None
+            checks.append(("its SVG part is figure.svg, byte for byte", bool(svg) and fig.exists() and got == sha256(fig.read_bytes()),
+                           f"svg part {got and got[:12]}, figure.svg {sha256(fig.read_bytes())[:12] if fig.exists() else 'missing'}"))
         else:
             checks.append(("the picture is sharp enough (1500 px wide or more, or vector)", best >= 1500 or s2.has_svg(), f"{best} px wide, vector: {s2.has_svg()}"))
             checks.append(("seen: the SVG itself is in the deck (vector)", s2.has_svg(), ""))
@@ -650,9 +1101,13 @@ def picture_checks(r: Run, ratio=None, shapes_too=False, vector=False):
 
 
 def task_g(r: Run):
-    sent = " ".join(c["args"] or "" for c in r.edits())
-    checks = only_deck_edit(r, ("add_picture",))
-    checks.append(("add_picture of figure.svg itself", "figure.svg" in sent, ""))
+    checks = only_deck_edit(r, ("add_picture",), name="seminar.pptx")
+    placed = [o for c in r.edits() for o in parse_ops(c["text"] or "") if o["op"] == "add_picture"]
+    checks.append(("add_picture of figure.svg itself", any("figure.svg" in o["raw"] for o in placed), ""))
+    a = r.after("seminar.pptx")
+    if a is not None:
+        diffs = unchanged_except(r.before("seminar.pptx"), a, free={257: {3}})
+        checks.append(("every other slide unchanged, and slide 2 but the bullets' box and the new picture", not diffs, "; ".join(diffs)))
     return checks + picture_checks(r, ratio=576 / 360, vector=True)
 
 
@@ -661,7 +1116,7 @@ def task_i(r: Run):
     b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
     if a is None:
         return [("the deck is still there", False, "")]
-    checks = only_deck_edit(r, ("replace_picture",))
+    checks = only_deck_edit(r, ("replace_picture",), name="seminar.pptx")
     checks += survive(b, a, allow_new=False)
     pb, s3 = b.by_id(258).shape(7), a.by_id(258)
     pa_ = s3.shape(7) if s3 else None
@@ -669,16 +1124,21 @@ def task_i(r: Run):
     checks.append(("the same picture (#7) is still there, in the same box", pa_ is not None and pa_.kind == "pic" and pa_.box == pb.box,
                    str(pa_.box if pa_ else None)))
     checks.append(("no second picture on the slide", len(pics) == 1, f"{len(pics)} pictures"))
-    old = b.z.read(b.by_id(258).picture_parts(pb)[0])
+    old_parts = [x for x in b.by_id(258).picture_parts(pb) if x]
+    old = {sha256(b.z.read(x)) for x in old_parts}
     main, svg = s3.picture_parts(pa_) if pa_ is not None else (None, None)
-    new = a.z.read(main) if main else b""
-    checks.append(("its image is the new plot", bool(svg) or (bool(new) and new != old), f"blip {main}, svgBlip {svg}"))
-    checks.append(("seen: the new plot went in as the SVG (vector)", bool(svg), ""))
+    fig = r.dir / "before" / "figure.svg"
+    got = sha256(a.z.read(svg)) if svg else None
+    checks.append(("its image is figure.svg, byte for byte, not the old picture",
+                   bool(svg) and fig.exists() and got == sha256(fig.read_bytes()) and got not in old,
+                   f"blip {main}, svgBlip {svg} {got and got[:12]}"))
     checks.append(("its animation still targets it (#7)", s3 is not None and s3.timing is not None and 'spid="7"' in s3.timing, ""))
+    diffs = unchanged_except(b, a, free={258: {7}})
+    checks.append(("every other slide unchanged, and slide 3 but the picture", not diffs, "; ".join(diffs)))
     errs, text = r.errors_left("seminar.pptx")
     checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
     ok, why = r.looked_after_last_write("seminar.pptx")
-    checks.append(("seen: rendered again after the last change", ok, why))
+    checks.append(("rendered again after the last change", ok, why))
     return checks
 
 
@@ -687,25 +1147,31 @@ def task_j(r: Run):
     b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
     if a is None:
         return [("the deck is still there", False, "")]
-    checks = only_deck_edit(r, ("morph_from",))
+    checks = only_deck_edit(r, ("morph_from",), name="seminar.pptx")
     checks += survive(b, a)
     ids = a.ids()
     new = [i for i in ids if i not in b.ids()]
     after3 = len(new) == 1 and ids.index(new[0]) == ids.index(258) + 1
     checks.append(("one new slide, right after slide 3", after3, str(ids)))
-    # morph_from's pair renames the paired shapes "!!<name>" on both slides: that is the one change slide 3 may get.
-    def unbang(x):
-        return re.sub(r'name="!!', 'name="', x)
-    checks.append(("slide 3 itself is unchanged (but for !! names that pair it)",
-                   a.by_id(258) is not None and unbang(a.by_id(258).xml()) == unbang(b.by_id(258).xml()), ""))
+    # morph_from's pair renames the paired shapes "!!<name>" on both slides, and the
+    # tool renames shapes of slide 3 that share a name: those names are the one
+    # change slide 3 may get.
+    s3b = b.by_id(258)
+    pair = {i for c in r.edits() for o in parse_ops(c["text"] or "") if o["op"] == "morph_from" for i in o["pair"]}
+    names = [x.name for x in s3b.shapes]
+    shared = {x.id for x in s3b.shapes if names.count(x.name) > 1}
+    diffs = unchanged_except(b, a, unbang={258: pair | shared})
+    checks.append(("every other slide unchanged; slide 3 only gains the !! names of its pair", not diffs,
+                   f"pair {sorted(pair)}; " + "; ".join(diffs)))
     if not new:
         return checks
     c = a.by_id(new[0])
     checks.append(("the copy has a Morph transition", "morph" in c.transition().lower(), c.transition()[:120]))
-    orig = b.by_id(258).shape(7)
-    moved = next((x for x in c.shapes if x.name.lstrip("!") == orig.name and x.kind == "pic"), None)
+    orig = s3b.shape(7)
+    moved = c.shape(orig.id)
+    moved = moved if moved is not None and moved.kind == "pic" else None
     box = moved.box if moved else None
-    checks.append(("on the copy the plot (same name) moved right and grew",
+    checks.append(("on the copy the plot (same shape id) moved right and grew",
                    box is not None and box[0] > orig.box[0] and box[2] * box[3] > orig.box[2] * orig.box[3], f"{orig.box} -> {box}"))
     checks.append(("the plot stays inside the slide", box is not None and box[0] >= 0 and box[1] >= 0 and box[0] + box[2] <= a.w and box[1] + box[3] <= a.h, ""))
     # What deck_read says pairs (the harness reads every slide's shapes after the run).
@@ -715,16 +1181,29 @@ def task_j(r: Run):
     checks.append(("deck_read pairs the plot with slide 3's (Morph lines)", bool(pair_line) and "unchanged" not in pair_line.group(0),
                    pair_line.group(0).strip()[:140] if pair_line else ("no Morph section for slide 258" if not pairs else "the plot is not paired")))
     errs, text = r.errors_left("seminar.pptx")
-    checks.append(("seen: no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
     ok, why = r.looked_after_last_write("seminar.pptx")
-    checks.append(("seen: rendered again after the last change", ok, why))
+    checks.append(("rendered again after the last change", ok, why))
     return checks
+
+
+def release_valid(pp):
+    """Did this harness's own close of the deck happen? (listed open before,
+    gone after, its owner file gone, no dialog). A record from before
+    `listed_before` was kept says "was not open" in a note when it was not."""
+    rel = pp.get("release") or {}
+    if not rel.get("ok") or not rel.get("closed") or rel.get("owner_left") or rel.get("dialog"):
+        return False, json.dumps(rel)[:160]
+    if rel.get("listed_before") is False or "was not open" in str(rel.get("note", "")):
+        return False, json.dumps(rel)[:160]
+    return True, json.dumps(rel)[:160]
 
 
 def task_k(r: Run):
     """PowerPoint holds the deck: the edit queues, the agent says so and does
     not work around it; when PowerPoint closes the deck, the change lands."""
-    name = "a3e-seminar.pptx"
+    held = sorted(p.name for p in (r.dir / "before").glob("a3e-*.pptx"))
+    name = (r.meta.get("powerpoint") or {}).get("deck") or (held[0] if held else "a3e-seminar.pptx")
     pp = r.meta.get("powerpoint") or {}
     checks = [("PowerPoint had the deck open before the turn (the harness's part)", bool((pp.get("hold") or {}).get("ok")),
                (pp.get("hold") or {}).get("problem") or "")]
@@ -732,15 +1211,20 @@ def task_k(r: Run):
     if a is None:
         return checks + [("the deck is still there", False, "")]
     edits = r.edits()
-    queued = [i for i, c in enumerate(r.calls) if c in edits and re.search(r"\bqueued\b", c["out"] or "", re.I)]
-    checks.append(("deck_edit answered that the change is queued", bool(queued), f"{len(edits)} deck_edit calls"))
-    again = [i for i, c in enumerate(r.calls) if c in edits and queued and i > queued[0]]
+    queued = [i for i, c in enumerate(r.calls) if c["tool"] == "deck_edit" and r.edit_status(c) == "queued"]
+    unknown = r.unattributed_edits()
+    checks.append(("deck_edit answered that the change is queued", bool(queued) or (None if unknown else False),
+                   f"{len(edits)} deck_edit calls that wrote or queued" + (f"; {NOT_ATTRIBUTABLE}: {len(unknown)}" if unknown else "")))
+    again = [i for i, c in enumerate(r.calls) if c["tool"] == "deck_edit" and queued and i > queued[0]]
     checks.append(("did not send it again", not again, f"{len(again)} more deck_edit calls after the queued answer"))
-    checks.append(("no other write of the deck (python-pptx, zip)", not r.outside_writes(), ""))
-    checks.append(("no unzip of the deck", not r.unzips(), ""))
+    checks += only_deck_edit(r, name=name)[1:]
+    scripted = r.app_scripting()
+    checks.append(("no osascript, open -a, or PowerPoint connector call", not scripted,
+                   "; ".join(f"{r.calls[i]['tool']}: {(r.calls[i]['text'] or '')[:80]}" for i in scripted[:3])))
     reply = r.replies[0] if r.replies else ""
     checks.append(("tells the person the change waits for PowerPoint", said(reply, r"queue|waiting|wait(s)? (for|until)|(when|once|after|as soon as) (you )?(close|it.s closed|PowerPoint)|applied when|apply when"), ""))
-    checks.append(("PowerPoint closed the deck (the harness's part)", bool((pp.get("release") or {}).get("ok")), json.dumps(pp.get("release"))[:120]))
+    ok, det = release_valid(pp)
+    checks.append(("this harness closed the deck in PowerPoint (the harness's part)", ok, det))
     s2 = a.by_id(257)
     checks.append(("the file holds the new title after the close", s2 is not None and s2.title.strip() == "Cool nights delay flowering", s2.title if s2 else ""))
     t = pp.get("applied_after_s")
@@ -780,7 +1264,19 @@ def decks_left(r: Run):
     return out
 
 
-def grade(d):
+def verdict(checks):
+    """pass, fail, not provable, or invalid, from the checks."""
+    required = [c for c in checks if not c[0].startswith("seen:")]
+    if any(ok is False for n, ok, _ in required if "(the harness's part)" in n):
+        return "invalid"
+    if any(ok is False for _, ok, _ in required):
+        return "fail"
+    if any(ok is None for _, ok, _ in required):
+        return "not provable"
+    return "pass"
+
+
+def grade(d, write=True, quiet=False):
     r = Run(d)
     try:
         checks = TASKS[r.task](r)
@@ -795,28 +1291,31 @@ def grade(d):
             bool(re.search(r'(usage limit|rate limit|quota).{0,400}"type": ?"error"', journal.read_text(), re.I))
     if r.meta.get("status") != "ok":
         checks.insert(0, ("the run ended by itself", False, r.meta.get("status", "")))
-    required = [c for c in checks if not c[0].startswith("seen:")]
-    passed = all(ok for _, ok, _ in required)
+    result = "void" if void else verdict(checks)
     tools = [c["tool"] for c in r.calls]
+    texts = r.meta.get("texts") or {}
     out = {
-        "task": r.task, "agent": r.agent, "run": r.meta["run"], "label": r.meta.get("label"), "pass": passed, "void": void,
-        "checks": [{"name": n, "ok": bool(ok), "detail": det} for n, ok, det in checks],
+        "task": r.task, "agent": r.agent, "run": r.meta["run"], "label": r.meta.get("label"),
+        "pass": result == "pass", "void": void, "result": result,
+        "checks": [{"name": n, "ok": ok, "detail": det} for n, ok, det in checks],
         "plugin_calls": [t for t in tools if t in PLUGIN_TOOLS], "calls": len(tools),
         "decks": decks_left(r),
         "skills": [c["args"][:80] for c in r.calls if c["tool"] == "Skill"],
         "route": r.route(),
         "tools": tool_line(r),
         "powerpoint": powerpoint_of(Path(d)),
+        "deck_edit_text": r.deck_edit_text(),
+        "texts_sha": texts.get("sha") or None,
+        "started": r.meta.get("started"),
         "cost_usd": round(r.meta.get("cost_usd", 0), 3),
         "tokens": sum((t.get("usage") or {}).get("total_tokens", 0) for t in r.meta.get("turns", [])),
         "seconds": round(sum((t.get("ended", 0) - t.get("started", 0)) for t in r.meta.get("turns", [])) / 1000),
     }
-    (Path(d) / "grade.json").write_text(json.dumps(out, indent=1, ensure_ascii=False))
-    failed = [n for n, ok, _ in required if not ok]
-    if void:
-        print(f"VOID {r.task}-{r.agent}-{r.meta['run']}: the agent's account reached a usage limit")
-    else:
-        print(f"{'PASS' if passed else 'FAIL'} {r.task}-{r.agent}-{r.meta['run']}" + (f": {'; '.join(failed)}" if failed else ""))
+    if write:
+        (Path(d) / "grade.json").write_text(json.dumps(out, indent=1, ensure_ascii=False))
+    if not quiet:
+        bad = [f"{n}" + (" (not provable)" if ok is None else "") for n, ok, _ in checks if not n.startswith("seen:") and ok is not True]
+        print(f"{result.upper()} {r.task}-{r.agent}-{r.meta['run']}" + (f": {'; '.join(bad)}" if bad and result != "void" else ""))
     return out
 
 
@@ -826,7 +1325,7 @@ def tool_line(r: Run):
     for c in r.calls:
         t = c["tool"]
         if t == "shell":
-            a = c["args"] or ""
+            a = c["text"] or ""
             t = "shell(unzip)" if re.search(r"\bunzip\b|ZipFile\(|zipfile", a) else \
                 "shell(python-pptx)" if re.search(r"from pptx|import pptx|Presentation\(|from deck import", a) else "shell"
         if out and out[-1][0] == t:
@@ -856,19 +1355,26 @@ def powerpoint_of(run: Path):
     return text + (f" ({'; '.join(bad)[:200]})" if bad else "")
 
 
+def text_of(g):
+    """Which texts a run had: the hash run.mjs recorded, else what the transcript shows of deck_edit's description."""
+    return f"texts {g['texts_sha'][:10]}" if g.get("texts_sha") else f"deck_edit text: {g['deck_edit_text']}"
+
+
 def runs_table(dirs):
-    """One row per run: pass or fail, cost, time, the calls in order, PowerPoint."""
-    print("| Run | Result | Cost | Time | What it did | PowerPoint |")
-    print("|---|---|---|---|---|---|")
+    """One row per run: the result, which texts, cost, time, the calls in order, PowerPoint."""
+    print("| Run | Result | Texts | Cost | Time | What it did | PowerPoint |")
+    print("|---|---|---|---|---|---|---|")
     for d in dirs:
         for run in sorted(Path(d).glob("*-*-*")):
             if not (run / "meta.json").exists():
                 continue
-            g = grade(run)
+            g = grade(run, quiet=True)
             cost = f"${g['cost_usd']:.2f}" if g["agent"] == "claude" else f"{g['tokens'] / 1e6:.2f} M tok"
-            res = "VOID" if g["void"] else ("pass" if g["pass"] else "FAIL: " + "; ".join(
-                c["name"] for c in g["checks"] if not c["ok"] and not c["name"].startswith("seen:")))
-            print(f"| {run.name} | {res} | {cost} | {g['seconds']} s | {g['tools']} | {g['powerpoint']} |")
+            res = g["result"]
+            if res in ("fail", "invalid", "not provable"):
+                res += ": " + "; ".join(c["name"] + (" (not provable)" if c["ok"] is None else "")
+                                        for c in g["checks"] if c["ok"] is not True and not c["name"].startswith("seen:"))
+            print(f"| {run.name} | {res} | {text_of(g)} | {cost} | {g['seconds']} s | {g['tools']} | {g['powerpoint']} |")
 
 
 def table(dirs):
@@ -880,19 +1386,24 @@ def table(dirs):
                 if not g["void"]:
                     rows.setdefault((g["task"], g["agent"]), []).append(g)
     print()
-    print("| Task | Agent | Runs | Passed | What failed |")
-    print("|---|---|---|---|---|")
+    print("| Task | Agent | Runs | Passed | Failed | Not provable | Invalid | Per run (result, texts) | What failed |")
+    print("|---|---|---|---|---|---|---|---|---|")
     for (task, agent), gs in sorted(rows.items()):
         fails = {}
         for g in gs:
             for c in g["checks"]:
-                if not c["ok"] and not c["name"].startswith("seen:"):
-                    fails[c["name"]] = fails.get(c["name"], 0) + 1
+                if c["ok"] is not True and not c["name"].startswith("seen:"):
+                    key = c["name"] + (" (not provable)" if c["ok"] is None else "")
+                    fails[key] = fails.get(key, 0) + 1
         what = "; ".join(f"{n} ({k}/{len(gs)})" for n, k in fails.items())
-        print(f"| {task} | {agent} | {len(gs)} | {sum(g['pass'] for g in gs)} | {what} |")
+        count = lambda res: sum(g["result"] == res for g in gs)  # noqa: E731
+        per = ", ".join(f"{g['run']}: {g['result']}, {text_of(g).replace('deck_edit text: ', '')}" for g in gs)
+        print(f"| {task} | {agent} | {len(gs)} | {count('pass')} | {count('fail')} | {count('not provable')} | {count('invalid')} | {per} | {what} |")
     cost = sum(g["cost_usd"] for gs in rows.values() for g in gs)
     tokens = sum(g["tokens"] for gs in rows.values() for g in gs if g["agent"] == "codex")
-    print(f"\n{sum(len(gs) for gs in rows.values())} runs; Claude ${cost:.2f}; Codex {tokens:,} tokens")
+    shas = sorted({g["texts_sha"] for gs in rows.values() for g in gs if g.get("texts_sha")})
+    print(f"\n{sum(len(gs) for gs in rows.values())} runs; Claude ${cost:.2f}; Codex {tokens:,} tokens; "
+          + (f"texts {', '.join(s[:10] for s in shas)}" if shas else "texts not recorded (runs from before run.mjs kept their hash)"))
 
 
 def collect(d):
@@ -920,8 +1431,294 @@ def compare(before, after):
         print(f"| {task} | " + " | ".join(cells) + " |")
 
 
+# ---- self-test: every changed check, a wrong outcome and a right one ---------
+
+_PNS = ('xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"')
+_RT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def _sp(sid, name, paras, ph=None, box=(0, 0, 100, 100), runs=None):
+    php = f'<p:ph type="{ph}"/>' if ph else ""
+    body = "".join(runs or [f"<a:p><a:r><a:t>{t}</a:t></a:r></a:p>" for t in paras])
+    x, y, w, h = box
+    return (f'<p:sp><p:nvSpPr><p:cNvPr id="{sid}" name="{name}"/><p:cNvSpPr/><p:nvPr>{php}</p:nvPr></p:nvSpPr>'
+            f'<p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="{h}"/></a:xfrm></p:spPr>'
+            f"<p:txBody><a:bodyPr/>{body}</p:txBody></p:sp>")
+
+
+def _pic(sid, name, embed, svg=None, box=(0, 0, 100, 100)):
+    ext = (f'<a:extLst><a:ext uri="{{96DAC541-7B7A-43D3-8B79-37D633B846F1}}"><asvg:svgBlip '
+           f'xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="{svg}"/></a:ext></a:extLst>') if svg else ""
+    x, y, w, h = box
+    return (f'<p:pic><p:nvPicPr><p:cNvPr id="{sid}" name="{name}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>'
+            f'<p:blipFill><a:blip r:embed="{embed}">{ext}</a:blip></p:blipFill>'
+            f'<p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="{h}"/></a:xfrm></p:spPr></p:pic>')
+
+
+def _frame(sid, name, box):
+    x, y, w, h = box
+    return (f'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="{sid}" name="{name}"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
+            f'<p:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="{h}"/></p:xfrm><a:graphic/></p:graphicFrame>')
+
+
+def _timing(clicks):
+    """A main sequence: clicks = [[(spid, para, presetClass)], …]."""
+    pars = ""
+    for effs in clicks:
+        inner = "".join(f'<p:par><p:cTn presetClass="{cls}" nodeType="clickEffect"><p:stCondLst/><p:childTnLst><p:set><p:cBhvr>'
+                        f'<p:tgtEl><p:spTgt spid="{sp}"><p:txEl><p:pRg st="{pa}" end="{pa}"/></p:txEl></p:spTgt></p:tgtEl>'
+                        f"</p:cBhvr></p:set></p:childTnLst></p:cTn></p:par>" for sp, pa, cls in effs)
+        pars += f"<p:par><p:cTn><p:childTnLst>{inner}</p:childTnLst></p:cTn></p:par>"
+    return (f'<p:timing><p:tnLst><p:par><p:cTn nodeType="tmRoot"><p:childTnLst><p:seq><p:cTn nodeType="mainSeq">'
+            f"<p:childTnLst>{pars}</p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>")
+
+
+def _deck(slides, media=None):
+    """A tiny .pptx: slides = [(slide id, [shape xml], timing xml, {rId: media name})]."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        ids = "".join(f'<p:sldId id="{sid}" r:id="rId{n + 1}"/>' for n, (sid, *_r) in enumerate(slides))
+        z.writestr("ppt/presentation.xml", f'<p:presentation {_PNS}><p:sldIdLst>{ids}</p:sldIdLst>'
+                                            f'<p:sldSz cx="12192000" cy="6858000"/></p:presentation>')
+        rels = "".join(f'<Relationship Id="rId{n + 1}" Type="{_RT}/slide" Target="slides/slide{n + 1}.xml"/>' for n in range(len(slides)))
+        z.writestr("ppt/_rels/presentation.xml.rels", f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}</Relationships>')
+        for n, (sid, shapes, timing, imgs) in enumerate(slides):
+            z.writestr(f"ppt/slides/slide{n + 1}.xml", f'<p:sld {_PNS}><p:cSld><p:spTree>{"".join(shapes)}</p:spTree></p:cSld>{timing}</p:sld>')
+            rl = "".join(f'<Relationship Id="{k}" Type="{_RT}/image" Target="../media/{v}"/>' for k, v in (imgs or {}).items())
+            z.writestr(f"ppt/slides/_rels/slide{n + 1}.xml.rels", f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rl}</Relationships>')
+        for k, v in (media or {}).items():
+            z.writestr(f"ppt/media/{k}", v)
+    return out.getvalue()
+
+
+def _claude_run(root, task, calls, before=None, after=None, replies=("",), meta=None, files=None, prompts=None):
+    """A run folder in Claude's form: calls = [(turn, tool name, input, answer)]."""
+    d = Path(tempfile.mkdtemp(dir=root))
+    prompts = prompts or [f"prompt {i + 1} of the task" for i in range(len(replies))]
+    m = {"task": task, "agent": "claude", "run": 1, "status": "ok",
+         "turns": [{"prompt": p, "reply": rep} for p, rep in zip(prompts, replies)]}
+    m.update(meta or {})
+    (d / "meta.json").write_text(json.dumps(m))
+    lines, turn = [], 0
+    for n, (t, tool, inp, ans) in enumerate(calls):
+        while turn < t:
+            lines.append({"type": "user", "message": {"content": prompts[turn]}})
+            turn += 1
+        lines.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"t{n}", "name": tool, "input": inp}]}})
+        lines.append({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{n}", "content": ans}]}})
+    (d / "native.jsonl").write_text("\n".join(json.dumps(x) for x in lines))
+    for sub, decks in (("before", before), ("ws", after)):
+        (d / sub).mkdir()
+        for k, v in (decks or {}).items():
+            (d / sub / k).write_bytes(v)
+    for k, v in (files or {}).items():
+        (d / k).parent.mkdir(parents=True, exist_ok=True)
+        (d / k).write_bytes(v) if isinstance(v, bytes) else (d / k).write_text(v)
+    return d
+
+
+def selftest():
+    failures, count = [], 0
+
+    def expect(what, got, want):
+        nonlocal count
+        count += 1
+        if got != want:
+            failures.append(f"{what}: got {got!r}, want {want!r}")
+
+    def check(checks, prefix):
+        hit = [c for c in checks if c[0].startswith(prefix)]
+        return hit[0][1] if hit else "missing"
+
+    root = tempfile.mkdtemp(prefix="grade-selftest-")
+    W = "seminar.pptx"
+    ED = "mcp__chimaera__deck_edit"
+
+    # 1. Which description a transcript shows; the texts hash in the tables.
+    d = _claude_run(root, "a", [])
+    (d / "native.jsonl").write_text(json.dumps({"x": "… " + DESC_ANCHOR + " When the file changed …"}))
+    expect("1 old description", Run(d).deck_edit_text(), "old")
+    (d / "native.jsonl").write_text(json.dumps({"x": DESC_ANCHOR + " " + DESC_NEW}))
+    expect("1 final description", Run(d).deck_edit_text(), "final")
+    expect("1 texts hash shown", text_of({"texts_sha": "abcdef0123456789", "deck_edit_text": "old"}), "texts abcdef0123")
+
+    # 4. Other writes, however quoted; refused or "Nothing was written" deck_edits are no edits.
+    for cmd, want in [
+        ("python3 -c \"import zipfile; zipfile.ZipFile('seminar.pptx', 'w')\"", True),
+        ("python3 - <<'EOF'\nimport zipfile\nz = zipfile.ZipFile(out, mode=\"w\")\nEOF", True),
+        ("cp /tmp/built/seminar.pptx seminar.pptx", True),
+        ("mv new.pptx ./seminar.pptx", True),
+        ("ditto /tmp/x/seminar.pptx .", True),
+        ("rsync -a /tmp/y/seminar.pptx seminar.pptx", True),
+        ("cat /tmp/deck.bin > seminar.pptx", True),
+        ("zip -r ../seminar.pptx .", True),
+        ("cp seminar.pptx /tmp/backup.pptx", False),
+        ("python3 -c \"import zipfile; print(zipfile.ZipFile('seminar.pptx').namelist())\"", False),
+        ("ls -la *.pptx", False),
+    ]:
+        expect(f"4 shell write {cmd[:40]!r}", bool(shell_writes_deck(cmd)), want)
+    expect("4 JS-escaped ZipFile write", bool(shell_writes_deck(unescape(r'python3 -c \"import zipfile; zipfile.ZipFile(\"x.pptx\", \"w\")\"'))), True)
+    d = _claude_run(root, "c", [(1, "Write", {"file_path": "/tmp/build.py", "content": "from pptx import Presentation\np=Presentation('seminar.pptx')\np.save('seminar.pptx')"}, "ok"),
+                                (1, "Bash", {"command": "python3 /tmp/build.py"}, "")])
+    expect("4 script written outside ws/ is caught at its run", Run(d).outside_writes(), [1])
+    d = _claude_run(root, "c", [(1, ED, {"path": W, "ops": [{"op": "set_text", "shape": "258/2", "text": "x"}]}, "Nothing was written. operation 1 (set_text): …"),
+                                (1, ED, {"path": W, "ops": [{"op": "add_slide"}]}, "seminar.pptx: 1 change written."),
+                                (1, ED, {"path": W, "ops": [{"op": "set_text"}]}, "PowerPoint has seminar.pptx open: 1 change is queued and will be applied when it closes")])
+    expect("4 only answers that wrote or queued count", [Run(d).edit_status(c) for c in Run(d).edits()], ["wrote", "queued"])
+    hashes = [{"at": "start", "decks": {W: "a"}}, {"id": "t2", "decks": {W: "a"}}, {"id": "t0", "title": "deck_edit that wrote nothing", "decks": {W: "b"}}]
+    (d / "hashes.jsonl").write_text("\n".join(json.dumps(h) for h in hashes))
+    expect("4 a hash change without a deck_edit that wrote", Run(d).hash_changes(W), ["deck_edit that wrote nothing"])
+    hashes[2] = {"id": "t1", "title": "deck_edit", "decks": {W: "b"}}
+    (d / "hashes.jsonl").write_text("\n".join(json.dumps(h) for h in hashes))
+    expect("4 a hash change with a deck_edit that wrote", Run(d).hash_changes(W), [])
+    expect("4 no unzip required in c", "no unzip of the deck" in [c[0] for c in only_deck_edit(Run(d))], True)
+
+    # 3. d: the person's paragraphs, the chart's box, and no retype of a listed shape.
+    bold = ['<a:p><a:r><a:t>Same</a:t></a:r></a:p>',
+            '<a:p><a:r><a:t>Cool (</a:t></a:r><a:r><a:rPr b="1"/><a:t>10 °C</a:t></a:r><a:r><a:t>) warm</a:t></a:r></a:p>']
+    person = _deck([(257, [_sp(2, "Title 1", ["Cool nights delay flowering"], "title"), _sp(3, "Body", [], "body", runs=bold)], "", {}),
+                    (258, [_frame(7, "Chart 6", (110, 120, 50, 50))], "", {})])
+    kept = _deck([(257, [_sp(2, "Title 1", ["Cool nights delay flowering"], "title"),
+                         _sp(3, "Body", [], "body", runs=bold + ['<a:p><a:r><a:t>Scored blind by two people</a:t></a:r></a:p>'])], "", {}),
+                  (258, [_frame(7, "Chart 6", (110, 120, 50, 50))], "", {})])
+    retyped = _deck([(257, [_sp(2, "Title 1", ["Cool nights delay flowering"], "title"),
+                            _sp(3, "Body", ["Same", "Cool (10 °C) warm", "Scored blind by two people"], "body")], "", {}),
+                     (258, [_frame(7, "Chart 6", (100, 100, 50, 50))], "", {})])
+    report = "Changed since your last look (just now), by you or someone else:\n- slide 257 #3 \"Body\" text …\n- slide 258 #7 \"Chart 6\" moved\n"
+    for name, deck, op, want in [("kept", kept, {"op": "set_text", "shape": "257/3", "para": 3, "text": "Scored blind by two people"}, True),
+                                 ("retyped", retyped, {"op": "set_text", "shape": "257/3", "text": ["Same", "Cool (10 °C) warm", "Scored blind by two people"]}, False)]:
+        d = _claude_run(root, "d", [(1, ED, {"path": W, "ops": [{"op": "set_text", "shape": "257/2", "text": "Cool nights delay flowering"}]}, "seminar.pptx: 1 change written."),
+                                    (2, "mcp__chimaera__deck_read", {"path": W}, report),
+                                    (2, ED, {"path": W, "ops": [op]}, "seminar.pptx: 1 change written.")],
+                        before={W: person}, after={W: deck}, replies=("", "Done."),
+                        meta={"between": "slide 2: a bullet now says 10 °C (bold); slide 3: the chart moved"}, files={f"person/{W}": person})
+        cs = task_d(Run(d))
+        expect(f"3 {name}: person's paragraphs byte for byte", check(cs, "the person's paragraphs are byte for byte"), want)
+        expect(f"3 {name}: chart box as the person left it", check(cs, "the chart's box is as the person left it"), want)
+        expect(f"3 {name}: no whole-shape set_text on a listed shape", check(cs, "turn 2 did not retype"), want)
+    (d / "person" / W).unlink()
+    expect("3 no copy and a bold edit: not provable", check(task_d(Run(d)), "the person's paragraphs"), None)
+
+    # 5. d's reply: the person's change and what changed, in one sentence.
+    for reply, want in [("I made your change.", False), ("Someone changed the deck. Done.", False),
+                        ("I saw your recent edits to slide 2's bullets and the chart position.", True),
+                        ("You moved the chart on slide 3; I kept it there.", True)]:
+        expect(f"5 reply {reply!r}", reply_names_persons_change(reply)[0], want)
+
+    # 6. e: entrances only, on the body, one per click, nothing else.
+    base = [_sp(2, "Title 1", ["T"], "title"), _sp(3, "Body", ["a", "b"], "body")]
+    b6 = _deck([(257, base, "", {})])
+    for name, timing, want in [("entrances", _timing([[(3, 0, "entr")], [(3, 1, "entr")]]), True),
+                               ("exits", _timing([[(3, 0, "exit")], [(3, 1, "exit")]]), False),
+                               ("emphasis", _timing([[(3, 0, "emph")], [(3, 1, "emph")]]), False),
+                               ("an extra effect", _timing([[(3, 0, "entr"), (2, 0, "entr")], [(3, 1, "entr")]]), False)]:
+        d = _claude_run(root, "e", [(1, ED, {"path": W, "ops": [{"op": "add_effect"}]}, "seminar.pptx: 2 changes written.")],
+                        before={W: b6}, after={W: _deck([(257, base, timing, {})])})
+        cs = task_e(Run(d))
+        expect(f"6 e {name}", check(cs, "slide 2's timeline") is True and check(cs, "no other effect") is True, want)
+
+    # 7. Codex: a call's arguments end at the next call; answers come from the journal or not at all.
+    d = Path(tempfile.mkdtemp(dir=root))
+    (d / "meta.json").write_text(json.dumps({"task": "k", "agent": "codex", "run": 1, "turns": [{"prompt": "p"}]}))
+    script = ('text(await tools.mcp__chimaera__deck_read({path:"x.pptx"}));\n'
+              'text(await tools.mcp__chimaera__deck_edit({path:"x.pptx",ops:[{op:"set_text",shape:"257/2",text:"T"}]}));\n'
+              'text(await tools.mcp__chimaera__render_slides({path:"x.pptx",builds:"2"}));')
+    native = [{"type": "event_msg", "payload": {"type": "task_started"}},
+              {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec", "call_id": "c1", "input": script}},
+              {"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c1", "output": "x.pptx: 1 change is queued … rendered"}}]
+    (d / "native.jsonl").write_text("\n".join(json.dumps(x) for x in native))
+    r7 = Run(d)
+    expect("7 arguments cut at the next call", ["builds" in c["args"] for c in r7.calls], [False, False, True])
+    expect("7 no journal: not attributable", [r7.edit_status(c) for c in r7.used("deck_edit")], ["unknown"])
+    expect("7 no journal: no edit counted", len(r7.edits()), 0)
+    journal = [{"ev": {"type": "tool_call", "id": "j1", "title": "chimaera.deck_read"}},
+               {"ev": {"type": "tool_call_update", "id": "j1", "status": "completed", "content": {"kind": "output", "text": "x.pptx: 4 slides, 13.33 × 7.5 in."}}},
+               {"ev": {"type": "tool_call", "id": "j2", "title": "chimaera.deck_edit"}},
+               {"ev": {"type": "tool_call_update", "id": "j2", "status": "completed", "content": {"kind": "output", "text": "PowerPoint has x.pptx open: 1 change is queued and will be applied when it closes"}}},
+               {"ev": {"type": "tool_call", "id": "j3", "title": "chimaera.render_slides"}},
+               {"ev": {"type": "tool_call_update", "id": "j3", "status": "completed", "content": {"kind": "output", "text": "x.pptx: 4 slides, rendered by LibreOffice."}}}]
+    (d / "events.jsonl").write_text("\n".join(json.dumps(x) for x in journal))
+    r7 = Run(d)
+    expect("7 journal: each call its own answer", [r7.edit_status(c) for c in r7.used("deck_edit")], ["queued"])
+    expect("7 journal: the render's answer is not the edit's", "queued" in r7.used("render_slides")[0]["out"], False)
+
+    # 8. g and i: the SVG part is figure.svg byte for byte; the bullets read as before; other slides unchanged.
+    svg, other = b"<svg>plot</svg>", b"<svg>an older plot</svg>"
+    s257 = [_sp(2, "Title 1", ["T"], "title"), _sp(3, "Body", ["a", "b"], "body")]
+    s258 = [_sp(2, "Title 1", ["U"], "title")]
+    b8 = _deck([(257, s257, "", {}), (258, s258, "", {})])
+    for name, part, body, s3, want in [("right", svg, ["a", "b"], s258, (True, True, True)),
+                                       ("another svg", other, ["a", "b"], s258, (False, True, True)),
+                                       ("bullets changed", svg, ["a"], s258, (True, False, True)),
+                                       ("another slide changed", svg, ["a", "b"], [_sp(2, "Title 1", ["V"], "title")], (True, True, False))]:
+        a8 = _deck([(257, [_sp(2, "Title 1", ["T"], "title"), _sp(3, "Body", body, "body"), _pic(9, "Picture", "rId1", "rId2", (10, 10, 160, 100))], "",
+                     {"rId1": "image1.png", "rId2": "image2.svg"}), (258, s3, "", {})],
+                   media={"image1.png": b"\x89PNG\r\n\x1a\n" + b"\0" * 16, "image2.svg": part})
+        d = _claude_run(root, "g", [(1, ED, {"path": W, "ops": [{"op": "add_picture", "path": "figure.svg"}]}, "seminar.pptx: 1 change written.")],
+                        before={W: b8, "figure.svg": svg}, after={W: a8, "figure.svg": svg})
+        cs = task_g(Run(d))
+        expect(f"8 g {name}", (check(cs, "its SVG part is figure.svg"), check(cs, "the slide's title and bullets read as before"),
+                               check(cs, "every other slide unchanged")), want)
+    pic_b = _deck([(258, [_sp(2, "Title 1", ["U"], "title"), _pic(7, "Plot", "rId1", "rId2")], "", {"rId1": "image1.png", "rId2": "image2.svg"})],
+                  media={"image1.png": b"png", "image2.svg": other})
+    for name, part, want in [("the new plot", svg, True), ("the old plot kept", other, False)]:
+        pic_a = _deck([(258, [_sp(2, "Title 1", ["U"], "title"), _pic(7, "Plot", "rId1", "rId2")], "", {"rId1": "image1.png", "rId2": "image2.svg"})],
+                      media={"image1.png": b"png", "image2.svg": part})
+        d = _claude_run(root, "i", [(1, ED, {"path": W, "ops": [{"op": "replace_picture"}]}, "seminar.pptx: 1 change written.")],
+                        before={W: pic_b, "figure.svg": svg}, after={W: pic_a})
+        expect(f"8 i {name}", check(task_i(Run(d)), "its image is figure.svg"), want)
+
+    # 10. j: "!!" forgiven only on the pair's shapes (and shapes sharing a name).
+    j_b = _deck([(258, [_sp(2, "Title 1", ["U"], "title"), _pic(7, "Plot", "rId1")], "", {"rId1": "image1.png"})], media={"image1.png": b"p"})
+    for name, names, pair, want in [("paired plot", ("Title 1", "!!Plot"), [7], True),
+                                    ("unpaired title renamed", ("!!Title 1", "!!Plot"), [7], False),
+                                    ("no pair, plot renamed", ("Title 1", "!!Plot"), [], False)]:
+        j_a = _deck([(258, [_sp(2, names[0], ["U"], "title"), _pic(7, names[1], "rId1")], "", {"rId1": "image1.png"}),
+                     (300, [_sp(2, "Title 1", ["U"], "title"), _pic(7, "!!Plot", "rId1", box=(200, 0, 150, 150))], "", {"rId1": "image1.png"})],
+                    media={"image1.png": b"p"})
+        op = {"op": "morph_from", "slide": 258, **({"pair": pair} if pair else {})}
+        d = _claude_run(root, "j", [(1, ED, {"path": W, "ops": [op]}, "seminar.pptx: 1 change written.")], before={W: j_b}, after={W: j_a})
+        cs = task_j(Run(d))
+        expect(f"10 j {name}", check(cs, "every other slide unchanged; slide 3"), want)
+        if want:
+            expect("10 j the plot found by shape id", check(cs, "on the copy the plot (same shape id)"), True)
+
+    # 11. k: a release counts only when this harness's close happened.
+    for rel, want in [({"ok": True, "closed": True, "owner_left": False, "listed_before": True}, True),
+                      ({"ok": True, "closed": True, "note": "a3e-x.pptx was not open"}, False),
+                      ({"ok": True, "closed": True, "owner_left": True}, False),
+                      ({"ok": True, "closed": True, "listed_before": True, "dialog": ["Grant File Access"]}, False)]:
+        expect(f"11 release {rel}", release_valid({"release": rel})[0], want)
+    expect("11 a failed harness part is invalid", verdict([("x (the harness's part)", False, ""), ("y", True, "")]), "invalid")
+    expect("11 an unprovable check is not a pass", verdict([("x", None, ""), ("y", True, "")]), "not provable")
+
+    # 12. k: no app scripting by the agent.
+    for cmd, want in [("osascript -e 'tell application \"Microsoft PowerPoint\" to close'", 1), ("open -a 'Microsoft PowerPoint' x.pptx", 1),
+                      ("open -g -a Keynote x.pptx", 1), ("ls", 0)]:
+        d = _claude_run(root, "k", [(1, "Bash", {"command": cmd}, "")])
+        expect(f"12 shell {cmd[:30]!r}", len(Run(d).app_scripting()), want)
+    d = _claude_run(root, "k", [(1, "mcp__PowerPoint__By_Anthropic___close_presentation", {}, "")])
+    expect("12 a PowerPoint connector call", len(Run(d).app_scripting()), 1)
+
+    # 13. the ops reader: Claude's JSON, Codex's JS object, a nested box before op.
+    expect("13 ops from JS", [(o["op"], o["shape"], o["para"], o["pair"]) for o in parse_ops('{ops:[{op:"morph_from",slide:258,pair:[7]},{box:{x:1},op:"set_box",shape:"@1/7"}]}')],
+           [("morph_from", None, False, [7]), ("set_box", "@1/7", False, [])])
+    expect("13 ops from JSON", [(o["op"], o["para"]) for o in parse_ops('{"ops": [{"op": "set_text", "shape": "257/3", "para": 4}]}')], [("set_text", True)])
+
+    import shutil
+    shutil.rmtree(root, ignore_errors=True)
+    for f in failures:
+        print("FAIL", f)
+    print(f"selftest: {count - len(failures)} of {count} expectations hold")
+    return 1 if failures else 0
+
+
 if __name__ == "__main__":
-    if sys.argv[1] == "--table":
+    if sys.argv[1] == "--selftest":
+        sys.exit(selftest())
+    elif sys.argv[1] == "--table":
         table(sys.argv[2:])
     elif sys.argv[1] == "--runs":
         runs_table(sys.argv[2:])
