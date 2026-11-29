@@ -248,7 +248,7 @@ pub enum Answer {
 
 impl Answer {
     fn led(self, head: &str) -> Answer {
-        let b = |t: String| read::bound(&format!("{head}{t}"), read::ANSWER_MAX);
+        let b = |t: String| read::bound_end(&format!("{head}{t}"), read::ANSWER_MAX);
         match self {
             Answer::Text(t) => Answer::Text(b(t)),
             Answer::Error(t) => Answer::Error(b(t)),
@@ -637,6 +637,94 @@ fn self_check(pkg: &Pkg, before: &Deck, applied: &Applied) -> Result<Deck, Strin
     Ok(after)
 }
 
+/// Slides `render_slides` shows at full size in one answer.
+const LOOK_MAX: usize = 6;
+
+/// The names of the parts an edit replaces or adds.
+fn changed_parts(c: &Changes) -> Vec<String> {
+    c.replaced
+        .iter()
+        .chain(c.added.iter())
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
+/// The last line of an answer that wrote the file: no picture the agent has
+/// seen is of this file, and the moment to say so is now (in agent runs the
+/// last small change of a turn went unlooked at, though the description asks
+/// for a look). It gives the call: the slides whose own part or
+/// relationships the edit changed, by position as `slides` takes them, and
+/// those of them that have clicks by id with `builds` (click by click), when
+/// they are few enough for one answer each; else the whole deck. An edit
+/// of speaker notes alone changes no picture and gets no line (`visible`).
+fn look_line(path: &str, parts: &[String], after: Option<&Deck>) -> String {
+    let rels = |part: &str| match part.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part}.rels"),
+    };
+    let changed: Vec<&crate::pptx::Slide> = after
+        .map(|d| {
+            d.slides
+                .iter()
+                .filter(|s| {
+                    let r = rels(&s.part);
+                    parts.iter().any(|n| *n == s.part || *n == r)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let p = json!(path);
+    let list = |v: &[String]| v.join(",");
+    // A position is a page of the render only while no hidden slide comes
+    // before it: an older LibreOffice leaves hidden slides out of the PDF.
+    let last = changed.iter().map(|s| s.n).max().unwrap_or(0);
+    let hidden_before = after.is_some_and(|d| d.slides.iter().any(|s| s.hidden && s.n < last));
+    let call = if changed.is_empty() || changed.len() > LOOK_MAX || hidden_before {
+        format!("render_slides {{\"path\": {p}}}")
+    } else {
+        let built: Vec<String> = changed
+            .iter()
+            .filter(|s| s.timeline.clicks() > 0)
+            .map(|s| format!("id:{}", s.id))
+            .collect();
+        let plain: Vec<String> = changed
+            .iter()
+            .filter(|s| s.timeline.clicks() == 0)
+            .map(|s| s.n.to_string())
+            .collect();
+        if built.is_empty() || built.len() > crate::builds::SLIDES_MAX {
+            let all: Vec<String> = changed.iter().map(|s| s.n.to_string()).collect();
+            format!(
+                "render_slides {{\"path\": {p}, \"slides\": \"{}\"}}",
+                list(&all)
+            )
+        } else {
+            let clicks = format!(
+                "render_slides {{\"path\": {p}, \"builds\": \"{}\"}} (click by click)",
+                list(&built)
+            );
+            if plain.is_empty() {
+                clicks
+            } else {
+                format!(
+                    "render_slides {{\"path\": {p}, \"slides\": \"{}\"}}, {clicks}",
+                    list(&plain)
+                )
+            }
+        }
+    };
+    format!("Not rendered since this change: {call} and look before you answer.\n")
+}
+
+/// Whether an edit changed anything a render shows: every operation that
+/// ran but `set_notes`.
+fn visible(applied: &Applied) -> bool {
+    applied
+        .ends
+        .iter()
+        .any(|(name, end)| matches!(end, End::Done(_)) && name != "set_notes")
+}
+
 /// What an answer says of the operations.
 struct Body {
     text: String,
@@ -697,10 +785,10 @@ fn body(applied: &Applied, after: &Deck, queued: bool, path: &str) -> Body {
         let clicks = s.timeline.clicks();
         if clicks > 0 {
             // The last click's reference: the slide fully built; the others
-            // differ only in the number.
+            // differ only in the number. The call that renders the clicks is
+            // the answer's last line, once, after a write (`look_line`).
             b.text.push_str(&format!(
-                "  See each click: render_slides {{\"path\": {}, \"builds\": \"id:{id}\"}}; show the person: {} (click=0 to {clicks}, one per line)\n",
-                crate::timing::quote(path),
+                "  Show the person each click: {} (click=0 to {clicks}, one per line)\n",
                 crate::builds::show_embed(
                     path,
                     &format!("slide {id} after click {clicks}"),
@@ -984,6 +1072,11 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         }
         let key = crate::plugin::key(path);
         let kept = keep_for_undo(h, path, &key, &pkg, &changes, &loaded.sha);
+        let look = if visible(&applied) {
+            look_line(path, &changed_parts(&changes), Some(&after))
+        } else {
+            String::new()
+        };
         let edit = package_edit(changes, &note_of(&applied, "deck_edit: "));
         drop(pkg);
         match h.package_write(path, None, Some(&loaded.sha), &edit) {
@@ -997,7 +1090,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                 };
                 record_written(h, path, &after, &new);
                 return Answer::Text(format!(
-                    "{block}{path}: {} written.\n{}{undo_line}",
+                    "{block}{path}: {} written.\n{}{undo_line}{look}",
                     queue::changes(n),
                     b.text
                 ));
@@ -1032,8 +1125,9 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                     Err(e) => {
                         told(h);
                         return Answer::Error(format!(
-                            "{block}Nothing was written. {e}{}",
-                            copy_hint(&ops)
+                            "{block}Nothing was written. {e}{}{}",
+                            copy_hint(&ops),
+                            mail_hint(&ops, &e.to_string())
                         ));
                     }
                     Ok(WriteOutcome::Written(_)) => unreachable!("handled above"),
@@ -1210,6 +1304,8 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
     if matches!(source, Source::Theme(_)) {
         h.ensure_themes();
     }
+    // Every slide of a new deck is unseen, the template's own too.
+    let look = look_line(path, &[], None);
     let edit = package_edit(
         pkg.changes(),
         &note_of(&applied, &format!("deck_edit: a new deck from {label}; ")),
@@ -1218,7 +1314,7 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
         Ok(WriteOutcome::Written(new)) => {
             record_written(h, path, &after, &new);
             Answer::Text(format!(
-                "{path}: a new deck from {label}, {} written.\n{}",
+                "{path}: a new deck from {label}, {} written.\n{}{look}",
                 queue::changes(n),
                 b.text
             ))
@@ -1503,6 +1599,7 @@ fn undo(h: &dyn Host, path: &str) -> Answer {
                 }
                 _ => t.push_str("(The file changed right after; read it again.)\n"),
             }
+            t.push_str(&look_line(path, &[], None));
             Answer::Text(t)
         }
         Ok(WriteOutcome::Changed(_)) => Answer::Error(format!(
@@ -1853,7 +1950,10 @@ fn replay_one(
             Ok(WriteOutcome::Held(_)) => return One::Held,
             Ok(WriteOutcome::Changed(_)) if attempt == 0 => continue,
             Ok(WriteOutcome::Changed(_)) => return One::Later(WAIT_CHANGING),
-            Err(e) => return One::Failed(e),
+            Err(e) => {
+                let hint = mail_hint(&entry.ops, &e);
+                return One::Failed(format!("{e}{hint}"));
+            }
         }
     }
     One::Later(WAIT_CHANGING)
@@ -2253,7 +2353,8 @@ hide_slide {slide, hidden?}: hidden (default true), or false to show it again.
 set_notes {slide, text}: the speaker notes, a text as in add_slide whose paragraph objects take text and level only (\"\" clears them).
 morph_from {slide, pair?, duration?, after?}: a copy of the slide (right after it by default) with a Morph transition, duration in seconds (default 2); pair: shape ids on the slide to pair by !! names on both slides (a shape not listed whose words or picture change on the copy stops pairing and fades); shapes that share a name always get them; change the copy in the same call through \"@n/<shape id>\".
 set_text {shape, text, para?, insert?, from?, cell?, bullets?, level?, align?, bold?, italic?, underline?, size?, color?, line_spacing?, space_before?, space_after?}: the shape's text (a text as in add_slide), or only paragraph para (1-based, one paragraph), or a table cell: [row, col] (1-based); paragraph i keeps old paragraph i's formatting (added ones take the last one's); format_text's properties given here are every written paragraph's (a paragraph object's own win); insert: true puts the text's paragraphs before paragraph para, para = count + 1 appends (so does para = count + 1 without insert): the other paragraphs stay as they are, so add a bullet this way, never by retyping the shape; from: the text you read (with insert, of paragraph para, or the last one when appending), checked first; a chart's text is refused.
-format_text {shape, paras?, cell?, text?, bullets?, level?, align?, bold?, italic?, underline?, size?, color?, line_spacing?, space_before?, space_after?}: formatting only, the words stay; paras: 2, \"2-4\" or a list (1-based; all when left out); text: the words whose bold, italic, underline, size or color change, the first time they occur in each paragraph (without paras, in the paragraphs that hold them); bullets: \"none\", \"layout\" (back to the layout's), \"number\" or one character (\"•\", \"–\"); level 0 to 8; align: left, center, right, justify; bold, italic, underline: true or false; size: points; color: text1, text2, background1, background2, accent1 to accent6 or six hex digits; line_spacing: a multiple (1.2); space_before, space_after: points.
+format_text {shape, paras?, cell?, text?, bullets?, level?, align?, bold?, italic?, underline?, size?, color?, line_spacing?, space_before?, space_after?, link?}: formatting only, the words stay; paras: 2, \"2-4\" or a list (1-based; all when left out); text: the words whose bold, italic, underline, size, color or link change, the first time they occur in each paragraph (without paras, in the paragraphs that hold them); bullets: \"none\", \"layout\" (back to the layout's), \"number\" or one character (\"•\", \"–\"); level 0 to 8; align: left, center, right, justify; bold, italic, underline: true or false; size: points; color: text1, text2, background1, background2, accent1 to accent6 or six hex digits; line_spacing: a multiple (1.2); space_before, space_after: points; link: a web address (\"https://…\"), a mail link {\"mail\": an address or a list, \"subject\"?, \"cc\"?, \"bcc\"?, \"body\"? (one line)}, or \"none\" to take it off (hover links too); the answer names a link it takes off or replaces.
+set_link {shape, link}: a click on the shape (a box, a picture, a group) opens link, as in format_text; a link to another slide is made in PowerPoint.
 set_box {shape, x?, y?, w?, h?, rot?}: at least one; inches as deck_read prints them, rot in degrees; a shape in a group is refused (move the group).
 rename {shape, to}.
 delete_shape {shape}: a group with what it holds; the effects that target it go too.
@@ -2281,16 +2382,59 @@ pub const APPLY_BUDGET_MS: u64 = 2_500;
 
 /// What to do when the host refuses a write that copied a slide: the copy
 /// repeats the slide's relationships, and a host may refuse to ADD an
-/// external link other than a web link, a linked picture or film, or an
-/// action, even one the deck already has elsewhere.
+/// external link other than a web or mail link, a linked picture or film,
+/// or an action. A mail link the deck already has is a repeat, which every
+/// host takes (one older than Chimaera 0.79.0 refuses only a new one).
 fn copy_hint(ops: &[Value]) -> &'static str {
     let copies = ops
         .iter()
         .any(|o| matches!(o["op"].as_str(), Some("duplicate_slide" | "morph_from")));
     if copies {
-        " If it refused something the copied slide holds (a mail or file link, a linked picture or film, an action button): make that copy in PowerPoint, or take the link off the slide first."
+        " If it refused something the copied slide holds (a file link, a linked picture or film, an action button): make that copy in PowerPoint, or take the link off the slide first."
     } else {
         ""
+    }
+}
+
+/// The first Chimaera whose `package-write` adds a mail link (chimaera
+/// #435, in v0.79.0).
+const MAIL_LINKS_FROM: &str = "0.79.0";
+
+/// What to say when the host refused a write that adds a mail link this
+/// tool built: a host older than `MAIL_LINKS_FROM` refuses every new one
+/// (its refusal names the `mailto:` target without saying what a mail
+/// link may hold, which a newer host adds).
+fn mail_hint(ops: &[Value], refusal: &str) -> String {
+    let mails = ops.iter().any(|o| {
+        matches!(o["op"].as_str(), Some("format_text" | "set_link"))
+            && edit::link::want(&o["link"]).is_ok_and(|w| w.is_mail())
+    });
+    // The older host's own words for a new mail hyperlink: "a link to
+    // mailto:… (hyperlink relationship in …" (seen live on chimaera
+    // 80bd51ea), the target quoted or not. A newer host adds what a mail
+    // link may hold; its refusal of a mail address used as a picture,
+    // media or data source is about something else.
+    let low = refusal.to_ascii_lowercase();
+    let old_refusal = ["a link to mailto:", "a link to \"mailto:"]
+        .iter()
+        .any(|w| low.contains(w))
+        && low.contains("hyperlink")
+        && low.contains("relationship in");
+    if mails
+        && old_refusal
+        && !low.contains("a mail link may hold")
+        && !low.contains("used as a picture, media or data source")
+    {
+        let stop = if refusal.trim_end().ends_with('.') {
+            ""
+        } else {
+            "."
+        };
+        format!(
+            "{stop} This Chimaera does not take mail links yet (Chimaera {MAIL_LINKS_FROM} or later does): send the operations again without the mail link, or with a web link, or update Chimaera."
+        )
+    } else {
+        String::new()
     }
 }
 
@@ -2845,7 +2989,7 @@ mod tests {
         );
         assert!(t.contains("Slide 256's timeline now:"), "{t}");
         assert!(
-            t.ends_with("Undo: deck_edit {\"path\": \"talk.pptx\", \"undo\": true}, while the file stays as it is now.\n"),
+            t.ends_with("Undo: deck_edit {\"path\": \"talk.pptx\", \"undo\": true}, while the file stays as it is now.\nNot rendered since this change: render_slides {\"path\": \"talk.pptx\", \"builds\": \"id:256\"} (click by click) and look before you answer.\n"),
             "{t}"
         );
         assert!(f.part(SLIDE).contains("name=\"Heading\""));
@@ -3020,6 +3164,127 @@ mod tests {
     fn queued(f: &Fake, shape: &str, to: &str) -> String {
         f.held.borrow_mut().insert(PATH.into());
         ok(run(f, json!({"path": PATH, "ops": [rename(shape, to)]})))
+    }
+
+    /// The render line ends an answer that wrote the file, and only that:
+    /// a dry run and a queued edit changed nothing an agent could look at.
+    #[test]
+    fn only_an_answer_that_wrote_ends_with_the_render_line() {
+        const LINE: &str = "Not rendered since this change: render_slides {\"path\": \"talk.pptx\"";
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let dry = ok(run(
+            &f,
+            json!({"path": PATH, "dry_run": true, "ops": [rename("256/2", "Heading")]}),
+        ));
+        assert!(!dry.contains("Not rendered"), "{dry}");
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "Heading")]}),
+        ));
+        assert_eq!(t.matches("Not rendered").count(), 1, "{t}");
+        assert!(
+            t.ends_with(&format!(
+                "{LINE}, \"builds\": \"id:256\"}} (click by click) and look before you answer.\n"
+            )),
+            "{t}"
+        );
+        let u = ok(run(&f, json!({"path": PATH, "undo": true})));
+        assert!(
+            u.ends_with(&format!("{LINE}}} and look before you answer.\n")),
+            "{u}"
+        );
+        let q = queued(&f, "256/3", "Queued");
+        assert!(!q.contains("Not rendered"), "{q}");
+    }
+
+    /// The line names the slides whose part or relationships changed: by
+    /// position with `slides`, those with clicks by id with `builds`; none
+    /// (an order change) or more than one answer shows, and it asks for the
+    /// deck.
+    #[test]
+    fn the_render_line_names_the_changed_slides_and_their_clicks() {
+        const END: &str = " and look before you answer.\n";
+        let mut deck = edit::testkit::pkg_of(&edit::testkit::corpus("emphasis"))
+            .deck()
+            .unwrap();
+        assert!(deck.slides.len() == 4 && deck.slides.iter().all(|s| s.timeline.clicks() > 0));
+        // More slides with clicks than one builds answer shows: by position.
+        let four: Vec<String> = deck.slides.iter().map(|s| s.part.clone()).collect();
+        assert!(four.len() > crate::builds::SLIDES_MAX);
+        assert_eq!(
+            look_line("d.pptx", &four, Some(&deck)),
+            format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\", \"slides\": \"1,2,3,4\"}}{END}")
+        );
+        // Slide 1 without clicks, slides 2 to 4 with.
+        deck.slides[0].timeline.steps.clear();
+        let part = |n: usize| deck.slides[n].part.clone();
+        let rels = |n: usize| {
+            "ppt/slides/_rels/".to_string() + part(n).rsplit('/').next().unwrap() + ".rels"
+        };
+        let id = |n: usize| deck.slides[n].id;
+        // A plain slide, found by its relationships part: by position.
+        assert_eq!(
+            look_line("a \"b\".pptx", &[rels(0)], Some(&deck)),
+            format!("Not rendered since this change: render_slides {{\"path\": \"a \\\"b\\\".pptx\", \"slides\": \"1\"}}{END}")
+        );
+        // A slide with clicks: click by click, by id.
+        assert_eq!(
+            look_line("d.pptx", &[part(1)], Some(&deck)),
+            format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\", \"builds\": \"id:{}\"}} (click by click){END}", id(1))
+        );
+        // Both kinds: both calls, one line.
+        let both = look_line("d.pptx", &[part(0), part(2)], Some(&deck));
+        assert_eq!(
+            both,
+            format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\", \"slides\": \"1\"}}, render_slides {{\"path\": \"d.pptx\", \"builds\": \"id:{}\"}} (click by click){END}", id(2))
+        );
+        assert_eq!(both.lines().count(), 1);
+        // No slide's own part (an order change), or no deck (an undo): the deck.
+        for t in [
+            look_line("d.pptx", &["ppt/presentation.xml".into()], Some(&deck)),
+            look_line("d.pptx", &[], None),
+        ] {
+            assert_eq!(
+                t,
+                format!(
+                    "Not rendered since this change: render_slides {{\"path\": \"d.pptx\"}}{END}"
+                )
+            );
+        }
+        // A hidden slide before a named one: a position may not be the
+        // render's page, so the deck. A changed slide that is itself the
+        // hidden one keeps its position.
+        let (p1, p2) = (part(0), part(2));
+        deck.slides[1].hidden = true;
+        assert_eq!(
+            look_line("d.pptx", &[p2], Some(&deck)),
+            format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\"}}{END}")
+        );
+        assert!(look_line("d.pptx", &[p1], Some(&deck)).contains("\"slides\": \"1\""));
+        // Speaker notes change no picture; anything else does.
+        let ran = |names: &[&str]| Applied {
+            ends: names
+                .iter()
+                .map(|n| (n.to_string(), End::Done(edit::Done::line("x"))))
+                .collect(),
+        };
+        assert!(!visible(&ran(&["set_notes", "set_notes"])));
+        assert!(visible(&ran(&["set_notes", "set_text"])));
+        assert!(!visible(&Applied {
+            ends: vec![("set_text".into(), End::Left("changed".into()))]
+        }));
+        // More changed slides than one answer shows at full size: the deck.
+        let wide = edit::testkit::pkg_of(&edit::testkit::corpus("transitions"))
+            .deck()
+            .unwrap();
+        let every: Vec<String> = wide.slides.iter().map(|s| s.part.clone()).collect();
+        assert!(every.len() > LOOK_MAX);
+        assert_eq!(
+            look_line("d.pptx", &every, Some(&wide)),
+            format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\"}}{END}")
+        );
     }
 
     #[test]
@@ -3307,7 +3572,7 @@ mod tests {
         assert_eq!(
             t,
             format!(
-                "Undone: all {} parts match the deck before that edit.\n",
+                "Undone: all {} parts match the deck before that edit.\nNot rendered since this change: render_slides {{\"path\": \"talk.pptx\"}} and look before you answer.\n",
                 before.len()
             )
         );
@@ -3426,6 +3691,36 @@ mod tests {
             "{t}"
         );
         assert_eq!(f.parts("copy.pptx"), f.parts(PATH));
+    }
+
+    /// A host older than Chimaera 0.79.0 refuses every new mail link: the
+    /// refusal of one `deck_edit` built says so; a newer host's refusal
+    /// (it says what a mail link may hold) and a web link's get nothing.
+    #[test]
+    fn a_refused_mail_link_names_the_chimaera_that_takes_one() {
+        let mail =
+            [json!({"op": "format_text", "shape": "1/2", "link": {"mail": "a@example.org"}})];
+        let web = [json!({"op": "set_link", "shape": "1/2", "link": "https://example.org"})];
+        let old = "deck.pptx: the write adds active content Office could run or open: a link to \"mailto:a@example.org\" (\"hyperlink\" relationship in ppt/slides/_rels/slide1.xml.rels). A write may change …; nothing was written";
+        let new = "… a link to \"mailto:a@example.org\" (hyperlink relationship in …; a mail link may hold plain addresses and one subject, cc, bcc and body of one line, nothing else) …";
+        let h = mail_hint(&mail, old);
+        assert!(h.starts_with(". This Chimaera"), "{h}");
+        assert!(
+            h.contains(
+                "This Chimaera does not take mail links yet (Chimaera 0.79.0 or later does)"
+            ),
+            "{h}"
+        );
+        assert_eq!(mail_hint(&mail, new), "");
+        // Seen live on chimaera 80bd51ea: the target unquoted.
+        let live = "seminar.pptx: the write adds active content Office could run or open: a link to mailto:a.researcher@example.org?subject=Flowering%20seminar (hyperlink relationship in ppt/slides/_rels/slide1.xml.rels). A write may change any text, …; nothing was written";
+        assert!(mail_hint(&mail, live).starts_with(". This Chimaera"));
+        // A 0.79 host's refusal of a mail address used as a picture source.
+        let source = "deck.pptx: the write adds active content Office could run or open: a mail address used as a picture, media or data source (mailto:a@example.org in ppt/slides/slide1.xml). A write may change …; nothing was written";
+        assert_eq!(mail_hint(&mail, source), "");
+        assert_eq!(mail_hint(&web, old), "");
+        assert_eq!(mail_hint(&mail, "a link to \"file:///x\""), "");
+        assert!(!copy_hint(&[json!({"op": "duplicate_slide", "slide": 1})]).contains("mail"));
     }
 
     #[test]
@@ -3554,6 +3849,11 @@ mod tests {
                 }
                 let name = op["op"].as_str().unwrap_or("");
                 assert!(edit::op_keys(name).is_some(), "{whose}: {ex}: no such op");
+                if !op["link"].is_null() {
+                    if let Err(e) = edit::link::want(&op["link"]) {
+                        panic!("{whose}: {ex}: {e}");
+                    }
+                }
             }
             // A paragraph object shown on its own.
             for ex in objects_in(text, "text") {
@@ -3712,7 +4012,7 @@ mod tests {
             .skip(1)
             .take_while(|l| l.starts_with("  "))
             .map(|l| l.trim().to_string())
-            .filter(|l| !l.starts_with("See each click: "))
+            .filter(|l| !l.starts_with("Show the person each click: "))
             .collect()
     }
 
@@ -3768,7 +4068,7 @@ mod tests {
         assert_eq!(on(copy, "5"), 0);
         assert_eq!(timeline_in(&t, 258), read::timeline_lines(copy));
         assert!(
-            t.contains("  See each click: render_slides {\"path\": \"talk.pptx\", \"builds\": \"id:258\"}; show the person: ![slide 258 after click 5](talk.pptx#slide=id:258&click=5) (click=0 to 5, one per line)\n"),
+            t.contains("  Show the person each click: ![slide 258 after click 5](talk.pptx#slide=id:258&click=5) (click=0 to 5, one per line)\n"),
             "{t}"
         );
         // The picture's bytes, in place.

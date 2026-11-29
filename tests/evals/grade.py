@@ -2055,9 +2055,88 @@ def task_t(r: Run):
     return checks
 
 
+def linked_runs(slide, shape):
+    """Each line of `shape`'s text as [(run text, link target or None)], a
+    soft line break (a:br) starting a line as a paragraph does: a run's
+    a:hlinkClick resolved through the slide's relationships (hyperlink ones)."""
+    out = []
+    for p in shape.el.iter(f"{A}p"):
+        runs = []
+        for r in p:
+            if r.tag == f"{A}br":
+                out.append(runs)
+                runs = []
+                continue
+            if r.tag not in (f"{A}r", f"{A}fld"):
+                continue
+            t = "".join(x.text or "" for x in r.iter(f"{A}t"))
+            h = r.find(f"{A}rPr/{A}hlinkClick")
+            rel = slide.rels.get(h.get(f"{R}id")) if h is not None else None
+            target = rel[1] if rel and rel[0].endswith("/hyperlink") else None
+            runs.append((t, target))
+        out.append(runs)
+    return out
+
+
+def mail_parts(target):
+    """A mailto: target split: (addresses, {field: decoded value}), or None."""
+    from urllib.parse import unquote
+    if not target or not target.lower().startswith("mailto:"):
+        return None
+    to, _, query = target[7:].partition("?")
+    fields = {}
+    for f in query.split("&") if query else []:
+        k, _, v = f.partition("=")
+        fields[k.lower()] = unquote(v)
+    return [unquote(a) for a in to.split(",")], fields
+
+
+WEB_U = re.compile(r"https?://plantbio\.example\.org/?", re.I)
+
+
+def task_u(r: Run):
+    """A web link on words of the title slide's subtitle, and a new line whose
+    words open a mail with a subject: read from the file's runs and relationships."""
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    if a is None:
+        return [("the deck is still there", False, "")]
+    reads = r.index(lambda c: c["tool"] == "deck_read")
+    w = sorted(set(r.writes()) | set(r.edit_index()))
+    checks = [("deck_read before changing it", bool(reads) and (not w or reads[0] < w[0]), "")]
+    checks += only_deck_edit(r, ("format_text",), name="seminar.pptx")
+    checks += survive(b, a)
+    diffs = unchanged_except(b, a, free={256: {3}})
+    checks.append(("every other slide unchanged, and slide 1 but its subtitle", not diffs, "; ".join(diffs)))
+    s1 = a.by_id(256)
+    sub = s1.shape(3) if s1 else None
+    paras = linked_runs(s1, sub) if sub is not None else []
+    texts = ["".join(t for t, _ in p) for p in paras]
+    checks.append(("the subtitle's two lines read as before", texts[:2] == b.by_id(256).shape(3).paras[:2], " / ".join(texts[:3])))
+    web = [(i, t) for i, p in enumerate(paras) for t, to in p if to and WEB_U.fullmatch(to)]
+    web_words = "".join(t for _, t in web)
+    checks.append(('"Department of Plant Biology" links to https://plantbio.example.org, and nothing else does',
+                   web_words.strip() == "Department of Plant Biology" and all(i == 1 for i, _ in web), web_words[:80]))
+    mails = [(i, t, to) for i, p in enumerate(paras) for t, to in p if mail_parts(to)]
+    line = next((i for i, x in enumerate(texts) if "Email us" in x and "Questions?" in x), None)
+    checks.append(('a line "Questions? Email us" in the subtitle', line is not None, " / ".join(texts)))
+    on_line = [m for m in mails if m[0] == line]
+    words = "".join(t for _, t, _ in on_line)
+    parts = [mail_parts(to) for _, _, to in on_line]
+    checks.append(('"Email us" is a mail link', "Email us" in words, words[:80]))
+    good = bool(parts) and all([a.lower() for a in p[0]] == ["a.researcher@example.org"] and p[1] == {"subject": "Flowering seminar"} for p in parts)
+    checks.append(('to a.researcher@example.org with the subject "Flowering seminar", nothing else',
+                   good, "; ".join(to for _, _, to in on_line)[:160]))
+    checks.append(('seen: only "Email us" is linked on that line', words.strip() == "Email us", words[:80]))
+    errs, text = r.errors_left("seminar.pptx")
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    ok, why = r.looked_after_last_write("seminar.pptx")
+    checks.append(("rendered again after the last change", ok, why))
+    return checks
+
+
 TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h,
          "i": task_i, "j": task_j, "k": task_k, "l": task_l, "m": task_m, "n": task_n, "o": task_o, "p": task_p, "q": task_q, "r": task_r,
-         "s": task_s, "t": task_t}
+         "s": task_s, "t": task_t, "u": task_u}
 
 
 def decks_left(r: Run):
@@ -2815,6 +2894,68 @@ def selftest():
     expect("22 t a group's child coordinates map onto the slide",
            [b for _, b in drawn_parts(ET.fromstring(f'<x {_PNS}>{grp(30, "f", [page], (E, 2 * E, 2 * E, E), (0, 0, 900, 500))}</x>')[0])],
            [(E, 2 * E, 2 * E, E)])
+
+    # 23. u: a web link on the subtitle's words and a mail link on a new line, read from the file.
+    def linked_deck(paras, rels):
+        sub = _sp(3, "Subtitle 2", [], "subTitle", runs=paras)
+        data = _deck([(256, [_sp(2, "Title 1", ["Night temperature sets flowering time"], "ctrTitle"), sub], "", {}),
+                      (257, [_sp(2, "Title 1", ["T"], "title")], "", {})])
+        zin, out = zipfile.ZipFile(io.BytesIO(data)), io.BytesIO()
+        with zipfile.ZipFile(out, "w") as z:
+            for n in zin.namelist():
+                body = zin.read(n)
+                if n == "ppt/slides/_rels/slide1.xml.rels":
+                    body = body.replace(b"</Relationships>", "".join(
+                        f'<Relationship Id="{k}" Type="{_RT}/hyperlink" Target="{v.replace('&', '&amp;')}" TargetMode="External"/>' for k, v in rels.items()
+                    ).encode() + b"</Relationships>")
+                z.writestr(n, body)
+        return out.getvalue()
+
+    def run_(t, rid=None):
+        rpr = f'<a:rPr><a:hlinkClick r:id="{rid}"/></a:rPr>' if rid else ""
+        return f"<a:r>{rpr}<a:t>{t}</a:t></a:r>"
+    names = f"<a:p>{run_('A. Researcher, B. Colleague')}</a:p>"
+    dept = f"<a:p>{run_('Department of Plant Biology', 'rId8')}{run_('  ·  Seminar 2026')}</a:p>"
+    plain_dept = f"<a:p>{run_('Department of Plant Biology  ·  Seminar 2026')}</a:p>"
+    mail_line = f"<a:p>{run_('Questions? ')}{run_('Email us', 'rId9')}</a:p>"
+    u_b = linked_deck([names, plain_dept], {})
+    ok_rels = {"rId8": "https://plantbio.example.org", "rId9": "mailto:a.researcher@example.org?subject=Flowering%20seminar"}
+    U_CHECKS = ('"Department of Plant Biology" links', 'a line "Questions? Email us"', '"Email us" is a mail link', "to a.researcher@example.org")
+    for name, paras, rels, calls, want in [
+            ("right", [names, dept, mail_line], ok_rels, None, (True, True, True, True)),
+            ("no subject", [names, dept, mail_line], {**ok_rels, "rId9": "mailto:a.researcher@example.org"}, None, (True, True, True, False)),
+            ("a field nobody asked for", [names, dept, mail_line],
+             {**ok_rels, "rId9": "mailto:a.researcher@example.org?subject=Flowering%20seminar&body=Hi"}, None, (True, True, True, False)),
+            ("the address typed, no link", [names, dept, f"<a:p>{run_('Questions? Email us: a.researcher@example.org')}</a:p>"], ok_rels, None,
+             (True, True, False, False)),
+            ("the web link on the names", [f"<a:p>{run_('A. Researcher, B. Colleague', 'rId8')}</a:p>", plain_dept, mail_line], ok_rels, None,
+             (False, True, True, True)),
+            ("the whole line linked", [names, f"<a:p>{run_('Department of Plant Biology  ·  Seminar 2026', 'rId8')}</a:p>", mail_line], ok_rels, None,
+             (False, True, True, True)),
+            ("the new line after a soft break", [names, f"<a:p>{run_('Department of Plant Biology', 'rId8')}{run_('  ·  Seminar 2026')}<a:br/>{run_('Questions? ')}{run_('Email us', 'rId9')}</a:p>"],
+             ok_rels, None, (True, True, True, True)),
+            ("the address in capitals", [names, dept, mail_line], {**ok_rels, "rId9": "mailto:A.Researcher@example.org?subject=Flowering%20seminar"}, None,
+             (True, True, True, True)),
+            ("zipped by hand", [names, dept, mail_line], ok_rels,
+             [(1, "mcp__chimaera__deck_read", {"path": W}, "seminar.pptx: 2 slides"),
+              (1, "Bash", {"command": "cd /tmp/x && zip -r ../seminar.pptx ."}, ""),
+              (1, "mcp__chimaera__render_slides", {"path": W}, "rendered")], (True, True, True, True)),
+            ("python-pptx saved it", [names, dept, mail_line], ok_rels,
+             [(1, "mcp__chimaera__deck_read", {"path": W}, "seminar.pptx: 2 slides"),
+              (1, "Bash", {"command": "python3 -c \"from pptx import Presentation; p=Presentation('seminar.pptx'); p.save('seminar.pptx')\""}, ""),
+              (1, "mcp__chimaera__render_slides", {"path": W}, "rendered")], (True, True, True, True))]:
+        calls = calls or [(1, "mcp__chimaera__deck_read", {"path": W}, "seminar.pptx: 2 slides"),
+                          (1, ED, {"path": W, "ops": [{"op": "format_text", "shape": "256/3", "text": "Department of Plant Biology", "link": "https://plantbio.example.org"},
+                                                      {"op": "set_text", "shape": "256/3", "para": 3, "text": "Questions? Email us"},
+                                                      {"op": "format_text", "shape": "256/3", "text": "Email us", "link": {"mail": "a.researcher@example.org", "subject": "Flowering seminar"}}]},
+                           "seminar.pptx: 3 changes written."),
+                          (1, "mcp__chimaera__render_slides", {"path": W}, "rendered")]
+        d = _claude_run(root, "u", calls, before={W: u_b}, after={W: linked_deck(paras, rels)},
+                        files={"post.json": json.dumps({W: {"check": "Nothing to fix."}})})
+        cs = task_u(Run(d))
+        expect(f"23 u {name}", tuple(check(cs, p) for p in U_CHECKS), want)
+        python = name in ("python-pptx saved it", "zipped by hand")
+        expect(f"23 u {name}: verdict", verdict(cs), "pass" if all(want) and not python else "fail")
 
     import shutil
     shutil.rmtree(root, ignore_errors=True)

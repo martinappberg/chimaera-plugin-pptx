@@ -515,6 +515,7 @@ fn every_touch(s: &Snapshot) -> Vec<Touch> {
             out.push(Touch::Text(r.clone()));
             out.push(Touch::Box(r.clone()));
             out.push(Touch::Name(r.clone()));
+            out.push(Touch::Link(r.clone()));
             out.push(Touch::Shape(r.clone()));
             let kids: Vec<u32> = sl.shapes.iter().map(|x| x.id).collect();
             out.push(Touch::Inside(r, kids));
@@ -1615,4 +1616,172 @@ fn theme_sample(name: &str) -> Vec<u8> {
         env!("CARGO_MANIFEST_DIR")
     ))
     .unwrap()
+}
+
+/// A link a person added, changed or took off in PowerPoint since the
+/// agent's look is theirs: the operation on those words or that shape is
+/// left out and says so, and the change report has a line.
+#[test]
+fn a_link_the_person_changed_is_kept() {
+    let rel = |id: &str, to: &str| {
+        format!("<Relationship Id=\"{id}\" Type=\"{HYPERLINK}\" Target=\"{to}\" TargetMode=\"External\"/></Relationships>")
+    };
+    // On words: a person links "Second point".
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let part = part_of(&pkg, 256);
+    let rels_part = pptx::rels_name(&part);
+    let seen = snap(&pkg);
+    edit_part(
+        &mut pkg,
+        &rels_part,
+        "</Relationships>",
+        &rel("rId77", "https://person.example.org"),
+    );
+    edit_part(
+        &mut pkg,
+        &part,
+        "<a:rPr sz=\"2800\"/><a:t>Second point",
+        "<a:rPr sz=\"2800\"><a:hlinkClick r:id=\"rId77\"/></a:rPr><a:t>Second point",
+    );
+    let now = snap(&pkg);
+    let report = snapshot::changes(&seen, &now).join("\n");
+    assert!(report.contains("links on its words changed"), "{report}");
+    let a = agent(
+        &mut pkg,
+        json!([
+            {"op": "format_text", "shape": "256/3", "link": "none"},
+            {"op": "set_text", "shape": "256/3", "text": "x"},
+            {"op": "set_link", "shape": "256/3", "link": "https://agent.example.org"}
+        ]),
+        &seen,
+    )
+    .unwrap();
+    for i in [0, 1] {
+        assert!(
+            left(&a, i).contains(
+                "a link on its words was added, changed or taken off since your last look"
+            ),
+            "{}",
+            left(&a, i)
+        );
+    }
+    // The shape's own link is another thing: set_link runs.
+    ran(&a, 2);
+    // The person's link target changed (same id): still theirs.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    edit_part(
+        &mut pkg,
+        &rels_part,
+        "</Relationships>",
+        &rel("rId77", "https://one.example.org"),
+    );
+    edit_part(
+        &mut pkg,
+        &part,
+        "<a:rPr sz=\"2800\"/><a:t>Second point",
+        "<a:rPr sz=\"2800\"><a:hlinkClick r:id=\"rId77\"/></a:rPr><a:t>Second point",
+    );
+    let seen = snap(&pkg);
+    edit_part(
+        &mut pkg,
+        &rels_part,
+        "https://one.example.org",
+        "https://two.example.org",
+    );
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "format_text", "shape": "256/3", "paras": 1, "bold": true}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(
+        left(&a, 0).contains("a link on its words"),
+        "{}",
+        left(&a, 0)
+    );
+    // Taken off by the person: theirs too.
+    let seen = snap(&pkg);
+    edit_part(&mut pkg, &part, "<a:hlinkClick r:id=\"rId77\"/>", "");
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "format_text", "shape": "256/3", "paras": 2, "link": "https://agent.example.org"}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(
+        left(&a, 0).contains("a link on its words"),
+        "{}",
+        left(&a, 0)
+    );
+    // A link on the shape: set_link is left out, a text edit runs.
+    let mut pkg = pkg_of(&corpus("objects"));
+    let part = part_of(&pkg, 256);
+    let rels_part = pptx::rels_name(&part);
+    let seen = snap(&pkg);
+    edit_part(
+        &mut pkg,
+        &rels_part,
+        "</Relationships>",
+        &rel("rId77", "mailto:p@example.org"),
+    );
+    edit_part(
+        &mut pkg,
+        &part,
+        "<p:cNvPr id=\"2\" name=\"Pic\" descr=\"pptx-corpus-picture.png\"/>",
+        "<p:cNvPr id=\"2\" name=\"Pic\" descr=\"pptx-corpus-picture.png\"><a:hlinkClick r:id=\"rId77\"/></p:cNvPr>",
+    );
+    let report = snapshot::changes(&seen, &snap(&pkg)).join("\n");
+    assert!(report.contains("#2 \"Pic\" its link changed"), "{report}");
+    let a = agent(
+        &mut pkg,
+        json!([
+            {"op": "set_link", "shape": "256/2", "link": "none"},
+            {"op": "rename", "shape": "256/2", "to": "Photo"}
+        ]),
+        &seen,
+    )
+    .unwrap();
+    assert!(
+        left(&a, 0).contains("its link was added, changed or taken off since your last look"),
+        "{}",
+        left(&a, 0)
+    );
+    ran(&a, 1);
+    assert!(pkg
+        .text(&part)
+        .unwrap()
+        .contains("<a:hlinkClick r:id=\"rId77\"/>"));
+}
+
+/// A run split or joined on a save is the same link: the guard sees no
+/// change when PowerPoint writes one linked run as two.
+#[test]
+fn a_linked_run_split_in_two_is_no_change() {
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    plain(
+        &mut pkg,
+        json!([{"op": "format_text", "shape": "256/3", "paras": 2, "link": "https://example.org"}]),
+    );
+    let part = part_of(&pkg, 256);
+    let seen = snap(&pkg);
+    let x = pkg.text(&part).unwrap().to_string();
+    let rid = rels(&pkg, &part)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.external)
+        .unwrap()
+        .id;
+    let one = format!("<a:r><a:rPr sz=\"2800\"><a:hlinkClick r:id=\"{rid}\"/></a:rPr><a:t>Second point</a:t></a:r>");
+    assert!(x.contains(&one), "{x}");
+    let two = format!("<a:r><a:rPr lang=\"en-US\" sz=\"2800\" dirty=\"0\"><a:hlinkClick r:id=\"{rid}\"/></a:rPr><a:t>Second </a:t></a:r><a:r><a:rPr sz=\"2800\"><a:hlinkClick r:id=\"{rid}\"/></a:rPr><a:t>point</a:t></a:r>");
+    edit_part(&mut pkg, &part, &one, &two);
+    let now = snap(&pkg);
+    assert!(
+        snapshot::changes(&seen, &now).is_empty(),
+        "{:?}",
+        snapshot::changes(&seen, &now)
+    );
+    let s = &now.slides[0].shapes.iter().find(|s| s.id == 3).unwrap();
+    let o = &seen.slides[0].shapes.iter().find(|s| s.id == 3).unwrap();
+    assert_eq!(s.text_links, o.text_links);
 }

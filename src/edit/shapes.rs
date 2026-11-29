@@ -5,6 +5,8 @@
 mod format;
 #[cfg(test)]
 mod format_tests;
+#[cfg(test)]
+mod link_tests;
 mod morph_note;
 #[cfg(test)]
 mod morph_note_tests;
@@ -435,6 +437,89 @@ pub fn rename(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     };
     store(cx, &t, new)?;
     Ok(Done::line(format!("{was}: renamed {}", timing::label(&to))))
+}
+
+// ---- set_link ----
+
+/// `p:cNvPr`'s children in the schema's order.
+const CNVPR_KIDS: &[&str] = &["hlinkClick", "hlinkHover", "extLst"];
+
+/// `set_link {shape, link}`: a click on the shape opens a web address or a
+/// mail link (`link::want`), or `"none"` takes its link off. Written in its
+/// `p:cNvPr`; a relationship nothing refers to any more goes.
+pub fn set_link(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
+    let want = match &a["link"] {
+        Value::Null => {
+            return Err(Fail::Bad(
+                "set_link: give link: a web address, a mail link {\"mail\": …} or \"none\"".into(),
+            ))
+        }
+        v => crate::edit::link::want(v).map_err(Fail::Bad)?,
+    };
+    let t = target(cx, a)?;
+    let me = who(t.r.slide, &t.s);
+    if t.s.elem == "contentPart" {
+        return Err(Fail::Bad(format!("{me} is ink: link a shape")));
+    }
+    let were = crate::edit::rel_refs(&t.slide.part, &t.xml)?;
+    let rid = match &want {
+        crate::edit::link::Want::To(to) => {
+            Some(crate::edit::hyperlink_rel(cx.pkg, &t.slide.part, to).map_err(Fail::Bad)?)
+        }
+        crate::edit::link::Want::None => None,
+    };
+    let (new, had, gone) = {
+        let doc = parse(&t.slide.part, &t.xml)?;
+        let c = node_at(&doc, &t.s.range)
+            .and_then(c_nv_pr)
+            .ok_or_else(|| Fail::Bad(format!("{me} has no p:cNvPr")))?;
+        let had = c
+            .children()
+            .any(|k| k.has_tag_name((NS_A, "hlinkClick")) || k.has_tag_name((NS_A, "hlinkHover")));
+        // What goes: its click (replaced), and with "none" its hover too;
+        // named in the answer, whatever kind each was.
+        let gone: Vec<String> = c
+            .children()
+            .filter(|k| {
+                k.has_tag_name((NS_A, "hlinkClick"))
+                    || (rid.is_none() && k.has_tag_name((NS_A, "hlinkHover")))
+            })
+            .filter(|k| {
+                !(rid.is_some()
+                    && k.attribute((NS_R, "id")) == rid.as_deref()
+                    && k.attribute("action").is_none_or(|x| x.trim().is_empty()))
+            })
+            .filter_map(|k| crate::edit::link_said(cx.pkg, &t.slide.part, k))
+            .collect();
+        let (drop, add): (&[&str], Vec<(&str, String)>) = match &rid {
+            Some(id) => (
+                &["hlinkClick"],
+                vec![("hlinkClick", crate::edit::hlink_el(c, id))],
+            ),
+            None => (&["hlinkClick", "hlinkHover"], Vec::new()),
+        };
+        let sp = format::edit_el(&t.xml, c, &[], &[], CNVPR_KIDS, drop, add);
+        (splice(&t.xml, sp)?, had, gone)
+    };
+    store(cx, &t, new)?;
+    let mut were = were;
+    were.extend(rid);
+    crate::edit::drop_unused_links(cx.pkg, &t.slide.part, &were).map_err(Fail::Bad)?;
+    let said = crate::edit::links_said(&gone);
+    Ok(Done::line(match &want {
+        crate::edit::link::Want::To(to) if gone.is_empty() => {
+            format!("{me}: a click on it opens {}", crate::edit::link::shown(to))
+        }
+        crate::edit::link::Want::To(to) => format!(
+            "{me}: a click on it opens {} (it replaced: {said})",
+            crate::edit::link::shown(to)
+        ),
+        crate::edit::link::Want::None if !gone.is_empty() => {
+            format!("{me}: its link taken off ({said})")
+        }
+        crate::edit::link::Want::None if had => format!("{me}: its link taken off"),
+        crate::edit::link::Want::None => format!("{me}: it had no link; nothing changed"),
+    }))
 }
 
 // ---- delete_shape ----

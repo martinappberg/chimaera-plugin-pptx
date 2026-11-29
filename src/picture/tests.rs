@@ -1616,3 +1616,52 @@ fn a_new_picture_on_a_morph_copy_says_it_fades_unless_paired() {
         done(&a, 1).notes
     );
 }
+
+/// R13 for a picture: a group pairs by its members' contents, so a member
+/// picture's new image breaks its top-level group's pair, and the note
+/// names the group (with the rename on the group), not the picture.
+#[test]
+fn a_new_picture_in_a_group_on_a_morph_slide_names_the_group_that_fades() {
+    let f = files();
+    let mut pkg = pkg_of(&corpus("morph-pairs"));
+    let src = edit::slide_list(&pkg).unwrap()[4].clone();
+    // Group g1's left member (#5) a picture of the slide's image1.png.
+    let x = pkg.text(&src.part).unwrap().to_string();
+    let from = x
+        .find("<p:sp><p:nvSpPr><p:cNvPr id=\"5\" name=\"g1 left\"/>")
+        .unwrap();
+    let to = from + x[from..].find("</p:sp>").unwrap() + "</p:sp>".len();
+    let pic = "<p:pic><p:nvPicPr><p:cNvPr id=\"5\" name=\"g1 pic\"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"rId2\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x=\"457200\" y=\"3017520\"/><a:ext cx=\"731520\" cy=\"731520\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>";
+    let x = format!("{}{pic}{}", &x[..from], &x[to..]);
+    pkg.set(&src.part, x.into_bytes()).unwrap();
+    let a = run(
+        &mut pkg,
+        &f,
+        json!([
+            {"op": "morph_from", "slide": src.id},
+            {"op": "replace_picture", "shape": "@1/5", "file": "figs/same.png"},
+        ]),
+    )
+    .unwrap();
+    let copy = match done(&a, 0).made {
+        Some(edit::Made::Slide(id)) => id,
+        ref m => panic!("{m:?}"),
+    };
+    let notes: Vec<&String> = done(&a, 1)
+        .notes
+        .iter()
+        .filter(|n| n.contains("Morph"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{notes:#?}");
+    let n = notes[0];
+    for want in [
+        format!(
+            "across the Morph with slide {}, #4 no longer pairs (",
+            src.id
+        ),
+        "#5 in it changed): it fades".to_string(),
+        format!("{{\"op\": \"rename\", \"shape\": \"{copy}/4\", \"to\": \"!!g1\"}} on both slides"),
+    ] {
+        assert!(n.contains(&want), "{want}\n{n}");
+    }
+}

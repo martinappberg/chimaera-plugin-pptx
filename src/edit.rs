@@ -9,6 +9,7 @@
 //! animation (`timing_write.rs`, called through the wrappers at the end of
 //! this file).
 
+pub mod link;
 pub mod shapes;
 pub mod slides;
 
@@ -701,9 +702,18 @@ pub fn add_rel_as(
 ) -> Result<String, String> {
     let name = pptx::rels_name(part);
     let have = rels(pkg, part)?;
+    // Nor an id the part already refers to with no relationship behind it:
+    // a dangling picture or link would take the new target as its own.
+    let used = match pkg.text(part) {
+        Ok(xml) if pkg.has(part) => rel_refs(part, xml).unwrap_or_default(),
+        _ => BTreeSet::new(),
+    };
     let id = (1u32..)
         .map(|n| format!("rId{n}"))
-        .find(|id| have.iter().all(|r| !r.id.eq_ignore_ascii_case(id)))
+        .find(|id| {
+            have.iter().all(|r| !r.id.eq_ignore_ascii_case(id))
+                && used.iter().all(|u| !u.eq_ignore_ascii_case(id))
+        })
         .unwrap_or_default();
     let mode = if external {
         " TargetMode=\"External\""
@@ -757,6 +767,124 @@ pub fn drop_rel(pkg: &mut Pkg, part: &str, id: &str) -> Result<(), String> {
         pkg.set(&name, splice(&text, vec![Splice::new(r, "")])?.into_bytes())?;
     }
     Ok(())
+}
+
+/// The hyperlink relationship type.
+pub const HYPERLINK: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
+
+/// The external hyperlink relationship of `part` to `target` (checked by
+/// `link::want`): one it has with that target, else a new one; its id.
+pub fn hyperlink_rel(pkg: &mut Pkg, part: &str, target: &str) -> Result<String, String> {
+    if let Some(r) = rels(pkg, part)?
+        .into_iter()
+        .find(|r| r.external && r.kind == HYPERLINK && r.target == target)
+    {
+        return Ok(r.id);
+    }
+    add_rel_as(pkg, part, HYPERLINK, target, true)
+}
+
+/// The relationship ids a part's XML refers to: every attribute in the
+/// relationships namespace (`r:id`, `r:embed`, `r:link`, …).
+pub fn rel_refs(name: &str, xml: &str) -> Result<BTreeSet<String>, String> {
+    let doc = parse(name, xml)?;
+    Ok(doc
+        .descendants()
+        .filter(|n| n.is_element())
+        .flat_map(|n| n.attributes())
+        .filter(|a| a.namespace() == Some(NS_R))
+        .map(|a| a.value().to_string())
+        .collect())
+}
+
+/// Drop the external hyperlink relationships of `part` whose ids are in
+/// `were` and that nothing in it refers to now: a link taken off or
+/// replaced leaves no relationship behind. Others stay as they are.
+pub fn drop_unused_links(pkg: &mut Pkg, part: &str, were: &BTreeSet<String>) -> Result<(), String> {
+    let now = rel_refs(part, pkg.text(part)?)?;
+    let gone: Vec<String> = rels(pkg, part)?
+        .into_iter()
+        .filter(|r| r.external && r.kind == HYPERLINK)
+        .filter(|r| were.contains(&r.id) && !now.contains(&r.id))
+        .map(|r| r.id)
+        .collect();
+    for id in gone {
+        drop_rel(pkg, part, &id)?;
+    }
+    Ok(())
+}
+
+/// A link element (`hlinkClick`) to relationship `rid`, written with the
+/// prefixes in scope at `at` (the element it goes into, or a sibling of
+/// it): DrawingML's and the relationships' are declared on the element
+/// itself when `at` has none for them.
+pub fn hlink_el(at: Node, rid: &str) -> String {
+    let (a, decl_a) = match at.lookup_prefix(NS_A) {
+        Some("") => (String::new(), String::new()),
+        Some(p) => (format!("{p}:"), String::new()),
+        None => ("a:".to_string(), format!(" xmlns:a=\"{NS_A}\"")),
+    };
+    let (r, decl_r) = match at.lookup_prefix(NS_R) {
+        Some(p) if !p.is_empty() => (p.to_string(), String::new()),
+        _ => ("r".to_string(), format!(" xmlns:r=\"{NS_R}\"")),
+    };
+    format!(
+        "<{a}hlinkClick{decl_a}{decl_r} {r}:id=\"{}\"/>",
+        esc_attr(rid)
+    )
+}
+
+/// Link elements an answer names at most.
+const LINKS_SAID_MAX: usize = 4;
+
+/// A link element as written (`hlinkClick`, `hlinkHover`,
+/// `hlinkMouseOver` of part `part`) in `deck_read`'s words, resolved
+/// through the part's relationships; None for one that does nothing (no
+/// relationship and no action, or `ppaction://noaction`).
+pub fn link_said(pkg: &Pkg, part: &str, el: Node) -> Option<String> {
+    let hover = matches!(el.tag_name().name(), "hlinkHover" | "hlinkMouseOver");
+    let rid = el.attribute((NS_R, "id")).filter(|r| !r.is_empty());
+    let action = el
+        .attribute("action")
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    if rid.is_none() && action.is_none_or(|a| a.eq_ignore_ascii_case("ppaction://noaction")) {
+        return None;
+    }
+    let all = rels(pkg, part).unwrap_or_default();
+    let rel = rid.map(|r| all.iter().find(|x| x.id == r));
+    let cut = |t: &str| t.chars().take(pptx::LINK_TARGET_MAX).collect::<String>();
+    let l = pptx::Link {
+        hover,
+        action: action.map(cut),
+        rel: rel
+            .flatten()
+            .map(|x| (x.short().to_string(), cut(&x.target), x.external)),
+        missing: rel.is_some_and(|r| r.is_none()),
+        ..pptx::Link::default()
+    };
+    Some(crate::read::link_words(&l))
+}
+
+/// What an answer says of links taken off or replaced: each once, at most
+/// `LINKS_SAID_MAX`, then how many more.
+pub fn links_said(words: &[String]) -> String {
+    let mut seen: Vec<&String> = Vec::new();
+    for w in words {
+        if !seen.contains(&w) {
+            seen.push(w);
+        }
+    }
+    let mut out: Vec<String> = seen
+        .iter()
+        .take(LINKS_SAID_MAX)
+        .map(|w| w.to_string())
+        .collect();
+    if seen.len() > LINKS_SAID_MAX {
+        out.push(format!("and {} more", seen.len() - LINKS_SAID_MAX));
+    }
+    out.join(", ")
 }
 
 fn content_types_edit(
@@ -1479,6 +1607,8 @@ enum Touch {
     Box(ShapeRef),
     /// Its name.
     Name(ShapeRef),
+    /// Its own link.
+    Link(ShapeRef),
     /// All of it (deleting it).
     Shape(ShapeRef),
     /// Every shape inside a group (deleting the group): the ids in it now.
@@ -1508,6 +1638,7 @@ fn op_fn(name: &str) -> Option<Run> {
         "morph_from" => slides::morph_from,
         "set_text" => shapes::set_text,
         "format_text" => shapes::format_text,
+        "set_link" => shapes::set_link,
         "set_box" => shapes::set_box,
         "rename" => shapes::rename,
         "delete_shape" => shapes::delete_shape,
@@ -1544,6 +1675,7 @@ pub const OPS: &[&str] = &[
     "set_notes",
     "set_text",
     "format_text",
+    "set_link",
     "set_box",
     "rename",
     "delete_shape",
@@ -1602,8 +1734,9 @@ pub const OP_KEYS: &[(&str, &[&[&str]])] = &[
     ),
     (
         "format_text",
-        &[SHAPE_KEYS, &["paras", "cell", "text"], FORMAT_KEYS],
+        &[SHAPE_KEYS, &["paras", "cell", "text", "link"], FORMAT_KEYS],
     ),
+    ("set_link", &[SHAPE_KEYS, &["link"]]),
     ("set_box", &[SHAPE_KEYS, &["x", "y", "w", "h", "rot"]]),
     ("rename", &[SHAPE_KEYS, &["to"]]),
     ("delete_shape", &[SHAPE_KEYS]),
@@ -1784,6 +1917,7 @@ fn touches(cx: &Cx, name: &str, a: &Value, seen: &Snapshot) -> Vec<Touch> {
             }]
         }
         "format_text" => one(shape().map(Touch::Text)),
+        "set_link" => one(shape().map(Touch::Link)),
         "set_box" => one(shape().map(Touch::Box)),
         "rename" => one(shape().map(Touch::Name)),
         "move_slide" => one(slide("slide").map(Touch::Order)),
@@ -2056,6 +2190,11 @@ fn conflict(seen: &Snapshot, now: &Snapshot, t: &Touch) -> Option<String> {
                     "{}: its table text changed since your last look",
                     who(r)
                 ))
+            } else if ShapeSnap::text_links_changed(a, b) {
+                Some(format!(
+                    "{}: a link on its words was added, changed or taken off since your last look",
+                    who(r)
+                ))
             } else if ShapeSnap::format_changed(a, b) {
                 Some(format!(
                     "{}: its text formatting changed since your last look",
@@ -2070,6 +2209,14 @@ fn conflict(seen: &Snapshot, now: &Snapshot, t: &Touch) -> Option<String> {
             (a.rect != b.rect || ShapeSnap::rotated(a, b)).then(|| {
                 format!(
                     "{}: it was moved, resized or rotated since your last look",
+                    who(r)
+                )
+            })
+        }),
+        Touch::Link(r) => shape(r, &|a, b| {
+            ShapeSnap::link_changed(a, b).then(|| {
+                format!(
+                    "{}: its link was added, changed or taken off since your last look",
                     who(r)
                 )
             })

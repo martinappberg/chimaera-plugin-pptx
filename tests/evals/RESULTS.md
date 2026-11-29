@@ -1,3 +1,30 @@
+# Follow-up to the gate (`deck-edit-followup`), 2026-11-29: the render line and links, affected tasks only
+
+What these runs establish: Codex passed all six of its runs (f twice, n twice, the new links task u, and t, which replaces its void gate run). Claude passed u and one run of f. What they do not establish: that the new render line cures what failed in the gate. Claude failed f once more for the same reason, in a way no tool answer can reach (below), and failed n twice for a reason the gate did not show. Eleven runs say little about how often.
+
+By the rule in README.md ("When to run them") only the affected tasks ran: f and n, the two that failed in the gate and that the render line is aimed at, twice on each agent; u, new, once on each agent, because no existing task asks for a link; t once on Codex. The other tasks were not run: the operations they use behave as before, and what changed for them is one closing line in `deck_edit`'s written answers and the link wording in the texts.
+
+Run with `tests/evals/run.mjs --skill bundled` on a harness that has the keychain fix (plugin PR #18), `EVAL_CARGO` set, on the same Mac as the gate, a debug Chimaera daemon built from chimaera `main` at `a8ac6063` (after v0.79.0, so it takes mail links), the plugin built from this branch at `a01729a`. Claude Code 2.1.332 with `sonnet`, 10:00 to 10:05 UTC; Codex 0.164.0 with gpt-6.1-sol, 10:13 to 10:33 UTC, after its allowance had reset. Every run records texts `7a60822bac` (tools `95017622`, instructions `c782b6eb`, guide `325681ca`, skills `2af678af`). Runs are in `runs/followup`.
+
+| Task | Claude run 1 | Claude run 2 | Codex run 1 | Codex run 2 |
+|---|---|---|---|---|
+| f A new deck with one chart | pass, $0.21, 26 s | **fail**, $0.20, 25 s | pass, 1.01 M, 162 s | pass, 1.01 M, 170 s |
+| n The skill draws, as shapes, one part on a click | **fail**, $0.20, 21 s | **fail**, $0.23, 27 s | pass, 1.38 M, 178 s | pass, 1.25 M, 179 s |
+| u A web link and a mail link on the title slide (new) | pass, $0.13, 9 s | | pass, 0.34 M, 43 s | |
+| t A schematic on a dark slide, no white page under it | | | pass, 1.11 M, 193 s | |
+
+All eleven decks the runs left opened in PowerPoint with no prompt, were saved and closed, and read back the same. Cost: Claude $0.97, Codex 6.1 million tokens. No run was void, not provable or invalid.
+
+## The failures
+
+- **Claude f, run 2: the same failure as in the gate, where no tool answer can reach it.** It built the deck with a script, rendered, changed one figure in the script with `sed` ("12×" to "about 13×"), rebuilt the deck and answered. After the rebuild it called no tool of the plugin at all, so there was no answer in which `check_deck` or `deck_edit` could say that the file had changed since its render. The line this branch adds can only speak when a tool is called; what would reach this case is the texts an agent reads before it starts, which were left as they are.
+- **Claude n, runs 1 and 2: the skill was started and then not used.** Both runs called the schematic-figure skill, stated its assumptions, and then wrote the SVG by hand with one shell command, never opening a file of the skill. The grader's "the schematic-figure skill it read is the bundled copy in the workspace" fails with "none of its files named". In the gate both Claude n runs drew with the skill's engine; the skill's text the agent received is the same in both rounds (8,107 characters). What differs between the rounds: the daemon (`a8ac6063`, which also offers agents an `update_plan` tool, against `80bd51ea`), the link wording in the guide, the `decks` skill and `deck_edit`'s operation list, and the harness's browser wrapper. Which of these, if any, is the cause was not found; no further run was made to find out. Apart from that check both runs did what the task asks: the figure is on the slide as native shapes with a part on a click, written through `deck_edit`, and both rendered after their last change with `builds`, the call the new line gives.
+
+## What the runs show of the new line
+
+- Where an agent changed the deck with `deck_edit` after a render, it rendered again in every run (Claude f run 1, n runs 1 and 2, u; Codex n twice, t, u): the line was in those answers. Codex f did not use `deck_edit`, and no answer it got carried the line.
+- Task u: Claude put both links with `format_text` and `link` (the web address as a string, the mail link as `{"mail", "subject"}`) in one `deck_edit`, on the words asked for, and rendered. Codex's deck passed the same checks, which require both links on those words, written through `deck_edit`.
+
 # Release gate for 0.3.0 (`deck-edit-formatting`), 2026-11-29
 
 What this round establishes: on one set of texts, hash `a9735ea7b8`, with only the skills of this checkout's agent bundle (`--skill bundled`), Claude passed 38 of its 40 runs and Codex all 39 of its 39 counted runs, over the twenty tasks a to t, two runs each. Every one of the 80 decks the runs left opened in real PowerPoint with no prompt, saved and closed, and the plugin's reader found the same deck in PowerPoint's save. What it does not establish: the gate's target, every task passed twice in a row by both agents, is not reached. Claude failed one run each of f and n, both by answering without rendering after a last small change, which the texts tell it to do (below), and no wording was changed, so those two cells stand as failures. A third cell, Claude d run 2, was first graded a failure by a rule no text asks for and is a pass after the grader was corrected (below). Codex's 40th run (t, run 2) is void: the account's allowance ran out in the middle of its turn, so Codex has t once. Two runs per task show a text failing; they do not show it reliable.
