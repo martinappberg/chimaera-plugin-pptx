@@ -2164,7 +2164,7 @@ mod tests {
                 "{name}: bytes"
             );
         }
-        assert_eq!((decks.len(), cases.len()), (16, 27));
+        assert_eq!((decks.len(), cases.len()), (18, 27));
     }
 
     /// R9: PowerPoint wrote every `after` to start when all before it ended.
