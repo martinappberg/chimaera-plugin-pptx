@@ -99,11 +99,13 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
   Animation Pane instead of choosing another effect silently. Afterwards:
   render_slides {path, builds: "<slide>"} and LOOK at every click.
 - A plot that was drawn again: replace_picture, never delete and add. The picture
-  keeps its place, size, crop, animation and Morph pairing.
+  keeps its place, size, crop and animation; across a Morph the new image pairs
+  only by a !! name on both slides (rename).
 - Do only what was asked. Don't reorder slides, reword text or restyle a chart
   along the way: say what else you noticed and let the person decide. Change a
-  shape's text or box; don't delete it and make a new one (its animation and its
-  Morph pairing go by its id and name).
+  shape's text or box; don't delete it and make a new one (its animation goes by
+  its id). Across a Morph, move and resize freely; to reword a shape or change its
+  picture, list it in morph_from's pair (or give both the same !! name with rename).
 - The person's edits always stand. When deck_read, render_slides, check_deck or
   deck_edit starts with "Changed since your last look (… ago), by you or someone
   else", any of those changes you did not make yourself are the person's edits

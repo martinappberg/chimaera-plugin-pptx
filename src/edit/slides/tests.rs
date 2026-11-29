@@ -1102,7 +1102,7 @@ fn morph_from_pairs_listed_and_ambiguous_shapes_on_both_slides() {
     .unwrap();
     assert!(
         d.line
-            .ends_with("(morph by-object 2s): shapes pair by their names"),
+            .ends_with("(morph by-object 2s): shapes pair while their words and pictures stay the same; a shape you will reword or give another picture needs to be in pair (a !! name)"),
         "{}",
         d.line
     );
