@@ -61,3 +61,26 @@ cp "$SP/lanes/fixtures/a3-fixture-rich-saved.pptx" "$SP/lanes/fixtures/rich.pptx
 ```
 
 PowerPoint's saved version, `rich.pptx`, is the one other lanes' tests use. As of run 1 it has not been through PowerPoint yet (blocked by the prompt above).
+
+## The final run (2026-11-28, PowerPoint for Mac 16.115.2)
+
+`results/final.json` holds one record per deck: 58 decks, every one opened with no prompt, was saved by PowerPoint, closed, and read back the same in slide ids and order, shape ids, names, text, boxes, transitions and timelines.
+
+| Set | Decks | What they cover |
+|---|---|---|
+| corpus | 3 | Copies of corpus decks PowerPoint saved before (Morph, objects, paragraphs): the harness's own control |
+| fixture | 1 | Notes, a picture, a table, a native chart, a slide link and two hand-written sections |
+| shapes | 17 | `set_text` (title, more and fewer paragraphs under animation, one paragraph, a table cell, line breaks), `set_box`, `rename`, `delete_shape` (plain, placeholder, animated, a group), `z_order`, `add_text`, `add_table` |
+| slides | 11 | `add_slide` (corpus layouts and a curated theme), `duplicate_slide` (plain, a picture, two charts), `delete_slide`, `move_slide`, `hide_slide`, `set_notes` on a deck with no notes master, `morph_from`, a combination |
+| timing | 9 | Every written entrance, exit, emphasis and path, paragraph builds, triggers and delays, every written transition, a Morph pair, edits around keep lines |
+| picture | 14 | PNG, JPEG and SVG in a box (contain, cover) and in a placeholder, and each `replace_picture` route |
+| live | 3 | Decks written through a real daemon's `package-write` (many edits each, a person's saves from PowerPoint in between, a deck made with `create`) |
+
+What the runs found, and what changed because of it:
+
+- **A duplicated chart slide raised PowerPoint's repair prompt** ("PowerPoint found a problem with content") while the copied charts pointed at the original's embedded workbooks. `duplicate_slide` now gives every copied chart its own copy of the workbook, and the same deck opens cleanly (`a3-slides-duplicate-charts.pptx`).
+- **An effect left pointing at a paragraph that is gone** (`a3-shapes-text-fewer.pptx`) raised no prompt; `set_text` says so in a note.
+- **A slide-number field's cached text** is filled in by PowerPoint on the first save of a deck python-pptx wrote: `normalizations.md`.
+- **A path sent by AppleScript (`open POSIX file`) made PowerPoint ask "Grant File Access"** on the second deck and block every session; the harness opens through LaunchServices instead.
+- **The repair prompt's window has a blank name**, and the first harness took it for no window: any dialog is a stop now.
+- **A save can outlast 60 s** when the Mac is loaded (load 60): the limits are 180 s.
