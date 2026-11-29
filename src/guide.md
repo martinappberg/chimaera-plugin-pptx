@@ -60,8 +60,8 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
 - Change it with deck_edit {path, ops: [...]}. Each operation is one small change
   to the file itself; everything else in it stays byte for byte, so the person
   opens the same file in PowerPoint and goes on. The operations of one call land
-  together. deck_edit's own description lists them all; the ones you will use
-  most:
+  together. The description of deck_edit's ops parameter lists them all, each
+  with its arguments; the ones you will use most:
 
       {"op": "set_text", "shape": "258/2", "text": "Warm days delay flowering"}
       {"op": "set_text", "shape": "258/3", "para": 2, "text": "Scored blind by two people"}
