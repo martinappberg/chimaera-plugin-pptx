@@ -420,6 +420,70 @@ fn waited(cx: &Context, job: &str) -> Value {
     get(cx, "waits")[job]["v"].clone()
 }
 
+/// Decks a session's last render is remembered for.
+const VIEWED_MAX: usize = 16;
+/// A longer session-and-path key is not remembered (the state is small).
+const VIEWED_KEY_MAX: usize = 512;
+
+fn viewed_key(cx: &Context, path: &str) -> String {
+    format!("{}\u{1f}{path}", cx.session.as_deref().unwrap_or(""))
+}
+
+/// render_slides answered this session with pictures of the file `stamp`
+/// (its size and mtime) names.
+fn note_viewed(cx: &Context, path: &str, stamp: &str) {
+    let k = viewed_key(cx, path);
+    if k.len() > VIEWED_KEY_MAX {
+        return;
+    }
+    let mut m = get(cx, "viewed").as_object().cloned().unwrap_or_default();
+    if m.get(&k).is_some_and(|v| v["v"] == stamp) {
+        return;
+    }
+    insert_bounded(&mut m, &k, json!(stamp), VIEWED_MAX);
+    put(cx, "viewed", &Value::Object(m));
+}
+
+/// check_deck's last line when this session rendered the deck and the file
+/// is another one since: the pictures it looked at are of the older file.
+/// A session that never rendered the deck is told nothing (it may only be
+/// checking).
+fn stale_line(path: &str, viewed: Option<&str>, now: Option<&str>) -> String {
+    match (viewed, now) {
+        (Some(v), Some(n)) if v != n => format!(
+            "\nThe file changed since you last rendered it: render_slides {{\"path\": {}}} and look before you answer.\n",
+            json!(path)
+        ),
+        _ => String::new(),
+    }
+}
+
+/// check_deck's answer: the change block, the findings, and the stale line
+/// kept whole at the end.
+fn check_answer(
+    cx: &Context,
+    path: &str,
+    all: &[Finding],
+    measured: bool,
+    deck: &pptx::Deck,
+    stamp: Option<&str>,
+) -> ToolResult {
+    let viewed = get(cx, "viewed")[viewed_key(cx, path)]["v"]
+        .as_str()
+        .map(str::to_string);
+    let stale = stale_line(path, viewed.as_deref(), stamp);
+    let mut t = read::bound(
+        &format!(
+            "{}{path}: {}",
+            look(cx, path, deck, stamp),
+            findings_text(path, all, measured)
+        ),
+        read::ANSWER_MAX.saturating_sub(stale.len()),
+    );
+    t.push_str(&stale);
+    ToolResult::text(t)
+}
+
 // ---- rendering ----
 
 enum Start {
@@ -920,6 +984,10 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
     let mut block = String::new();
     let mut show = String::new();
     if r["state"] == "done" {
+        // The render's stamp is the file's size and mtime, then `:v<N>`.
+        if let Some((file, _)) = r["stamp"].as_str().and_then(|s| s.rsplit_once(":v")) {
+            note_viewed(cx, path, file);
+        }
         match check(cx, path) {
             Ok(Some((all, measured, deck, stamp))) => {
                 block = look(cx, path, &deck, stamp.as_deref());
@@ -1934,6 +2002,7 @@ fn render_builds(
     let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
     let drawn = |h: &str| c.drawn.contains(h);
     note_seen(cx, path, &pkg.stamp, &chosen, &drawn);
+    note_viewed(cx, path, &pkg.stamp);
     let (mut body, show) = builds_answer(cx, path, &pkg, &chosen, &c);
     for l in lines {
         body.insert_str(0, &format!("({l}.)\n"));
@@ -2291,14 +2360,9 @@ impl Plugin for Pptx {
                     Err(e) => return ToolResult::error(e),
                 };
                 match check(&cx, &path) {
-                    Ok(Some((all, measured, deck, stamp))) => ToolResult::text(read::bound(
-                        &format!(
-                            "{}{path}: {}",
-                            look(&cx, &path, &deck, stamp.as_deref()),
-                            findings_text(&path, &all, measured)
-                        ),
-                        read::ANSWER_MAX,
-                    )),
+                    Ok(Some((all, measured, deck, stamp))) => {
+                        check_answer(&cx, &path, &all, measured, &deck, stamp.as_deref())
+                    }
                     Ok(None) => {
                         let job = render_of(&cx, &path)["copy_job"]
                             .as_str()
@@ -2380,14 +2444,9 @@ impl Plugin for Pptx {
             ("check_deck", _) => {
                 note_copy(&cx, &path, job);
                 match check(&cx, &path) {
-                    Ok(Some((all, measured, deck, stamp))) => ToolResult::text(read::bound(
-                        &format!(
-                            "{}{path}: {}",
-                            look(&cx, &path, &deck, stamp.as_deref()),
-                            findings_text(&path, &all, measured)
-                        ),
-                        read::ANSWER_MAX,
-                    )),
+                    Ok(Some((all, measured, deck, stamp))) => {
+                        check_answer(&cx, &path, &all, measured, &deck, stamp.as_deref())
+                    }
                     Ok(None) => {
                         ToolResult::error("the copy isn't readable yet; call check_deck again")
                     }
@@ -2759,6 +2818,19 @@ mod tests {
         eprintln!("{t}");
         // A slide past the deck is no reference.
         assert_eq!(show_slides("d.pptx", &deck, &[99]), "");
+    }
+
+    /// check_deck speaks of a render only to a session that has one, and
+    /// only when the file is another one since.
+    #[test]
+    fn the_stale_line_is_for_a_session_whose_render_is_of_an_older_file() {
+        assert_eq!(stale_line("a.pptx", None, Some("10:5")), "");
+        assert_eq!(stale_line("a.pptx", Some("10:5"), Some("10:5")), "");
+        assert_eq!(stale_line("a.pptx", Some("10:5"), None), "");
+        assert_eq!(
+            stale_line("my \"deck\".pptx", Some("10:5"), Some("11:9")),
+            "\nThe file changed since you last rendered it: render_slides {\"path\": \"my \\\"deck\\\".pptx\"} and look before you answer.\n"
+        );
     }
 
     #[test]

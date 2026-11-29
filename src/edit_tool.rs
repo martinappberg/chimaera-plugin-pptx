@@ -637,6 +637,52 @@ fn self_check(pkg: &Pkg, before: &Deck, applied: &Applied) -> Result<Deck, Strin
     Ok(after)
 }
 
+/// Slides `render_slides` shows at full size in one answer.
+const LOOK_MAX: usize = 6;
+
+/// The names of the parts an edit replaces or adds.
+fn changed_parts(c: &Changes) -> Vec<String> {
+    c.replaced
+        .iter()
+        .chain(c.added.iter())
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
+/// The last line of an answer that wrote the file: no picture the agent has
+/// seen is of this file, and the moment to say so is now (in agent runs the
+/// last small change of a turn went unlooked at, though the description asks
+/// for a look). It names the slides whose own part or relationships the
+/// edit changed, by position as `render_slides` takes them, when they are
+/// few enough to be shown at full size; else the whole deck.
+fn look_line(path: &str, parts: &[String], after: Option<&Deck>) -> String {
+    let rels = |part: &str| match part.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part}.rels"),
+    };
+    let slides: Vec<String> = after
+        .map(|d| {
+            d.slides
+                .iter()
+                .filter(|s| {
+                    let r = rels(&s.part);
+                    parts.iter().any(|n| *n == s.part || *n == r)
+                })
+                .map(|s| s.n.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let which = if slides.is_empty() || slides.len() > LOOK_MAX {
+        String::new()
+    } else {
+        format!(", \"slides\": \"{}\"", slides.join(","))
+    };
+    format!(
+        "Not rendered since this change: render_slides {{\"path\": {}{which}}} and look before you answer.\n",
+        json!(path)
+    )
+}
+
 /// What an answer says of the operations.
 struct Body {
     text: String,
@@ -984,6 +1030,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         }
         let key = crate::plugin::key(path);
         let kept = keep_for_undo(h, path, &key, &pkg, &changes, &loaded.sha);
+        let look = look_line(path, &changed_parts(&changes), Some(&after));
         let edit = package_edit(changes, &note_of(&applied, "deck_edit: "));
         drop(pkg);
         match h.package_write(path, None, Some(&loaded.sha), &edit) {
@@ -997,7 +1044,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                 };
                 record_written(h, path, &after, &new);
                 return Answer::Text(format!(
-                    "{block}{path}: {} written.\n{}{undo_line}",
+                    "{block}{path}: {} written.\n{}{undo_line}{look}",
                     queue::changes(n),
                     b.text
                 ));
@@ -1211,15 +1258,17 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
     if matches!(source, Source::Theme(_)) {
         h.ensure_themes();
     }
+    let changes = pkg.changes();
+    let look = look_line(path, &changed_parts(&changes), Some(&after));
     let edit = package_edit(
-        pkg.changes(),
+        changes,
         &note_of(&applied, &format!("deck_edit: a new deck from {label}; ")),
     );
     match h.package_write(path, Some(&from), None, &edit) {
         Ok(WriteOutcome::Written(new)) => {
             record_written(h, path, &after, &new);
             Answer::Text(format!(
-                "{path}: a new deck from {label}, {} written.\n{}",
+                "{path}: a new deck from {label}, {} written.\n{}{look}",
                 queue::changes(n),
                 b.text
             ))
@@ -1504,6 +1553,7 @@ fn undo(h: &dyn Host, path: &str) -> Answer {
                 }
                 _ => t.push_str("(The file changed right after; read it again.)\n"),
             }
+            t.push_str(&look_line(path, &[], None));
             Answer::Text(t)
         }
         Ok(WriteOutcome::Changed(_)) => Answer::Error(format!(
@@ -2879,7 +2929,7 @@ mod tests {
         );
         assert!(t.contains("Slide 256's timeline now:"), "{t}");
         assert!(
-            t.ends_with("Undo: deck_edit {\"path\": \"talk.pptx\", \"undo\": true}, while the file stays as it is now.\n"),
+            t.ends_with("Undo: deck_edit {\"path\": \"talk.pptx\", \"undo\": true}, while the file stays as it is now.\nNot rendered since this change: render_slides {\"path\": \"talk.pptx\", \"slides\": \"1\"} and look before you answer.\n"),
             "{t}"
         );
         assert!(f.part(SLIDE).contains("name=\"Heading\""));
@@ -3054,6 +3104,61 @@ mod tests {
     fn queued(f: &Fake, shape: &str, to: &str) -> String {
         f.held.borrow_mut().insert(PATH.into());
         ok(run(f, json!({"path": PATH, "ops": [rename(shape, to)]})))
+    }
+
+    /// The render line ends an answer that wrote the file, and only that:
+    /// a dry run and a queued edit changed nothing an agent could look at.
+    #[test]
+    fn only_an_answer_that_wrote_ends_with_the_render_line() {
+        const LINE: &str = "Not rendered since this change: render_slides {\"path\": \"talk.pptx\"";
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let dry = ok(run(
+            &f,
+            json!({"path": PATH, "dry_run": true, "ops": [rename("256/2", "Heading")]}),
+        ));
+        assert!(!dry.contains("Not rendered"), "{dry}");
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "Heading")]}),
+        ));
+        assert_eq!(t.matches("Not rendered").count(), 1, "{t}");
+        assert!(
+            t.ends_with(&format!(
+                "{LINE}, \"slides\": \"1\"}} and look before you answer.\n"
+            )),
+            "{t}"
+        );
+        let u = ok(run(&f, json!({"path": PATH, "undo": true})));
+        assert!(
+            u.ends_with(&format!("{LINE}}} and look before you answer.\n")),
+            "{u}"
+        );
+        let q = queued(&f, "256/3", "Queued");
+        assert!(!q.contains("Not rendered"), "{q}");
+    }
+
+    /// The line names the slides whose part or relationships changed, by
+    /// position; none (an order change) or more than a full-size answer
+    /// shows, and it asks for the deck.
+    #[test]
+    fn the_render_line_names_the_changed_slides_by_position() {
+        let deck = edit::testkit::pkg_of(&edit::testkit::corpus("emphasis"))
+            .deck()
+            .unwrap();
+        let (a, b) = (&deck.slides[0], &deck.slides[1]);
+        let rels = "ppt/slides/_rels/".to_string() + b.part.rsplit('/').next().unwrap() + ".rels";
+        let t = look_line("a \"b\".pptx", &[a.part.clone(), rels], Some(&deck));
+        assert_eq!(
+            t,
+            "Not rendered since this change: render_slides {\"path\": \"a \\\"b\\\".pptx\", \"slides\": \"1,2\"} and look before you answer.\n"
+        );
+        let order = look_line("d.pptx", &["ppt/presentation.xml".into()], Some(&deck));
+        assert!(order.contains("{\"path\": \"d.pptx\"} and look"), "{order}");
+        let all: Vec<String> = deck.slides.iter().map(|s| s.part.clone()).collect();
+        let many = look_line("d.pptx", &all, Some(&deck));
+        assert_eq!(many.contains("\"slides\""), all.len() <= LOOK_MAX, "{many}");
     }
 
     #[test]
@@ -3341,7 +3446,7 @@ mod tests {
         assert_eq!(
             t,
             format!(
-                "Undone: all {} parts match the deck before that edit.\n",
+                "Undone: all {} parts match the deck before that edit.\nNot rendered since this change: render_slides {{\"path\": \"talk.pptx\"}} and look before you answer.\n",
                 before.len()
             )
         );
