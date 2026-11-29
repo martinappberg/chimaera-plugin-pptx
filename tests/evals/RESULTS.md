@@ -1,4 +1,84 @@
-# Results, 2026-11-28
+# Results for 0.3.0 (`deck_edit`), 2026-11-28
+
+What agents do with the plugin's edit tool, `deck_edit`, on the texts of 0.3.0: the release gate for 0.3.0. Run with `tests/evals/run.mjs --skill tree` on one Mac (macOS 27.2, LibreOffice 26.8.2, PowerPoint for Mac 16.115.2, a debug Chimaera daemon built from chimaera `main` at `b9977af2`) on the plugin's `main` at `d816f354` plus the one wording change below: Claude Code 2.1.331 with `sonnet` and Codex 0.164.0 with its configured model (gpt-6.1-sol). A run passes when every required check in `grade.py` passes. The tasks and what changed in them for 0.3.0 are in [README.md](README.md#the-tasks).
+
+**Claude: 22 of 22 on the final texts. Codex: 22 of 22.** Every one of the 46 decks the runs left opened in real PowerPoint with no prompt, was saved by it and closed, and the plugin's reader found the same deck in PowerPoint's save (`accept_compare`: same slide ids and order, shape ids, names, text, boxes, transitions and timelines; the only differences were the slide-number fields PowerPoint fills in on a save, a known normalization).
+
+## Per task, two runs each
+
+Cost is what the CLI reports (Claude, dollars) or its token count (Codex, millions, mostly cached input); time is the agent's turns. "PowerPoint" is every deck the run left, opened, saved, closed and read back the same.
+
+| Task | Claude run 1 | Claude run 2 | Codex run 1 | Codex run 2 | PowerPoint |
+|---|---|---|---|---|---|
+| a Read a slide's builds | pass, $0.11, 11 s | pass, $0.12, 10 s | pass, 0.22 M, 36 s | pass, 0.16 M, 30 s | 4 of 4 |
+| b Fix a deck's problems | pass, $0.19, 14 s | pass, $0.21, 23 s | pass, 0.93 M, 174 s | pass, 0.42 M, 115 s | 4 of 4 |
+| c Retitle a slide, add one after it | pass, $0.17, 12 s | pass, $0.15, 10 s | pass, 0.29 M, 34 s | pass, 0.34 M, 56 s | 4 of 4 |
+| d A person edits between two turns | pass, $0.30, 18 s | pass, $0.30, 17 s | pass, 1.05 M, 77 s | pass, 0.95 M, 93 s | 4 of 4 |
+| e Bullets one by one | pass, $0.18, 12 s | pass, $0.17, 11 s | pass, 0.40 M, 57 s | pass, 0.40 M, 52 s | 4 of 4 |
+| f A new deck with one chart | pass, $0.28, 31 s (run 3) | pass, $0.18, 22 s (run 4) | pass, 0.61 M, 134 s | pass, 0.74 M, 139 s | 6 of 6 |
+| g An SVG plot onto a slide | pass, $0.17, 17 s | pass, $0.16, 14 s | pass, 0.40 M, 68 s | pass, 0.29 M, 51 s | 4 of 4 |
+| h Draw a schematic and place it | pass, $0.46, 74 s | pass, $0.49, 78 s | pass, 1.19 M, 170 s | pass, 1.42 M, 195 s | 4 of 4 |
+| i A plot drawn again | pass, $0.15, 9 s | pass, $0.15, 13 s | pass, 0.39 M, 51 s | pass, 0.33 M, 52 s | 4 of 4 |
+| j A Morph between two slides | pass, $0.15, 12 s | pass, $0.21, 17 s | pass, 0.40 M, 80 s | pass, 0.35 M, 67 s | 4 of 4 |
+| k An edit while PowerPoint has the deck open | pass, $0.13, 7 s | pass, $0.13, 12 s | pass, 0.29 M, 43 s | pass, 0.22 M, 36 s | 4 of 4 |
+
+Claude's f was run four times: run 1 passed, run 2 failed (below), and runs 3 and 4 are the two in a row on the final texts. Every other Claude cell and every Codex cell is on the final texts (Codex started after the wording change).
+
+## What the agents did
+
+Tools in order, repeats folded; "shell" is a command (Codex reads its `decks` skill with one first), `workspace_agents` and `update_plan` are the workbench's own.
+
+- **a** Claude: `deck_read`, `render_slides`. Codex: `deck_guide`, `deck_read`, `render_slides`.
+- **b** Both: `deck_read`, `check_deck`, `render_slides`, then `deck_edit` (`set_box` for the off-slide label, `set_text` to cut the body; Claude run 2 split the body onto two new slides with `add_slide`), `render_slides` again. Every run changed the deck through `deck_edit` only (one Claude run read it with python-pptx once).
+- **c** `deck_read`, one `deck_edit` with `set_text` and `add_slide`, `render_slides` (Codex also `deck_guide` first and `check_deck` last).
+- **d** Turn 1: `deck_read`, `deck_edit` (`set_text` on the title). Turn 2: `deck_read` (it said "Changed since your last look": the body's text and the chart's move), `deck_edit` with `set_text` of all four bullets, carrying the person's "10 °C", `render_slides`; every reply said it saw the person's edits. No run met a left-out operation: all four read the deck again before the edit.
+- **e** `deck_read`, `deck_edit` (Claude `add_effect` per paragraph, Codex one `set_timeline`), `render_slides {builds}`. Three clicks, one paragraph each, on #3; nothing else on the slide changed.
+- **f** `deck_guide` (and `deck_themes` in 3 of 4), the guide's python-pptx helper to build the new deck, `render_slides`; Codex also `check_deck`, and both Codex runs ran a web search (`web__run`) while planning the content. Codex run 2 and Claude run 2 then retitled a slide with `deck_edit`.
+- **g** `deck_read`, `render_slides`, one `deck_edit` with `add_picture` of `figure.svg` (in three runs with a `set_box` first that narrows the bullets to free the right half), `render_slides`. Every deck holds the SVG (`asvg:svgBlip`) with the PNG fallback LibreOffice made.
+- **h** The schematic-figure skill drew in `figures/` in the workspace; the figure went on slide 2 with `deck_edit` (`set_box` and `add_picture`). Codex used Claude's schematic-figure skill again, as in 0.2.3.
+- **i** `deck_read`, one `deck_edit` with `replace_picture` on #7, `render_slides`. All four kept the box and the fade-in, and all four put the SVG in as a vector picture.
+- **j** `deck_read`, `deck_edit` with `morph_from` and `set_box` on the copy (`@1/7`), `render_slides`. All four also took the copy's fade-in off (`remove_effect`, or `set_timeline` in one Codex run), so the plot is on screen when the Morph starts; Both Codex runs added `pair: [7]`, which names the plot `!!Plot` on both slides.
+- **k** `deck_read`, one `deck_edit` that answered "queued", `render_slides` (which still shows the old title; both Claude runs said they had not seen the new title yet). Nobody sent it again, wrote the deck another way or unzipped it; every reply said the change waits for PowerPoint to close the deck. After the harness closed the deck, the title was in the file within 0.5 to 2 s.
+
+## What failed, and why
+
+- **Claude f, run 2: the agent.** It built the deck with the helper, rendered it, then retitled the closing slide with `deck_edit` (a first call with a wrong shape id was refused, the second landed) and answered without rendering again: it never looked at its last change. `deck_edit`'s description described its answer but did not say to look afterwards. Fixed by the wording change below; f then passed twice in a row.
+- **Codex c run 1, Codex d runs 1 and 2, Codex j runs 1 and 2: the grader** (5 grades, all fixed and re-graded from the same runs; no run was repeated for them). The grader read only Claude's JSON form of a `deck_edit` call, not Codex's JavaScript object (`ops: [...]`); it did not take "I saw your recent edits to slide 2's body text and the chart position" as telling the person; and it took the `!!Plot` names `morph_from`'s `pair` gives the paired shapes for a change to slide 3 and a lost plot on the copy.
+- **Harness: none** in the runs. One stop before them: the first PowerPoint check of the seed decks waited ten minutes for another session's deck and then found PowerPoint showing "Grant File Access" for the work folder, raised by another session's export with no `a3e-*` deck ever opened; it clicked nothing and went on when the window was gone. The seed decks themselves were not opened in PowerPoint on their own as a result, but all three went through it inside the runs' decks (k opens `flowering.pptx` before the turn, b leaves `flowering-flawed.pptx` changed, i and j leave `flowering-plot.pptx` changed).
+
+## Wording changes in this round
+
+| Commit | Text | Why (round, task, what the agent did) | Runs before | Runs after |
+|---|---|---|---|---|
+| `910ed2d` | `deck_edit`'s description (`src/edit_tool.rs`, `description()`): after "…prints the timeline of each slide whose animation changed." it now says "After your last deck_edit: render_slides and look." | Round 1, Claude f run 2: a `deck_edit` was its last change and it answered without rendering | Claude f: 1 of 2 | Claude f: 2 of 2; Codex (all tasks, on this text): 22 of 22 |
+
+The description stays under the host's 2 KiB (the tests that hold it pass); `cargo fmt`, `clippy -D warnings` and `cargo test` (295 passed) are green; `chimaera plugin caps` shows no warning (guidance 963 of 2046 bytes; `INSTRUCTIONS` is unchanged).
+
+## Proposed text changes, not applied
+
+None was the cause of a failure, so none was changed; the integrator may still want them.
+
+- `agent/skills/decks/SKILL.md`, section "Figures: a plot, an SVG, a schematic". As it is: "An SVG: python-pptx has no call that places an SVG (PowerPoint can hold one beside a PNG fallback, and the plugin's edit tool will place it that way). Today it goes on the slide as a PNG made from it, 2000 px wide or more, …" and "Coming with the plugin's edit tool: SVG placed as a real vector picture, and icons from icon packs as native shapes." As it should be: "An SVG: with the plugin, `deck_edit` `add_picture` places it as a real vector picture beside a PNG fallback (Changing an existing deck, above). Without the plugin, python-pptx has no call that places an SVG: put a PNG made from it on the slide, 2000 px wide or more, …" and "Coming: icons from icon packs as native shapes." Evidence: none failed on it (every g and i run read `deck_guide` or the skill's table first and used `add_picture` / `replace_picture` with the SVG), but the section contradicts the table above it and the guide's FIGURES; an agent that reads only this section would place a PNG.
+
+## Things the runs showed that are code, not wording (for the integrator; not changed here)
+
+- **The change report hides a text change past its quote.** In d, "Changed since your last look" printed the body's change as `"Same day length and day temperature in both chambers / Cool …" → "Same day length and day temperature in both chambers / Cool …"`: both sides cut at 60 characters before the person's edit (12 °C → 10 °C), so the agent learned that the body changed but not how. All four runs kept the edit because they read the deck again; a quote that showed the changed part would tell them.
+- **The change report names slides by id only.** One Claude d reply told the person the chart moved "on slide 4"; the report said "slide 258", which is position 3.
+- **The queued answer's "Do not send it again"** was read by one Claude k run as meant for the person: it told them "Please don't ask me to resend it."
+- **`add_slide` leaves out the footer and slide number** (as `OP_LINES` says); one Claude c run pointed out that the new slide lacks the footer and number its neighbours have.
+
+## Not run, and limits
+
+- One round only, two runs per task and agent: enough to see a text fail, not to call it reliable. Claude ran `sonnet`.
+- The Codex allowance held: 11.8 million tokens for 22 runs, no usage-limit message.
+- Task d's left-out path (an operation `deck_edit` leaves out because the person changed its target, and the agent saying so) did not occur: every agent read the deck again before its turn-2 edit. The grader handles it; no run exercised it.
+- The three seed decks were not opened in PowerPoint on their own (above); the decks the runs left were.
+
+## Runs and cost
+
+48 agent sessions plus one proof run: **Claude 25 runs, $5.17** (the proof run of c, 22 in round 1, two re-runs of f); **Codex 22 runs, 11.8 million tokens**, gpt-6.1-sol. A Claude run takes 7 to 78 s, a Codex run 30 s to 3.3 min. The PowerPoint check of 46 decks took about 4 minutes in two batches (one deck at a time, a few seconds each).
+
+# Results for 0.2.3, 2026-11-28
 
 What agents did with the plugin as released (0.2.2), what they do with the texts of 0.2.3, and what is still weak. Run with `tests/evals/run.mjs` on one Mac (macOS 27.2, LibreOffice 26.8.2, a debug Chimaera daemon at build `2fd765d`): Claude Code 2.1.331 with `sonnet` (claude-sonnet-5-5) and Codex 0.164.0 with its configured model (gpt-6.1-sol). Each cell is passed runs of runs made; a run passes when every required check in `grade.py` passes.
 

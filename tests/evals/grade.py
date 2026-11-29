@@ -828,7 +828,7 @@ def tool_line(r: Run):
         if t == "shell":
             a = c["args"] or ""
             t = "shell(unzip)" if re.search(r"\bunzip\b|ZipFile\(|zipfile", a) else \
-                "shell(python-pptx)" if re.search(r"pptx|Presentation", a) else "shell"
+                "shell(python-pptx)" if re.search(r"from pptx|import pptx|Presentation\(|from deck import", a) else "shell"
         if out and out[-1][0] == t:
             out[-1][1] += 1
         else:
