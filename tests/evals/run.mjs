@@ -153,8 +153,23 @@ async function installPacks() {
   const ids = manifest.split('[[tools.packs]]').slice(1).map((b) => /^id = "([^"]*)"/m.exec(b)?.[1]).filter(Boolean);
   const rowOf = async (id) => ((await api('GET', '/api/v1/plugins/pptx/tools')).tools ?? []).find((r) => r.pack === id) ?? {};
   const results = [];
+  // EVAL_STALE_PACKS=id,…: those packs first get an installed copy that is
+  // not the one the manifest names (another version, another sha256), as an
+  // older release of the plugin would have left: the Install that follows
+  // is then an update, and what the daemon said of the old copy is kept.
+  const stale = (process.env.EVAL_STALE_PACKS ?? '').split(',').filter(Boolean);
   for (const id of ids) {
     const t = Date.now();
+    let before;
+    if (stale.includes(id)) {
+      const slot = join(HOME, 'data/tools/pptx', `icons+${id}`);
+      mkdirSync(join(slot, '0.0.0'), { recursive: true });
+      writeFileSync(join(slot, '0.0.0', 'pack.json'), '{}');
+      writeFileSync(join(slot, '0.0.0', '.chimaera-tool.json'), JSON.stringify({ version: '0.0.0', platform: 'any', sha256: '0'.repeat(64), bytes: 2, bin: null, installed_ms: Date.now() }));
+      spawnSync('ln', ['-sfn', '0.0.0', join(slot, 'current')]);
+      before = await rowOf(id);
+      log(`install ${id}: an older copy is there first: installed ${before.installed?.version}, current ${before.current}`);
+    }
     let asked;
     try { asked = await api('POST', `/api/v1/plugins/pptx/tools/icons/packs/${id}/install`); } catch (err) { asked = { refused: err.message }; }
     let row = await rowOf(id);
@@ -163,7 +178,7 @@ async function installPacks() {
       row = await rowOf(id);
     }
     const ok = !!row.installed && row.current === true;
-    results.push({ pack: id, ok, seconds: (Date.now() - t) / 1000, asked, row });
+    results.push({ pack: id, ok, seconds: (Date.now() - t) / 1000, asked, row, ...(before ? { before, versions_kept: readdirSync(join(HOME, 'data/tools/pptx', `icons+${id}`)).sort() } : {}) });
     log(`install ${id}: ${ok ? `installed ${row.installed.version}, ${row.installed.bytes} bytes` : `NOT installed: ${JSON.stringify(asked.refused ?? row).slice(0, 300)}`} (${((Date.now() - t) / 1000).toFixed(1)} s)`);
   }
   mkdirSync(OUT, { recursive: true });
@@ -696,6 +711,15 @@ try {
     const answers = [];
     for (const c of probe.calls ?? []) {
       const t = Date.now();
+      // {"http": "DELETE", "path": "/api/v1/…"}: a call to the daemon itself
+      // (a person's Remove click on a pack), its answer kept like a tool's.
+      if (c.http) {
+        let text;
+        try { text = JSON.stringify(await api(c.http, c.path)); } catch (err) { text = `refused: ${err.message}`; }
+        answers.push({ http: c.http, path: c.path, ms: Date.now() - t, text });
+        log(`${c.http} ${c.path}: ${text.slice(0, 110)} (${Date.now() - t} ms)`);
+        continue;
+      }
       let text = await inspect(c.tool, c.args ?? {});
       // A call that waits for a job (a picture being made) is asked again.
       for (let i = 0; i < 30 && /call deck_edit again|again in a|still rendering/.test(text); i++) {
