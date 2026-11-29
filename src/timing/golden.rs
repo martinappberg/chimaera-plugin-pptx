@@ -255,17 +255,58 @@ pub fn state_json(s: &State) -> J {
     J::obj(m)
 }
 
-/// One slide in the contract's golden format, keys in its order.
-pub fn golden_slide_j(part: &str, id: u32, tl: &Timeline) -> J {
+/// A Morph slide's R34 pairs in the golden's form: `from` the part of the
+/// slide shown before, and both slides' shapes.
+pub struct MorphOf<'a> {
+    pub from: &'a str,
+    pub prev: &'a morph::Shapes,
+    pub cur: &'a morph::Shapes,
+}
+
+fn morph_json(m: &MorphOf) -> J {
+    let p = morph::pairs(m.prev, m.cur);
+    let id = |s: &morph::Shapes, i: usize| J::opt_s(s.shapes.get(i).map(|x| x.id.as_str()));
+    let mut o = vec![
+        ("from", J::s(m.from)),
+        (
+            "pairs",
+            J::Arr(
+                p.pairs
+                    .iter()
+                    .map(|(a, b, r)| J::Arr(vec![id(m.prev, *a), id(m.cur, *b), J::s(r.word())]))
+                    .collect(),
+            ),
+        ),
+        (
+            "leave",
+            J::Arr(p.leave.iter().map(|i| id(m.prev, *i)).collect()),
+        ),
+        (
+            "arrive",
+            J::Arr(p.arrive.iter().map(|i| id(m.cur, *i)).collect()),
+        ),
+    ];
+    if let Some(why) = p.approximate {
+        o.push(("approximate", J::s(why)));
+    }
+    J::obj(o)
+}
+
+/// One slide in the contract's golden format, keys in its order. `morph`:
+/// for a Morph slide with a slide shown before it, the two slides' shapes.
+pub fn golden_slide_j(part: &str, id: u32, tl: &Timeline, morph: Option<&MorphOf>) -> J {
     let transition = tl.transition.as_ref().map_or(J::Null, |t| {
-        J::obj(vec![
-            ("kind", J::s(&t.kind)),
-            ("dir", J::opt_s(t.dir.as_deref())),
+        let mut o = vec![("kind", J::s(&t.kind)), ("dir", J::opt_s(t.dir.as_deref()))];
+        if let Some(or) = &t.orient {
+            o.push(("orient", J::s(or)));
+        }
+        o.extend([
             ("dur", J::n(t.dur)),
             ("advanceAfter", t.advance_after.map_or(J::Null, J::n)),
             ("advanceOnClick", J::Bool(t.advance_on_click)),
             ("morph", J::opt_s(t.morph.as_deref())),
-        ])
+        ]);
+        J::obj(o)
     });
     let steps = J::Arr(
         tl.steps
@@ -284,6 +325,9 @@ pub fn golden_slide_j(part: &str, id: u32, tl: &Timeline) -> J {
         ),
         ("interactive", J::n(tl.interactive.len() as i64)),
     ];
+    if let Some(mo) = morph {
+        m.push(("morphPairs", morph_json(mo)));
+    }
     if let Some(why) = tl.skipped {
         m.push(("approximate", J::s(why)));
     }
@@ -291,12 +335,15 @@ pub fn golden_slide_j(part: &str, id: u32, tl: &Timeline) -> J {
 }
 
 /// One slide in the contract's golden format, as a value.
-pub fn golden_slide(part: &str, id: u32, tl: &Timeline) -> Value {
-    golden_slide_j(part, id, tl).value()
+pub fn golden_slide(part: &str, id: u32, tl: &Timeline, morph: Option<&MorphOf>) -> Value {
+    golden_slide_j(part, id, tl, morph).value()
 }
 
 /// A deck's golden file, as the TypeScript parser writes it.
-pub fn golden_deck_text(deck: &str, slides: &[(String, u32, &Timeline)]) -> String {
+pub fn golden_deck_text(
+    deck: &str,
+    slides: &[(String, u32, &Timeline, Option<MorphOf>)],
+) -> String {
     J::obj(vec![
         ("deck", J::s(deck)),
         (
@@ -304,7 +351,7 @@ pub fn golden_deck_text(deck: &str, slides: &[(String, u32, &Timeline)]) -> Stri
             J::Arr(
                 slides
                     .iter()
-                    .map(|(p, id, tl)| golden_slide_j(p, *id, tl))
+                    .map(|(p, id, tl, m)| golden_slide_j(p, *id, tl, m.as_ref()))
                     .collect(),
             ),
         ),

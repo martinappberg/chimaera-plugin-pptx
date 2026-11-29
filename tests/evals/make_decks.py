@@ -9,12 +9,21 @@ changed, so an agent that rewrites or drops them is caught byte for byte.
 `flowering-flawed.pptx` is the same talk on the Dark theme with three things for check_deck to
 find: a body that overflows, an animated label off the slide, and a callout whose
 low contrast comes from the theme's own shape style (a note, not a problem).
+`flowering-plot.pptx` is the same talk with the result on slide 3 as a picture
+(an earlier PNG drawing of the plot in `figure.svg`, with other bar heights), which
+fades in on click 1 with PowerPoint's own timing: the deck for "I redrew the
+plot". `figure.svg` is a plot as analysis code writes one.
+
+    .venv/bin/python tests/evals/make_decks.py flowering-plot.pptx   # only that one
 `figure.svg` is a plot as analysis code writes one; `pathway.svg` a three-box schematic whose parts carry
 ids (`cool-night`, `flc`, `flowering`), as a person or a drawing tool names them.
 """
 import re
+import struct
 import sys
+import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 
 from lxml import etree
@@ -25,7 +34,7 @@ from pptx.util import Inches
 ROOT = Path(__file__).resolve().parents[2]
 OUT = Path(__file__).resolve().parent / "decks"
 sys.path.insert(0, str(ROOT / "agent/skills/decks/scripts"))
-from deck import add, add_chart, open_theme  # noqa: E402
+from deck import add, add_chart, add_picture, open_theme  # noqa: E402
 
 CORPUS = ROOT / "tests/fixtures/timing/decks/paragraphs.pptx"
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -42,6 +51,52 @@ def corpus_timing(slide: int, spid: int) -> etree._Element:
 def graft(slide, corpus_slide: int, shape) -> None:
     slide._element.append(corpus_timing(corpus_slide, shape.shape_id))
 
+
+def old_plot_png(path: Path) -> None:
+    """The plot before it was redrawn: figure.svg's layout with other bar
+    heights, 1600 x 1000 px (the SVG's proportions), drawn without a plotting
+    library so the seed needs nothing but python-pptx."""
+    w, h, k = 1600, 1000, 1600 / 576
+    px = bytearray(b"\xff" * (w * h * 3))
+
+    def rect(x0, y0, x1, y1, rgb):
+        for y in range(max(0, int(y0 * k)), min(h, int(y1 * k))):
+            row = y * w * 3
+            for x in range(max(0, int(x0 * k)), min(w, int(x1 * k))):
+                px[row + x * 3: row + x * 3 + 3] = rgb
+
+    dark, blue, red = b"\x22\x22\x22", b"\x1f\x4e\x79", b"\xc0\x50\x4d"
+    rect(70, 299, 540, 301, dark)   # x axis
+    rect(69, 40, 71, 300, dark)     # y axis
+    for x, top, c in ((110, 180, blue), (190, 120, red), (330, 175, blue), (410, 170, red)):
+        rect(x, top, x + 70, 300, c)
+    raw = b"".join(b"\x00" + bytes(px[y * w * 3:(y + 1) * w * 3]) for y in range(h))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def plot_talk() -> Presentation:
+    """The talk with slide 3's result as a picture that fades in on click 1."""
+    prs = talk(False)
+    s = prs.slides[2]
+    chart = next(sh for sh in s.shapes if sh.has_chart)
+    chart._element.getparent().remove(chart._element)
+    timing = s._element.find(f"{{{P}}}timing")
+    timing.getparent().remove(timing)
+    with tempfile.TemporaryDirectory() as tmp:
+        png = Path(tmp) / "plot.png"
+        old_plot_png(png)
+        pic = add_picture(s, (0.7, 2.0, 5.6, 3.5), png)  # room to its right: task j moves it there
+    pic.name = "Plot"
+    graft(s, 4, pic)  # the plot fades in on click 1
+    # PowerPoint keeps no build entry for a picture (bldP is for a shape with text).
+    bld = s._element.find(f"{{{P}}}timing/{{{P}}}bldLst")
+    bld.getparent().remove(bld)
+    return prs
 
 
 PATHWAY = '''<?xml version="1.0" encoding="UTF-8"?>
@@ -150,8 +205,15 @@ SVG = """<?xml version="1.0" encoding="UTF-8"?>
 
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
-    talk(False).save(OUT / "flowering.pptx")
-    talk(True).save(OUT / "flowering-flawed.pptx")
-    (OUT / "figure.svg").write_text(SVG, encoding="utf-8")
-    (OUT / "pathway.svg").write_text(PATHWAY, encoding="utf-8")
-    print("wrote", *(p.name for p in sorted(OUT.iterdir())))
+    only = set(sys.argv[1:])
+    made = {
+        "flowering.pptx": lambda p: talk(False).save(p),
+        "flowering-flawed.pptx": lambda p: talk(True).save(p),
+        "flowering-plot.pptx": lambda p: plot_talk().save(p),
+        "figure.svg": lambda p: p.write_text(SVG, encoding="utf-8"),
+        "pathway.svg": lambda p: p.write_text(PATHWAY, encoding="utf-8"),
+    }
+    for name, make in made.items():
+        if not only or name in only:
+            make(OUT / name)
+            print("wrote", name)

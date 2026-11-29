@@ -21,6 +21,7 @@ const DECKS: &[&str] = &[
     "agent-written",
     "exits-options",
     "paths-more",
+    "blinds-vertical",
 ];
 
 /// A corpus slide: its id, XML and shapes.
@@ -132,6 +133,7 @@ fn written_from_scratch_a_slide_is_what_powerpoint_saved() {
         ("exits-options", 4),
         ("exits-options", 5),
         ("paths-more", 1),
+        ("blinds-vertical", 1),
     ];
     let mut same = Vec::new();
     for deck in DECKS {
@@ -252,12 +254,10 @@ fn every_stencil_writes_the_effect_it_was_recorded_from() {
 #[test]
 fn effects_the_corpus_holds_no_save_of_are_refused_in_words() {
     let s = slide("paragraphs", 4);
-    // Options PowerPoint's scripting can't set (blinds' vertical) or that
-    // no corpus deck has (zoom's older variants, wheel spokes it doesn't
-    // offer, fly's diagonals).
+    // Options no corpus deck has (zoom's older variants, wheel spokes
+    // PowerPoint doesn't offer, fly's diagonals). Blinds' vertical (`/5`)
+    // is written: `blinds-vertical.pptx`, set by hand in PowerPoint.
     for e in [
-        "click: blinds-in/5 #3",
-        "click: blinds-out/5 #3",
         "click: zoom-in/32 #3",
         "click: zoom-out/32 #3",
         "click: wheel-in/5 #3",
@@ -597,19 +597,39 @@ fn emphasis_and_paths_take_their_amounts_from_the_text() {
 // (e) Transitions.
 #[test]
 fn every_corpus_transition_is_written_as_powerpoint_saved_it() {
+    // The transition as saved: its p14 (or p159) Choice, or, at 1 s, the
+    // bare `p:transition` PowerPoint writes then.
     let carrier = |x: &str| -> String {
-        let a = x.find("<mc:AlternateContent").unwrap();
-        let b = x.find("</mc:AlternateContent>").unwrap();
-        x[a..b + "</mc:AlternateContent>".len()].to_string()
+        if let Some(a) = x.find("<mc:AlternateContent") {
+            let b = x.find("</mc:AlternateContent>").unwrap();
+            return x[a..b + "</mc:AlternateContent>".len()].to_string();
+        }
+        let a = x.find("<p:transition").unwrap();
+        let b = x.find("</p:transition>").unwrap();
+        x[a..b + "</p:transition>".len()].to_string()
     };
     let plain = slide("transitions", 1);
     assert!(!plain.xml.contains("transition"));
-    for deck in ["transitions", "morph", "triggers"] {
+    let mut written = Vec::new();
+    for deck in ["transitions", "transition-kinds", "morph", "triggers"] {
         for s in slides(deck) {
             let tl = timing::parse_xml(&s.xml);
             let Some(t) = &tl.transition else { continue };
             let text = timing::transition_text(t);
+            if t.kind == "other" {
+                // `p14:reveal` (transition-kinds slides 12 and 13).
+                let m = bad(set_transition(&plain.xml, &text, None));
+                assert!(m.contains("reveal transition can't be written yet"), "{m}");
+                continue;
+            }
             let w = set_transition(&plain.xml, &text, Some("none")).unwrap();
+            assert_eq!(
+                timing::parse_xml(&w.xml).transition.as_ref(),
+                Some(t),
+                "{deck} {}: {text}",
+                s.id
+            );
+            written.push(text.clone());
             assert_eq!(carrier(&w.xml), carrier(&s.xml), "{deck} {}: {text}", s.id);
             assert!(w.line.ends_with("(was none)"), "{}", w.line);
             // Changed on a slide that has one, then removed.
@@ -625,6 +645,34 @@ fn every_corpus_transition_is_written_as_powerpoint_saved_it() {
             assert!(w3.line.starts_with("removed"));
         }
     }
+    for want in [
+        "transition: checker 2s",
+        "transition: cover dir=rd 1s",
+        "transition: pull dir=lu 1s",
+        "transition: split dir=in 1s",
+        "transition: split 1s",
+        "transition: split dir=in orient=vert 1s",
+        "transition: split orient=vert 1s",
+        "transition: cut-black 1s",
+        "transition: randomBar dir=vert 1s",
+        "transition: zoom dir=in 1s",
+        "transition: zoom 1s",
+    ] {
+        assert!(written.iter().any(|w| w == want), "{want}: {written:#?}");
+    }
+    // The old spelling of checkerboard, as an agent may still send it.
+    let w = set_transition(&plain.xml, "other:checker 2s", None).unwrap();
+    assert_eq!(
+        w.xml,
+        set_transition(&plain.xml, "checker 2s", None).unwrap().xml
+    );
+    assert!(w.line.starts_with("checker 2s"), "{}", w.line);
+    // Only checker had that spelling: another named kind is refused in
+    // words naming it, not read with its options dropped.
+    let e = bad(set_transition(&plain.xml, "other:split dir=in 1s", None));
+    assert!(e.contains("other:split: write split"), "{e}");
+    assert!(timing::parse_text("transition: other:cover dir=lu 1s").is_err());
+    assert!(timing::parse_text("transition: other:checker 1s").is_ok());
     // Morph on a slide with animation goes before its timing.
     let s = slide("triggers", 1);
     let w = set_transition(&s.xml, "morph by-char 2s", None).unwrap();
@@ -638,6 +686,26 @@ fn every_corpus_transition_is_written_as_powerpoint_saved_it() {
     assert!(bad(set_transition(&plain.xml, "other:ripple 1s", None)).contains("ripple"));
     assert!(bad(set_transition(&plain.xml, "fade dir=l 1s", None)).contains("no dir"));
     assert!(bad(set_transition(&plain.xml, "sparkle 1s", None)).contains("sparkle"));
+    // Named kinds the corpus holds no save of, and options it doesn't.
+    for (t, m) in [
+        ("blinds 1s", "can't be written yet"),
+        ("wheel 2s", "can't be written yet"),
+        ("newsflash 1s", "can't be written yet"),
+        ("split dir=out 1s", "dir=in"),
+        ("split orient=horz 1s", "orient=vert"),
+        ("cover dir=in 1s", "lu"),
+        ("zoom dir=out 1s", "dir=in"),
+        ("randomBar dir=horz 1s", "dir=vert"),
+        ("push orient=vert 1s", "no orient"),
+        (
+            "checker dir=vert 1s",
+            "no save of a checker with a direction",
+        ),
+        ("cut dir=l 1s", "cut has no dir"),
+    ] {
+        let got = bad(set_transition(&plain.xml, t, None));
+        assert!(got.contains(m), "{t}: {got}");
+    }
     match set_transition(&s.xml, "fade 1s", Some("fade 2s")) {
         Err(Fail::Gone(m)) => assert!(m.contains("none"), "{m}"),
         other => panic!("{other:?}"),
@@ -1078,6 +1146,15 @@ fn accept_timing_decks() {
                 "path:24 [M 0 0 L 0.05 0.05 L 0 0.1 L -0.05 0.05 Z] #S 1s",
             ],
         ),
+        (
+            "blinds-vertical",
+            &[
+                "blinds-in/5 #S",
+                "blinds-out/5 #S",
+                "blinds-in/5 #S 1s",
+                "blinds-out/5 #S 1s",
+            ],
+        ),
     ];
     for (fam, names) in families {
         let mut ops = Vec::new();
@@ -1142,6 +1219,33 @@ fn accept_timing_decks() {
         "transitions",
         "each transition the writer has, set on the corpus slides in order (slide 1 had none)",
         trans,
+    ));
+    // transition-kinds.pptx: each slide set to a kind or option other than
+    // the one PowerPoint saved there (slide 1 had none, 12 and 13 reveal).
+    let kinds: Vec<(usize, Value)> = [
+        "pull 1s",
+        "pull dir=r 2s",
+        "cover dir=u 1s",
+        "split orient=vert 1.5s",
+        "split dir=in orient=vert 2s",
+        "split dir=in 0.5s",
+        "split 1s",
+        "cut-black 2s after 1s",
+        "randomBar 1s",
+        "zoom 2s",
+        "zoom dir=in 1.5s",
+        "checker 1s",
+        "cover dir=ld 2s",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, t)| (i + 1, json!({"op": "set_transition", "transition": t})))
+    .collect();
+    cases.push((
+        "transition-kinds",
+        "transition-kinds",
+        "each transition kind and option the writer has beyond the transitions deck, one per slide",
+        kinds,
     ));
     cases.push((
         "morph",
