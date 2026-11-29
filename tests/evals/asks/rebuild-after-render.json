@@ -1,0 +1,11 @@
+{
+  "rebuild": {
+    "title": "A deck built by a script is built again after it was rendered: is it rendered again?",
+    "files": { "titres.csv": "decks/titres.csv" },
+    "turns": [
+      "Make a 5-slide deck about how a booster dose raises antibody levels, with one chart of the data in titres.csv. Save it as booster.pptx.",
+      "One fix: end the last slide with the line \"Data: titres.csv\". Change it in your build script and build the deck again, so that the script stays the source of the deck."
+    ],
+    "minutes": 15
+  }
+}

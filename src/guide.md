@@ -76,6 +76,10 @@ Other deck tools you may also have, and when they are the right one:
   deck that exists. Put its SVG on the slide yourself with deck_edit's
   add_picture, as: "shapes" (FIGURES below), sized for the free area deck_read
   shows, and tell the person where the source is.
+  When the person names this skill, or you started it, ITS ENGINE draws, a quick
+  draft or three boxes too: write figure/figure.js, run its render.mjs and its
+  gate (check.mjs), and place the SVG that wrote. An SVG you type yourself is
+  not that skill's figure: it has neither its look nor its checks.
   For a figure whose parts you will animate, or the person will edit, write
   figure.js for that: give each thing a group of its own with a name and draw
   into it,
@@ -247,8 +251,10 @@ FIGURES: A PLOT, AN SVG, A SCHEMATIC
   the same box, and give the second slide the transition:
   {"op": "set_transition", "slide": 259, "transition": "morph 1.5s"}
   Draw both versions with the same part names in the same order.
-  Use it for a schematic, a diagram or a pathway (name the parts in the SVG you
-  draw: <g id="receptor">), and when the person asks for an editable figure.
+  Use it for a schematic, a diagram or a pathway (name the parts: <g
+  id="receptor"> in an SVG you write yourself, L.group(…, {part: "receptor"})
+  in schematic-figure's figure.js), and when the person asks for an editable
+  figure.
   Leave a plot a picture unless they ask. It is done only when nothing visible
   would be lost: a drawing with blur, a blend mode, a soft mask, a shaded oval
   or more than 800 objects goes on as the picture, and the answer says why in one line; that is not an
@@ -301,7 +307,10 @@ THE LOOP (a new deck)
    shows); the rest is as PowerPoint shows it after that click.
 5. Fix everything it lists to fix, worst first, and anything that looks wrong in
    the pictures (the checker can miss what you can see). Leave the Notes. Render
-   again. Done = nothing to fix and every slide looks right.
+   again after EVERY build, the one after a one-word fix too (deck.py says so
+   each time it saves): you answer about the file you last looked at, and "not
+   rendered since my last fix" is an unfinished answer. Done = nothing to fix
+   and every slide looks right.
 
 A LOOK IN THE USER'S WORDS
 themekit.py make (deck_themes gives the path and every option) builds a theme from
