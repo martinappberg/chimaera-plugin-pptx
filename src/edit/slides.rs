@@ -19,7 +19,6 @@ use super::{
     Splice, CT_NAME, NS_A, NS_CT, NS_P, NS_R, PRES, REL_BASE, TEXT_MAX,
 };
 use crate::timing;
-use crate::timing_write::Wrote;
 
 mod copy;
 mod notes;
@@ -1024,15 +1023,6 @@ pub fn set_notes(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     Ok(Done::line(format!("slide {id}: {}", d.what)))
 }
 
-/// How `morph_from` sets the copy's transition (the timing lane's writer;
-/// tests give their own while it is not built).
-type SetTransition = fn(&str, &str, Option<&str>) -> Result<Wrote, Fail>;
-
-/// `morph_from {slide, pair?, duration?, after?}`.
-pub fn morph_from(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
-    morph_with(cx, a, crate::timing_write::set_transition)
-}
-
 /// A shape id in `pair`: `5`, `"5"`, `"#5"` or `"257/5"` (that slide).
 fn pair_id(v: &Value, slide: u32) -> Result<u32, Fail> {
     let bad = || {
@@ -1059,7 +1049,8 @@ fn pair_id(v: &Value, slide: u32) -> Result<u32, Fail> {
     s.trim().trim_start_matches('#').parse().map_err(|_| bad())
 }
 
-fn morph_with(cx: &mut Cx, a: &Value, tr: SetTransition) -> Result<Done, Fail> {
+/// `morph_from {slide, pair?, duration?, after?}`.
+pub fn morph_from(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     let src = cx.slide_arg(a, "slide")?;
     let (at, sxml) = cx.slide_xml(src)?;
     let w = where_arg(cx, a, "after", Some(Where::After(src)))?;
@@ -1139,7 +1130,7 @@ fn morph_with(cx: &mut Cx, a: &Value, tr: SetTransition) -> Result<Done, Fail> {
     }
     let renamed = rename_shapes(&at.part, &sxml, &top, &renames)?;
     let text = format!("morph by-object {}s", timing::secs(ms));
-    let wrote = tr(&renamed, &text, None)?;
+    let wrote = crate::timing_write::set_transition(&renamed, &text, None)?;
     if renamed != sxml {
         cx.pkg.set(&at.part, renamed.into_bytes())?;
     }

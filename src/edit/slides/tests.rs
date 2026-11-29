@@ -1049,28 +1049,9 @@ fn slides_hide_and_show() {
 
 // ---- morph_from ----
 
-/// The timing lane's writer stands in: a Morph transition as PowerPoint
-/// writes one (morph.pptx's slide 2), after `p:clrMapOvr`.
-fn fake_transition(xml: &str, text: &str, from: Option<&str>) -> Result<Wrote, Fail> {
-    assert_eq!(from, None);
-    let secs = text
-        .strip_prefix("morph by-object ")
-        .unwrap()
-        .strip_suffix('s')
-        .unwrap();
-    let ms = (secs.parse::<f64>().unwrap() * 1000.0).round() as i64;
-    let t = format!("<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:p159=\"http://schemas.microsoft.com/office/powerpoint/2015/09/main\" Requires=\"p159\"><p:transition spd=\"slow\" xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\" p14:dur=\"{ms}\"><p159:morph option=\"byObject\"/></p:transition></mc:Choice><mc:Fallback><p:transition spd=\"slow\"><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>");
-    let at = xml.find("</p:clrMapOvr>").unwrap() + "</p:clrMapOvr>".len();
-    Ok(Wrote {
-        xml: format!("{}{t}{}", &xml[..at], &xml[at..]),
-        line: format!("transition {text}"),
-        notes: Vec::new(),
-    })
-}
-
 fn morph(pkg: &mut Pkg, op: Value) -> Result<Done, Fail> {
     let mut cx = Cx::new(pkg, &NoFiles, 7);
-    morph_with(&mut cx, &op, fake_transition)
+    morph_from(&mut cx, &op)
 }
 
 #[test]
@@ -1134,12 +1115,7 @@ fn morph_from_gives_a_copied_chart_its_own_workbook() {
     let mut pkg = pkg_of(&bytes);
     let files = ZipFiles(bytes);
     let mut cx = Cx::new(&mut pkg, &files, 7);
-    let d = morph_with(
-        &mut cx,
-        &json!({"op": "morph_from", "slide": 256}),
-        fake_transition,
-    )
-    .unwrap();
+    let d = morph_from(&mut cx, &json!({"op": "morph_from", "slide": 256})).unwrap();
     assert!(d.line.starts_with("slide 257 added"), "{}", d.line);
     assert!(changed(&pkg).contains(&"+ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx".to_string()));
     assert!(pkg
@@ -1183,6 +1159,57 @@ fn morph_from_refusals() {
 }
 
 // ---- a whole call through `apply` ----
+
+#[test]
+fn morph_from_through_apply_then_the_copy_changed_by_at_one() {
+    let bytes = corpus("morph");
+    let mut pkg = pkg_of(&bytes);
+    let ops = json!([
+        {"op": "morph_from", "slide": 256, "pair": [4], "duration": 1.2},
+        {"op": "set_box", "shape": "@1/4", "x": 5, "y": 2},
+        {"op": "set_text", "shape": "@1/4", "text": "Beta"}
+    ]);
+    let mut cx = Cx::new(&mut pkg, &NoFiles, 11);
+    let done = apply(&mut cx, ops.as_array().unwrap(), None).unwrap();
+    assert_eq!(done.done(), 3);
+    let End::Done(d) = &done.ends[0].1 else {
+        panic!()
+    };
+    assert_eq!(d.made, Some(Made::Slide(260)));
+    assert!(
+        d.line.contains("(morph by-object 1.2s): renamed on both slides to pair #4 \"!!Label\""),
+        "{}",
+        d.line
+    );
+    assert_eq!(ids(&pkg), vec![256, 260, 257, 258, 259]);
+    let deck = pkg.deck().unwrap();
+    let (src, copy) = (&deck.slides[0], &deck.slides[1]);
+    assert_eq!(
+        timing::transition_text(copy.timeline.transition.as_ref().unwrap()),
+        "transition: morph by-object 1.2s"
+    );
+    assert!(src.timeline.transition.is_none());
+    // Every shape pairs, the listed one by its !! name on both slides.
+    let p = crate::read::morph_pairs(src, copy);
+    assert!(p.arrive.is_empty() && p.leave.is_empty(), "{p:?}");
+    assert_eq!(p.pairs.len(), src.shapes.iter().filter(|s| s.group.is_none()).count());
+    let at = |s: &crate::pptx::Slide, id: u32| s.shapes.iter().find(|x| x.id == id).unwrap().clone();
+    let (a, b) = (at(src, 4), at(copy, 4));
+    assert_eq!((a.name.as_str(), b.name.as_str()), ("!!Label", "!!Label"));
+    assert!(p.pairs.iter().any(|(i, j, r)| src.shapes[*i].id == 4
+        && copy.shapes[*j].id == 4
+        && *r == Some(crate::read::Rule::Bang)));
+    // The copy's shape moved and retexted; the source's is as it was.
+    assert_eq!((a.text(), b.text()), ("Alpha".to_string(), "Beta".to_string()));
+    let (ra, rb) = (a.rect.unwrap(), b.rect.unwrap());
+    assert_eq!((rb.x, rb.y), (5 * 914_400, 2 * 914_400));
+    assert_eq!((rb.w, rb.h), (ra.w, ra.h));
+    assert_ne!((ra.x, ra.y), (rb.x, rb.y));
+    // The package as written reads back.
+    let out = written(&bytes, &pkg, &|_| Vec::new());
+    let z = crate::zip::Zip::open(&out).unwrap();
+    assert_eq!(crate::pptx::read(&z, &out).unwrap().slides.len(), 5);
+}
 
 #[test]
 fn several_operations_in_one_call() {
@@ -1320,6 +1347,17 @@ fn accept_slides_decks() {
                 {"op": "set_notes", "slide": 257, "text": ["Top", {"text": "indented", "level": 1}]},
                 {"op": "set_notes", "slide": 258, "text": "to be cleared"},
                 {"op": "set_notes", "slide": 258, "text": ""}
+            ]),
+        ),
+        (
+            "morph",
+            corpus("morph"),
+            "morph",
+            "a Morph copy of the first slide (shape #4 paired by a !! name on both slides, 1.2 s), its #4 moved and retexted on the copy in the same call",
+            json!([
+                {"op": "morph_from", "slide": 256, "pair": [4], "duration": 1.2},
+                {"op": "set_box", "shape": "@1/4", "x": 5, "y": 2},
+                {"op": "set_text", "shape": "@1/4", "text": "Beta"}
             ]),
         ),
         (
