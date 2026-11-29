@@ -185,6 +185,68 @@ fn bullets_on_a_text_box_as_the_bullets_button_writes_them() {
         .all(|p| p.bullet == Bullet::None && !p.bullet_own));
 }
 
+/// The part with the list style of the shape after `after` replaced.
+fn set_lst(pkg: &mut Pkg, part: &str, after: &str, lst: &str) {
+    let x = pkg.text(part).unwrap().to_string();
+    let at = x.find(after).unwrap();
+    let from = at + x[at..].find("<a:lstStyle").unwrap();
+    let to = if x[from..].starts_with("<a:lstStyle/>") {
+        from + "<a:lstStyle/>".len()
+    } else {
+        from + x[from..].find("</a:lstStyle>").unwrap() + "</a:lstStyle>".len()
+    };
+    let mut y = x.clone();
+    y.replace_range(from..to, lst);
+    pkg.set(part, y.into_bytes()).unwrap();
+}
+
+/// R14: `(layout)` only for a bullet from the layout's or master's
+/// placeholder; one from the shape's own list style or the master's text
+/// styles is `(inherited)`.
+#[test]
+fn an_inherited_bullet_says_where_it_comes_from() {
+    let first = "¶1 \"Same day length and day temperature in both chambers\" · bullet ";
+    let body = "<p:ph type=\"body\" idx=\"1\"";
+    // The layout's placeholder says it.
+    let pkg = pkg_of(&theme("academic"));
+    assert!(lines(&pkg, 259).contains(&format!("{first}• (layout)")));
+    // Without it, the master's placeholder does.
+    let mut pkg = pkg_of(&theme("academic"));
+    set_lst(
+        &mut pkg,
+        "ppt/slideLayouts/slideLayout3.xml",
+        body,
+        "<a:lstStyle/>",
+    );
+    let l = lines(&pkg, 259);
+    assert!(l.contains(&format!("{first}• (layout)")), "{l}");
+    // Without both, the master's body text style: inherited.
+    set_lst(
+        &mut pkg,
+        "ppt/slideMasters/slideMaster1.xml",
+        body,
+        "<a:lstStyle/>",
+    );
+    let l = lines(&pkg, 259);
+    assert!(l.contains(&format!("{first}• (inherited)")), "{l}");
+    assert!(
+        l.contains("¶4 \"n = 96 plants per condition\" · bullet – (inherited) · level 1"),
+        "{l}"
+    );
+    // The shape's own list style, over the layout's: inherited.
+    let mut pkg = pkg_of(&theme("academic"));
+    let part = part_of(&pkg, 259);
+    set_lst(
+        &mut pkg,
+        &part,
+        body,
+        "<a:lstStyle><a:lvl1pPr><a:buChar char=\"◦\"/></a:lvl1pPr></a:lstStyle>",
+    );
+    let l = lines(&pkg, 259);
+    assert!(l.contains(&format!("{first}◦ (inherited)")), "{l}");
+    assert!(l.contains("· bullet – (layout) · level 1"), "{l}");
+}
+
 #[test]
 fn a_body_placeholder_inherits_bullets_and_can_drop_them() {
     let mut pkg = pkg_of(&theme("academic"));
@@ -349,9 +411,8 @@ fn text_without_paras_formats_the_paragraphs_that_hold_it() {
         json!({"op": "format_text", "shape": "256/3", "text": "Second", "bold": true}),
     );
     assert!(
-        d.line.starts_with(
-            "slide 256 #3 \"Body\": \"Second\" in ¶2 formatted (bold)"
-        ),
+        d.line
+            .starts_with("slide 256 #3 \"Body\": \"Second\" in ¶2 formatted (bold)"),
         "{}",
         d.line
     );

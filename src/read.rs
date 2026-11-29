@@ -868,7 +868,9 @@ pub const SLIDE_PARA_LINES_MAX: usize = 60;
 pub const PARA_TEXT_MAX: usize = 160;
 
 /// A paragraph's bullet in words: `no bullet`, `bullet •`, `numbered`,
-/// with `(layout)` when it is inherited, not set on the paragraph.
+/// with `(layout)` when it is inherited from the layout's or master's
+/// placeholder, `(inherited)` when it comes from elsewhere (the shape's
+/// own list style, the master's text styles, the presentation's defaults).
 pub fn bullet_words(p: &Para) -> String {
     let w = match &p.bullet {
         Bullet::None => return "no bullet".into(),
@@ -879,8 +881,10 @@ pub fn bullet_words(p: &Para) -> String {
     };
     if p.bullet_own {
         w
-    } else {
+    } else if p.bullet_from_placeholder {
         format!("{w} (layout)")
+    } else {
+        format!("{w} (inherited)")
     }
 }
 

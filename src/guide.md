@@ -64,9 +64,10 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
   timeline; deck_read {path, slides: "3"} (or "id:257") adds that slide's shapes
   back to front by #id, with their boxes, text and when each appears, each
   text's paragraphs with their look (¶2 "…" · bullet • (layout) · level 1 ·
-  18 pt · bold · accent1; "no bullet" when it has none), and on a Morph slide
-  which shapes pair with the slide before. deck_edit refuses a deck you have not
-  read.
+  18 pt · bold · accent1; "(inherited)" for a bullet from the master's text
+  styles or the shape's own list style; "no bullet" when it has none), and on a
+  Morph slide which shapes pair with the slide before. deck_edit refuses a deck
+  you have not read.
 - Change it with deck_edit {path, ops: [...]}. Each operation is one small change
   to the file itself; everything else in it stays byte for byte, so the person
   opens the same file in PowerPoint and goes on. The operations of one call land

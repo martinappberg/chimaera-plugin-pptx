@@ -120,6 +120,10 @@ pub struct Para {
     pub bullet: Bullet,
     /// The bullet is set on the paragraph itself (`a:pPr`), not inherited.
     pub bullet_own: bool,
+    /// An inherited bullet comes from the layout's or the master's
+    /// placeholder (not the shape's own list style, the master's text
+    /// styles or the presentation's defaults).
+    pub bullet_from_placeholder: bool,
     /// Its alignment as written (`l`, `ctr`, `r`, `just`, …), resolved;
     /// `l` when nothing says one.
     pub align: String,
@@ -2158,12 +2162,21 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
                     .collect();
                 let pp = own_pp.clone().under(&chain.pp);
                 let spacing = own_sp.under(&chain.sp);
+                // Where an inherited bullet comes from: the first list
+                // style of the chain's order that says one.
+                let says = |ls: Option<&ListStyle>| {
+                    ls.and_then(|l| l.get(&lvl))
+                        .is_some_and(|st| st.pp.bullet.is_some())
+                };
+                let bullet_from_placeholder =
+                    !says(Some(&s.lst)) && (says(lay.map(|l| &l.lst)) || says(mas.map(|m| &m.lst)));
                 paras.push(Para {
                     level: *level,
                     runs,
                     spacing,
                     bullet: pp.bullet.unwrap_or_default(),
                     bullet_own: own_pp.bullet.is_some(),
+                    bullet_from_placeholder,
                     align: pp.algn.unwrap_or_else(|| "l".into()),
                     own_indent: *own_indent,
                     own_look,
