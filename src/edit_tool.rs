@@ -507,7 +507,7 @@ impl edit::Files for HostFiles<'_> {
                     .iter()
                     .find(|e| e.name == name)
                     .map(|e| e.size)
-                    .ok_or_else(|| format!("{name} is not in the deck"))?;
+                    .ok_or_else(|| format!("{} is not in the deck", edit::q(name)))?;
                 if size > cap {
                     return Err(format!("{name} is over {}", mib(cap)));
                 }
@@ -807,7 +807,10 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
             },
         };
         let applied = {
-            let mut cx = edit::Cx::new(&mut pkg, &files, h.now_ms());
+            let from = h.now_ms();
+            let late = || h.now_ms().saturating_sub(from) > APPLY_BUDGET_MS;
+            let mut cx = edit::Cx::new(&mut pkg, &files, from);
+            cx.late = Some(&late);
             apply(&mut cx, &ops, changed.then_some((&seen.snap, &now)))
         };
         let applied = match applied {
@@ -927,7 +930,10 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                     }
                     Err(e) => {
                         told(h);
-                        return Answer::Error(format!("{block}Nothing was written. {e}"));
+                        return Answer::Error(format!(
+                            "{block}Nothing was written. {e}{}",
+                            copy_hint(&ops)
+                        ));
                     }
                     Ok(WriteOutcome::Written(_)) => unreachable!("handled above"),
                 }
@@ -1072,7 +1078,10 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
         from: parts,
     };
     let applied = {
-        let mut cx = edit::Cx::new(&mut pkg, &files, h.now_ms());
+        let from = h.now_ms();
+        let late = || h.now_ms().saturating_sub(from) > APPLY_BUDGET_MS;
+        let mut cx = edit::Cx::new(&mut pkg, &files, from);
+        cx.late = Some(&late);
         apply(&mut cx, ops, None)
     };
     let applied = match applied {
@@ -1688,7 +1697,10 @@ fn replay_one(
             },
         };
         let applied = {
-            let mut cx = edit::Cx::new(&mut pkg, &files, h.now_ms());
+            let from = h.now_ms();
+            let late = || h.now_ms().saturating_sub(from) > APPLY_BUDGET_MS;
+            let mut cx = edit::Cx::new(&mut pkg, &files, from);
+            cx.late = Some(&late);
             apply(&mut cx, &entry.ops, Some((base, &now)))
         };
         let applied = match applied {
@@ -2158,6 +2170,26 @@ set_timeline {slide, timeline, from?}: the slide's whole timeline in deck_read's
 pub const DESCRIPTION_MAX: usize = 2 << 10;
 /// A tool's input schema over this refuses the plugin (`TOOL_SCHEMA_MAX`).
 pub const SCHEMA_MAX: usize = 16 << 10;
+
+/// Guest time one call may spend applying operations, by the host clock:
+/// past it `apply` refuses the call in words (the component is stopped at
+/// 5 s, and reading the deck and checking the result take their share).
+pub const APPLY_BUDGET_MS: u64 = 2_500;
+
+/// What to do when the host refuses a write that copied a slide: the copy
+/// repeats the slide's relationships, and a host may refuse to ADD an
+/// external link other than a web link, a linked picture or film, or an
+/// action, even one the deck already has elsewhere.
+fn copy_hint(ops: &[Value]) -> &'static str {
+    let copies = ops
+        .iter()
+        .any(|o| matches!(o["op"].as_str(), Some("duplicate_slide" | "morph_from")));
+    if copies {
+        " If it refused something the copied slide holds (a mail or file link, a linked picture or film, an action button): make that copy in PowerPoint, or take the link off the slide first."
+    } else {
+        ""
+    }
+}
 
 /// `deck_edit`'s description: how it works, within what the host offers.
 /// Each operation's arguments (`OP_LINES`) ride in the `ops` parameter's

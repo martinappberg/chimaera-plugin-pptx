@@ -974,3 +974,28 @@ fn c15_a_large_slide_edited_64_and_64_times() {
         );
     }
 }
+
+#[test]
+fn a_call_out_of_time_is_refused_in_words_and_changes_nothing() {
+    let bytes = crate::edit::testkit::corpus("paragraphs");
+    let mut pkg = crate::edit::testkit::pkg_of(&bytes);
+    let calls = std::cell::Cell::new(0);
+    // In time for the first operation, late from the second on.
+    let late = || {
+        calls.set(calls.get() + 1);
+        calls.get() > 1
+    };
+    let ops = [
+        chimaera_plugin_api::serde_json::json!({"op": "hide_slide", "slide": 256}),
+        chimaera_plugin_api::serde_json::json!({"op": "hide_slide", "slide": 257}),
+    ];
+    let err = {
+        let mut cx = crate::edit::Cx::new(&mut pkg, &crate::edit::NoFiles, 7);
+        cx.late = Some(&late);
+        crate::edit::apply(&mut cx, &ops, None).unwrap_err()
+    };
+    assert!(
+        err.contains("ran out of time after 1 of 2 operations") && err.contains("send fewer"),
+        "{err}"
+    );
+}

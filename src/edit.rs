@@ -1173,6 +1173,10 @@ pub struct Cx<'a> {
     pub seed: u64,
     /// `made[i]`: what operation i+1 made.
     pub made: Vec<Option<Made>>,
+    /// Says when the call has used the time it may spend applying (the
+    /// component is stopped at 5 s): `apply` then refuses the call in
+    /// words instead of being cut off. None: no limit (tests).
+    pub late: Option<&'a dyn Fn() -> bool>,
     /// The model and the (`restores`, `pkg.gen`) it was built at.
     model: Option<((u64, u64), Deck)>,
     /// Bumped each time `apply` puts the package back after a failed
@@ -1188,6 +1192,7 @@ impl<'a> Cx<'a> {
             files,
             seed,
             made: Vec::new(),
+            late: None,
             model: None,
             restores: 0,
         }
@@ -1839,6 +1844,12 @@ pub fn apply(
             continue;
         }
         let run = op_fn(&name).ok_or_else(|| format!("operation {}: unknown", i + 1))?;
+        if cx.late.is_some_and(|late| late()) {
+            return Err(format!(
+                "the call ran out of time after {i} of {} operations (a very large slide takes long to change): send fewer operations in one call",
+                ops.len()
+            ));
+        }
         if let Some((seen, now)) = changed {
             let why = unseen(cx, op, seen).or_else(|| {
                 touches(cx, &name, op)
