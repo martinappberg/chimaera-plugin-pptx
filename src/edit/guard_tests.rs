@@ -155,12 +155,14 @@ fn a_timeline_with_a_transition_line_touches_the_transition() {
         &cx,
         "set_timeline",
         &json!({"slide": id, "timeline": "1 click: fade-in #2 0.5s"}),
+        &seen,
     );
     assert_eq!(t, vec![Touch::Effects(id)]);
     let t = touches(
         &cx,
         "set_timeline",
         &json!({"slide": id, "timeline": "  Transition: none\n1 click: fade-in #2 0.5s"}),
+        &seen,
     );
     assert_eq!(t, vec![Touch::Effects(id), Touch::Transition(id)]);
 }
@@ -1096,6 +1098,131 @@ fn an_append_stands_beside_a_persons_change_to_other_paragraphs() {
     let a = agent(
         &mut pkg,
         json!([{"op": "set_text", "shape": "256/3", "para": 1, "text": "x"}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(left(&a, 0).contains("its text changed"), "{}", left(&a, 0));
+}
+
+fn body_text(pkg: &Pkg) -> String {
+    let deck = pkg.deck().unwrap();
+    deck.slides[0].shape(3).unwrap().text()
+}
+
+const SECOND: &str = "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Second point</a:t></a:r></a:p>";
+
+#[test]
+fn an_insert_or_a_paragraph_set_by_number_is_checked_in_text_a_person_changed() {
+    let part = {
+        let pkg = pkg_of(&corpus("paragraphs"));
+        part_of(&pkg, 256)
+    };
+    // (a) The person merges ¶2 and ¶3: the agent's insert before ¶3 would
+    // land inside the merged paragraph's place.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    edit_part(
+        &mut pkg,
+        &part,
+        "Second point</a:t></a:r></a:p><a:p><a:r><a:rPr sz=\"2800\"/><a:t>Third point",
+        "Second point and third",
+    );
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 3, "insert": true, "text": "New"}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(left(&a, 0).contains("its text changed"), "{}", left(&a, 0));
+    assert_eq!(body_text(&pkg), "First point\nSecond point and third");
+    // (b) The person deletes ¶2: the agent's ¶3 is no longer one past the
+    // last, and is not appended beside the old third line.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    edit_part(&mut pkg, &part, SECOND, "");
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 3, "text": "New third"}]),
+        &seen,
+    )
+    .unwrap();
+    assert!(left(&a, 0).contains("its text changed"), "{}", left(&a, 0));
+    // With `from`, the paragraph count says it.
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 3, "text": "New third", "from": "Third point"}]),
+        &seen,
+    )
+    .unwrap();
+    assert_eq!(
+        left(&a, 0),
+        "slide 256 #3: it has 2 paragraphs now, you saw 3, so ¶3 is no paragraph to set: deck_read, then send it again"
+    );
+    assert_eq!(body_text(&pkg), "First point\nThird point");
+    // A `from` that names the paragraph there now still lands.
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 2, "text": "Last", "from": "Third point"}]),
+        &seen,
+    )
+    .unwrap();
+    ran(&a, 0);
+    assert_eq!(body_text(&pkg), "First point\nLast");
+}
+
+#[test]
+fn an_honest_append_lands_after_the_last_paragraph_now() {
+    let part = {
+        let pkg = pkg_of(&corpus("paragraphs"));
+        part_of(&pkg, 256)
+    };
+    // The person deleted ¶2: the agent's append after the third it saw
+    // still lands, at the end.
+    for op in [
+        json!({"op": "set_text", "shape": "256/3", "para": 4, "text": "Fourth"}),
+        json!({"op": "set_text", "shape": "256/3", "para": 4, "insert": true, "text": "Fourth"}),
+        json!({"op": "set_text", "shape": "256/3", "para": 4, "insert": true, "text": "Fourth", "from": "Third point"}),
+    ] {
+        let mut pkg = pkg_of(&corpus("paragraphs"));
+        let seen = snap(&pkg);
+        edit_part(&mut pkg, &part, SECOND, "");
+        let a = agent(&mut pkg, json!([op.clone()]), &seen).unwrap();
+        assert!(
+            ran(&a, 0).line.contains("¶3 appended (3 paragraphs now)"),
+            "{op}: {}",
+            ran(&a, 0).line
+        );
+        assert_eq!(body_text(&pkg), "First point\nThird point\nFourth", "{op}");
+    }
+    // The person added a paragraph at the end: the agent's append goes
+    // after it, not before it.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    edit_part(
+        &mut pkg,
+        &part,
+        "Third point</a:t></a:r></a:p>",
+        "Third point</a:t></a:r></a:p><a:p><a:r><a:rPr sz=\"2800\"/><a:t>Theirs</a:t></a:r></a:p>",
+    );
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 4, "insert": true, "text": "Mine"}]),
+        &seen,
+    )
+    .unwrap();
+    ran(&a, 0);
+    assert_eq!(
+        body_text(&pkg),
+        "First point\nSecond point\nThird point\nTheirs\nMine"
+    );
+    // A snapshot that counts no paragraphs (an older build's): no append,
+    // the text must be as seen.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = as_old(&snap(&pkg));
+    edit_part(&mut pkg, &part, SECOND, "");
+    let a = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": 4, "insert": true, "text": "x"}]),
         &seen,
     )
     .unwrap();

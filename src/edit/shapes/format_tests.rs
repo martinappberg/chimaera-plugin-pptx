@@ -442,6 +442,24 @@ fn format_text_refuses_what_it_cannot_do() {
             json!({"op": "format_text", "shape": "256/3", "paras": "3-1", "bold": true}),
             "paras:",
         ),
+        // 2^32 + 1 (¶1 on a 32-bit target, were it cast): refused the same
+        // on every target, as a number, a text, a range or in a list.
+        (
+            json!({"op": "format_text", "shape": "256/3", "paras": 4_294_967_297u64, "bold": true}),
+            "paras: ¶4294967297 is past any paragraph (at most 10000)",
+        ),
+        (
+            json!({"op": "format_text", "shape": "256/3", "paras": "4294967297", "bold": true}),
+            "paras: ¶4294967297 is past any paragraph (at most 10000)",
+        ),
+        (
+            json!({"op": "format_text", "shape": "256/3", "paras": "1-4294967297", "bold": true}),
+            "paras: ¶4294967297 is past any paragraph (at most 10000)",
+        ),
+        (
+            json!({"op": "format_text", "shape": "256/3", "paras": [1, 4_294_967_297u64], "bold": true}),
+            "paras: ¶4294967297 is past any paragraph (at most 10000)",
+        ),
         (
             json!({"op": "format_text", "shape": "256/3", "text": "x", "align": "center"}),
             "the whole paragraph's",
@@ -619,8 +637,13 @@ fn insert_and_append_leave_the_other_paragraphs_byte_for_byte() {
         "{}",
         d.line
     );
-    // Paragraphs 1-3 are animated one per click: no effect points at ¶4.
-    assert!(d.notes.is_empty(), "{:?}", d.notes);
+    // Paragraphs 1-3 are animated one per click: no effect plays ¶4, and
+    // the note says how to build it like ¶3.
+    assert_eq!(
+        d.notes,
+        vec!["slide 256 #3 \"Body\" is built paragraph by paragraph, and the new ¶4 is in no effect of the build: it shows from the start. Add it to the build with add_effect {\"slide\": 256, \"effect\": \"click: fade-in #3 ¶4 0.5s\"}"]
+    );
+    assert_eq!(d.timelines, vec![256]);
     let d = ok(
         &mut pkg,
         json!({"op": "set_text", "shape": "256/3", "para": 2, "insert": true, "text": "New A\nNew B", "from": "Second point"}),

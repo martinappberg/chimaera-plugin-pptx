@@ -1382,9 +1382,14 @@ pub fn box_arg(a: &Value, key: &str) -> Result<pptx::Rect, Fail> {
 enum Touch {
     /// The shape's text.
     Text(ShapeRef),
-    /// Paragraphs added to the shape's text: only that the shape is still
-    /// there (a person's change to its other paragraphs stands beside them).
+    /// Paragraphs added after the last one the agent saw: only that the
+    /// shape is still there (a person's change to its other paragraphs
+    /// stands beside them; `apply` puts them after the last one now).
     Append(ShapeRef),
+    /// A paragraph written where the operation's `from` says: only that
+    /// the shape is still there (the operation checks `from` against the
+    /// paragraph there now).
+    From(ShapeRef),
     /// Its box.
     Box(ShapeRef),
     /// Its name.
@@ -1467,7 +1472,7 @@ pub const OPS: &[&str] = &[
     "set_timeline",
 ];
 
-fn touches(cx: &Cx, name: &str, a: &Value) -> Vec<Touch> {
+fn touches(cx: &Cx, name: &str, a: &Value, seen: &Snapshot) -> Vec<Touch> {
     let slide = |k: &str| cx.slide_arg(a, k).ok();
     let shape = || cx.shape_arg(a, "shape").ok();
     let one = |t: Option<Touch>| t.into_iter().collect();
@@ -1475,17 +1480,20 @@ fn touches(cx: &Cx, name: &str, a: &Value) -> Vec<Touch> {
         "delete_slide" => one(slide("slide").map(Touch::Slide)),
         "hide_slide" => one(slide("slide").map(Touch::Hidden)),
         "set_notes" => one(slide("slide").map(Touch::Notes)),
+        // Paragraph numbers are the agent's look's: only an append after
+        // the last paragraph it saw stands beside a person's change. Any
+        // other `para` lands by number, so the text must be as seen, unless
+        // `from` names what is there now.
         "set_text" => {
             let Some(r) = shape() else {
                 return Vec::new();
             };
-            let appends = a["insert"] == Value::Bool(true)
-                || (a["cell"].is_null()
-                    && a["para"].as_u64().is_some_and(|n| {
-                        shapes::para_count(cx, &r).is_some_and(|c| c > 0 && n as usize == c + 1)
-                    }));
-            vec![if appends {
+            vec![if a["para"].is_null() {
+                Touch::Text(r)
+            } else if appends_seen(seen, &r, a) {
                 Touch::Append(r)
+            } else if !a["from"].is_null() {
+                Touch::From(r)
             } else {
                 Touch::Text(r)
             }]
@@ -1560,6 +1568,77 @@ fn group_kids(cx: &Cx, r: &ShapeRef) -> Vec<u32> {
         .filter(|x| x.range != g.range)
         .map(|x| x.id)
         .collect()
+}
+
+/// How many paragraphs the agent saw in the text `set_text` names (None:
+/// not known: a table cell, a snapshot of an older build, or more than its
+/// paragraph hashes count exactly).
+fn seen_paras(seen: &Snapshot, r: &ShapeRef, a: &Value) -> Option<usize> {
+    if !a["cell"].is_null() {
+        return None;
+    }
+    find_shape(seen, r)?
+        .para_hashes
+        .as_ref()
+        .map(Vec::len)
+        .filter(|n| *n < snapshot::PARA_HASHES_MAX)
+}
+
+/// `set_text`'s `para` is one past the last paragraph the agent saw (with
+/// `insert`, or after at least one paragraph): an append.
+fn appends_seen(seen: &Snapshot, r: &ShapeRef, a: &Value) -> bool {
+    let (Some(n), Some(c)) = (a["para"].as_u64(), seen_paras(seen, r, a)) else {
+        return false;
+    };
+    let insert = a["insert"] == Value::Bool(true);
+    usize::try_from(n).is_ok_and(|n| n == c + 1 && (insert || c > 0))
+}
+
+/// A `set_text` with `para` against a file that changed since the look,
+/// as it runs on the file now: an append after the last paragraph the
+/// agent saw goes after the last one now (`Ok(Some)`: the operation to
+/// run instead); `para` one past the last one now, meant to replace a
+/// paragraph the agent saw, is left out (`Err`: why). `Ok(None)`: run it
+/// as it is.
+fn set_text_now(cx: &Cx, a: &Value, seen: &Snapshot) -> Result<Option<Value>, String> {
+    let (Ok(r), Some(n), true) = (
+        cx.shape_arg(a, "shape"),
+        a["para"].as_u64(),
+        a["cell"].is_null(),
+    ) else {
+        return Ok(None);
+    };
+    let Some(now) = shapes::para_count(cx, &r) else {
+        return Ok(None);
+    };
+    let insert = a["insert"] == Value::Bool(true);
+    let end = now + 1;
+    if appends_seen(seen, &r, a) {
+        if usize::try_from(n).is_ok_and(|n| n == end) && insert {
+            return Ok(None);
+        }
+        let mut v = a.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("para".into(), Value::from(end as u64));
+            o.insert("insert".into(), Value::Bool(true));
+        }
+        return Ok(Some(v));
+    }
+    let saw = seen_paras(seen, &r, a);
+    let one_past = usize::try_from(n).is_ok_and(|n| n == end) && now > 0 && !insert;
+    // Without `from` the text was checked as seen: the counts agree unless
+    // the snapshot says otherwise.
+    if one_past && (!a["from"].is_null() || saw.is_some_and(|m| m != now)) {
+        let s = |k: usize| if k == 1 { "" } else { "s" };
+        return Err(format!(
+            "slide {} #{}: it has {now} paragraph{} now{}, so ¶{n} is no paragraph to set: deck_read, then send it again",
+            r.slide,
+            r.id,
+            s(now),
+            saw.map(|m| format!(", you saw {m}")).unwrap_or_default()
+        ));
+    }
+    Ok(None)
 }
 
 /// A raw argument that names something an earlier operation of this call
@@ -1701,7 +1780,7 @@ fn conflict(seen: &Snapshot, now: &Snapshot, t: &Touch) -> Option<String> {
                 None
             }
         }),
-        Touch::Append(r) => shape(r, &|_, _| None),
+        Touch::Append(r) | Touch::From(r) => shape(r, &|_, _| None),
         Touch::Box(r) => shape(r, &|a, b| {
             (a.rect != b.rect || ShapeSnap::rotated(a, b)).then(|| {
                 format!(
@@ -1879,18 +1958,31 @@ pub fn apply(
                 ops.len()
             ));
         }
+        let mut now_op = None;
         if let Some((seen, now)) = changed {
             let why = unseen(cx, op, seen).or_else(|| {
-                touches(cx, &name, op)
+                touches(cx, &name, op, seen)
                     .iter()
                     .find_map(|t| conflict(seen, now, t))
             });
+            let why = match (why, name.as_str()) {
+                (Some(why), _) => Some(why),
+                (None, "set_text") => match set_text_now(cx, op, seen) {
+                    Ok(v) => {
+                        now_op = v;
+                        None
+                    }
+                    Err(why) => Some(why),
+                },
+                _ => None,
+            };
             if let Some(why) = why {
                 cx.made.push(None);
                 out.ends.push((name, End::Left(why)));
                 continue;
             }
         }
+        let op = now_op.as_ref().unwrap_or(op);
         // An operation that fails leaves the package as it was: kept only
         // when the call goes on after a failure (otherwise any failure
         // refuses the whole call, and nothing of it is written).

@@ -159,7 +159,14 @@ fn set_text_on_an_animated_body_with_fewer_and_more_paragraphs() {
     )
     .unwrap();
     assert_eq!(d.line, "slide 256 #3 \"Body\": text set, 5 paragraphs");
-    assert!(d.notes.is_empty());
+    // The build plays ¶1-3 one by one: ¶4-5 are in none of its effects.
+    assert_eq!(d.notes.len(), 1, "{:?}", d.notes);
+    assert!(
+        d.notes[0].contains("the new ¶4-5 are in no effect of the build"),
+        "{:?}",
+        d.notes
+    );
+    assert_eq!(d.timelines, vec![256]);
     let s = shape(&pkg.deck().unwrap(), 256, 3).unwrap();
     assert_eq!(s.text(), "A\nB\nC\nD\nE");
     assert_eq!(
@@ -345,6 +352,207 @@ fn set_text_gives_a_placeholder_without_text_a_body() {
     .unwrap();
     assert!(xml(&pkg, 257).contains("<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Back</a:t></a:r></a:p></p:txBody></p:sp>"));
     assert_eq!(shape(&pkg.deck().unwrap(), 257, 2).unwrap().text(), "Back");
+}
+
+/// A hyperlink on the runs of 256/3's ¶2 and ¶3 (`paragraphs`), and its
+/// relationship.
+fn linked_paras(pkg: &mut Pkg) {
+    let part = part_of(pkg, 256);
+    let mut x = xml(pkg, 256);
+    for p in ["Second point", "Third point"] {
+        x = x.replacen(
+            &format!("<a:rPr sz=\"2800\"/><a:t>{p}"),
+            &format!("<a:rPr sz=\"2800\"><a:hlinkClick r:id=\"rId9\"/><a:hlinkMouseOver r:id=\"rId9\"/></a:rPr><a:t>{p}"),
+            1,
+        );
+    }
+    pkg.set(&part, x.into_bytes()).unwrap();
+    let rels = "ppt/slides/_rels/slide1.xml.rels";
+    let r = pkg.text(rels).unwrap().replacen(
+        "</Relationships>",
+        "<Relationship Id=\"rId9\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com/\" TargetMode=\"External\"/></Relationships>",
+        1,
+    );
+    pkg.set(rels, r.into_bytes()).unwrap();
+}
+
+#[test]
+fn a_new_paragraph_takes_its_neighbours_look_but_not_its_link() {
+    let link = "<a:hlinkClick r:id=\"rId9\"/>";
+    for op in [
+        json!({"op": "set_text", "shape": "256/3", "para": 4, "text": "Next"}),
+        json!({"op": "set_text", "shape": "256/3", "para": 4, "insert": true, "text": "Next\nLast"}),
+        json!({"op": "set_text", "shape": "256/3", "para": 3, "insert": true, "text": "Next"}),
+        json!({"op": "set_text", "shape": "256/3", "text": "One\nTwo\nThree\nNext"}),
+    ] {
+        let mut pkg = pkg_of(&corpus("paragraphs"));
+        linked_paras(&mut pkg);
+        let keeps = op["para"].is_number();
+        run(&mut pkg, &op).unwrap();
+        let x = xml(&pkg, 256);
+        // The paragraphs that had the link keep it (a whole-shape set_text
+        // rewrites ¶2 and ¶3 from themselves); a new one, written from a
+        // linked one, has none, its size kept.
+        assert_eq!(x.matches(link).count(), 2, "{op}: {x}");
+        assert_eq!(x.matches("hlinkMouseOver").count(), 2, "{op}: {x}");
+        assert!(
+            x.contains("<a:rPr sz=\"2800\"></a:rPr><a:t>Next</a:t>"),
+            "{op}: {x}"
+        );
+        let s = shape(&pkg.deck().unwrap(), 256, 3).unwrap();
+        assert!(s.paras.iter().all(|p| p.runs[0].size == 28.0));
+        if keeps {
+            assert!(s.text().contains("Third point"), "{op}");
+        }
+    }
+}
+
+#[test]
+fn a_paragraph_number_past_any_paragraph_is_refused_the_same_on_every_target() {
+    // 2^32 + 1: ¶1 on a 32-bit target, were it cast.
+    let big = 4_294_967_297u64;
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    for op in [
+        json!({"op": "set_text", "shape": "256/3", "para": big, "text": "x"}),
+        json!({"op": "set_text", "shape": "256/3", "para": big, "insert": true, "text": "x"}),
+        json!({"op": "set_text", "shape": "256/3", "para": big, "text": "x", "from": "First point"}),
+    ] {
+        let b = bad(&mut pkg, op);
+        assert!(b.contains("at most 10000"), "{b}");
+    }
+    let mut pkg = pkg_of(&corpus("objects"));
+    for cell in [json!([big, 1]), json!([1, big])] {
+        bad(
+            &mut pkg,
+            json!({"op": "set_text", "shape": "256/3", "cell": cell, "text": "x"}),
+        );
+    }
+    // Through `apply`, a refusal of the whole call (with a look or not).
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = crate::snapshot::Snapshot::of(&pkg.deck().unwrap(), "s");
+    let ops = [json!({"op": "set_text", "shape": "256/3", "para": big, "text": "x"})];
+    for look in [false, true] {
+        let mut cx = Cx::new(&mut pkg, &NoFiles, 7);
+        let e = crate::edit::apply(&mut cx, &ops, look.then_some((&seen, &seen))).unwrap_err();
+        assert!(e.contains("at most 10000"), "{e}");
+    }
+}
+
+/// 256/2's text replaced by one empty paragraph, as an empty placeholder
+/// holds it.
+fn emptied_title(pkg: &mut Pkg) {
+    let part = part_of(pkg, 256);
+    let x = xml(pkg, 256).replacen(
+        "<a:p><a:r><a:rPr sz=\"2800\"/><a:t>Builds by paragraph</a:t></a:r></a:p>",
+        "<a:p><a:endParaRPr sz=\"2800\" dirty=\"0\"/></a:p>",
+        1,
+    );
+    pkg.set(&part, x.into_bytes()).unwrap();
+}
+
+#[test]
+fn text_added_to_a_single_empty_paragraph_replaces_it() {
+    for (op, line) in [
+        (
+            json!({"op": "set_text", "shape": "256/2", "para": 2, "text": "Hello"}),
+            "slide 256 #2 \"Title\": ¶1 appended (1 paragraph now)",
+        ),
+        (
+            json!({"op": "set_text", "shape": "256/2", "para": 1, "insert": true, "text": "Hello"}),
+            "slide 256 #2 \"Title\": ¶1 appended (1 paragraph now)",
+        ),
+        (
+            json!({"op": "set_text", "shape": "256/2", "para": 2, "insert": true, "text": ["Hello", {"text": "World", "bold": true}]}),
+            "slide 256 #2 \"Title\": ¶1-2 appended (2 paragraphs now)",
+        ),
+    ] {
+        let mut pkg = pkg_of(&corpus("paragraphs"));
+        emptied_title(&mut pkg);
+        let d = run(&mut pkg, &op).unwrap();
+        assert!(d.line.starts_with(line), "{op}: {}", d.line);
+        let s = shape(&pkg.deck().unwrap(), 256, 2).unwrap();
+        let want = if op["text"].is_array() {
+            "Hello\nWorld"
+        } else {
+            "Hello"
+        };
+        assert_eq!(s.text(), want, "{op}");
+        // The empty paragraph's size is the new text's.
+        assert!(s.paras.iter().all(|p| p.runs[0].size == 28.0), "{op}");
+        if op["text"].is_array() {
+            assert!(s.paras[1].runs[0].bold && !s.paras[0].runs[0].bold);
+        }
+    }
+    // A paragraph that is not empty stays beside what is added.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    run(
+        &mut pkg,
+        &json!({"op": "set_text", "shape": "256/2", "para": 2, "text": "Hello"}),
+    )
+    .unwrap();
+    assert_eq!(
+        shape(&pkg.deck().unwrap(), 256, 2).unwrap().text(),
+        "Builds by paragraph\nHello"
+    );
+}
+
+#[test]
+fn an_append_to_a_shape_built_by_paragraph_says_how_to_build_it() {
+    for op in [
+        json!({"op": "set_text", "shape": "256/3", "para": 4, "text": "Fourth point"}),
+        json!({"op": "set_text", "shape": "256/3", "para": 4, "insert": true, "text": "Fourth point"}),
+    ] {
+        let mut pkg = pkg_of(&corpus("paragraphs"));
+        let d = run(&mut pkg, &op).unwrap();
+        assert_eq!(d.timelines, vec![256], "{op}");
+        assert_eq!(d.notes.len(), 1, "{:?}", d.notes);
+        let note = &d.notes[0];
+        assert!(
+            note.starts_with("slide 256 #3 \"Body\" is built paragraph by paragraph, and the new ¶4 is in no effect of the build: it shows from the start. Add it to the build with add_effect {\"slide\": 256, \"effect\": \""),
+            "{note}"
+        );
+        // The add_effect it gives runs and builds ¶4 like ¶3.
+        let call = note.split_once("add_effect ").unwrap().1;
+        let mut add: Value = chimaera_plugin_api::serde_json::from_str(call).unwrap();
+        assert!(add["effect"].as_str().unwrap().contains("#3 ¶4"), "{note}");
+        add["op"] = json!("add_effect");
+        let mut cx = Cx::new(&mut pkg, &NoFiles, 7);
+        crate::edit::apply(&mut cx, &[add], None).unwrap();
+        let tl = &pkg
+            .deck()
+            .unwrap()
+            .slides
+            .iter()
+            .find(|s| s.id == 256)
+            .unwrap()
+            .timeline
+            .clone();
+        let fourth = tl
+            .effects()
+            .filter(|(_, e)| e.target == Some(crate::timing::Target::Paras("3".into(), 3, 3)));
+        assert_eq!(fourth.count(), 1);
+    }
+    // An insert in the middle says what moved instead; a shape not built
+    // by paragraph gets no note.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let d = run(
+        &mut pkg,
+        &json!({"op": "set_text", "shape": "256/3", "para": 2, "insert": true, "text": "x"}),
+    )
+    .unwrap();
+    assert!(
+        d.notes
+            .iter()
+            .all(|n| !n.contains("no effect of the build")),
+        "{:?}",
+        d.notes
+    );
+    let d = run(
+        &mut pkg,
+        &json!({"op": "set_text", "shape": "256/2", "para": 2, "text": "x"}),
+    )
+    .unwrap();
+    assert!(d.notes.is_empty(), "{:?}", d.notes);
 }
 
 // ---- set_box ----

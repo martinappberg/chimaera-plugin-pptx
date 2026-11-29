@@ -450,19 +450,29 @@ fn paras_bad() -> Fail {
 /// One entry of `paras` (1-based numbers added to `out`).
 fn paras_one(v: &Value, out: &mut Vec<usize>) -> Result<(), Fail> {
     let (lo, hi) = match v.as_u64() {
-        Some(n) => (n as usize, n as usize),
+        Some(n) => (n, n),
         None => {
             let s = v.as_str().ok_or_else(paras_bad)?.trim();
             let (lo, hi) = s.split_once('-').unwrap_or((s, s));
             let num = |t: &str| {
                 t.trim()
                     .trim_start_matches('¶')
-                    .parse::<usize>()
+                    .parse::<u64>()
                     .map_err(|_| paras_bad())
             };
             (num(lo)?, num(hi)?)
         }
     };
+    // Past the most paragraphs a text edited here has: the same refusal on
+    // every target (a 32-bit one can't hold some of these numbers).
+    let max = super::text::PARA_NUM_MAX;
+    let num = |n: u64| {
+        usize::try_from(n)
+            .ok()
+            .filter(|n| *n <= max)
+            .ok_or_else(|| Fail::Bad(format!("paras: ¶{n} is past any paragraph (at most {max})")))
+    };
+    let (lo, hi) = (num(lo)?, num(hi)?);
     if lo == 0 || hi < lo || hi - lo >= PARAS_ARG_MAX || out.len() + (hi - lo) >= PARAS_ARG_MAX {
         return Err(paras_bad());
     }
