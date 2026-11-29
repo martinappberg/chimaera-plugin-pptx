@@ -2409,8 +2409,22 @@ fn mail_hint(ops: &[Value], refusal: &str) -> String {
         matches!(o["op"].as_str(), Some("format_text" | "set_link"))
             && edit::link::want(&o["link"]).is_ok_and(|w| w.is_mail())
     });
+    // The older host's own words for a new mail hyperlink: "a link to
+    // mailto:… (hyperlink relationship in …" (seen live on chimaera
+    // 80bd51ea), the target quoted or not. A newer host adds what a mail
+    // link may hold; its refusal of a mail address used as a picture,
+    // media or data source is about something else.
     let low = refusal.to_ascii_lowercase();
-    if mails && low.contains("mailto:") && !low.contains("a mail link may hold") {
+    let old_refusal = ["a link to mailto:", "a link to \"mailto:"]
+        .iter()
+        .any(|w| low.contains(w))
+        && low.contains("hyperlink")
+        && low.contains("relationship in");
+    if mails
+        && old_refusal
+        && !low.contains("a mail link may hold")
+        && !low.contains("used as a picture, media or data source")
+    {
         let stop = if refusal.trim_end().ends_with('.') {
             ""
         } else {
@@ -3698,6 +3712,12 @@ mod tests {
             "{h}"
         );
         assert_eq!(mail_hint(&mail, new), "");
+        // Seen live on chimaera 80bd51ea: the target unquoted.
+        let live = "seminar.pptx: the write adds active content Office could run or open: a link to mailto:a.researcher@example.org?subject=Flowering%20seminar (hyperlink relationship in ppt/slides/_rels/slide1.xml.rels). A write may change any text, …; nothing was written";
+        assert!(mail_hint(&mail, live).starts_with(". This Chimaera"));
+        // A 0.79 host's refusal of a mail address used as a picture source.
+        let source = "deck.pptx: the write adds active content Office could run or open: a mail address used as a picture, media or data source (mailto:a@example.org in ppt/slides/slide1.xml). A write may change …; nothing was written";
+        assert_eq!(mail_hint(&mail, source), "");
         assert_eq!(mail_hint(&web, old), "");
         assert_eq!(mail_hint(&mail, "a link to \"file:///x\""), "");
         assert!(!copy_hint(&[json!({"op": "duplicate_slide", "slide": 1})]).contains("mail"));
