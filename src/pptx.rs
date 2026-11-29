@@ -1741,16 +1741,25 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             .is_some_and(|e| e.size > timing::PART_MAX as u64);
         let Some(layout_part) = rel_of_kind(&srels, "slideLayout") else {
             let mut s = unread("it has no layout");
-            // Morph reads the slide's shapes all the same (R34).
-            s.morph = if too_large {
-                timing::morph::Shapes::refused("part-too-large")
+            // Morph reads the slide's shapes all the same (R34), and skips
+            // it when it is hidden.
+            s.morph = timing::morph::Shapes::refused(if too_large {
+                "part-too-large"
             } else {
-                zip.read_text(src, slide_part)
-                    .map_or(timing::morph::Shapes::refused("unreadable"), |t| {
-                        timing::morph::Shapes::of_text(&t, &raw_rels(zip, src, slide_part))
-                    })
-            };
+                "unreadable"
+            });
+            if !too_large {
+                if let Ok(t) = zip.read_text(src, slide_part) {
+                    if let Ok(doc) = Document::parse(&t) {
+                        let root = doc.root_element();
+                        s.hidden = matches!(root.attribute("show"), Some("0" | "false"));
+                        s.morph =
+                            timing::morph::Shapes::of(root, &t, &raw_rels(zip, src, slide_part));
+                    }
+                }
+            }
             deck.slides.push(s);
+            release_morph(&mut deck.slides);
             continue;
         };
         if too_large {
@@ -1758,6 +1767,7 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             s.timeline.skipped = Some("part-too-large");
             s.morph = timing::morph::Shapes::refused("part-too-large");
             deck.slides.push(s);
+            release_morph(&mut deck.slides);
             continue;
         }
         if !layouts.contains_key(&layout_part) {
@@ -2079,8 +2089,70 @@ pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
             states_cache: std::sync::OnceLock::new(),
             morph,
         });
+        release_morph(&mut deck.slides);
+    }
+    // The last slide shown is no slide's "shown before" past the end.
+    if let Some(j) = deck.slides.iter().rposition(|s| !s.hidden) {
+        if !morph_needed(&deck.slides, j) {
+            if let Some(s) = deck.slides.get_mut(j) {
+                s.morph = timing::morph::Shapes::default();
+            }
+        }
     }
     Ok(deck)
+}
+
+fn is_morph(s: &Slide) -> bool {
+    s.timeline
+        .transition
+        .as_ref()
+        .is_some_and(|t| t.kind == "morph")
+}
+
+/// Whether slide `j`'s Morph shapes are read (R34): its transition is
+/// Morph, or it is shown and a Morph slide follows before the next slide
+/// shown (that one included).
+fn morph_needed(slides: &[Slide], j: usize) -> bool {
+    let Some(s) = slides.get(j) else {
+        return false;
+    };
+    if is_morph(s) {
+        return true;
+    }
+    if s.hidden {
+        return false;
+    }
+    for t in slides.iter().skip(j + 1) {
+        if is_morph(t) {
+            return true;
+        }
+        if !t.hidden {
+            break;
+        }
+    }
+    false
+}
+
+/// Called as each slide is read: keeps Morph's shapes (up to 500 a slide)
+/// only where a Morph compares them, so a deck holds them for its Morph
+/// slides, the slides shown before those, and the last slide shown.
+fn release_morph(slides: &mut [Slide]) {
+    let Some(i) = slides.len().checked_sub(1) else {
+        return;
+    };
+    let drop = match slides.get(i) {
+        Some(s) if s.hidden => Some(i),
+        // A slide shown: the slide shown before it is no later slide's.
+        Some(_) => slides
+            .get(..i)
+            .and_then(|b| b.iter().rposition(|s| !s.hidden)),
+        None => None,
+    };
+    if let Some(j) = drop.filter(|&j| !morph_needed(slides, j)) {
+        if let Some(s) = slides.get_mut(j) {
+            s.morph = timing::morph::Shapes::default();
+        }
+    }
 }
 
 /// The speaker notes: the notes slide's body placeholder, paragraph by

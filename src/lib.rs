@@ -464,4 +464,57 @@ mod fixture_tests {
         );
         assert!(f[0].fix.contains("\"!!p1\""), "{}", f[0].fix);
     }
+
+    /// A hidden slide read without a layout is still hidden: Morph skips
+    /// it for the slide shown before (R34).
+    #[test]
+    fn a_hidden_slide_without_a_layout_is_not_the_slide_shown_before() {
+        let d = edited(
+            "morph-pairs",
+            &[(
+                "ppt/slides/_rels/slide14.xml.rels",
+                "/slideLayout\" Target=\"../slideLayouts/slideLayout7.xml\"",
+                "/notesSlide\" Target=\"../notesSlides/none.xml\"",
+            )],
+        );
+        let s14 = &d.slides[13];
+        assert_eq!(s14.unread.as_deref(), Some("it has no layout"));
+        assert!(s14.hidden);
+        let before = d.shown_before(&d.slides[14]).unwrap();
+        assert_eq!(before.part, "ppt/slides/slide13.xml");
+    }
+
+    /// Morph's shapes are kept only where a Morph compares them: on Morph
+    /// slides and the slides shown before them.
+    #[test]
+    fn morph_shapes_are_kept_only_where_a_morph_reads_them() {
+        let d = {
+            let bytes = std::fs::read(format!(
+                "{}/tests/fixtures/timing/decks/morph-pairs.pptx",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
+            let z = zip::Zip::open(&bytes).unwrap();
+            pptx::read(&z, &bytes).unwrap()
+        };
+        let kept: Vec<usize> = d
+            .slides
+            .iter()
+            .filter(|s| !s.morph.shapes.is_empty())
+            .map(|s| s.n)
+            .collect();
+        // Slide 14 is hidden and no Morph's: its shape is not kept; slide
+        // 13 is, for slide 15 (Morph) across it.
+        assert_eq!(kept, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15]);
+        for name in ["triggers", "transitions", "paths"] {
+            let bytes = std::fs::read(format!(
+                "{}/tests/fixtures/timing/decks/{name}.pptx",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
+            let z = zip::Zip::open(&bytes).unwrap();
+            let d = pptx::read(&z, &bytes).unwrap();
+            assert!(d.slides.iter().all(|s| s.morph.shapes.is_empty()), "{name}");
+        }
+    }
 }
