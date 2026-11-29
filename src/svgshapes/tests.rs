@@ -383,6 +383,54 @@ fn a_large_figure_is_summed_up_in_the_reading_and_opens_on_request() {
     assert!(whole.contains("Added after the figure"));
 }
 
+/// A large figure summed up and a text's paragraph lines on one slide: both
+/// are read, each within its own bound.
+#[test]
+fn a_summed_up_figure_and_paragraph_lines_are_read_together() {
+    let mut body = String::new();
+    for i in 0..40 {
+        body.push_str(&format!(
+            "<circle cx=\"{}\" cy=\"10\" r=\"2\" fill=\"#336699\"/>",
+            5 + i * 3
+        ));
+    }
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 130 20"><title>Dots</title>{body}</svg>"#
+    );
+    let original = corpus("objects");
+    let mut pkg = pkg_of(&original);
+    let (slide, _) = first_slide(&pkg);
+    let f = files().with("figs/dots.svg", svg.as_bytes());
+    let a = run(
+        &mut pkg,
+        &f,
+        json!([
+            {"op": "add_picture", "slide": slide, "file": "figs/dots.svg", "as": "shapes", "box": {"x": 1, "y": 1, "w": 6, "h": 1}},
+            {"op": "add_text", "slide": slide, "text": "Dots\nMore dots\nThe most dots", "bullets": "•", "box": {"x": 1, "y": 3, "w": 6, "h": 2}}
+        ]),
+    )
+    .unwrap();
+    let Some(edit::Made::Shape { id, .. }) = done(&a, 0).made else {
+        panic!("made a shape")
+    };
+    let deck = pkg.deck().unwrap();
+    let s = deck.slides.iter().find(|s| s.id == slide).unwrap();
+    let text = crate::read::inventory(s).join("\n");
+    assert!(
+        text.contains(&format!(
+            "#{id} holds 40 objects; its first 24 direct ones are listed."
+        )),
+        "{text}"
+    );
+    for (n, words) in [(1, "Dots"), (2, "More dots"), (3, "The most dots")] {
+        assert!(
+            text.contains(&format!("¶{n} \"{words}\" · bullet •")),
+            "¶{n}: {text}"
+        );
+    }
+    assert!(!text.contains("more shapes"), "{text}");
+}
+
 /// A large group inside a large group: asking for the inner one lists it,
 /// and the outer one around it, whole.
 #[test]
