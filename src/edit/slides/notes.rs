@@ -73,6 +73,76 @@ pub fn set(cx: &mut Cx, slide: &SlideAt, paras: &Paras) -> Result<NotesDone, Fai
     })
 }
 
+/// `paras` (one line, `line`) added after the notes that are there, as
+/// paragraphs of their own, unless a paragraph already holds `line`: false
+/// then. What is there stays byte for byte: read from the part itself, not
+/// from the deck model, whose notes are a capped, flattened excerpt. Notes
+/// with no text (or no notes slide) are set as `set` does.
+pub fn append(cx: &mut Cx, slide: &SlideAt, paras: &Paras, line: &str) -> Result<bool, Fail> {
+    if let Some(part) = notes_of(cx.pkg, &slide.part)? {
+        let xml = cx.pkg.text(&part)?.to_string();
+        let shapes = shapes_at(&part, &xml)?;
+        let body = shapes.iter().find(|s| {
+            s.elem == "sp"
+                && s.group.is_none()
+                && matches!(&s.ph, Some((Some(t), _)) if t == "body")
+        });
+        let at = match body {
+            Some(body) => {
+                let doc = parse(&part, &xml)?;
+                let a = prefix(doc.root_element(), NS_A);
+                let last = doc
+                    .descendants()
+                    .find(|n| n.range() == body.range)
+                    .and_then(|sp| sp.children().find(|c| c.has_tag_name((NS_P, "txBody"))))
+                    .and_then(|tx| {
+                        let texts: Vec<String> = tx
+                            .children()
+                            .filter(|c| c.has_tag_name((NS_A, "p")))
+                            .map(|p| {
+                                p.descendants()
+                                    .filter(|n| n.has_tag_name((NS_A, "t")))
+                                    .filter_map(|n| n.text())
+                                    .collect()
+                            })
+                            .collect();
+                        let end = tx
+                            .children()
+                            .rfind(|c| c.has_tag_name((NS_A, "p")))
+                            .map(|p| p.range().end);
+                        Some((texts, end?))
+                    });
+                match last {
+                    Some((texts, _)) if texts.iter().any(|t| t.contains(line)) => return Ok(false),
+                    // Notes with text, in a part whose DrawingML prefix is
+                    // known: one paragraph more, after the last.
+                    Some((texts, end))
+                        if !a.is_empty() && texts.iter().any(|t| !t.trim().is_empty()) =>
+                    {
+                        Some((end, a))
+                    }
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        if let Some((end, a)) = at {
+            let lang = super::lang(cx.pkg);
+            let mut more = paras.xml(lang.as_deref());
+            if a != "a:" {
+                more = more
+                    .replace("<a:", &format!("<{a}"))
+                    .replace("</a:", &format!("</{a}"));
+            }
+            let new = splice(&xml, vec![Splice::insert(end, more)])?;
+            cx.pkg.set(&part, new.into_bytes())?;
+            return Ok(true);
+        }
+    }
+    set(cx, slide, paras)?;
+    Ok(true)
+}
+
 /// The notes text body's paragraphs replaced; a notes slide without a body
 /// placeholder gets one, cloned from its master.
 fn replace_body(cx: &mut Cx, part: &str, xml: &str, paras: &str) -> Result<String, Fail> {

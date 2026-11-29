@@ -1007,12 +1007,27 @@ pub fn para_lines(s: &Shape, room: &mut usize) -> Vec<String> {
     out
 }
 
+/// Objects of one group listed before the rest are summed up.
+pub const GROUP_SHOWN: usize = 24;
+
 /// One line per shape, back to front; group children indented under it.
 pub fn inventory(slide: &Slide) -> Vec<String> {
+    inventory_of(slide, None)
+}
+
+/// As `inventory`, with the group `open` (a shape id) listed whole. A
+/// group of more than `GROUP_SHOWN` objects (an SVG placed as shapes) is
+/// otherwise listed by what it directly holds, with a count, so one large
+/// figure does not push the slide's other shapes off the list.
+pub fn inventory_of(slide: &Slide, open: Option<u32>) -> Vec<String> {
     let labels = labels(slide);
-    let mut out = Vec::new();
+    // Paragraph lines left on this slide (`para_lines`).
     let mut room = SLIDE_PARA_LINES_MAX;
-    for (i, s) in slide.shapes.iter().enumerate().take(SHAPES_MAX) {
+    // A shape's line, and the lines of its paragraphs under it.
+    let mut line = |i: usize| -> (String, Vec<String>) {
+        let Some(s) = slide.shapes.get(i) else {
+            return (String::new(), Vec::new());
+        };
         let mut l = format!(
             "{}{} {}",
             "  ".repeat(s.depth.min(8) as usize + 1),
@@ -1041,6 +1056,9 @@ pub fn inventory(slide: &Slide) -> Vec<String> {
                 l.push_str(&format!(" · {}", bullet_words(p)));
             }
         }
+        if let Some(icon) = &s.icon {
+            l.push_str(&format!(" icon:{icon}"));
+        }
         let mut ev = events(&slide.timeline, s.id);
         if let Some(m) = path_note(slide, s.id) {
             if !ev.is_empty() {
@@ -1058,14 +1076,71 @@ pub fn inventory(slide: &Slide) -> Vec<String> {
             l.push_str(" — ");
             l.push_str(&excerpt(&ev, 300));
         }
+        (l, paras)
+    };
+    // The index after a group's last descendant.
+    let end_of = |i: usize| -> usize {
+        let d = slide.shapes.get(i).map_or(0, |s| s.depth);
+        (i + 1..slide.shapes.len())
+            .find(|j| slide.shapes.get(*j).is_some_and(|s| s.depth <= d))
+            .unwrap_or(slide.shapes.len())
+    };
+    // The group asked for is listed whole, and so is every group around it
+    // (or a large group inside a large group could never be reached).
+    let opened = open.and_then(|id| {
+        slide
+            .shapes
+            .iter()
+            .position(|s| s.elem == "grpSp" && s.id == id)
+    });
+    let mut out = Vec::new();
+    let mut listed = 0usize;
+    // Shape lines written: paragraph lines have their own bound (`room`).
+    let mut shape_lines = 0usize;
+    let mut i = 0usize;
+    while shape_lines < SHAPES_MAX {
+        let Some(s) = slide.shapes.get(i) else {
+            break;
+        };
+        let (l, paras) = line(i);
         out.push(l);
         out.extend(paras);
+        shape_lines += 1;
+        listed += 1;
+        let end = if s.elem == "grpSp" { end_of(i) } else { i + 1 };
+        let inside = end - i - 1;
+        let is_open = opened.is_some_and(|o| i <= o && o < end);
+        if inside > GROUP_SHOWN && !is_open {
+            let indent = "  ".repeat(s.depth.min(8) as usize + 2);
+            let mut shown = 0usize;
+            let mut j = i + 1;
+            while let Some(c) = slide.shapes.get(j).filter(|_| j < end) {
+                let c_end = if c.elem == "grpSp" { end_of(j) } else { j + 1 };
+                if shown < GROUP_SHOWN {
+                    let (mut l, paras) = line(j);
+                    if c_end - j > 1 {
+                        l.push_str(&format!(" ({} objects inside)", c_end - j - 1));
+                    }
+                    out.push(l);
+                    out.extend(paras);
+                    shape_lines += 1;
+                    shown += 1;
+                }
+                j = c_end;
+            }
+            out.push(format!(
+                "{indent}… #{} holds {inside} objects; its first {shown} direct ones are listed. Add \"group\": {} to list them all.",
+                s.id, s.id
+            ));
+            shape_lines += 1;
+            listed += inside;
+            i = end;
+            continue;
+        }
+        i += 1;
     }
-    if slide.shapes.len() > SHAPES_MAX {
-        out.push(format!(
-            "  and {} more shapes",
-            slide.shapes.len() - SHAPES_MAX
-        ));
+    if listed < slide.shapes.len() {
+        out.push(format!("  and {} more shapes", slide.shapes.len() - listed));
     }
     if slide.unlisted > 0 {
         out.push(format!(
@@ -1276,6 +1351,11 @@ fn is_morph(slide: &Slide) -> bool {
 
 /// The full block of one slide: overview, shapes, Morph pairs.
 pub fn full(deck: &Deck, slide: &Slide) -> Vec<String> {
+    full_of(deck, slide, None)
+}
+
+/// As `full`, with the group `open` listed whole.
+pub fn full_of(deck: &Deck, slide: &Slide, open: Option<u32>) -> Vec<String> {
     let mut out = overview(slide);
     let rep = repeated(slide);
     out.push(
@@ -1287,7 +1367,7 @@ pub fn full(deck: &Deck, slide: &Slide) -> Vec<String> {
             rep.iter().take(20).map(u32::to_string).collect::<Vec<_>>().join(", ")
         ));
     }
-    out.extend(inventory(slide));
+    out.extend(inventory_of(slide, open));
     if is_morph(slide) {
         if let Some(prev) = deck.shown_before(slide) {
             out.extend(morph_lines(prev, slide));
@@ -1305,6 +1385,19 @@ pub fn answer(
     slides: Option<&str>,
     from: Option<usize>,
     budget: usize,
+) -> Result<String, String> {
+    answer_of(path, deck, slides, from, budget, None)
+}
+
+/// As `answer`, with the group `open` (a shape id on a chosen slide)
+/// listed whole.
+pub fn answer_of(
+    path: &str,
+    deck: &Deck,
+    slides: Option<&str>,
+    from: Option<usize>,
+    budget: usize,
+    open: Option<u32>,
 ) -> Result<String, String> {
     let n = deck.slides.len();
     let chosen = match slides.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1342,7 +1435,7 @@ pub fn answer(
             continue;
         };
         let lines = if chosen.is_some() && i < FULL_MAX {
-            full(deck, slide)
+            full_of(deck, slide, open)
         } else {
             overview(slide)
         };

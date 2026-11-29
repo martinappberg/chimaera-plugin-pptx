@@ -24,11 +24,12 @@ from typing import Mapping
 
 # Objects on one slide past which native shapes are refused. On the test set (docs/svg-to-shapes.md) icons make
 # 1 to 11 objects, flat schematics 37 to 82, plots 72 to 128, a shaded illustration about 200, and two files are
-# over 1,000. PowerPoint opens and exports those too, so the cap is about what stays pleasant to select, edit
-# and animate, and about an agent's shape list staying readable. Nothing lies between 223 and 1,123, so 400 is
-# the plan's figure, a choice inside that gap and not a measured limit: measure it (300, 500 and 800 shapes:
-# select, move, animate in real PowerPoint) when the insert tool exists.
-SHAPE_CAP = 400
+# over 1,000. Measured in PowerPoint for Mac on 2026-11-28 with figures of 100 to 1,200 objects (svg/powerpoint_check.py
+# timing): a deck opens in about a second at every size, moving or animating the whole group takes the same quarter
+# second, and ungrouping, recolouring or moving each shape costs about 10 ms a shape up to 800 objects and more per
+# shape at 1,200. So 800: the largest size measured before each shape starts to cost more. deck_read sums up a large
+# group, so the figure does not push a slide's other shapes off an agent's list.
+SHAPE_CAP = 800
 
 # Approximations that do NOT change what a person sees: only the phase of a dash pattern. Every other `approx`
 # key stops native shapes, including one this file has never heard of: a converter that learns a new

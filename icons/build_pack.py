@@ -675,6 +675,7 @@ def build(r: dict, source: Path, out_dir: Path) -> dict:
         "candidates": len(candidates),
         "overrides": override_report,
         "directives": getattr(rd, "directives", {"extends": 0, "group": 0}),
+        "tags_file": getattr(rd, "tags_report", None),
         "warnings": pack.warnings,
         "recipe": r,
     }
@@ -804,23 +805,17 @@ def write_zip(out: Path, files: dict[str, tuple[bytes, int]]) -> None:
 
 
 def toml_block(rep: dict) -> str:
-    """The [[tools]] entry the planned host addition would take: a data-only
-    download, no programs, one platform-independent artifact. Today's host
-    refuses it (programs required, one artifact per platform); see docs/icon-packs.md."""
+    """The `[[tools.packs]]` entry for plugin.toml: one pack of the plugin's
+    data tool `icons` (plugin API 0.6), pinned by sha256 and size. See
+    docs/icon-packs.md, "How a pack reaches the plugin"."""
     r = rep["recipe"]
     url = f"{RELEASES}/icons-{r['set']}-{r['version']}/pptx-icons-{r['set']}-{r['version']}.zip"
     lines = [
-        "# Proposed shape for the host's planned data-only tools; today's host does not accept it.",
-        "[[tools]]",
-        f'id = "icons-{r["set"]}"',
-        f'name = "{r["name"] if "icon" in r["name"].lower() else r["name"] + " icons"}"',
+        "# One pack of the data tool `icons` in plugin.toml (plugin API 0.6).",
+        "[[tools.packs]]",
+        f'id = "{r["set"]}"',
+        f'name = "{r["name"]}"',
         f'version = "{r["version"]}"',
-    ]
-    if r.get("home"):
-        lines.append(f'home = "{r["home"]}"')
-    lines += [
-        "",
-        "[[tools.artifacts]]",
         'platform = "any"',
         f'url = "{url}"',
         f'sha256 = "{rep["sha256"]}"',
@@ -882,6 +877,9 @@ def print_report(rep: dict) -> None:
             print(f"override {o['licence']}: {o['icons']} icons by author")
         for alias, ids in o["shared_aliases"].items():
             print(f"  alias {alias} is shared by {len(ids)} icons, all take {o['licence']}: {', '.join(ids)}")
+    t = rep.get("tags_file")
+    if t:
+        print(f"tags     {t['file']}: {t['tagged']} icons tagged, {t['categorised']} with categories, {t['untagged']} by name only")
     d = rep["directives"]
     if d["extends"] or d["group"]:
         print(f"resolved {d['extends']} $extends and {d['group']} $group directives")

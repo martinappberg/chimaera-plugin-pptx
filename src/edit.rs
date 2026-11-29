@@ -409,6 +409,16 @@ pub trait Files {
     fn part(&self, name: &str, _cap: u64) -> Result<Vec<u8>, String> {
         Err(format!("{}: this part can't be read here", q(name)))
     }
+    /// One icon of an installed icon pack (`icons::icon_file`), or why
+    /// there is none, in a sentence for the agent.
+    fn icon(
+        &self,
+        _set: &str,
+        _id: &str,
+        _style: Option<&str>,
+    ) -> Result<crate::icons::IconFile, String> {
+        Err("icon packs can't be read here".into())
+    }
 }
 
 /// No files: for operations that read none.
@@ -1505,6 +1515,7 @@ fn op_fn(name: &str) -> Option<Run> {
         "add_text" => shapes::add_text,
         "add_table" => shapes::add_table,
         "add_picture" => crate::picture::add_picture,
+        "add_icon" => crate::icons::add_icon,
         "replace_picture" => crate::picture::replace_picture,
         "set_transition" => set_transition,
         "add_effect" => add_effect,
@@ -1540,6 +1551,7 @@ pub const OPS: &[&str] = &[
     "add_text",
     "add_table",
     "add_picture",
+    "add_icon",
     "replace_picture",
     "set_transition",
     "morph_from",
@@ -1616,7 +1628,22 @@ pub const OP_KEYS: &[(&str, &[&[&str]])] = &[
     // `name` names the new picture (beside `placeholder` it is no check).
     (
         "add_picture",
-        &[&["slide", "file", "box", "placeholder", "fit", "name", "alt"]],
+        &[&[
+            "slide",
+            "file",
+            "box",
+            "placeholder",
+            "fit",
+            "name",
+            "alt",
+            "as",
+            "color",
+        ]],
+    ),
+    // `name` names the new icon.
+    (
+        "add_icon",
+        &[&["slide", "icon", "box", "color", "style", "name"]],
     ),
     ("replace_picture", &[SHAPE_KEYS, &["file"]]),
     ("set_transition", &[&["slide", "transition", "from"]]),

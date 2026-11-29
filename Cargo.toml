@@ -11,14 +11,25 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-# The chimaera:plugin WIT world (API 0.5: package reads and writes, holds) and its Rust bindings, from the
+# The chimaera:plugin WIT world (API 0.6: data packs a plugin only reads; 0.5: package reads and writes,
+# holds) and its Rust bindings, from the
 # daemon's repository, pinned to a commit so a release is reproducible.
-chimaera-plugin-api = { git = "https://github.com/martinappberg/chimaera.git", rev = "eae1583b9d56e5730fe67d2dbe87049cd8d6e576" }
+chimaera-plugin-api = { git = "https://github.com/martinappberg/chimaera.git", rev = "f798a2ad9504e90d7f15f625e7c073e66cf56956" }
 # PDF → pixels inside the component: LibreOffice is the only program it runs.
+# An SVG as native shapes (add_picture `as: "shapes"`, add_icon) and icon
+# thumbnails: the converter the harness measures (crates/svgshape).
+deck-svgshape = { path = "crates/svgshape", features = ["raster"] }
+# Icon packs: reading one, the offline search, credit lines, the contact sheet (crates/icons).
+deck-icons = { path = "crates/icons" }
 hayro = "0.9.0"
 png = "0.18"
 roxmltree = "0.20"
 miniz_oxide = "0.8"
+
+# One lock file and one target folder for the plugin and the two libraries it
+# is built from; `cargo build` here still builds the plugin alone.
+[workspace]
+members = ["crates/svgshape", "crates/icons"]
 
 [features]
 # A probe build for the colour vectors inside the WebAssembly component:

@@ -810,7 +810,7 @@ pub fn cover(aspect: f64, b: Rect) -> Crop {
 }
 
 /// `x,y w×hin`, as deck_read prints a box.
-fn box_text(r: Rect) -> String {
+pub(crate) fn box_text(r: Rect) -> String {
     format!(
         "{},{} {}×{}in",
         inches(r.x),
@@ -878,11 +878,11 @@ fn orientation_note(p: &Pic) -> Option<String> {
 
 /// Prefixes for the elements written into a part: `p:`, `a:`, `r:`, and
 /// the declarations an undeclared one needs on the written element.
-struct Pfx {
-    p: String,
-    a: String,
-    r: String,
-    decl: String,
+pub(crate) struct Pfx {
+    pub(crate) p: String,
+    pub(crate) a: String,
+    pub(crate) r: String,
+    pub(crate) decl: String,
 }
 
 fn pfx_of(n: Node, ns: &str, want: &str, decl: &mut String) -> String {
@@ -899,7 +899,7 @@ fn pfx_of(n: Node, ns: &str, want: &str, decl: &mut String) -> String {
 }
 
 impl Pfx {
-    fn at(n: Node) -> Pfx {
+    pub(crate) fn at(n: Node) -> Pfx {
         let mut decl = String::new();
         let p = pfx_of(n, NS_P, "p", &mut decl);
         let a = pfx_of(n, NS_A, "a", &mut decl);
@@ -1004,7 +1004,7 @@ fn media_part(
 
 /// `ppt/media/imageN.<ext>` with the first N no media part has under any
 /// extension, as PowerPoint numbers them (`image1.png`, `image2.svg`).
-fn free_media(pkg: &edit::Pkg, ext: &str) -> String {
+pub(crate) fn free_media(pkg: &edit::Pkg, ext: &str) -> String {
     // Parts removed in this edit keep their numbers: the host takes a
     // name once per write.
     let used: std::collections::BTreeSet<String> = pkg
@@ -1024,7 +1024,7 @@ fn free_media(pkg: &edit::Pkg, ext: &str) -> String {
 }
 
 /// The slide's image relationship to `to`: the one it has, else a new one.
-fn image_rel(pkg: &mut edit::Pkg, slide: &str, to: &str) -> Result<String, Fail> {
+pub(crate) fn image_rel(pkg: &mut edit::Pkg, slide: &str, to: &str) -> Result<String, Fail> {
     let kind = format!("{REL_BASE}image");
     let have = edit::rels(pkg, slide).map_err(Fail::Bad)?;
     if let Some(r) = have
@@ -1066,7 +1066,7 @@ fn svg_ext(x: &Pfx, svg_rid: &str) -> String {
     )
 }
 
-fn blip_fill(x: &Pfx, rid: &str, svg: Option<&str>, crop: Crop) -> String {
+pub(crate) fn blip_fill(x: &Pfx, rid: &str, svg: Option<&str>, crop: Crop) -> String {
     let a = &x.a;
     let blip = match svg {
         Some(s) => format!(
@@ -1084,7 +1084,7 @@ fn blip_fill(x: &Pfx, rid: &str, svg: Option<&str>, crop: Crop) -> String {
     )
 }
 
-fn xfrm(a: &str, r: Rect) -> String {
+pub(crate) fn xfrm(a: &str, r: Rect) -> String {
     format!(
         "<{a}xfrm><{a}off x=\"{}\" y=\"{}\"/><{a}ext cx=\"{}\" cy=\"{}\"/></{a}xfrm>",
         r.x, r.y, r.w, r.h
@@ -1092,7 +1092,7 @@ fn xfrm(a: &str, r: Rect) -> String {
 }
 
 /// A slide's part, XML and the `p:spTree` start, checked to have a tree.
-fn tree_end(part: &str, xml: &str) -> Result<usize, Fail> {
+pub(crate) fn tree_end(part: &str, xml: &str) -> Result<usize, Fail> {
     let doc = edit::parse(part, xml).map_err(Fail::Bad)?;
     let tree = edit::sp_tree(&doc)
         .ok_or_else(|| Fail::Bad(format!("{} has no shape tree", edit::q(part))))?;
@@ -1176,7 +1176,96 @@ fn holder(
     Ok(Holder { at: s, rect })
 }
 
-/// `add_picture {slide, file, box | placeholder, fit?, name?, alt?}`.
+/// `add_picture {…, as: "shapes"}`: the SVG converted to native shapes in
+/// `box`. `Ok(Err(note))` when the rule keeps it a picture (nothing is
+/// changed): the note says why, and the caller places the picture.
+fn as_shapes(
+    cx: &mut Cx,
+    a: &Value,
+    file: &str,
+    fit: Fit,
+    name: Option<&str>,
+    alt: Option<&str>,
+) -> Result<Result<Done, String>, Fail> {
+    use crate::svgshapes;
+    if ext_of(file) != "svg" {
+        return Err(Fail::Bad(format!(
+            "`as: \"shapes\"` is for an SVG file: {} is not one (leave out `as` for a PNG or JPEG)",
+            label(file)
+        )));
+    }
+    if a["box"].is_null() || !a["placeholder"].is_null() {
+        return Err(Fail::Bad(
+            "`as: \"shapes\"` needs `box` ({\"x\": 1, \"y\": 1.5, \"w\": 6, \"h\": 3} in inches): a placeholder holds one picture, not a group of shapes".into(),
+        ));
+    }
+    if fit == Fit::Cover {
+        return Err(Fail::Bad(
+            "`as: \"shapes\"` fits the whole figure inside `box` (contain): leave out `fit`, or place it as a picture to crop it".into(),
+        ));
+    }
+    let slide = cx.slide_arg(a, "slide")?;
+    let frame = edit::box_arg(a, "box")?;
+    let tint = svgshapes::tint_arg(a)?;
+    let (at, _) = cx.slide_xml(slide)?;
+    if let Some(why) = svgshapes::too_large(cx.files, file) {
+        return Ok(Err(format!("kept as a picture, not shapes: {why}")));
+    }
+    let svg = svgshapes::read_svg(cx.files, file)?;
+    let placed = match svgshapes::place(cx, &at.part, &svg, frame, name, tint.as_ref())? {
+        Ok(p) => p,
+        Err(choice) => {
+            return Ok(Err(format!(
+                "kept as a picture, not shapes: {}",
+                svgshapes::why(&choice)
+            )))
+        }
+    };
+    if let Some(alt) = alt {
+        set_descr(cx, &at.part, placed.id, alt)?;
+    }
+    let mut notes: Vec<String> = svgshapes::parts_note(slide, &placed.parts)
+        .into_iter()
+        .collect();
+    if tint.is_some() && placed.tinted.is_none() {
+        notes.push(
+            "`color` was not used: the SVG has colours of its own and no currentColor".into(),
+        );
+    }
+    Ok(Ok(Done {
+        line: format!(
+            "slide {slide} #{} {}: SVG added as native shapes at {} ({}) from {}",
+            placed.id,
+            label(&placed.name),
+            box_text(placed.placed),
+            svgshapes::why(&placed.choice),
+            label(file)
+        ),
+        made: Some(Made::Shape {
+            slide,
+            id: placed.id,
+        }),
+        notes,
+        ..Done::default()
+    }))
+}
+
+/// Alt text on the object with this id.
+pub(crate) fn set_descr(cx: &mut Cx, part: &str, id: u32, alt: &str) -> Result<(), Fail> {
+    let xml = cx.pkg.text(part).map_err(Fail::Bad)?.to_string();
+    let new = {
+        let doc = edit::parse(part, &xml).map_err(Fail::Bad)?;
+        let want = id.to_string();
+        let c = doc
+            .descendants()
+            .find(|n| n.has_tag_name((NS_P, "cNvPr")) && n.attribute("id") == Some(want.as_str()))
+            .ok_or_else(|| Fail::Bad(format!("#{id} is not on the slide")))?;
+        edit::splice(&xml, vec![edit::set_attr(&xml, c, "descr", alt)]).map_err(Fail::Bad)?
+    };
+    cx.pkg.set(part, new.into_bytes()).map_err(Fail::Bad)
+}
+
+/// `add_picture {slide, file, box | placeholder, fit?, name?, alt?, as?, color?}`.
 pub fn add_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     let file = file_arg(a)?;
     let fit = fit_arg(a)?;
@@ -1184,6 +1273,22 @@ pub fn add_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     let alt = opt_text(a, "alt", ALT_MAX)?;
     let has_box = !a["box"].is_null();
     let has_ph = !a["placeholder"].is_null();
+    // `as: "shapes"`: the SVG as native shapes when nothing visible is
+    // lost; else it goes on as the picture it would have been, with why.
+    let mut kept_as_picture = None;
+    match a["as"].as_str() {
+        None if a["as"].is_null() => {}
+        Some("picture") => {}
+        Some("shapes") => match as_shapes(cx, a, &file, fit, name.as_deref(), alt.as_deref())? {
+            Ok(done) => return Ok(done),
+            Err(why) => kept_as_picture = Some(why),
+        },
+        _ => {
+            return Err(Fail::Bad(
+                "`as` is \"shapes\" (an SVG as native PowerPoint shapes: editable, recolourable, its parts animate) or \"picture\" (the default)".into(),
+            ))
+        }
+    }
     if has_box == has_ph {
         return Err(Fail::Bad(
             "give `box` ({\"x\": 1, \"y\": 1.5, \"w\": 6, \"h\": 3} in inches) or `placeholder` (an empty picture or content placeholder, \"257/4\"), one of them".into(),
@@ -1328,10 +1433,14 @@ pub fn add_picture(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
         (None, Fit::Contain) => "picture added",
         (None, Fit::Cover) => "picture added, cropped to fill",
     };
-    let notes = [soft_note(&pic, placed), orientation_note(&pic)]
-        .into_iter()
-        .flatten()
-        .collect();
+    let notes = [
+        kept_as_picture,
+        soft_note(&pic, placed),
+        orientation_note(&pic),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     Ok(Done {
         line: format!(
             "slide {slide} #{id} {}: {how} at {}, {} from {}",

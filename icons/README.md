@@ -4,12 +4,13 @@ Groundwork for inserting icons into decks: the pack format, the built packs and 
 
 | Path | What |
 |---|---|
-| `build_pack.py` | Builds a pack from a set recipe and an upstream source; prints its sha256, size, counts, exclusions, stripping and refusals, and the proposed `[[tools]]` block |
+| `build_pack.py` | Builds a pack from a set recipe and an upstream source; prints its sha256, size, counts, exclusions, stripping and refusals, and the `[[tools.packs]]` entry for `plugin.toml` |
 | `readers.py` | One reader per upstream layout: `sidecar` (Lucide), `bioicons`, `catalog` (Health Icons, Tabler), `reactome`, `phosphor`, `styled` (Material Symbols) |
 | `pack.py` | The format: safe archive and folder reading, the SVG check and stripping, the pack validator (`python icons/pack.py PACK`) |
 | `search.py` | `search(index, query, limit=20, licences=None)`, and a CLI with `--bench` |
 | `synonyms.json` | The shared query-synonym table (61 entries) |
 | `sets/<set>.json` | Set recipes: the upstream pin, layout, styles, exclusions, licences and overrides |
+| `sets/material-symbols-tags.json` | Material Symbols' tags and categories by icon name, reduced from Google Fonts' icon metadata by `sets/make_material_tags.py`; pinned by sha256 in the recipe |
 | `sets/licences/` | The licence texts the packs ship (sha256 pinned in each recipe) |
 | `tests/` | `unittest` tests; `search_vectors.json` for the Rust port; `fixture/`, 25 small icons drawn for the tests in two styles (CC0, made-up metadata); `test_readers.py` builds a tiny hand-made archive in each set's layout |
 
@@ -66,6 +67,17 @@ cut -f1 ../wanted.tsv | git -c fetch.negotiationAlgorithm=noop fetch -q --no-tag
 cd - && python -I icons/build_pack.py icons/sets/material-symbols.json --source $D/material/files --out $O
 ```
 
+The build reads Material Symbols' tags from `icons/sets/material-symbols-tags.json`, which the recipe pins by sha256; rebuilding the pack needs nothing else. To refresh the tags, fetch Google Fonts' icon metadata (the URL google/material-design-icons' own `update/update_symbols.py` reads) into a new folder, reduce it, and put the new file's sha256 into the recipe's `layout.tags` and a new `version` (the pack's bytes change):
+
+```sh
+mkdir $D/material-tags && curl -fL --proto '=https' -o $D/material-tags/metadata.txt 'https://fonts.google.com/metadata/icons?incomplete=1&key=material_symbols'
+python -I icons/sets/make_material_tags.py $D/material-tags/metadata.txt --source $D/material/files \
+  --url 'https://fonts.google.com/metadata/icons?incomplete=1&key=material_symbols' --fetched 2026-11-29T02:07:17Z
+shasum -a 256 icons/sets/material-symbols-tags.json
+```
+
+The endpoint has no pinned version: today's bytes differ from any earlier fetch, so the file's header records the URL, the time, the sha256 and size of what was fetched, and the licence reading. The script keeps, for each icon the pack ships, the Material Symbols entry's tags and categories, or the classic Material Icons entry's tags when the name has no Symbols entry, reduced to the words search can use.
+
 The folder's pin can be checked with standard tools, which list the same lines the builder hashes (every file but `.git`, in byte order of the path): `(cd $D/material/files && find . -type f -not -path './.git/*' | sed 's|^./||' | LC_ALL=C sort | xargs shasum -a 256) | shasum -a 256` must print the recipe's `sha256`.
 
 Validate and search any pack:
@@ -93,7 +105,7 @@ A recipe (`sets/<set>.json`) pins everything a build reads:
 | `home`, `source` | The set's site; optional icon URL template with `{id}` or `{p}` (the upstream path) |
 | `built` | The build date written into `pack.json` (never the clock, so builds repeat) |
 | `upstream` | `version`, `url`, `sha256`, `size`, `format` (`zip`, `tar`, `tar.gz`, `tar.xz`, or `dir` for a checked-out folder pinned by its manifest) |
-| `layout` | `reader` (default `sidecar`), `root` (the archive's top folder), `base` (cut from the path the index stores), and the reader's own keys (see `readers.py`) |
+| `layout` | `reader` (default `sidecar`), `root` (the archive's top folder), `base` (cut from the path the index stores), and the reader's own keys (see `readers.py`; `styled` takes `tags`: `{file, sha256}`, a tags file beside the recipe) |
 | `styles` | For a set with styles: the style names, default first |
 | `exclude` | Rules, each with a `reason` and one of `groups`, `name_prefix`, `name_contains` (case-insensitive), `names`, `path_suffixes`; each must match something |
 | `strip` | Run `clean_svg`: remove editor and metadata data, resolve plain DTD text entities, before the SVG check |

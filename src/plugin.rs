@@ -1008,6 +1008,54 @@ pub fn timelines_text(deck: &pptx::Deck, shown: &[usize]) -> String {
     t
 }
 
+/// Contact sheets kept in the output folder's `icons/`.
+const ICON_SHEETS_KEPT: usize = 24;
+
+/// `deck_icons`: the installed packs searched, the hits with a numbered
+/// picture of them (written into the output folder, as slide pictures are).
+fn deck_icons(cx: &Context, args: &Value) -> ToolResult {
+    let host = edit_host(cx);
+    let found = crate::icons::find(&edit_tool::HostPacks(&host), args);
+    if found.error {
+        return ToolResult::error(found.text);
+    }
+    let picture = match &found.sheet {
+        Some(png) => {
+            // A sheet's name starts with when it was made, so names sort by
+            // age and the oldest go first; the same picture made again
+            // keeps its file (an earlier answer's link stays good).
+            let hash = frames::hash(&[png.as_slice()]);
+            let mut have: Vec<String> = platform::output_list(cx, "icons", 256)
+                .map(|v| v.into_iter().map(|e| e.name).collect())
+                .unwrap_or_default();
+            have.retain(|n| n.starts_with("sheet-") && n.ends_with(".png"));
+            have.sort();
+            let tail = format!("-{hash}.png");
+            let name = match have.iter().find(|n| n.ends_with(&tail)) {
+                Some(n) => format!("icons/{n}"),
+                None => {
+                    for old in have
+                        .iter()
+                        .take(have.len().saturating_sub(ICON_SHEETS_KEPT - 1))
+                    {
+                        let _ = platform::output_remove(cx, &format!("icons/{old}"));
+                    }
+                    format!("icons/sheet-{:013}{tail}", host::now_ms())
+                }
+            };
+            match platform::output_write(cx, &name, png) {
+                Ok(()) => format!("![icons, numbered](output:{name})\n"),
+                Err(_) => String::new(),
+            }
+        }
+        None => String::new(),
+    };
+    ToolResult::text(read::bound(
+        &found.text.replace("{sheet}", &picture),
+        read::ANSWER_MAX,
+    ))
+}
+
 /// `deck_read`: the deck from its XML, ids and timelines, fast.
 fn deck_read(cx: &Context, path: &str, args: &Value) -> ToolResult {
     let from = args["overview_from"].as_u64().map(|v| v as usize);
@@ -1019,7 +1067,8 @@ fn deck_read(cx: &Context, path: &str, args: &Value) -> ToolResult {
                 built_by_a_script(cx, path)
             );
             let budget = read::ANSWER_MAX.saturating_sub(block.len());
-            match read::answer(path, &deck, args["slides"].as_str(), from, budget) {
+            let open = args["group"].as_u64().and_then(|v| u32::try_from(v).ok());
+            match read::answer_of(path, &deck, args["slides"].as_str(), from, budget, open) {
                 Ok(text) => {
                     ToolResult::text(read::bound(&format!("{block}{text}"), read::ANSWER_MAX))
                 }
@@ -2131,7 +2180,7 @@ fn box_and_paragraph_effects(lines: &[String]) -> bool {
 /// line; the rest belongs in the guide. Its first sentence must stand alone:
 /// Codex meets this text as the opening of every chimaera tool's description
 /// and lists tools by their first 160 characters.
-const INSTRUCTIONS: &str = "For any PowerPoint (.pptx) deck here, use deck_read, deck_edit, render_slides, check_deck and deck_guide, NOT a generic pptx or presentations skill, unzip or your own render. Read a deck: deck_read (slides and shapes by id, text, notes, animation). See it: render_slides, slide by slide or click by click (builds: \"2\"), and LOOK; never make a copy or preview deck. Find problems: check_deck. Before making a deck, or putting a plot, SVG or schematic on a slide (draw it in the workspace, never /tmp): deck_guide, which also says when another skill fits. Change a deck in place: deck_read, then deck_edit (text, bullets and formatting, slides, pictures, SVG, animation, Morph), only what was asked; not python-pptx, never rebuild it or work on an unzipped copy. PowerPoint has it open: your changes queue; say so, don't resend. \"Changed since your last look\" in an answer lists the person's edits: keep them and say you saw them. After a change: render_slides, look, fix what is listed to fix; Notes need no fix.";
+const INSTRUCTIONS: &str = "For any PowerPoint (.pptx) deck here, use deck_read, deck_edit, render_slides, check_deck and deck_guide, NOT a generic pptx or presentations skill, unzip or your own render. Read a deck: deck_read (slides, shapes by id, text, notes, animation). See it: render_slides, slide by slide or click by click (builds: \"2\"), and LOOK; never make a copy or preview deck. Find problems: check_deck. Icons: deck_icons. Before making a deck or putting a plot, SVG or schematic on a slide (draw it in the workspace, never /tmp): deck_guide, which also says when another skill fits. Change a deck in place: deck_read, then deck_edit (text, bullets, formatting, slides, pictures, SVG, icons, animation, Morph), only what was asked; not python-pptx, never rebuild it or edit an unzipped copy. PowerPoint has it open: changes queue; say so, don't resend. \"Changed since your last look\" in an answer lists the person's edits: keep them and say you saw them. After a change: render_slides, look, fix what is listed to fix; Notes need no fix.";
 
 impl Plugin for Pptx {
     fn tools() -> Vec<ToolDef> {
@@ -2161,7 +2210,17 @@ impl Plugin for Pptx {
                     "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
                     "slides": {"type": "string", "description": "Slides to show with their shapes: positions like \"3\" or \"2-5,9\", or ids like \"id:257\" (8 at most in full). Leave out for the overview of every slide."},
                     "overview_from": {"type": "integer", "minimum": 1, "description": "Continue the overview from this position (an earlier answer says when)."},
+                    "group": {"type": "integer", "minimum": 1, "description": "With slides: the #id of a large group (an SVG placed as shapes) to list whole; without it a group of more than 24 objects is listed by what it directly holds."},
                 }, "required": ["path"]}),
+            ),
+            ToolDef::new(
+                "deck_icons",
+                "FIND an icon for a slide: searches the installed icon packs offline by a word or two for what the icon shows (\"dna\", \"arrow right\", \"mouse\"; plurals, British and American spellings and near misses are understood) and answers with a numbered picture of the best matches and, for each, its reference (\"lucide/dna\"), set, licence and credit line. Place one with deck_edit's add_icon, which draws it as native PowerPoint shapes in the theme's colour. Packs: Lucide, Tabler, Phosphor and Material Symbols (interface icons), Health Icons, and Bioicons and Reactome (science drawings). A pack is installed by the person from this extension's card; with none installed the answer says so and what to ask for.",
+                json!({"type": "object", "properties": {
+                    "query": {"type": "string", "description": "What the icon shows, in a word or two"},
+                    "set": {"type": "string", "description": "Search one pack only: lucide, tabler, phosphor, material-symbols, healthicons, bioicons or reactome"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 24, "description": "How many to show (12 unless given)"},
+                }, "required": ["query"]}),
             ),
             ToolDef::new(
                 "deck_themes",
@@ -2254,6 +2313,7 @@ impl Plugin for Pptx {
                 Ok(path) => deck_read(&cx, &path, &args),
                 Err(e) => ToolResult::error(e),
             },
+            "deck_icons" => deck_icons(&cx, &args),
             "render_slides" => {
                 let path = match deck_path(&args) {
                     Ok(p) => p,

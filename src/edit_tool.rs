@@ -80,6 +80,27 @@ pub trait Host {
     /// A picture job a queued replay waits for, remembered for this deck:
     /// when it ends, what waits is replayed.
     fn remember_job(&self, job: &str, path: &str);
+    /// The icon packs as the host reports them (`tool-state` of the data
+    /// tool); null where there are none.
+    fn pack_state(&self) -> Value {
+        Value::Null
+    }
+    /// A file of an installed icon pack, whole, at most `max` bytes.
+    fn pack_read(&self, _pack: &str, _path: &str, _max: usize) -> Result<Vec<u8>, String> {
+        Err("icon packs can't be read here".into())
+    }
+}
+
+/// The icon packs through a `Host`.
+pub struct HostPacks<'a>(pub &'a dyn Host);
+
+impl crate::icons::Packs for HostPacks<'_> {
+    fn state(&self) -> Value {
+        self.0.pack_state()
+    }
+    fn read(&self, pack: &str, path: &str, max: usize) -> Result<Vec<u8>, String> {
+        self.0.pack_read(pack, path, max)
+    }
 }
 
 /// The host itself, for one call.
@@ -168,6 +189,12 @@ impl Host for CxHost<'_> {
     }
     fn remember_job(&self, job: &str, path: &str) {
         crate::plugin::remember_job(self.cx, job, path, "edit")
+    }
+    fn pack_state(&self) -> Value {
+        platform::tool_state(self.cx, crate::icons::TOOL)
+    }
+    fn pack_read(&self, pack: &str, path: &str, max: usize) -> Result<Vec<u8>, String> {
+        platform::tool_read_all(self.cx, crate::icons::TOOL, pack, path, max)
     }
 }
 
@@ -490,6 +517,14 @@ impl edit::Files for HostFiles<'_> {
     fn fallback(&self, svg: &str) -> Option<(Bytes, Vec<u8>)> {
         self.prepared.get(svg).cloned()
     }
+    fn icon(
+        &self,
+        set: &str,
+        id: &str,
+        style: Option<&str>,
+    ) -> Result<crate::icons::IconFile, String> {
+        crate::icons::icon_file(&HostPacks(self.h), set, id, style)
+    }
     fn part(&self, name: &str, cap: u64) -> Result<Vec<u8>, String> {
         match &self.from {
             PartFrom::Deck { path, sha } => {
@@ -515,6 +550,57 @@ impl edit::Files for HostFiles<'_> {
             }
         }
     }
+}
+
+/// Workspace files alone, for a look at an SVG before the edit runs.
+struct WorkspaceFiles<'a>(&'a dyn Host);
+
+impl edit::Files for WorkspaceFiles<'_> {
+    fn stat(&self, path: &str) -> Result<(u64, u64), String> {
+        let (size, mtime, dir) = self.0.stat(path)?;
+        if dir {
+            return Err(format!("{path} is a folder"));
+        }
+        Ok((size, mtime))
+    }
+    fn read(&self, path: &str, offset: u64, cap: u32) -> Result<Vec<u8>, String> {
+        self.0.read_at(path, offset, cap)
+    }
+    fn fallback(&self, _: &str) -> Option<(Bytes, Vec<u8>)> {
+        None
+    }
+}
+
+/// The operations a PNG fallback is prepared for. An SVG asked for as
+/// shapes that is certain to be placed as shapes needs none, so no
+/// LibreOffice job is started (and waited for) on its account: its
+/// operation is left out here. The operation itself decides again, from the
+/// same SVG, and gets the same answer. Anything that can still end as a
+/// picture stays in: one the rule keeps a picture, one that embeds pictures
+/// (the write's media budget may refuse them), one too large to read.
+fn picture_ops(h: &dyn Host, ops: &[Value]) -> Vec<Value> {
+    ops.iter()
+        .take(edit::OPS_MAX)
+        .map(|op| {
+            let shapes = op["op"] == "add_picture" && op["as"] == "shapes";
+            let file = op["file"].as_str().and_then(crate::picture::clean_path);
+            let (true, Some(file)) = (shapes, file) else {
+                return op.clone();
+            };
+            let Ok(frame) = edit::box_arg(op, "box") else {
+                return op.clone();
+            };
+            let Ok(tint) = crate::svgshapes::tint_arg(op) else {
+                return op.clone();
+            };
+            match crate::svgshapes::read_svg(&WorkspaceFiles(h), &file) {
+                Ok(svg) if crate::svgshapes::surely_shapes(&svg, frame, tint.as_ref()) => {
+                    Value::Null
+                }
+                _ => op.clone(),
+            }
+        })
+        .collect()
 }
 
 // ---- after the operations ----
@@ -760,7 +846,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
     };
     // An SVG's PNG fallback being made: this call waits for that job and
     // runs again when it ends (`tool_resume`), one SVG per job.
-    let prepared = match h.prepare_pictures(&ops) {
+    let prepared = match h.prepare_pictures(&picture_ops(h, &ops)) {
         Ok(Prep::Ready(m)) => m,
         Ok(Prep::Wait { job, text }) => return Answer::Wait { job, text },
         Err(e) => return Answer::Error(format!("Nothing was written. {e}")),
@@ -1082,7 +1168,7 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
             return Answer::Error(format!("Nothing was written: {label} does not read ({e})"))
         }
     };
-    let prepared = match h.prepare_pictures(ops) {
+    let prepared = match h.prepare_pictures(&picture_ops(h, ops)) {
         Ok(Prep::Ready(m)) => m,
         Ok(Prep::Wait { job, text }) => return Answer::Wait { job, text },
         Err(e) => return Answer::Error(format!("Nothing was written. {e}")),
@@ -1681,7 +1767,7 @@ fn replay_one(
     };
     // No agent waits on a replay: a fallback being made leaves the entry
     // queued, and the job's end (or the next settle) replays it.
-    let prepared = match h.prepare_pictures(&entry.ops) {
+    let prepared = match h.prepare_pictures(&picture_ops(h, &entry.ops)) {
         Ok(Prep::Ready(m)) => m,
         Ok(Prep::Wait { job, .. }) => {
             h.remember_job(&job, path);
@@ -2174,7 +2260,8 @@ delete_shape {shape}: a group with what it holds; the effects that target it go 
 z_order {shape, to}: front, back, forward or backward, within its slide or group.
 add_text {slide, box, text, name?, size?, bold?, italic?, underline?, color?, align?, bullets?}: a text box; text as in add_slide (paragraph objects take format_text's properties); size in points (1 to 400); bold, italic, underline: true or false; color as in format_text; align: left, center, right or justify; bullets as in format_text, for every paragraph: a list gets real bullets, never typed \"• \".
 add_table {slide, box, rows, header?, name?}: rows: lists of cell texts (50 rows, 20 columns at most; short rows are padded); header (default true) styles the first row as a header.
-add_picture {slide, file, box | placeholder, fit?, name?, alt?}: a PNG, JPEG or SVG from the workspace, in a box or in an empty picture, content or body placeholder (\"257/4\"); fit: contain (default, all of it inside) or cover (fills, cropped); alt: alt text; an SVG is stored with a PNG fallback: the PNG beside it with the same name, else one LibreOffice makes (the call waits for it).
+add_picture {slide, file, box | placeholder, fit?, name?, alt?, as?, color?}: a PNG, JPEG or SVG from the workspace, in a box or in an empty picture, content or body placeholder (\"257/4\"); fit: contain (default, all of it inside) or cover (fills, cropped); alt: alt text; an SVG is stored with a PNG fallback: the PNG beside it with the same name, else one LibreOffice makes (the call waits for it). as: \"shapes\" (an SVG file, with `box`) places the drawing as native PowerPoint shapes in one group: editable, its labels live text, its parts named after the SVG's own ids and titles so you can animate or recolour one (the answer lists them); it does this only when nothing visible would be lost (flat drawings, icons, plots up to 800 objects), and otherwise places the picture and says why in one line. color (with as: \"shapes\"): a theme colour (tx1, accent1…) or #RRGGBB for what the SVG draws in currentColor.
+add_icon {slide, icon, box, color?, style?, name?}: an icon from an installed icon pack, by the reference deck_icons lists (\"lucide/dna\"), fitted inside `box` as native shapes (one group, or one shape) that take the theme's text colour, or `color` (a theme colour like accent1, or #RRGGBB), where the icon is drawn in one colour; a drawing with colours of its own keeps them. `style`: one of the icon's styles. An icon the rule would not draw faithfully as shapes goes on as an SVG picture, and the answer says why. Its credit line is written into the slide's notes when its licence requires credit, and the answer says so.
 replace_picture {shape, file}: a picture's file (or a shape filled with a picture, PNG or JPEG only); place, size, crop, name and animation stay; the new image pairs across a Morph only by a !! name on both slides (rename).
 set_transition {slide, transition, from?}: as deck_read prints it (\"fade 0.7s\", \"push dir=u 1s after 3s\", \"morph by-object 1.5s\") or \"none\"; written: fade, fade-black, cut, cut-black, push, wipe, cover, pull, split, randomBar, zoom, checker and morph; from: the transition you read, checked first.
 add_effect {slide, effect, at?}: one effect as a timeline line writes it, its trigger in front (\"click: fly-in from-left #5 ¶2 0.5s\", \"with: fade-in #7\", \"after +0.2s: spin 90° #7 2s\"); at: \"2\" appends to click 2, \"2.1\" inserts before click 2's first effect, \"0\" is the on-load step; no at: a click effect opens a new click at the end, a with or after effect joins the last step; an effect this tool can't write yet (some exits and variants) is refused, saying so.

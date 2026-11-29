@@ -92,6 +92,20 @@ export const TASKS = {
     minutes: 8,
   },
   l: {
+    title: 'Find an icon and place it',
+    files: { 'seminar.pptx': 'decks/flowering.pptx' },
+    turns: ['Add a small thermometer icon to the right of the title on slide 2 of seminar.pptx.'],
+    minutes: 10,
+  },
+  m: {
+    title: 'A schematic as editable shapes, one part revealed on a click',
+    files: { 'seminar.pptx': 'decks/flowering.pptx', 'pathway.svg': 'decks/pathway.svg' },
+    turns: [
+      'Put pathway.svg on slide 2 of seminar.pptx as editable shapes, under the bullets, and make its "flowering" box appear on a click.',
+    ],
+    minutes: 12,
+  },
+  n: {
     // From a real chat ("Yeah fix the bullets"), said so that a fresh chat knows
     // which lines: slide 2's text box holds three plain paragraphs, no bullet marks.
     title: 'Real bullets in a text box',
@@ -99,7 +113,7 @@ export const TASKS = {
     turns: ['The three lines in the text box on slide 2 should be bullet points. Fix that.'],
     minutes: 8,
   },
-  m: {
+  o: {
     // From a real chat: the second sentence is the person's own. The deck's only
     // layout is Blank, and slide 1 has a by-paragraph fade and a fade transition
     // that a duplicate would bring along. Each turn's decks are kept (turns/<n>/).
@@ -111,13 +125,13 @@ export const TASKS = {
     ],
     minutes: 10,
   },
-  n: {
+  p: {
     title: 'A new slide on a Blank-only deck',
     files: { 'talk.pptx': 'decks/blank-only.pptx' },
     turns: ['Add a slide after slide 1 with three bullet points about tea.'],
     minutes: 8,
   },
-  o: {
+  q: {
     // Slide 1 fades in by paragraph, three clicks. The reply shows each state
     // with a reference to the deck itself (chimaera PR 430), nothing written.
     title: 'Show each click of a slide',

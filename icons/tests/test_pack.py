@@ -102,13 +102,14 @@ class Fixture(Temp):
         with self.assertRaisesRegex(P.PackError, "no-such-icon"):
             B.build(r, src, self.tmp / "out")
 
-    def test_toml_block_is_the_proposed_data_tool(self):
+    def test_toml_block_is_one_pack_of_the_data_tool(self):
         rep = B.build(H.fixture_recipe(), H.make_fixture_source(self.tmp), self.tmp / "out")
         block = B.toml_block(rep)
-        self.assertIn("today's host does not accept it", block)
-        self.assertEqual(block.count("[[tools.artifacts]]"), 1)
+        self.assertEqual(block.count("[[tools.packs]]"), 1)
+        self.assertIn('id = "fixture"', block)
         self.assertIn('platform = "any"', block)
-        self.assertNotIn("programs", block.split("\n", 1)[1])
+        self.assertIn('sha256 = "%s"' % rep["sha256"], block)
+        self.assertNotIn("programs", block)
         self.assertIn("icons-fixture-1.0.0/pptx-icons-fixture-1.0.0.zip", block)
 
     def test_validator_refuses_programs_and_stray_files(self):

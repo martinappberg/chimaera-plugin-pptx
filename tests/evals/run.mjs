@@ -66,6 +66,18 @@ const PPT_WORK = process.env.A3_WORK ?? join(homedir(), 'dev/chimaera-pptx-harne
 // Optional: a cargo command for accept_compare (the plugin's reader compares
 // each deck with PowerPoint's save of it); without it, open + save only.
 const CARGO = process.env.EVAL_CARGO ?? '';
+// --probe FILE.json: no agent either. {"files": {name: path}, "calls": [{"tool", "args"}]}:
+// the files go into a workspace, the calls go to the plugin in order, and the
+// answers and the workspace afterwards are saved under the label (free).
+const PROBE = arg('probe', '');
+// --packs DIR (or EVAL_PACKS): built icon pack zips (icons/build_pack.py) to
+// put where the daemon keeps installed packs, as the person's Install click
+// would, for the packs the manifest declares. Nothing is downloaded.
+// --packs download: the Install click itself, for every pack the manifest
+// declares: the daemon downloads each from its public URL, checks the
+// sha256 as it streams and unpacks it. What each install answered is logged
+// and saved (packs.json under the label); a pack that fails stays missing.
+const PACKS = arg('packs', process.env.EVAL_PACKS ?? '');
 
 if (!BIN || !existsSync(BIN)) {
   console.error('Set CHIMAERA_BIN to a chimaera daemon binary (see tests/evals/README.md).');
@@ -127,6 +139,61 @@ async function startDaemon() {
   token = m.token;
   cli('plugin', 'add', '--path', DIST, '--trust');
   log(`daemon pid ${daemon.pid} on ${m.port}, plugin from ${DIST}`);
+  if (PACKS === 'download') await installPacks();
+  else if (PACKS) seedPacks();
+}
+
+// The person's Install click, pack by pack, through the daemon's own route.
+async function installPacks() {
+  const manifest = readFileSync(join(DIST, 'plugin.toml'), 'utf8');
+  const ids = manifest.split('[[tools.packs]]').slice(1).map((b) => /^id = "([^"]*)"/m.exec(b)?.[1]).filter(Boolean);
+  const rowOf = async (id) => ((await api('GET', '/api/v1/plugins/pptx/tools')).tools ?? []).find((r) => r.pack === id) ?? {};
+  const results = [];
+  for (const id of ids) {
+    const t = Date.now();
+    let asked;
+    try { asked = await api('POST', `/api/v1/plugins/pptx/tools/icons/packs/${id}/install`); } catch (err) { asked = { refused: err.message }; }
+    let row = await rowOf(id);
+    for (let i = 0; i < 600 && !asked.refused && (row.installing || !row.installed) && !row.error && !row.failed; i++) {
+      await sleep(500);
+      row = await rowOf(id);
+    }
+    const ok = !!row.installed && row.current === true;
+    results.push({ pack: id, ok, seconds: (Date.now() - t) / 1000, asked, row });
+    log(`install ${id}: ${ok ? `installed ${row.installed.version}, ${row.installed.bytes} bytes` : `NOT installed: ${JSON.stringify(asked.refused ?? row).slice(0, 300)}`} (${((Date.now() - t) / 1000).toFixed(1)} s)`);
+  }
+  mkdirSync(OUT, { recursive: true });
+  writeFileSync(join(OUT, 'packs.json'), JSON.stringify(results, null, 1));
+  log(`icon packs installed by download: ${results.filter((r) => r.ok).length} of ${ids.length} declared`);
+}
+
+// An installed data pack on disk, as the daemon's installer leaves it
+// (chimaera's toolchain.rs): <data>/tools/<plugin>/<tool>+<pack>/<version>/
+// with the unpacked files and a record, and a `current` link to the version.
+// The daemon checks the record's sha256 against the manifest's, so a zip
+// whose bytes are not the pinned ones is refused here, as a download would be.
+function seedPacks() {
+  const manifest = readFileSync(join(DIST, 'plugin.toml'), 'utf8');
+  const blocks = manifest.split('[[tools.packs]]').slice(1);
+  let done = 0;
+  for (const b of blocks) {
+    const get = (k) => new RegExp(`^${k} = "([^"]*)"`, 'm').exec(b)?.[1];
+    const [id, version, url, sha256] = [get('id'), get('version'), get('url'), get('sha256')];
+    const zip = join(resolve(PACKS), url.split('/').pop());
+    if (!existsSync(zip)) continue;
+    const have = spawnSync('shasum', ['-a', '256', zip], { encoding: 'utf8' }).stdout.split(' ')[0];
+    if (have !== sha256) throw new Error(`${zip}: sha256 ${have}, the manifest pins ${sha256}`);
+    const slot = join(HOME, 'data/tools/pptx', `icons+${id}`);
+    const dir = join(slot, version);
+    mkdirSync(dir, { recursive: true });
+    const r = spawnSync('unzip', ['-q', '-o', zip, '-d', dir], { encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(`unzip ${zip}: ${r.stderr}`);
+    const bytes = Number(spawnSync('du', ['-sk', dir], { encoding: 'utf8' }).stdout.split('\t')[0]) * 1024;
+    writeFileSync(join(dir, '.chimaera-tool.json'), JSON.stringify({ version, platform: 'any', sha256, bytes, bin: null, installed_ms: Date.now() }));
+    spawnSync('ln', ['-sfn', version, join(slot, 'current')]);
+    done += 1;
+  }
+  log(`icon packs put in place: ${done} of ${blocks.length} declared`);
 }
 
 async function stopDaemon() {
@@ -637,6 +704,28 @@ try {
       for (const [k, v] of Object.entries(said)) writeFileSync(join(to, `${k}.txt`), v);
       log(`${f}: ${said.check.split('\n')[0]}`);
     }
+    TASK_IDS.length = 0;
+  }
+  if (PROBE) {
+    const probe = JSON.parse(readFileSync(resolve(PROBE), 'utf8'));
+    for (const [name, from] of Object.entries(probe.files ?? {})) cpSync(resolve(dirname(resolve(PROBE)), from), join(inspectRoot, name));
+    const answers = [];
+    for (const c of probe.calls ?? []) {
+      const t = Date.now();
+      let text = await inspect(c.tool, c.args ?? {});
+      // A call that waits for a job (a picture being made) is asked again.
+      for (let i = 0; i < 30 && /call deck_edit again|again in a|still rendering/.test(text); i++) {
+        await sleep(2000);
+        text = await inspect(c.tool, c.args ?? {});
+      }
+      answers.push({ tool: c.tool, args: c.args ?? {}, ms: Date.now() - t, text });
+      log(`${c.tool}: ${text.split('\n')[0].slice(0, 110)} (${Date.now() - t} ms)`);
+    }
+    writeFileSync(join(OUT, 'probe.json'), JSON.stringify(answers, null, 1));
+    cpSync(inspectRoot, join(OUT, 'ws'), { recursive: true });
+    // Pictures the answers refer to (output:…) live in the daemon's home: keep them.
+    const out = join(HOME, 'cache/plugins/pptx');
+    if (existsSync(out)) cpSync(out, join(OUT, 'output'), { recursive: true });
     TASK_IDS.length = 0;
   }
   for (const id of TASK_IDS) {

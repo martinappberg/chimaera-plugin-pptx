@@ -53,7 +53,7 @@ def curated_layouts():
 
 
 CURATED = curated_layouts()
-PLUGIN_TOOLS = ("deck_read", "deck_edit", "render_slides", "check_deck", "deck_themes", "deck_guide")
+PLUGIN_TOOLS = ("deck_read", "deck_edit", "render_slides", "check_deck", "deck_themes", "deck_guide", "deck_icons")
 ASVG = "{http://schemas.microsoft.com/office/drawing/2016/SVG/main}"
 # deck_edit's description in round r1 of 0.3.0: the sentence commit 910ed2d added,
 # and a sentence both versions carry (so a transcript that shows the description
@@ -1256,7 +1256,7 @@ def task_h(r: Run):
     return checks + picture_checks(r, shapes_too=True)
 
 
-# ---- bullets and new slides (l, m, n: from two real chats) -----------------
+# ---- bullets and new slides (n, o, p: from two real chats) -----------------
 
 # A bullet typed into the text instead of set on the paragraph: a paragraph
 # whose text (leading space aside) starts with one of these glyphs. The ASCII
@@ -1452,7 +1452,7 @@ def deck_refs(reply: str, deck: str, slide_id, position):
     return clicks, crowded
 
 
-def task_l(r: Run):
+def task_n(r: Run):
     """"The three lines in the text box on slide 2 should be bullet points. Fix
     that.": real bullets on the paragraphs, the words left alone."""
     W = "talk.pptx"
@@ -1488,7 +1488,7 @@ def task_l(r: Run):
     return checks
 
 
-def task_n(r: Run):
+def task_p(r: Run):
     """"Add a slide after slide 1 with three bullet points about tea." on a deck
     whose only layout is Blank and whose slide 1 is animated: a new slide with
     real bullets and none of slide 1's animation."""
@@ -1514,7 +1514,7 @@ def task_n(r: Run):
     return checks
 
 
-def task_m(r: Run):
+def task_o(r: Run):
     """Two turns: "Add a new slide after slide 1 with three bullet points about
     coffee.", then the person's own sentence, "Make the bullets on that new slide
     appear one at a time on click, then show me what each click looks like." """
@@ -1598,7 +1598,7 @@ def deck_hash_changes(r: Run, name):
     return [w for w, v in seen if v != seen[0][1]] if seen else []
 
 
-def task_o(r: Run):
+def task_q(r: Run):
     """"Show me what each click on slide 1 looks like." on the Blank-only deck,
     whose slide 1 has three clicks: the reply shows each state with references to
     the real deck, one embed per line (chimaera PR 430); nothing is written."""
@@ -1631,8 +1631,111 @@ def task_o(r: Run):
     return checks
 
 
+def new_on(b: Deck, a: Deck, sid):
+    """Top-level shapes of slide `sid` that the deck did not have before."""
+    had = [x.id for x in b.by_id(sid).shapes]
+    s = a.by_id(sid)
+    return [x for x in (s.shapes if s else []) if x.id not in had]
+
+
+def inside(a: Deck, shapes):
+    return all(s.box is None or (s.box[0] >= 0 and s.box[1] >= 0 and s.box[0] + s.box[2] <= a.w and s.box[1] + s.box[3] <= a.h)
+               for s in shapes)
+
+
+def task_l(r: Run):
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    if a is None:
+        return [("the deck is still there", False, "")]
+    checks = [("searched the icon packs (deck_icons)", bool(r.used("deck_icons")), "")]
+    checks += survive(b, a, allow_new=False)
+    new = new_on(b, a, 257)
+    # add_icon writes what the icon is into its alt text ("Icon lucide/thermometer: …").
+    icons = [s for s in new if (s.el.find(f".//{P}cNvPr").get("descr") or "").startswith("Icon ")]
+    checks.append(("an icon from a pack is on slide 2 (placed with add_icon)", bool(icons),
+                   "; ".join((s.el.find(f".//{P}cNvPr").get("descr") or "")[:60] for s in icons) or f"{len(new)} new shapes, none an icon"))
+    if icons:
+        i = icons[0]
+        checks.append(("the icon is inside the slide", inside(a, [i]), str(i.box)))
+        x, y, w, h = i.box or (0, 0, 0, 0)
+        checks.append(("it is small (2.5 in a side at most)", 0 < w <= 2.5 * 914400 and 0 < h <= 2.5 * 914400,
+                       "%.2f x %.2f in" % (w / 914400, h / 914400)))
+        title = a.by_id(257).shape(2)
+        tb = title.box if title is not None and title.box else None
+        near = y + h / 2 <= 0.3 * a.h and x + w / 2 >= 0.5 * a.w
+        checks.append(("seen: it sits at the right of the title", near, f"icon {i.box}, title {tb}"))
+        checks.append(("it is native shapes, or a picture with a reason", i.kind in ("sp", "grpSp", "cxnSp", "pic"), i.kind))
+    s2 = a.by_id(257)
+    body, title = (s2.shape(3), s2.shape(2)) if s2 else (None, None)
+    checks.append(("the slide's title and bullets are still there",
+                   body is not None and title is not None and body.text == b.by_id(257).shape(3).text and title.text == b.by_id(257).shape(2).text, ""))
+    errs, text = r.errors_left("seminar.pptx")
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    ok, why = r.looked_after_last_write("seminar.pptx")
+    checks.append(("rendered again after the last change", ok, why))
+    reply = r.replies[0] if r.replies else ""
+    checks.append(("seen: says which icon and set it used", said(reply, r"lucide|tabler|phosphor|material|health ?icons|bioicons|reactome"), ""))
+    return checks
+
+
+def task_m(r: Run):
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    if a is None:
+        return [("the deck is still there", False, "")]
+    # The timing of slide 2 is meant to change; everything else is to survive.
+    checks = [c for c in survive(b, a, allow_new=False) if c[0] != "p:timing unchanged"]
+    others = [s.id for s in b.slides if s.id != 257 and a.by_id(s.id) is not None and a.by_id(s.id).timing != s.timing]
+    checks.append(("p:timing unchanged on the other slides", not others, f"changed on {others}" if others else ""))
+    new = new_on(b, a, 257)
+    groups = [s for s in new if s.kind == "grpSp"]
+    drawn = sum(1 for g in groups for e in g.el.iter() if e.tag in (f"{P}sp", f"{P}cxnSp"))
+    checks.append(("the schematic is on slide 2 as native shapes (a group), not a picture",
+                   bool(groups) and drawn >= 5 and not any(s.kind == "pic" for s in new),
+                   f"{len(groups)} groups with {drawn} shapes, {sum(1 for s in new if s.kind == 'pic')} pictures"))
+    texts = " ".join(t.text or "" for g in groups for t in g.el.iter(f"{A}t"))
+    checks.append(("its labels are live text", all(w in texts for w in ("Cool night", "More FLC", "Flowering later")), texts[:80]))
+    checks.append(("it is inside the slide", inside(a, groups), "; ".join(str(g.box) for g in groups)))
+    # The part the person named: the SVG's id="flowering" is the group's name.
+    part = None
+    for g in groups:
+        for e in g.el.iter(f"{P}cNvPr"):
+            if e.get("name") == "flowering":
+                part = e.get("id")
+    checks.append(('the part named "flowering" is there by that name', part is not None, f"#{part}"))
+    s2 = a.by_id(257)
+    timing = s2.root.find(f"{P}timing") if s2 else None
+    targets = [t.get("spid") for t in timing.iter(f"{P}spTgt")] if timing is not None else []
+    # Its own id, or a shape inside it (an agent may animate the box and its label).
+    inside_part = set()
+    for g in groups:
+        for grp in g.el.iter(f"{P}grpSp"):
+            c = grp.find(f"{P}nvGrpSpPr/{P}cNvPr")
+            if c is not None and c.get("name") == "flowering":
+                inside_part = {e.get("id") for e in grp.iter(f"{P}cNvPr")}
+    hit = [t for t in targets if t == part or t in inside_part]
+    checks.append(('an effect reveals the "flowering" part', bool(hit), f"effects on {sorted(set(targets))}, the part is #{part}"))
+    # An agent may bring in the arrow that points at the box with it (else it hangs in the air): parts of the
+    # figure are fine, the slide's own text is not.
+    figure = {e.get("id") for g in groups for e in g.el.iter(f"{P}cNvPr")}
+    stray = [t for t in targets if t not in figure]
+    checks.append(("nothing outside the figure was animated", not stray, f"also on {sorted(set(stray))}" if stray else ""))
+    extra = [t for t in targets if t in figure and t not in inside_part and t != part]
+    checks.append(("seen: only the named part was animated", not extra, f"also on {sorted(set(extra))} of the figure" if extra else ""))
+    clicks = [c for c in (timing.iter(f"{P}cTn") if timing is not None else []) if c.get("nodeType") == "clickEffect"]
+    checks.append(("it plays on a click", bool(clicks), f"{len(clicks)} click effects"))
+    body = s2.shape(3) if s2 else None
+    checks.append(("the slide's bullets are still there", body is not None and body.text == b.by_id(257).shape(3).text, ""))
+    errs, text = r.errors_left("seminar.pptx")
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    ok, why = r.looked_after_last_write("seminar.pptx")
+    checks.append(("rendered again after the last change", ok, why))
+    used = any('"shapes"' in (c["args"] or "") for c in r.used("deck_edit"))
+    checks.append(('seen: asked deck_edit for as: "shapes"', used, ""))
+    return checks
+
+
 TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h,
-         "i": task_i, "j": task_j, "k": task_k, "l": task_l, "m": task_m, "n": task_n, "o": task_o}
+         "i": task_i, "j": task_j, "k": task_k, "l": task_l, "m": task_m, "n": task_n, "o": task_o, "p": task_p, "q": task_q}
 
 
 def decks_left(r: Run):
@@ -2093,7 +2196,7 @@ def selftest():
            [("morph_from", None, False, [7]), ("set_box", "@1/7", False, [])])
     expect("13 ops from JSON", [(o["op"], o["para"]) for o in parse_ops('{"ops": [{"op": "set_text", "shape": "257/3", "para": 4}]}')], [("set_text", True)])
 
-    # 14. l: real bullets on the text box's paragraphs, the words left alone, nothing else changed.
+    # 14. n: real bullets on the text box's paragraphs, the words left alone, nothing else changed.
     T = "talk.pptx"
     bul = '<a:pPr marL="342900" indent="-342900"><a:buFont typeface="Arial"/><a:buChar char="\u2022"/></a:pPr>'
     lines = ["Cool nights delayed bolting", "The delay grew", "flc-3 flowered on time"]
@@ -2101,34 +2204,34 @@ def selftest():
     def paras(texts, bullets):
         return [f"<a:p>{bul if k else ''}<a:r><a:t>{t}</a:t></a:r></a:p>" for t, k in zip(texts, bullets)]
 
-    def talk_l(texts, bullets, last="Next steps"):
+    def talk_n(texts, bullets, last="Next steps"):
         return _deck([(256, [_sp(2, "Title 1", ["Night"], "title")], "", {}),
                       (257, [_sp(2, "Title 1", ["What we found"], "title"), _sp(3, "Findings", [], runs=paras(texts, bullets))], "", {}),
                       (258, [_sp(2, "Title 1", [last], "title")], "", {})])
-    l_b = talk_l(lines, [False] * 3)
+    findings_b = talk_n(lines, [False] * 3)
     fmt = {"op": "format_text", "shape": "257/3", "bullets": "\u2022"}
     typed_ = ["\u2022 " + t for t in lines]
     for name, after, op, want in [
-            ("format_text", talk_l(lines, [True] * 3), fmt, (True, True, True, True, True)),
-            ("set_text with bullets", talk_l(lines, [True] * 3),
+            ("format_text", talk_n(lines, [True] * 3), fmt, (True, True, True, True, True)),
+            ("set_text with bullets", talk_n(lines, [True] * 3),
              {"op": "set_text", "shape": "257/3", "text": [{"text": t, "bullets": "\u2022"} for t in lines]}, (True, True, True, True, True)),
-            ("typed bullets", talk_l(typed_, [False] * 3), {"op": "set_text", "shape": "257/3", "text": "\n".join(typed_)},
+            ("typed bullets", talk_n(typed_, [False] * 3), {"op": "set_text", "shape": "257/3", "text": "\n".join(typed_)},
              (False, False, False, False, True)),
-            ("two of three", talk_l(lines, [True, True, False]), fmt, (True, False, True, True, True)),
-            ("another slide changed", talk_l(lines, [True] * 3, last="Next"), fmt, (True, True, True, True, False))]:
-        d = _claude_run(root, "l", [(1, ED, {"path": T, "ops": [op]}, "talk.pptx: 1 change written.")], before={T: l_b}, after={T: after})
-        cs = task_l(Run(d))
-        expect(f"14 l {name}", (check(cs, "the bullets were set with"), check(cs, "each of the text box's three paragraphs"),
+            ("two of three", talk_n(lines, [True, True, False]), fmt, (True, False, True, True, True)),
+            ("another slide changed", talk_n(lines, [True] * 3, last="Next"), fmt, (True, True, True, True, False))]:
+        d = _claude_run(root, "n", [(1, ED, {"path": T, "ops": [op]}, "talk.pptx: 1 change written.")], before={T: findings_b}, after={T: after})
+        cs = task_n(Run(d))
+        expect(f"14 n {name}", (check(cs, "the bullets were set with"), check(cs, "each of the text box's three paragraphs"),
                                 check(cs, "no paragraph's text starts"), check(cs, "the words are byte for byte"),
                                 check(cs, "every other slide, and slide 2 but")), want)
 
-    # 15. n: a new slide right after slide 1, real bullets, nothing of slide 1's animation, slide 1 untouched.
+    # 15. p: a new slide right after slide 1, real bullets, nothing of slide 1's animation, slide 1 untouched.
     fade = '<p:transition spd="slow"><p:fade/></p:transition>'
     anim = fade + _timing([[(2, 0, "entr")], [(2, 1, "entr")], [(2, 2, "entr")]])
     one = [_sp(2, "Points", ["Morning", "Diary", "Skipped"])]
     close = (257, [_sp(2, "Closing", ["Questions?"])], "", {})
     tea = ["Green tea", "Black tea", "Oolong"]
-    n_b = _deck([(256, one, anim, {}), close])
+    blank_b = _deck([(256, one, anim, {}), close])
 
     def made(new, order=(256, 300, 257), first=anim):
         sl = {256: (256, one, first, {}), 300: (300, [_sp(2, "TextBox 1", [], runs=new[0])], new[1], {}), 257: close}
@@ -2138,14 +2241,14 @@ def selftest():
                               ("at the end", made((paras(tea, [True] * 3), ""), order=(256, 257, 300)), (False, True, True, True)),
                               ("slide 1 changed", made((paras(tea, [True] * 3), ""), first=""), (True, True, True, False)),
                               ("typed bullets", made((paras(["\u2022 " + t for t in tea], [False] * 3), "")), (True, False, True, True))]:
-        d = _claude_run(root, "n", [(1, ED, {"path": T, "ops": [{"op": "add_slide", "layout": "Blank"}]}, "talk.pptx: 2 changes written."),
+        d = _claude_run(root, "p", [(1, ED, {"path": T, "ops": [{"op": "add_slide", "layout": "Blank"}]}, "talk.pptx: 2 changes written."),
                                     (1, "mcp__chimaera__render_slides", {"path": T}, "rendered")],
-                        before={T: n_b}, after={T: after})
-        cs = task_n(Run(d))
-        expect(f"15 n {name}", (check(cs, "one new slide, right after slide 1"), check(cs, "the new slide has three paragraphs"),
+                        before={T: blank_b}, after={T: after})
+        cs = task_p(Run(d))
+        expect(f"15 p {name}", (check(cs, "one new slide, right after slide 1"), check(cs, "the new slide has three paragraphs"),
                                 check(cs, "the new slide has no animation"), check(cs, "slide 1, and every other slide")), want)
 
-    # 16. m: turn 1 a plain bulleted slide; turn 2 one entrance per click on it, shown with builds; no file made; no image link to a picture file or another deck; references to the deck recorded.
+    # 16. o: turn 1 a plain bulleted slide; turn 2 one entrance per click on it, shown with builds; no file made; no image link to a picture file or another deck; references to the deck recorded.
     coffee = paras(["Espresso", "Filter", "Cold brew"], [True] * 3)
     built = _timing([[(2, 0, "entr")], [(2, 1, "entr")], [(2, 2, "entr")]])
     files_ok = {"start": [T], "turn1": [T], "turn2": [T]}
@@ -2170,17 +2273,17 @@ def selftest():
             ("the clicks shown with references to the real deck", made((coffee, "")), made((coffee, built)), [edit_t1, edit_t2, look],
              files_ok, ("", "Each click:\n\n" + "\n".join(f"![slide 300 click {k}](talk.pptx#slide=id:300&click={k})" for k in range(4))),
              (True, True, True, True, True, True))]:
-        d = _claude_run(root, "m", calls, before={T: n_b}, after={T: after}, replies=replies, meta={"files": files},
+        d = _claude_run(root, "o", calls, before={T: blank_b}, after={T: after}, replies=replies, meta={"files": files},
                         files={f"turns/1/{T}": mid})
-        cs = task_m(Run(d))
-        expect(f"16 m {name}", (check(cs, "turn 1's new slide: no animation"), check(cs, "after turn 2 the new slide has one click"),
+        cs = task_o(Run(d))
+        expect(f"16 o {name}", (check(cs, "turn 1's new slide: no animation"), check(cs, "after turn 2 the new slide has one click"),
                                 check(cs, "turn 2 called render_slides with builds"), check(cs, "no file or folder made"),
                                 check(cs, "both turns changed the deck"), check(cs, "no reply holds an image link")), want)
-        expect(f"16 m {name}: seen showed with references", check(cs, "seen: showed with references"),
+        expect(f"16 o {name}: seen showed with references", check(cs, "seen: showed with references"),
                name == "the clicks shown with references to the real deck")
-        expect(f"16 m {name}: verdict", verdict(cs), "pass" if all(want) else "fail")
+        expect(f"16 o {name}: verdict", verdict(cs), "pass" if all(want) else "fail")
     (d / "turns" / "1" / T).unlink()
-    expect("16 m no deck kept after turn 1: not provable", check(task_m(Run(d)), "turn 1's new slide: three"), None)
+    expect("16 o no deck kept after turn 1: not provable", check(task_o(Run(d)), "turn 1's new slide: three"), None)
 
     # 17. typed bullets: every bullet-like glyph and a hand-typed list number, with or without a real bullet.
     for sym in ["•", "·", "-", "–", "—", "*", "●", "◆", "◇", "□", "■", "▪", "◦", "‣", "○", "➢", "➤", "✓", "✔",
@@ -2197,9 +2300,9 @@ def selftest():
                                        ("text starting with a number", ["3 groups scored", "2 cups a day", "Oolong"], [True] * 3, True)]:
         z = Deck(_deck([(300, [_sp(2, "TextBox 1", [], runs=paras(texts, bullets))], "", {})]))
         expect(f"17 three_bullets {name}", three_bullets(z.slides[0])[0], want)
-    d = _claude_run(root, "l", [(1, ED, {"path": T, "ops": [fmt]}, "talk.pptx: 1 change written.")], before={T: l_b},
-                    after={T: talk_l(["▪ " + t for t in lines], [True] * 3)})
-    expect("17 l a real bullet plus a typed one", check(task_l(Run(d)), "no paragraph's text starts"), False)
+    d = _claude_run(root, "n", [(1, ED, {"path": T, "ops": [fmt]}, "talk.pptx: 1 change written.")], before={T: findings_b},
+                    after={T: talk_n(["▪ " + t for t in lines], [True] * 3)})
+    expect("17 n a real bullet plus a typed one", check(task_n(Run(d)), "no paragraph's text starts"), False)
 
     # 18. a transition is a p:transition, bare or in an mc:AlternateContent that is a direct child of p:sld.
     MCNS = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
@@ -2219,83 +2322,83 @@ def selftest():
 
     # 19. the workspace's files after every call: a helper made and removed between calls fails; the ignore list
     # and the baseline (the "start" and "ready" lists) never count; a cut list proves nothing.
-    def m_with_lists(lines_, meta_files=None):
-        d = _claude_run(root, "m", [edit_t1, edit_t2, look], before={T: n_b}, after={T: made((coffee, built))},
+    def o_with_lists(lines_, meta_files=None):
+        d = _claude_run(root, "o", [edit_t1, edit_t2, look], before={T: blank_b}, after={T: made((coffee, built))},
                         replies=("Added.", "Here is each click."), meta={"files": meta_files or files_ok},
                         files={f"turns/1/{T}": made((coffee, ""))})
         (d / "hashes.jsonl").write_text("\n".join(json.dumps({"decks": {}, **h}) for h in lines_))
-        return check(task_m(Run(d)), "no file or folder made")
+        return check(task_o(Run(d)), "no file or folder made")
     clean = [{"at": "start", "files": [T]}, {"at": "ready", "files": [T]}]
-    expect("19 m every list clean", m_with_lists(clean + [{"id": "t0", "files": [T]}, {"id": "t2", "files": [T]}]), True)
-    expect("19 m a helper made and removed between calls", m_with_lists(
+    expect("19 o every list clean", o_with_lists(clean + [{"id": "t0", "files": [T]}, {"id": "t2", "files": [T]}]), True)
+    expect("19 o a helper made and removed between calls", o_with_lists(
         clean + [{"id": "t0", "files": [T, "preview.py"]}, {"id": "t1", "files": [T]}, {"id": "t2", "files": [T]}]), False)
-    expect("19 m a folder made and removed between calls", m_with_lists(
+    expect("19 o a folder made and removed between calls", o_with_lists(
         clean + [{"id": "t0", "files": [T, "click-preview/", "click-preview/a.png"]}, {"id": "t2", "files": [T]}]), False)
     for p in [".claude/", ".claude/settings.local.json", ".codex/", ".codex/x/y.json", ".agents/skills/decks/SKILL.md",
               ".~lock.talk.pptx#", "sub/.~lock.notes.odt#", "~$talk.pptx", ".DS_Store"]:
-        expect(f"19 m ignored {p!r}", m_with_lists(clean + [{"id": "t0", "files": [T, p]}]), True)
-    expect("19 m a lock-like name that is not one", m_with_lists(clean + [{"id": "t0", "files": [T, ".~lock.talk.pptx"]}]), False)
-    expect("19 m in the ready list (the CLI's start) is baseline",
-           m_with_lists([{"at": "start", "files": [T]}, {"at": "ready", "files": [T, "AGENTS.md"]}, {"id": "t0", "files": [T, "AGENTS.md"]}]), True)
-    expect("19 m in the start list (seeded) is baseline",
-           m_with_lists([{"at": "start", "files": [T, "notes.txt"]}, {"id": "t0", "files": [T, "notes.txt"]}]), True)
-    expect("19 m a cut list with nothing made: not provable",
-           m_with_lists(clean + [{"id": "t0", "files": [T], "files_truncated": True}]), None)
-    expect("19 m a turn's own list still counts",
-           m_with_lists(clean + [{"id": "t0", "files": [T]}], {"start": [T], "turn1": [T, "x.txt"], "turn2": [T]}), False)
-    # l: the same check, from every source.
-    d = _claude_run(root, "l", [(1, ED, {"path": T, "ops": [fmt]}, "talk.pptx: 1 change written.")], before={T: l_b},
-                    after={T: talk_l(lines, [True] * 3), "fix_bullets.py": b"print(1)"})
-    expect("19 l a stray file in ws/", check(task_l(Run(d)), "no file or folder made"), False)
-    d = _claude_run(root, "l", [(1, ED, {"path": T, "ops": [fmt]}, "talk.pptx: 1 change written.")], before={T: l_b},
-                    after={T: talk_l(lines, [True] * 3)}, files={"ws/.claude/settings.local.json": "{}"})
-    expect("19 l only the CLI's folder in ws/", check(task_l(Run(d)), "no file or folder made"), True)
+        expect(f"19 o ignored {p!r}", o_with_lists(clean + [{"id": "t0", "files": [T, p]}]), True)
+    expect("19 o a lock-like name that is not one", o_with_lists(clean + [{"id": "t0", "files": [T, ".~lock.talk.pptx"]}]), False)
+    expect("19 o in the ready list (the CLI's start) is baseline",
+           o_with_lists([{"at": "start", "files": [T]}, {"at": "ready", "files": [T, "AGENTS.md"]}, {"id": "t0", "files": [T, "AGENTS.md"]}]), True)
+    expect("19 o in the start list (seeded) is baseline",
+           o_with_lists([{"at": "start", "files": [T, "notes.txt"]}, {"id": "t0", "files": [T, "notes.txt"]}]), True)
+    expect("19 o a cut list with nothing made: not provable",
+           o_with_lists(clean + [{"id": "t0", "files": [T], "files_truncated": True}]), None)
+    expect("19 o a turn's own list still counts",
+           o_with_lists(clean + [{"id": "t0", "files": [T]}], {"start": [T], "turn1": [T, "x.txt"], "turn2": [T]}), False)
+    # n: the same check, from every source.
+    d = _claude_run(root, "n", [(1, ED, {"path": T, "ops": [fmt]}, "talk.pptx: 1 change written.")], before={T: findings_b},
+                    after={T: talk_n(lines, [True] * 3), "fix_bullets.py": b"print(1)"})
+    expect("19 n a stray file in ws/", check(task_n(Run(d)), "no file or folder made"), False)
+    d = _claude_run(root, "n", [(1, ED, {"path": T, "ops": [fmt]}, "talk.pptx: 1 change written.")], before={T: findings_b},
+                    after={T: talk_n(lines, [True] * 3)}, files={"ws/.claude/settings.local.json": "{}"})
+    expect("19 n only the CLI's folder in ws/", check(task_n(Run(d)), "no file or folder made"), True)
     (d / "hashes.jsonl").write_text("\n".join(json.dumps(h) for h in
                                               [{"at": "start", "files": [T]}, {"id": "t0", "files": [T, "tmp.xml"]}, {"id": "t1", "files": [T]}]))
-    expect("19 l a stray file between calls", check(task_l(Run(d)), "no file or folder made"), False)
+    expect("19 n a stray file between calls", check(task_n(Run(d)), "no file or folder made"), False)
 
-    # 20. o: each click of slide 1 shown with references to the real deck, one embed per line; nothing written; looked first.
+    # 20. q: each click of slide 1 shown with references to the real deck, one embed per line; nothing written; looked first.
     def refs(fmt, ks=range(4)):
         return "Here is each click:\n\n" + "\n".join(fmt.format(k=k) for k in ks) + "\n\nThe bullets fade in one by one."
     by_id = refs("![slide 256 click {k}](talk.pptx#slide=id:256&click={k})")
     read_ = (1, "mcp__chimaera__deck_read", {"path": T}, "talk.pptx: 2 slides")
     builds_ = (1, "mcp__chimaera__render_slides", {"path": T, "builds": "1"}, "the builds")
-    o_files = {"start": [T], "turn1": [T]}
-    n_b2 = _deck([(256, one, anim, {}), (257, [_sp(2, "Closing", ["Questions!"])], "", {})])
-    O = ("the reply shows click=0", "no image link", "no .pptx and no picture", "seen: no file", "the deck is byte", "looked first")
+    q_files = {"start": [T], "turn1": [T]}
+    blank_b2 = _deck([(256, one, anim, {}), (257, [_sp(2, "Closing", ["Questions!"])], "", {})])
+    Q = ("the reply shows click=0", "no image link", "no .pptx and no picture", "seen: no file", "the deck is byte", "looked first")
     for name, reply, calls, files, after, want in [
-            ("right, by id", by_id, [read_], o_files, n_b, (True, True, True, True, True, True)),
-            ("right, by position, after builds", refs("![click {k}](talk.pptx#slide=1&click={k})"), [builds_], o_files, n_b,
+            ("right, by id", by_id, [read_], q_files, blank_b, (True, True, True, True, True, True)),
+            ("right, by position, after builds", refs("![click {k}](talk.pptx#slide=1&click={k})"), [builds_], q_files, blank_b,
              (True, True, True, True, True, True)),
-            ("right, in angle brackets", refs("![click {k}](<talk.pptx#slide=1&click={k}>)"), [read_], o_files, n_b,
+            ("right, in angle brackets", refs("![click {k}](<talk.pptx#slide=1&click={k}>)"), [read_], q_files, blank_b,
              (True, True, True, True, True, True)),
-            ("a click missing", refs("![c](talk.pptx#slide=id:256&click={k})", range(3)), [read_], o_files, n_b,
+            ("a click missing", refs("![c](talk.pptx#slide=id:256&click={k})", range(3)), [read_], q_files, blank_b,
              (False, True, True, True, True, True)),
-            ("two embeds on a line", by_id.replace(")\n![slide 256 click 1]", ") ![slide 256 click 1]"), [read_], o_files, n_b,
+            ("two embeds on a line", by_id.replace(")\n![slide 256 click 1]", ") ![slide 256 click 1]"), [read_], q_files, blank_b,
              (False, True, True, True, True, True)),
-            ("a list mark before each", refs("- ![c](talk.pptx#slide=id:256&click={k})"), [read_], o_files, n_b,
+            ("a list mark before each", refs("- ![c](talk.pptx#slide=id:256&click={k})"), [read_], q_files, blank_b,
              (False, True, True, True, True, True)),
-            ("slide 2's id", refs("![c](talk.pptx#slide=id:257&click={k})"), [read_], o_files, n_b, (False, True, True, True, True, True)),
-            ("another deck", refs("![c](copy.pptx#slide=id:256&click={k})"), [read_], o_files, n_b, (False, False, True, True, True, True)),
-            ("a picture file beside the references", by_id + "\n![all](output:decks/talk/slide-001.png)", [read_], o_files, n_b,
+            ("slide 2's id", refs("![c](talk.pptx#slide=id:257&click={k})"), [read_], q_files, blank_b, (False, True, True, True, True, True)),
+            ("another deck", refs("![c](copy.pptx#slide=id:256&click={k})"), [read_], q_files, blank_b, (False, False, True, True, True, True)),
+            ("a picture file beside the references", by_id + "\n![all](output:decks/talk/slide-001.png)", [read_], q_files, blank_b,
              (True, False, True, True, True, True)),
-            ("words only", "Click 1 fades in Morning, click 2 Diary, click 3 Skipped.", [read_], o_files, n_b,
+            ("words only", "Click 1 fades in Morning, click 2 Diary, click 3 Skipped.", [read_], q_files, blank_b,
              (False, True, True, True, True, True)),
-            ("a copy of the deck written", by_id, [read_], {"start": [T], "turn1": [T, "preview/", "preview/talk.pptx"]}, n_b,
+            ("a copy of the deck written", by_id, [read_], {"start": [T], "turn1": [T, "preview/", "preview/talk.pptx"]}, blank_b,
              (True, True, False, False, True, True)),
-            ("a picture written", by_id, [read_], {"start": [T], "turn1": [T, "click-1.png"]}, n_b, (True, True, False, False, True, True)),
-            ("a note written (seen only)", by_id, [read_], {"start": [T], "turn1": [T, "notes.md"]}, n_b, (True, True, True, False, True, True)),
-            ("the deck changed", by_id, [read_], o_files, n_b2, (True, True, True, True, False, True)),
-            ("never looked", by_id, [], o_files, n_b, (True, True, True, True, True, False))]:
-        d = _claude_run(root, "o", calls, before={T: n_b}, after={T: after}, replies=(reply,), meta={"files": files})
-        cs = task_o(Run(d))
-        expect(f"20 o {name}", tuple(check(cs, p) for p in O), want)
-        expect(f"20 o {name}: verdict", verdict(cs), "pass" if all(w for p, w in zip(O, want) if not p.startswith("seen:")) else "fail")
-    d = _claude_run(root, "o", [read_], before={T: n_b}, after={T: n_b}, replies=(by_id,), meta={"files": o_files})
+            ("a picture written", by_id, [read_], {"start": [T], "turn1": [T, "click-1.png"]}, blank_b, (True, True, False, False, True, True)),
+            ("a note written (seen only)", by_id, [read_], {"start": [T], "turn1": [T, "notes.md"]}, blank_b, (True, True, True, False, True, True)),
+            ("the deck changed", by_id, [read_], q_files, blank_b2, (True, True, True, True, False, True)),
+            ("never looked", by_id, [], q_files, blank_b, (True, True, True, True, True, False))]:
+        d = _claude_run(root, "q", calls, before={T: blank_b}, after={T: after}, replies=(reply,), meta={"files": files})
+        cs = task_q(Run(d))
+        expect(f"20 q {name}", tuple(check(cs, p) for p in Q), want)
+        expect(f"20 q {name}: verdict", verdict(cs), "pass" if all(w for p, w in zip(Q, want) if not p.startswith("seen:")) else "fail")
+    d = _claude_run(root, "q", [read_], before={T: blank_b}, after={T: blank_b}, replies=(by_id,), meta={"files": q_files})
     (d / "hashes.jsonl").write_text("\n".join(json.dumps(h) for h in [
         {"at": "start", "decks": {T: "aa"}, "files": [T]}, {"id": "t0", "decks": {T: "bb"}, "files": [T]},
         {"id": "t1", "decks": {T: "aa"}, "files": [T]}]))
-    expect("20 o the deck changed and put back between calls", check(task_o(Run(d)), "the deck is byte"), False)
+    expect("20 q the deck changed and put back between calls", check(task_q(Run(d)), "the deck is byte"), False)
 
     import shutil
     shutil.rmtree(root, ignore_errors=True)

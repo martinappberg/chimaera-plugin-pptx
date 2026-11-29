@@ -1,16 +1,17 @@
 id = "pptx"
 name = "PowerPoint"
 version = "0.3.0"
-summary = "Agents see their slides, change decks in place without overwriting a person's edits, build on curated themes, and fix what the deck checker finds."
-description = "Gives every agent in the workspace eyes for .pptx decks: render_slides turns slides into pictures the agent sees in the same answer (with builds, a slide click by click, with what emphasis holds after each click: grown, turned, transparent, recoloured), check_deck finds text overflowing its box, shapes off the slide, fonts the deck doesn't embed, low contrast and inconsistent type, and eight curated themes (Academic, Journal, Classic, Editorial, Business, Minimal, Dark, Contrast), the user's own template, or a theme made from their description, with a guide, teach building from a theme's layouts instead of free text boxes. deck_read reads an existing deck precisely, by the ids PowerPoint keeps: slides, shapes, notes, transitions, Morph pairs and each slide's animation timeline with what emphasis holds after each click, and tells the agent what changed in the file since it last looked, so a person's edits in PowerPoint are kept. deck_edit changes a deck in place by small operations addressed by those ids: slides, text and its formatting (bullets, levels, alignment, bold, colour), pictures and SVG, tables, animation timelines, transitions and Morph. Every write is checked against the file on disk, a person's edits are never overwritten and are reported to the agent, and while PowerPoint has the deck open the changes queue and apply when it closes. Check on any .pptx opens its rendered slides beside their problems. Pictures come from LibreOffice, the one program it runs: the one your terminals have (a module counts), or the macOS app; renders stay in the plugin's own folder, never in your project."
+summary = "Agents see their slides, change decks in place without overwriting a person's edits, place icons and drawings as native shapes, build on curated themes, and fix what the deck checker finds."
+description = "Gives every agent in the workspace eyes for .pptx decks: render_slides turns slides into pictures the agent sees in the same answer (with builds, a slide click by click, with what emphasis holds after each click: grown, turned, transparent, recoloured), check_deck finds text overflowing its box, shapes off the slide, fonts the deck doesn't embed, low contrast and inconsistent type, and eight curated themes (Academic, Journal, Classic, Editorial, Business, Minimal, Dark, Contrast), the user's own template, or a theme made from their description, with a guide, teach building from a theme's layouts instead of free text boxes. deck_read reads an existing deck precisely, by the ids PowerPoint keeps: slides, shapes, notes, transitions, Morph pairs and each slide's animation timeline with what emphasis holds after each click, and tells the agent what changed in the file since it last looked, so a person's edits in PowerPoint are kept. deck_edit changes a deck in place by small operations addressed by those ids: slides, text and its formatting (bullets, levels, alignment, bold, colour), pictures and SVG, icons, tables, animation timelines, transitions and Morph. An SVG drawing can go on as native PowerPoint shapes (editable, recolourable, its parts named so they can be animated), kept as a picture whenever shapes would lose something visible. deck_icons searches the icon packs you install here (Lucide, Tabler, Phosphor, Material Symbols, Health Icons, Bioicons, Reactome) and an icon is placed as shapes in the theme's colour, with its credit line in the notes where its licence asks for one. Every write is checked against the file on disk, a person's edits are never overwritten and are reported to the agent, and while PowerPoint has the deck open the changes queue and apply when it closes. Check on any .pptx opens its rendered slides beside their problems. Pictures come from LibreOffice, the one program it runs: the one your terminals have (a module counts), or the macOS app; renders stay in the plugin's own folder, never in your project."
 homepage = "https://github.com/martinappberg/chimaera-plugin-pptx"
-api = "0.5"
+api = "0.6"
 
 [requires]
-# The first release with both plugin API 0.5 (v0.78.0) and the agent-plugin
-# `version` key below (chimaera #422, unreleased when this was written and
-# expected as v0.79.0: confirm the number on the releases page before this
-# plugin is released). A daemon without #422 refuses that key.
+# The first release with plugin API 0.6 (data packs, chimaera #425) and the
+# agent-plugin `version` key below (chimaera #422): both merged after v0.78.0
+# and unreleased when this was written, expected as v0.79.0. Confirm the
+# number on the releases page before this plugin is released. A daemon
+# without them refuses the manifest.
 chimaera = ">=0.79.0"
 
 [access]
@@ -18,12 +19,12 @@ files = "read"
 writes = ["*.pptx"]
 
 [provides]
-mcp_tools = ["render_slides", "check_deck", "deck_read", "deck_edit", "deck_themes", "deck_guide"]
+mcp_tools = ["render_slides", "check_deck", "deck_read", "deck_edit", "deck_icons", "deck_themes", "deck_guide"]
 events = ["file-changed", "job-finished", "settings-changed", "hold-ended"]
 
 [adds]
 ui = ["Check on every .pptx: its rendered slides beside their problems · a Themes gallery"]
-agents = ["render_slides shows an agent its slides, and a slide's builds click by click with what emphasis holds · check_deck lists overflow, off-slide shapes, fonts, contrast, animation mistakes, and what a held grow, turn or colour does to the slide · deck_read reads a deck's slides, shapes and animation by id, and what changed since the agent last looked · deck_edit changes a deck in place by small id-addressed operations: slides, text, pictures and SVG, tables, animation timelines, transitions and Morph; every write is checked against the file on disk; while PowerPoint has the deck open, changes queue and apply when it closes; a person's edits are never overwritten and are reported · deck_themes · deck_guide"]
+agents = ["render_slides shows an agent its slides, and a slide's builds click by click with what emphasis holds · check_deck lists overflow, off-slide shapes, fonts, contrast, animation mistakes, and what a held grow, turn or colour does to the slide · deck_read reads a deck's slides, shapes and animation by id, and what changed since the agent last looked · deck_edit changes a deck in place by small id-addressed operations: slides, text, pictures and SVG (as native shapes on request), icons, tables, animation timelines, transitions and Morph; every write is checked against the file on disk; while PowerPoint has the deck open, changes queue and apply when it closes; a person's edits are never overwritten and are reported · deck_icons searches the installed icon packs and shows the matches in a numbered picture · deck_themes · deck_guide"]
 
 [[views]]
 id = "slides"
@@ -47,6 +48,87 @@ also = ["/Applications/LibreOffice.app/Contents/MacOS", "~/Applications/LibreOff
 
 [[programs]]
 name = "cp"
+
+# Icon packs: data the plugin only reads (plugin API 0.6), each a zip pinned
+# by version and sha256 that the person installs from the card. A pack holds
+# pack.json, index.json, the SVGs and the licence texts, nothing that runs
+# (docs/icon-packs.md; built by icons/build_pack.py). A new pack version is a
+# new line here, so it is a plugin release.
+[[tools]]
+id = "icons"
+name = "Icon packs"
+kind = "data"
+home = "https://github.com/martinappberg/chimaera-plugin-pptx/blob/main/docs/icon-packs.md"
+
+[[tools.packs]]
+id = "lucide"
+name = "Lucide"
+version = "1.83.0"
+platform = "any"
+url = "https://github.com/martinappberg/chimaera-plugin-pptx/releases/download/icons-lucide-1.83.0/pptx-icons-lucide-1.83.0.zip"
+sha256 = "bd04d578fe25d62f1560e866bdf850424dbf1bc91f1b098a60ef15cf59347772"
+size = 786022
+unpack = "zip"
+
+[[tools.packs]]
+id = "tabler"
+name = "Tabler Icons"
+version = "3.53.0"
+platform = "any"
+url = "https://github.com/martinappberg/chimaera-plugin-pptx/releases/download/icons-tabler-3.53.0/pptx-icons-tabler-3.53.0.zip"
+sha256 = "5eb2cabd0482549170f562043ea42c2ef427b03f5d27f3c5c8bad651d652ee95"
+size = 2742512
+unpack = "zip"
+
+[[tools.packs]]
+id = "phosphor"
+name = "Phosphor Icons"
+version = "2.1.1-2b75f3a"
+platform = "any"
+url = "https://github.com/martinappberg/chimaera-plugin-pptx/releases/download/icons-phosphor-2.1.1-2b75f3a/pptx-icons-phosphor-2.1.1-2b75f3a.zip"
+sha256 = "ad4e4271ce4881c64b68f4f4294b08643a1ef7fa97af296d6ec29b081e76b216"
+size = 3562325
+unpack = "zip"
+
+[[tools.packs]]
+id = "material-symbols"
+name = "Material Symbols"
+version = "2026.10.23-10ecc14.2"
+platform = "any"
+url = "https://github.com/martinappberg/chimaera-plugin-pptx/releases/download/icons-material-symbols-2026.10.23-10ecc14.2/pptx-icons-material-symbols-2026.10.23-10ecc14.2.zip"
+sha256 = "98b405dc0b5ac340b3bc6ee62e023b81cc01dcda8b6d7a8de08a783e20f45c4d"
+size = 10679232
+unpack = "zip"
+
+[[tools.packs]]
+id = "healthicons"
+name = "Health Icons"
+version = "3.1.0"
+platform = "any"
+url = "https://github.com/martinappberg/chimaera-plugin-pptx/releases/download/icons-healthicons-3.1.0/pptx-icons-healthicons-3.1.0.zip"
+sha256 = "a1486fafe0e70545798d2da705743a219f0405d301a4f59178badb404c8dd7f1"
+size = 1835398
+unpack = "zip"
+
+[[tools.packs]]
+id = "bioicons"
+name = "Bioicons"
+version = "2026.11.18-30f1dd7"
+platform = "any"
+url = "https://github.com/martinappberg/chimaera-plugin-pptx/releases/download/icons-bioicons-2026.11.18-30f1dd7/pptx-icons-bioicons-2026.11.18-30f1dd7.zip"
+sha256 = "da561cc778b164c370f0c92aaf5dd8cac5fbc9ff96e888d821e0908a2faed1dd"
+size = 67140812
+unpack = "zip"
+
+[[tools.packs]]
+id = "reactome"
+name = "Reactome icon library"
+version = "99-1515550"
+platform = "any"
+url = "https://github.com/martinappberg/chimaera-plugin-pptx/releases/download/icons-reactome-99-1515550/pptx-icons-reactome-99-1515550.zip"
+sha256 = "c3abd2844062b12bcd3ce39d8a7dfaba1836a5da256a3d989774eb63ace81c9b"
+size = 9755326
+unpack = "zip"
 
 [[settings]]
 key = "theme"
