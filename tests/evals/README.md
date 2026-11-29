@@ -62,6 +62,16 @@ What counts as a change through `deck_edit`: a call whose own answer says change
 
 `python3 grade.py --selftest` runs the checks against tiny synthetic runs (a wrong outcome that must fail and a right one that must pass, per check); it needs no runs folder.
 
+## When to run them
+
+A full round (every task, Claude and Codex) runs only as the gate before a release of the extension: once per release, not per pull request.
+
+A change to one tool or to the texts agents read: only the tasks that touch it, one run each, Claude on Sonnet. The pull request says which tasks were run and why the others were not.
+
+A change agents never see (a refactor, tests, docs, the viewer, the host): no agent runs. The graders' selftest (`python3 grade.py --selftest`) and the normal checks are enough.
+
+If the gate round fails a task and the fix is in a tool's behaviour or its texts, that task and every task that shares the changed text are run again on both agents, not the whole set.
+
 ## Running them
 
 Needs: Node 22 or later, Python 3.9 or later, LibreOffice, Microsoft PowerPoint for Mac (task k and the PowerPoint check; or `--no-powerpoint`), a `chimaera` daemon binary, and the agent CLIs signed in (`claude`, `codex`). Build the plugin first:
