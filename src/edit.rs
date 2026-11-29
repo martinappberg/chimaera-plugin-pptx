@@ -1746,3 +1746,6 @@ mod tests {
         assert!(rels(&pkg, &part).unwrap().iter().all(|r| r.id != rid));
     }
 }
+
+#[cfg(test)]
+mod accept;

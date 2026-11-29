@@ -1,0 +1,194 @@
+{
+  "more": 0,
+  "size": [
+    12192000,
+    6858000
+  ],
+  "slides": [
+    {
+      "cid": null,
+      "effects": [
+        "» click",
+        "click: fade-in #3 ¶1 0.5s",
+        "» click",
+        "click: fade-in #3 ¶2 0.5s",
+        "» click",
+        "click: fade-in #3 ¶3 0.5s"
+      ],
+      "hidden": false,
+      "id": 256,
+      "layout": "Blank",
+      "notes_hash": "14695981039346656037",
+      "pos": 1,
+      "shapes": [
+        {
+          "box": [
+            548640,
+            365760,
+            10972800,
+            914400
+          ],
+          "cid": null,
+          "id": 2,
+          "kind": "text",
+          "name": "Title",
+          "text": "Builds by paragraph",
+          "text_hash": "3743941039457357715"
+        },
+        {
+          "box": [
+            548640,
+            1645920,
+            10972800,
+            3657600
+          ],
+          "cid": null,
+          "id": 3,
+          "kind": "text",
+          "name": "Body",
+          "text": "First point / Second point / Third point",
+          "text_hash": "3446256917815825484"
+        }
+      ],
+      "timeline": [
+        "1 click: fade-in #3 \"Body\" ¶1 0.5s",
+        "2 click: fade-in #3 ¶2 0.5s",
+        "3 click: fade-in #3 ¶3 0.5s"
+      ],
+      "title": "",
+      "transition": null,
+      "unread": null
+    },
+    {
+      "cid": null,
+      "effects": [
+        "» click",
+        "click: wipe-in from-left #2 ¶1 0.5s",
+        "with: wipe-in from-bottom #2 ¶2 0.5s",
+        "with: wipe-in from-bottom #2 ¶3 0.5s",
+        "» click",
+        "click: wipe-in from-bottom #2 ¶4 0.5s",
+        "with: wipe-in from-bottom #2 ¶5 0.5s"
+      ],
+      "hidden": false,
+      "id": 257,
+      "layout": "Blank",
+      "notes_hash": "14695981039346656037",
+      "pos": 2,
+      "shapes": [
+        {
+          "box": [
+            548640,
+            914400,
+            10972800,
+            4572000
+          ],
+          "cid": null,
+          "id": 2,
+          "kind": "text",
+          "name": "Body",
+          "text": "Top one / Child a / Child b / Top two / Child c",
+          "text_hash": "13967971545941613327"
+        }
+      ],
+      "timeline": [
+        "1 click: wipe-in from-left #2 \"Body\" ¶1 0.5s ; with: wipe-in from-bottom #2 ¶2 0.5s ; with: wipe-in from-bottom #2 ¶3 0.5s",
+        "2 click: wipe-in from-bottom #2 ¶4 0.5s ; with: wipe-in from-bottom #2 ¶5 0.5s"
+      ],
+      "title": "",
+      "transition": null,
+      "unread": null
+    },
+    {
+      "cid": null,
+      "effects": [
+        "» click",
+        "click: appear #2 ¶1",
+        "» click",
+        "click: appear #2 ¶2",
+        "» click",
+        "click: appear #2 ¶3",
+        "» click",
+        "click: appear #2 ¶4"
+      ],
+      "hidden": false,
+      "id": 258,
+      "layout": "Blank",
+      "notes_hash": "14695981039346656037",
+      "pos": 3,
+      "shapes": [
+        {
+          "box": [
+            548640,
+            914400,
+            10972800,
+            4572000
+          ],
+          "cid": null,
+          "id": 2,
+          "kind": "text",
+          "name": "Body",
+          "text": "Top one / Child a / Child b / Top two",
+          "text_hash": "3251547451284257606"
+        }
+      ],
+      "timeline": [
+        "1 click: appear #2 \"Body\" ¶1",
+        "2 click: appear #2 ¶2",
+        "3 click: appear #2 ¶3",
+        "4 click: appear #2 ¶4"
+      ],
+      "title": "",
+      "transition": null,
+      "unread": null
+    },
+    {
+      "cid": null,
+      "effects": [
+        "» click",
+        "click: fade-in #2 0.5s"
+      ],
+      "hidden": false,
+      "id": 259,
+      "layout": "Blank",
+      "notes_hash": "14695981039346656037",
+      "pos": 4,
+      "shapes": [
+        {
+          "box": [
+            548640,
+            914400,
+            5303520,
+            4572000
+          ],
+          "cid": null,
+          "id": 2,
+          "kind": "text",
+          "name": "Whole",
+          "text": "First point / Second point / Third point",
+          "text_hash": "3446256917815825484"
+        },
+        {
+          "box": [
+            6309360,
+            914400,
+            5303520,
+            4572000
+          ],
+          "cid": null,
+          "id": 3,
+          "kind": "text",
+          "name": "Still",
+          "text": "First point / Second point / Third point",
+          "text_hash": "3446256917815825484"
+        }
+      ],
+      "timeline": [
+        "1 click: fade-in #2 \"Whole\" 0.5s"
+      ],
+      "title": "",
+      "transition": null,
+      "unread": null
+    }
+  ]
+}

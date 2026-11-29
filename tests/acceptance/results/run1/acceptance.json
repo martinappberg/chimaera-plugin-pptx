@@ -1,0 +1,21 @@
+[
+  {
+    "deck": "a3-corpus-morph.pptx",
+    "opened": true,
+    "seconds_to_open": 9.6,
+    "saved": true,
+    "closed": true,
+    "problem": null,
+    "at": "2026-11-28T16:01:07",
+    "touched": "slide 1"
+  },
+  {
+    "deck": "a3-corpus-objects.pptx",
+    "opened": false,
+    "seconds_to_open": null,
+    "saved": false,
+    "closed": false,
+    "problem": "osascript failed (1): 82:114: execution error: Microsoft PowerPoint got an error: AppleEvent timed out. (-1712) for ['tell application \"Microsoft PowerPoint\" to open POSIX file (item 1 of argv)']",
+    "at": "2026-11-28T16:01:26"
+  }
+]

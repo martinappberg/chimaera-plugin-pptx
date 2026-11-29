@@ -1,0 +1,243 @@
+{
+  "more": 0,
+  "size": [
+    12192000,
+    6858000
+  ],
+  "slides": [
+    {
+      "cid": null,
+      "effects": [],
+      "hidden": false,
+      "id": 256,
+      "layout": "Blank",
+      "notes_hash": "14695981039346656037",
+      "pos": 1,
+      "shapes": [
+        {
+          "box": [
+            548640,
+            731520,
+            2194560,
+            1280160
+          ],
+          "cid": null,
+          "id": 2,
+          "kind": "text",
+          "name": "Box",
+          "text": "Box",
+          "text_hash": "1609559789082440018"
+        },
+        {
+          "box": [
+            3657600,
+            731520,
+            1280160,
+            1280160
+          ],
+          "cid": null,
+          "id": 3,
+          "kind": "text:ellipse",
+          "name": "Dot",
+          "text": "Dot",
+          "text_hash": "16192490259897627136"
+        },
+        {
+          "box": [
+            5852160,
+            731520,
+            3657600,
+            914400
+          ],
+          "cid": null,
+          "id": 4,
+          "kind": "text",
+          "name": "Label",
+          "text": "Alpha",
+          "text_hash": "5753916747103461771"
+        },
+        {
+          "box": [
+            548640,
+            4023360,
+            1828800,
+            1828800
+          ],
+          "cid": null,
+          "id": 5,
+          "kind": "text",
+          "name": "!!Hero",
+          "text": "!!Hero",
+          "text_hash": "14382444675770777571"
+        },
+        {
+          "box": [
+            8778240,
+            4023360,
+            2194560,
+            1280160
+          ],
+          "cid": null,
+          "id": 6,
+          "kind": "text",
+          "name": "Leaves",
+          "text": "Leaves",
+          "text_hash": "6852514978347434121"
+        }
+      ],
+      "timeline": [],
+      "title": "",
+      "transition": null,
+      "unread": null
+    },
+    {
+      "cid": null,
+      "effects": [],
+      "hidden": false,
+      "id": 257,
+      "layout": "Blank",
+      "notes_hash": "14695981039346656037",
+      "pos": 2,
+      "shapes": [
+        {
+          "box": [
+            7863840,
+            4206240,
+            3291840,
+            1920240
+          ],
+          "cid": null,
+          "id": 2,
+          "kind": "text",
+          "name": "Box",
+          "text": "Box",
+          "text_hash": "1609559789082440018"
+        },
+        {
+          "box": [
+            914400,
+            4206240,
+            2011680,
+            2011680
+          ],
+          "cid": null,
+          "id": 3,
+          "kind": "text:ellipse",
+          "name": "Dot",
+          "text": "Dot",
+          "text_hash": "16192490259897627136"
+        },
+        {
+          "box": [
+            548640,
+            548640,
+            5486400,
+            914400
+          ],
+          "cid": null,
+          "id": 4,
+          "kind": "text",
+          "name": "Label",
+          "text": "Alpha beta",
+          "text_hash": "8366500890287566115"
+        },
+        {
+          "box": [
+            5120640,
+            2377440,
+            2194560,
+            2194560
+          ],
+          "cid": null,
+          "id": 5,
+          "kind": "text:ellipse",
+          "name": "!!Hero",
+          "text": "!!Hero",
+          "text_hash": "14382444675770777571"
+        },
+        {
+          "box": [
+            8778240,
+            731520,
+            2194560,
+            1280160
+          ],
+          "cid": null,
+          "id": 6,
+          "kind": "text",
+          "name": "Arrives",
+          "text": "Arrives",
+          "text_hash": "11836716110276941687"
+        }
+      ],
+      "timeline": [
+        "transition: morph by-object 1.5s"
+      ],
+      "title": "",
+      "transition": "transition: morph by-object 1.5s",
+      "unread": null
+    },
+    {
+      "cid": null,
+      "effects": [],
+      "hidden": false,
+      "id": 258,
+      "layout": "Blank",
+      "notes_hash": "14695981039346656037",
+      "pos": 3,
+      "shapes": [
+        {
+          "box": [
+            3291840,
+            2743200,
+            7315200,
+            914400
+          ],
+          "cid": null,
+          "id": 2,
+          "kind": "text",
+          "name": "Label",
+          "text": "Alpha beta gamma",
+          "text_hash": "6279376688333418366"
+        }
+      ],
+      "timeline": [
+        "transition: morph by-word 2s"
+      ],
+      "title": "",
+      "transition": "transition: morph by-word 2s",
+      "unread": null
+    },
+    {
+      "cid": null,
+      "effects": [],
+      "hidden": false,
+      "id": 259,
+      "layout": "Blank",
+      "notes_hash": "14695981039346656037",
+      "pos": 4,
+      "shapes": [
+        {
+          "box": [
+            548640,
+            5120640,
+            7315200,
+            914400
+          ],
+          "cid": null,
+          "id": 2,
+          "kind": "text",
+          "name": "Label",
+          "text": "Gamma alpha",
+          "text_hash": "1354895366711293094"
+        }
+      ],
+      "timeline": [
+        "transition: morph by-char 2s"
+      ],
+      "title": "",
+      "transition": "transition: morph by-char 2s",
+      "unread": null
+    }
+  ]
+}
