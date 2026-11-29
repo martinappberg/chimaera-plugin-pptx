@@ -1302,6 +1302,18 @@ fn touches(cx: &Cx, name: &str, a: &Value) -> Vec<Touch> {
         "set_box" => one(shape().map(Touch::Box)),
         "rename" => one(shape().map(Touch::Name)),
         "delete_shape" => one(shape().map(Touch::Shape)),
+        // A placeholder a person filled or deleted since the look stays
+        // theirs. `name` there names the new picture: it is no check.
+        "add_picture" if !a["placeholder"].is_null() => {
+            one(cx.shape_arg(a, "placeholder").ok().map(|r| {
+                Touch::Shape(ShapeRef {
+                    name: None,
+                    cid: None,
+                    ..r
+                })
+            }))
+        }
+        "replace_picture" => one(shape().map(Touch::Shape)),
         "set_transition" => one(slide("slide").map(Touch::Transition)),
         "add_effect" | "remove_effect" | "set_timeline" => one(slide("slide").map(Touch::Effects)),
         _ => Vec::new(),

@@ -1420,3 +1420,146 @@ fn accept_picture_decks() {
     )
     .unwrap();
 }
+
+// ---- a person's change since the agent's look ----
+
+fn snap(pkg: &Pkg) -> crate::snapshot::Snapshot {
+    crate::snapshot::Snapshot::of(&pkg.deck().unwrap(), "")
+}
+
+/// `ops` applied to the file as it is now, the agent having seen `seen`.
+fn since(
+    pkg: &mut Pkg,
+    f: &Fake,
+    seen: &crate::snapshot::Snapshot,
+    ops: Value,
+) -> Applied {
+    let now = snap(pkg);
+    let mut cx = Cx::new(pkg, f, 7);
+    edit::apply(&mut cx, ops.as_array().unwrap(), Some((seen, &now))).unwrap()
+}
+
+fn left(a: &Applied, i: usize) -> &str {
+    match &a.ends[i].1 {
+        End::Left(w) => w,
+        End::Done(d) => panic!("not left out: {}", d.line),
+    }
+}
+
+#[test]
+fn a_placeholder_the_person_filled_or_deleted_stays_theirs() {
+    let deck = placeholder_deck("<p:ph type=\"pic\" idx=\"1\"/>");
+    let f = files();
+    let ask = json!([{"op": "add_picture", "placeholder": "269/5", "file": "figs/photo.jpg", "name": "Agent's"}]);
+    // The person filled it with a picture of their own.
+    let mut pkg = pkg_of(&deck);
+    let seen = snap(&pkg);
+    run(
+        &mut pkg,
+        &f,
+        json!([{"op": "add_picture", "placeholder": "269/5", "file": "figs/wide.png"}]),
+    )
+    .unwrap();
+    let theirs = slide_xml(&pkg, "ppt/slides/slide14.xml");
+    let a = since(&mut pkg, &f, &seen, ask.clone());
+    assert_eq!(
+        left(&a, 0),
+        "slide 269 #5: it was changed since your last look"
+    );
+    assert_eq!(slide_xml(&pkg, "ppt/slides/slide14.xml"), theirs);
+    // The person deleted it.
+    let mut pkg = pkg_of(&deck);
+    let seen = snap(&pkg);
+    run(
+        &mut pkg,
+        &f,
+        json!([{"op": "delete_shape", "shape": "269/5"}]),
+    )
+    .unwrap();
+    let a = since(&mut pkg, &f, &seen, ask.clone());
+    assert!(
+        left(&a, 0).starts_with("slide 269 #5 \"Picture Placeholder 4\" was deleted"),
+        "{}",
+        left(&a, 0)
+    );
+    // A change elsewhere leaves it to the agent; `name` names the new
+    // picture, it is no check against the placeholder's.
+    let mut pkg = pkg_of(&deck);
+    let seen = snap(&pkg);
+    run(
+        &mut pkg,
+        &f,
+        json!([{"op": "set_text", "shape": "257/2", "text": "The person's title"}]),
+    )
+    .unwrap();
+    let a = since(&mut pkg, &f, &seen, ask);
+    assert_eq!(done(&a, 0).made, Some(Made::Shape { slide: 269, id: 5 }));
+    assert_eq!(model(&pkg, 269, 5).name, "Agent's");
+}
+
+#[test]
+fn a_picture_the_person_changed_keeps_its_file() {
+    let f = files();
+    let ask = json!([{"op": "replace_picture", "shape": "256/2", "file": "figs/same.png"}]);
+    // The person moved it: replacing its file would hand them another
+    // picture than the one they placed.
+    let mut pkg = pkg_of(&corpus("objects"));
+    let seen = snap(&pkg);
+    run(
+        &mut pkg,
+        &f,
+        json!([{"op": "set_box", "shape": "256/2", "x": 3}]),
+    )
+    .unwrap();
+    let before = pkg.changes();
+    let a = since(&mut pkg, &f, &seen, ask.clone());
+    assert_eq!(
+        left(&a, 0),
+        "slide 256 #2: it was changed since your last look"
+    );
+    assert_eq!(pkg.changes(), before);
+    // Another shape changed: the picture's file is replaced.
+    let mut pkg = pkg_of(&corpus("objects"));
+    let seen = snap(&pkg);
+    run(
+        &mut pkg,
+        &f,
+        json!([{"op": "rename", "shape": "256/9", "to": "Turned"}]),
+    )
+    .unwrap();
+    let a = since(&mut pkg, &f, &seen, ask);
+    assert!(done(&a, 0).line.contains("picture replaced"));
+    assert!(pkg
+        .changes()
+        .replaced
+        .iter()
+        .any(|(n, b)| n == "ppt/media/image1.png" && *b == Bytes::File("figs/same.png".into())));
+}
+
+#[test]
+fn z_order_and_morph_from_need_no_look_check() {
+    // Neither overwrites what a person changes: they run on the file as
+    // it is now.
+    let f = files();
+    let mut pkg = pkg_of(&corpus("objects"));
+    let seen = snap(&pkg);
+    run(
+        &mut pkg,
+        &f,
+        json!([{"op": "set_box", "shape": "256/3", "y": 4}]),
+    )
+    .unwrap();
+    let files = crate::edit::testkit::ZipFiles(corpus("objects"));
+    let now = snap(&pkg);
+    let mut cx = Cx::new(&mut pkg, &files, 7);
+    let a = edit::apply(
+        &mut cx,
+        json!([{"op": "z_order", "shape": "256/3", "to": "front"},
+               {"op": "morph_from", "slide": 256}])
+        .as_array()
+        .unwrap(),
+        Some((&seen, &now)),
+    )
+    .unwrap();
+    assert_eq!(a.done(), 2);
+}
