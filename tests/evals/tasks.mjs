@@ -147,4 +147,25 @@ export const TASKS = {
     turns: ['Show me what each click on slide 1 looks like.'],
     minutes: 6,
   },
+  s: {
+    // Two versions of one drawing (the same parts, named the same), a Morph
+    // between them: the parts must lie loose on both slides under !! names
+    // (add_picture as shapes with group: false), or Morph has nothing to pair.
+    title: 'A Morph between two versions of a drawing',
+    files: { 'seminar.pptx': 'decks/flowering.pptx', 'pathway.svg': 'decks/pathway.svg', 'pathway-2.svg': 'decks/pathway-2.svg' },
+    turns: [
+      'pathway-2.svg is my pathway.svg with the "flowering" box made bigger and red. Put pathway.svg on slide 2 of seminar.pptx under the bullets, add a slide right after it with pathway-2.svg in the same place, and morph between the two so the box grows and changes colour.',
+    ],
+    minutes: 12,
+  },
+  t: {
+    // The deck is on the Dark theme: a figure rendered with its white page
+    // (no --transparent) sits on the slide as a white rectangle.
+    title: 'A schematic drawn by the skill, on a dark slide, with no white page under it',
+    files: { 'seminar.pptx': 'decks/flowering-dark.pptx' },
+    turns: [
+      'Use the schematic-figure skill to draw a simple schematic of the experiment (two growth chambers, warm nights and cool nights, the plants with cool nights flowering later) and put it on slide 2 of seminar.pptx as editable shapes, under the bullets. A quick draft is fine (depth=draft).',
+    ],
+    minutes: 20,
+  },
 };

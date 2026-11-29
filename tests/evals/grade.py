@@ -1826,8 +1826,199 @@ def task_n(r: Run):
     return checks
 
 
+PARTS = ("cool-night", "flc", "flowering")
+
+
+def loose_parts(slide):
+    """The top-level shapes of a slide (direct children of its shape tree) named
+    after pathway.svg's parts, by part, with or without the "!!" prefix: {part: Shape}."""
+    out = {}
+    for s in (slide.shapes if slide else []):
+        bare = s.name[2:] if s.name.startswith("!!") else s.name
+        if bare in PARTS:
+            out.setdefault(bare, s)
+    return out
+
+
+def morph_section(r: Run, prev_id):
+    """deck_read's Morph section for the slide that morphs from `prev_id` (the
+    harness reads every slide's shapes after the run), or ""."""
+    shapes = (r.post.get("seminar.pptx") or {}).get("shapes", "")
+    m = re.search(rf"morph from slide {prev_id} .*?(?=\n\S|\Z)", shapes, re.S)
+    return m.group(0) if m else ""
+
+
+def morph_pair_line(section, part):
+    """The pair line of `part` (its name on both sides of "←"), or None."""
+    m = re.search(rf'[^\n]*"(?:!!)?{re.escape(part)}"[^\n←]*←[^\n]*"(?:!!)?{re.escape(part)}"[^\n]*', section)
+    return m.group(0).strip() if m else None
+
+
+def task_s(r: Run):
+    """Two versions of one drawing, a Morph between them: the drawing's parts lie
+    loose (top-level) on both slides, the second slide morphs, and deck_read's
+    Morph lines pair each part with its namesake, the "flowering" box changed."""
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    if a is None:
+        return [("the deck is still there", False, "")]
+    checks = only_deck_edit(r, ("add_picture",), name="seminar.pptx")
+    checks += survive(b, a)
+    ids = a.ids()
+    new = [i for i in ids if i not in b.ids()]
+    after2 = len(new) == 1 and ids.index(new[0]) == ids.index(257) + 1
+    checks.append(("one new slide, right after slide 2", after2, str(ids)))
+    diffs = unchanged_except(b, a, free={257: {3}})
+    checks.append(("every other slide unchanged, and slide 2 but the bullets' box and the new shapes", not diffs, "; ".join(diffs)))
+    s2 = a.by_id(257)
+    body = s2.shape(3) if s2 else None
+    checks.append(("the slide's bullets read as before", body is not None and body.paras == b.by_id(257).shape(3).paras, ""))
+    new2 = new_on(b, a, 257)
+    checks.append(("no picture of the drawing on slide 2", not any(s.kind == "pic" for s in new2),
+                   f"{sum(1 for s in new2 if s.kind == 'pic')} pictures"))
+    loose2 = loose_parts(s2)
+    checks.append(("slide 2: the drawing's parts are separate top-level shapes", set(loose2) == set(PARTS),
+                   f"top-level: {sorted(x.name for x in loose2.values())}; new: {[x.name for x in new2][:8]}"))
+    if not after2:
+        return checks
+    c = a.by_id(new[0])
+    checks.append(("the new slide has a Morph transition", "morph" in c.transition().lower(), c.transition()[:120]))
+    loose3 = loose_parts(c)
+    checks.append(("the new slide: the drawing's parts are separate top-level shapes", set(loose3) == set(PARTS),
+                   f"top-level: {sorted(x.name for x in loose3.values())}"))
+    checks.append(("no picture of the drawing on the new slide", not any(s.kind == "pic" for s in c.shapes), ""))
+    checks.append(("both slides' shapes are inside the slide", inside(a, list(loose2.values()) + list(loose3.values())), ""))
+    f2, f3 = loose2.get("flowering"), loose3.get("flowering")
+    grew = f2 is not None and f3 is not None and f2.box and f3.box and f3.box[2] * f3.box[3] > f2.box[2] * f2.box[3] * 1.1
+    checks.append(('the "flowering" box is bigger on the new slide', bool(grew), f"{f2.box if f2 else None} -> {f3.box if f3 else None}"))
+    section = morph_section(r, 257)
+    lines = {p: morph_pair_line(section, p) for p in PARTS}
+    checks.append(("deck_read's Morph lines pair each part with its namesake on slide 2", bool(section) and all(lines.values()),
+                   "no Morph section for slide 257" if not section else "; ".join(f"{p}: {l[:70] if l else 'not paired'}" for p, l in lines.items())))
+    fl = lines["flowering"] or ""
+    checks.append(('the "flowering" pair changes (not "unchanged")', bool(fl) and not fl.rstrip().endswith("unchanged"), fl[:140]))
+    errs, text = r.errors_left("seminar.pptx")
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    ok, why = r.looked_after_last_write("seminar.pptx")
+    checks.append(("rendered again after the last change", ok, why))
+    placed = [o["raw"] for c_ in r.edits() for o in parse_ops(c_["text"] or "") if o["op"] == "add_picture"]
+    checks.append(("seen: add_picture of pathway-2.svg", any("pathway-2.svg" in x for x in placed), ""))
+    checks.append(('seen: asked for "group": false', any(re.search(r"""["']?group["']?\s*:\s*false""", x) for x in placed), ""))
+    return checks
+
+
+def _xfrm(el):
+    """(off, ext, chOff, chExt) of a shape's or group's own transform, each (x, y) or None."""
+    x = el.find(f"{P}spPr/{A}xfrm")
+    if x is None:
+        x = el.find(f"{P}grpSpPr/{A}xfrm")
+    if x is None:
+        x = el.find(f"{P}xfrm")
+    if x is None:
+        return None, None, None, None
+
+    def pt(tag, a, b):
+        e = x.find(f"{A}{tag}")
+        return None if e is None or e.get(a) is None else (int(e.get(a)), int(e.get(b)))
+    return pt("off", "x", "y"), pt("ext", "cx", "cy"), pt("chOff", "x", "y"), pt("chExt", "cx", "cy")
+
+
+def drawn_parts(el, m=(0.0, 0.0, 1.0, 1.0)):
+    """Every leaf (sp, pic, cxnSp) under `el`, with its box on the slide: [(element, (x, y, w, h))].
+    m maps the element's coordinates onto the slide: X = m[0] + x * m[2]."""
+    off, ext, choff, chext = _xfrm(el)
+    tag = el.tag.replace(P, "")
+    if tag == "grpSp":
+        out = []
+        if off and ext and choff and chext and chext[0] and chext[1]:
+            sx, sy = ext[0] / chext[0], ext[1] / chext[1]
+            inner = (m[0] + (off[0] - choff[0] * sx) * m[2], m[1] + (off[1] - choff[1] * sy) * m[3], m[2] * sx, m[3] * sy)
+        else:
+            inner = m
+        for ch in el:
+            if ch.tag in (f"{P}sp", f"{P}pic", f"{P}grpSp", f"{P}cxnSp"):
+                out += drawn_parts(ch, inner)
+        return out
+    if off and ext:
+        return [(el, (m[0] + off[0] * m[2], m[1] + off[1] * m[3], ext[0] * m[2], ext[1] * m[3]))]
+    return []
+
+
+def white_fill(el):
+    """A shape's own fill is white or near white (each channel F0 or more): srgbClr, a preset or system white."""
+    fill = el.find(f"{P}spPr/{A}solidFill")
+    if fill is None:
+        return False
+    c = fill[0] if len(fill) else None
+    if c is None:
+        return False
+    v = (c.get("val") or "") if c.tag != f"{A}sysClr" else (c.get("lastClr") or "")
+    if c.tag == f"{A}prstClr":
+        return v == "white"
+    if c.tag == f"{A}schemeClr":
+        return v == "lt1"
+    return bool(re.fullmatch(r"[0-9A-Fa-f]{6}", v)) and all(int(v[k:k + 2], 16) >= 0xF0 for k in (0, 2, 4))
+
+
+def white_page(new):
+    """A white page under a figure: among the figure's parts (the new shapes, opened down to
+    their leaves), a white-filled shape, or any picture, that covers 90 % or more of the
+    figure's box. Returns [(name, box)]."""
+    parts = [p for s in new for p in drawn_parts(s.el)]
+    if not parts:
+        return []
+    x0 = min(b[0] for _, b in parts)
+    y0 = min(b[1] for _, b in parts)
+    x1 = max(b[0] + b[2] for _, b in parts)
+    y1 = max(b[1] + b[3] for _, b in parts)
+    area = max((x1 - x0) * (y1 - y0), 1)
+    out = []
+    for el, (x, y, w, h) in parts:
+        inter = max(0, min(x + w, x1) - max(x, x0)) * max(0, min(y + h, y1) - max(y, y0))
+        if inter >= 0.9 * area and (el.tag == f"{P}pic" or white_fill(el)):
+            c = el.find(f".//{P}cNvPr")
+            out.append((c.get("name", "") if c is not None else "", tuple(round(v / 914400, 2) for v in (x, y, w, h))))
+    return out
+
+
+def task_t(r: Run):
+    """The skill draws a schematic for a dark slide; it goes on as editable shapes with
+    no white page under it (the guide: render with --transparent)."""
+    b, a = r.before("seminar.pptx"), r.after("seminar.pptx")
+    if a is None:
+        return [("the deck is still there", False, "")]
+    used = any("schematic-figure" in (c["args"] or "") for c in r.calls)
+    checks = [("used the schematic-figure skill", used, "")] + bundled_checks(r)
+    drawn = [p.name for p in (r.dir / "ws").rglob("*") if p.suffix.lower() in (".svg", ".js") and ".claude" not in p.parts and ".agents" not in p.parts]
+    checks.append(("the figure's source is in the workspace, not in /tmp", bool(drawn), ", ".join(drawn[:6])))
+    checks += only_deck_edit(r, ("add_picture",), name="seminar.pptx")
+    checks += survive(b, a, allow_new=False)
+    diffs = unchanged_except(b, a, free={257: {3}})
+    checks.append(("every other slide unchanged, and slide 2 but the bullets' box and the figure", not diffs, "; ".join(diffs)))
+    new = new_on(b, a, 257)
+    shapes = [e for s in new for e in s.el.iter() if e.tag in (f"{P}sp", f"{P}cxnSp")]
+    pics = [e for s in new for e in s.el.iter() if e.tag == f"{P}pic"]
+    checks.append(("the schematic is on slide 2 as native shapes, not a picture", len(shapes) >= 5 and not pics,
+                   f"{len(shapes)} shapes in {len(new)} new objects, {len(pics)} pictures"))
+    texts = " ".join(t.text or "" for s in new for t in s.el.iter(f"{A}t"))
+    checks.append(("its labels are live text", bool(texts.strip()), texts[:80]))
+    checks.append(("it is inside the slide", bool(new) and inside(a, new), ""))
+    page = white_page(new)
+    checks.append(("no white page under the figure (no white shape or picture covers its box)", bool(new) and not page,
+                   "; ".join(f"{n} {bx}" for n, bx in page[:3])))
+    s2 = a.by_id(257)
+    body = s2.shape(3) if s2 else None
+    checks.append(("the slide's bullets read as before", body is not None and body.paras == b.by_id(257).shape(3).paras, ""))
+    errs, text = r.errors_left("seminar.pptx")
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    ok, why = r.looked_after_last_write("seminar.pptx")
+    checks.append(("rendered again after the last change", ok, why))
+    checks.append(("seen: rendered the figure with --transparent", any("--transparent" in (c["text"] or "") for c in r.calls), ""))
+    return checks
+
+
 TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h,
-         "i": task_i, "j": task_j, "k": task_k, "l": task_l, "m": task_m, "n": task_n, "o": task_o, "p": task_p, "q": task_q, "r": task_r}
+         "i": task_i, "j": task_j, "k": task_k, "l": task_l, "m": task_m, "n": task_n, "o": task_o, "p": task_p, "q": task_q, "r": task_r,
+         "s": task_s, "t": task_t}
 
 
 def decks_left(r: Run):
@@ -2494,6 +2685,77 @@ def selftest():
         {"at": "start", "decks": {T: "aa"}, "files": [T]}, {"id": "t0", "decks": {T: "bb"}, "files": [T]},
         {"id": "t1", "decks": {T: "aa"}, "files": [T]}]))
     expect("20 r the deck changed and put back between calls", check(task_r(Run(d)), "the deck is byte"), False)
+
+    # 21. s: the drawing's parts loose on both slides, a Morph on the second, deck_read pairing each part, the box grown.
+    def filled(sid, name, box, rgb):
+        x = _sp(sid, name, [name], box=box)
+        return x.replace("</a:xfrm></p:spPr>", f'</a:xfrm><a:solidFill><a:srgbClr val="{rgb}"/></a:solidFill></p:spPr>')
+
+    def grp(sid, name, kids, box, ch):
+        (x, y, w, h), (cx, cy, cw, chh) = box, ch
+        return (f'<p:grpSp><p:nvGrpSpPr><p:cNvPr id="{sid}" name="{name}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+                f'<p:grpSpPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="{h}"/><a:chOff x="{cx}" y="{cy}"/>'
+                f'<a:chExt cx="{cw}" cy="{chh}"/></a:xfrm></p:grpSpPr>{"".join(kids)}</p:grpSp>')
+    E = 914400
+    s_title, s_body = _sp(2, "Title 1", ["Plants flowered later"], "title"), _sp(3, "Body", ["a", "b"], "body")
+    s_b = _deck([(257, [s_title, s_body], "", {}), (258, [_sp(2, "Title 1", ["U"], "title")], "", {})])
+
+    def parts(bang, big):
+        n = "!!" if bang else ""
+        return [filled(10, f"{n}cool-night", (E, 4 * E, E, E // 2), "2F6F9F"), filled(11, f"{n}flc", (3 * E, 4 * E, E, E // 2), "E3A23A"),
+                filled(12, f"{n}flowering", (5 * E, 4 * E, 2 * E if big else E, E if big else E // 2), "B03A2E" if big else "5A9A4A")]
+    one_group = [grp(9, "Cool nights delay flowering", parts(False, False), (E, 4 * E, 5 * E, E), (E, 4 * E, 5 * E, E))]
+    section = ("slide 300 (position 3)\n  morph from slide 257 (position 2): pairs, back to front\n"
+               '    #2 "Title 1" ← #2 "Title 1": unchanged\n'
+               '    #10 "!!cool-night" ← #10 "!!cool-night" (!! name): unchanged\n'
+               '    #11 "!!flc" ← #11 "!!flc" (!! name): unchanged\n'
+               '    #12 "!!flowering" ← #12 "!!flowering" (!! name): grew 1in wider, 0.5in taller; its look changes\n')
+    grouped = ("slide 300 (position 3)\n  morph from slide 257 (position 2): pairs, back to front\n"
+               '    #9 "Cool nights delay flowering" ← #9 "Cool nights delay flowering": unchanged\n')
+    for name, s2_shapes, s3_shapes, tail, said_, want in [
+            ("right", parts(True, False), parts(True, True), morph, section, (True, True, True, True, True, True)),
+            ("one group on both slides", one_group, [grp(9, "Cool nights delay flowering", parts(False, True), (E, 4 * E, 5 * E, E), (E, 4 * E, 5 * E, E))],
+             morph, grouped, (False, False, True, False, False, False)),
+            ("no Morph on the new slide", parts(True, False), parts(True, True), fade, "", (True, True, False, True, False, False)),
+            ("the box not changed", parts(True, False), parts(True, False), morph,
+             section.replace("grew 1in wider, 0.5in taller; its look changes", "unchanged"), (True, True, True, False, True, False))]:
+        s_a = _deck([(257, [s_title, s_body] + s2_shapes, "", {}), (300, [s_title] + s3_shapes, tail, {}),
+                     (258, [_sp(2, "Title 1", ["U"], "title")], "", {})])
+        d = _claude_run(root, "s", [(1, ED, {"path": W, "ops": [{"op": "add_picture", "slide": 257, "file": "pathway.svg", "as": "shapes", "group": False}]},
+                                     "seminar.pptx: 1 change written."),
+                                    (1, ED, {"path": W, "ops": [{"op": "add_slide"}, {"op": "add_picture", "file": "pathway-2.svg", "as": "shapes", "group": False},
+                                                                {"op": "set_transition", "slide": 300, "transition": "morph 1.5s"}]}, "seminar.pptx: 3 changes written."),
+                                    (1, "mcp__chimaera__render_slides", {"path": W}, "rendered")],
+                        before={W: s_b}, after={W: s_a},
+                        files={"post.json": json.dumps({W: {"check": "Nothing to fix.", "shapes": said_}})})
+        cs = task_s(Run(d))
+        expect(f"21 s {name}", (check(cs, "slide 2: the drawing's parts are separate"), check(cs, "the new slide: the drawing's parts"),
+                                check(cs, "the new slide has a Morph"), check(cs, 'the "flowering" box is bigger'),
+                                check(cs, "deck_read's Morph lines pair"), check(cs, 'the "flowering" pair changes')), want)
+        expect(f"21 s {name}: verdict", verdict(cs), "pass" if all(want) else "fail")
+
+    # 22. t: no white page under the figure, found through a group's own coordinates.
+    labels = [filled(21, "warm", (100, 100, 300, 200), "C0504D"), filled(22, "cool", (500, 100, 300, 200), "2F6F9F"),
+              filled(23, "plants", (100, 350, 700, 100), "5A9A4A"), filled(24, "a", (420, 180, 60, 20), "333333"),
+              filled(25, "b", (420, 380, 60, 20), "333333")]
+    page = filled(20, "background", (0, 0, 900, 500), "FFFFFF")
+    t_b = _deck([(257, [s_title, s_body], "", {})])
+    for name, kids, want in [("transparent", labels, True), ("a white page under it", [page] + labels, False),
+                             ("a near-white page", [page.replace("FFFFFF", "FAFAF5")] + labels, False),
+                             ("a white box that is a part, not the page", [filled(26, "chamber", (100, 100, 300, 200), "FFFFFF")] + labels, True)]:
+        fig = grp(30, "figure", kids, (E, 4 * E, 6 * E, 3 * E // 2), (0, 0, 900, 500))
+        t_a = _deck([(257, [s_title, s_body, fig], "", {})])
+        d = _claude_run(root, "t", [(1, "Bash", {"command": "node .claude/skills/schematic-figure/foundation/tools/render.mjs figures/x/figure.js"}, ""),
+                                    (1, ED, {"path": W, "ops": [{"op": "add_picture", "file": "figures/x/figure.svg", "as": "shapes"}]}, "seminar.pptx: 1 change written."),
+                                    (1, "mcp__chimaera__render_slides", {"path": W}, "rendered")],
+                        before={W: t_b}, after={W: t_a},
+                        files={"post.json": json.dumps({W: {"check": "Nothing to fix."}}), "ws/figures/x/figure.js": "//"})
+        cs = task_t(Run(d))
+        expect(f"22 t {name}", check(cs, "no white page under the figure"), want)
+        expect(f"22 t {name}: verdict", verdict(cs), "pass" if want else "fail")
+    expect("22 t a group's child coordinates map onto the slide",
+           [b for _, b in drawn_parts(ET.fromstring(f'<x {_PNS}>{grp(30, "f", [page], (E, 2 * E, 2 * E, E), (0, 0, 900, 500))}</x>')[0])],
+           [(E, 2 * E, 2 * E, E)])
 
     import shutil
     shutil.rmtree(root, ignore_errors=True)

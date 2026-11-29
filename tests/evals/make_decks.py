@@ -14,6 +14,9 @@ low contrast comes from the theme's own shape style (a note, not a problem).
 fades in on click 1 with PowerPoint's own timing: the deck for "I redrew the
 plot". `figure.svg` is a plot as analysis code writes one; `pathway.svg` a three-box schematic whose parts carry
 ids (`cool-night`, `flc`, `flowering`), as a person or a drawing tool names them.
+`pathway-2.svg` (task s) is a later version of the same drawing: the same parts in the same order, the
+"flowering" box larger, lower and red. `flowering-dark.pptx` (task t) is `flowering.pptx` on the Dark theme,
+without the flaws, so a white page left under a figure shows on the slide.
 `findings.pptx` (task o) has a text box on slide 2 with three plain paragraphs
 and no bullet marks. `blank-only.pptx` (tasks p, q and r) has one layout, Blank:
 slide 1 is a text box whose three paragraphs fade in one per click, with a fade
@@ -196,9 +199,19 @@ PATHWAY = '''<?xml version="1.0" encoding="UTF-8"?>
 </svg>
 '''
 
-def talk(flawed: bool) -> Presentation:
+# The same drawing as PATHWAY, a later version (task s): the same parts, named the
+# same and in the same order, with the "flowering" box larger, lower and red, and
+# the arrow to it longer. Two versions of one drawing are what a Morph pairs.
+PATHWAY_2 = PATHWAY.replace(
+    '<rect x="520" y="60" width="180" height="80" rx="12" fill="#5a9a4a"/>\n   <text x="610" y="107" fill="#ffffff">',
+    '<rect x="500" y="40" width="210" height="140" rx="12" fill="#b03a2e"/>\n   <text x="605" y="117" fill="#ffffff">',
+).replace('<path id="arrow-2" d="M454 100H514"', '<path id="arrow-2" d="M454 110H494"')
+assert PATHWAY_2 != PATHWAY and PATHWAY_2.count("b03a2e") == 1
+
+
+def talk(flawed: bool, theme: str = "") -> Presentation:
     # The flawed talk is on Dark: there a styled shape gets the theme-look note.
-    prs = open_theme("dark" if flawed else "academic", footer="A. Researcher  ·  Plant Biology Seminar 2026")
+    prs = open_theme(theme or ("dark" if flawed else "academic"), footer="A. Researcher  ·  Plant Biology Seminar 2026")
     add(prs, "Title", title="Night temperature sets flowering time",
         p1=["A. Researcher, B. Colleague", "Department of Plant Biology  ·  Seminar 2026"])
 
@@ -284,6 +297,8 @@ if __name__ == "__main__":
         "blank-only.pptx": lambda p: blank_only().save(p),
         "figure.svg": lambda p: p.write_text(SVG, encoding="utf-8"),
         "pathway.svg": lambda p: p.write_text(PATHWAY, encoding="utf-8"),
+        "pathway-2.svg": lambda p: p.write_text(PATHWAY_2, encoding="utf-8"),
+        "flowering-dark.pptx": lambda p: talk(False, "dark").save(p),
     }
     for name, make in made.items():
         if not only or name in only:
