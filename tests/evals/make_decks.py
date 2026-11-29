@@ -13,6 +13,11 @@ low contrast comes from the theme's own shape style (a note, not a problem).
 (an earlier PNG drawing of the plot in `figure.svg`, with other bar heights), which
 fades in on click 1 with PowerPoint's own timing: the deck for "I redrew the
 plot". `figure.svg` is a plot as analysis code writes one.
+`findings.pptx` (task l) has a text box on slide 2 with three plain paragraphs
+and no bullet marks. `blank-only.pptx` (tasks m and n) has one layout, Blank:
+slide 1 is a text box whose three paragraphs fade in one per click, with a fade
+transition, both as PowerPoint saved them in the timing corpus
+(`paragraphs.pptx` slide 1, `transitions.pptx` slide 2), aimed at the box.
 
     .venv/bin/python tests/evals/make_decks.py flowering-plot.pptx   # only that one
 """
@@ -27,7 +32,7 @@ from pathlib import Path
 from lxml import etree
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE
-from pptx.util import Inches
+from pptx.util import Inches, Pt
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = Path(__file__).resolve().parent / "decks"
@@ -35,6 +40,7 @@ sys.path.insert(0, str(ROOT / "agent/skills/decks/scripts"))
 from deck import add, add_chart, add_picture, open_theme  # noqa: E402
 
 CORPUS = ROOT / "tests/fixtures/timing/decks/paragraphs.pptx"
+TRANSITIONS = ROOT / "tests/fixtures/timing/decks/transitions.pptx"
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 
 
@@ -94,6 +100,71 @@ def plot_talk() -> Presentation:
     # PowerPoint keeps no build entry for a picture (bldP is for a shape with text).
     bld = s._element.find(f"{{{P}}}timing/{{{P}}}bldLst")
     bld.getparent().remove(bld)
+    return prs
+
+
+def corpus_transition(slide: int) -> etree._Element:
+    """The transition PowerPoint saved on a corpus slide (its mc:AlternateContent)."""
+    xml = zipfile.ZipFile(TRANSITIONS).read(f"ppt/slides/slide{slide}.xml").decode()
+    alt = re.search(r"<mc:AlternateContent.*?</mc:AlternateContent>", xml, re.S).group(0)
+    return etree.fromstring(f'<p:sld xmlns:p="{P}">{alt}</p:sld>')[0]
+
+
+def text_box(slide, box, lines, name, size=28):
+    """A plain text box, one paragraph per line, no bullets (as PowerPoint's Text Box makes one)."""
+    tb = slide.shapes.add_textbox(*(Inches(v) for v in box))
+    tb.name = name
+    tf = tb.text_frame
+    tf.word_wrap = True
+    for i, line in enumerate(lines):
+        p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+        p.text = line
+        for r in p.runs:
+            r.font.size = Pt(size)
+    return tb
+
+
+def widescreen() -> Presentation:
+    prs = Presentation()
+    prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
+    return prs
+
+
+def findings() -> Presentation:
+    """Task l: slide 2 holds a text box (no placeholder) with three plain paragraphs, no bullet marks."""
+    prs = widescreen()
+    s = prs.slides.add_slide(prs.slide_layouts.get_by_name("Title Slide"))
+    s.shapes.title.text = "Night temperature sets flowering time"
+    s.placeholders[1].text = "Plant Biology Seminar 2026"
+    s = prs.slides.add_slide(prs.slide_layouts.get_by_name("Title Only"))
+    s.shapes.title.text = "What we found"
+    text_box(s, (0.9, 1.9, 11.5, 3.6), ["Cool nights delayed bolting by 11 days",
+                                        "The delay grew with every degree cooler",
+                                        "flc-3 mutants flowered on time"], "Findings")
+    s = prs.slides.add_slide(prs.slide_layouts.get_by_name("Title Only"))
+    s.shapes.title.text = "Next steps"
+    return prs
+
+
+def blank_only() -> Presentation:
+    """Tasks m and n: a deck whose only layout is Blank. Slide 1 is a text box with
+    three paragraphs that fade in one per click (paragraphs.pptx slide 1's timing,
+    aimed at the box) and a fade transition (transitions.pptx slide 2's), both as
+    PowerPoint saved them; slide 2 closes the talk with no animation."""
+    prs = widescreen()
+    layouts = prs.slide_layouts
+    blank = layouts.get_by_name("Blank")
+    for layout in list(layouts):
+        if layout is not blank:
+            layouts.remove(layout)
+    s = prs.slides.add_slide(blank)
+    box = text_box(s, (1.0, 1.4, 11.3, 4.2), ["Our morning routine, measured",
+                                              "Twelve people kept a diary for a month",
+                                              "Here is what changed when they skipped a cup"], "Points", size=32)
+    s._element.append(corpus_transition(2))  # fade, 2 s
+    graft(s, 1, box)  # one paragraph per click, fading in
+    s = prs.slides.add_slide(blank)
+    text_box(s, (1.0, 3.0, 11.3, 1.5), ["Questions?"], "Closing", size=44)
     return prs
 
 
@@ -181,6 +252,8 @@ if __name__ == "__main__":
         "flowering.pptx": lambda p: talk(False).save(p),
         "flowering-flawed.pptx": lambda p: talk(True).save(p),
         "flowering-plot.pptx": lambda p: plot_talk().save(p),
+        "findings.pptx": lambda p: findings().save(p),
+        "blank-only.pptx": lambda p: blank_only().save(p),
         "figure.svg": lambda p: p.write_text(SVG, encoding="utf-8"),
     }
     for name, make in made.items():

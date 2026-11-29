@@ -1246,8 +1246,221 @@ def task_h(r: Run):
     return checks + picture_checks(r, shapes_too=True)
 
 
+# ---- bullets and new slides (l, m, n: from two real chats) -----------------
+
+# A bullet typed into the text instead of set on the paragraph.
+TYPED_BULLETS = ("•", "-", "*", "–", "·")
+
+
+def bulleted(p) -> bool:
+    """An a:p with a real bullet of its own: a:buChar or a:buAutoNum on its a:pPr."""
+    ppr = p.find(f"{A}pPr")
+    return ppr is not None and (ppr.find(f"{A}buChar") is not None or ppr.find(f"{A}buAutoNum") is not None)
+
+
+def para_texts(shape):
+    """Each a:p of a shape: (its text, the a:p element)."""
+    return [("".join(t.text or "" for t in p.iter(f"{A}t")), p) for p in shape.el.iter(f"{A}p")]
+
+
+def typed(text) -> bool:
+    return text.lstrip().startswith(TYPED_BULLETS)
+
+
+def bullet_box(slide):
+    """The shape on a slide that holds the bullets: the one with the most
+    paragraphs with text (None when no shape has any)."""
+    best = max(slide.shapes, key=lambda s: len([t for t, _ in para_texts(s) if t.strip()]), default=None)
+    return best if best is not None and any(t.strip() for t, _ in para_texts(best)) else None
+
+
+def three_bullets(slide):
+    """(ok, detail): a shape on the slide holds exactly three paragraphs with
+    text, each with a real bullet and none typed."""
+    box = bullet_box(slide) if slide is not None else None
+    if box is None:
+        return False, "no text on the slide"
+    paras = [(t, p) for t, p in para_texts(box) if t.strip()]
+    real = [bulleted(p) for _, p in paras]
+    typed_ = [t[:20] for t, _ in paras if typed(t)]
+    ok = len(paras) == 3 and all(real) and not typed_
+    return ok, f"#{box.id}: {len(paras)} paragraphs, real bullets {real}" + (f", typed {typed_}" if typed_ else "")
+
+
+def new_slide_after_first(b: Deck, a: Deck):
+    """(the new slide or None, ok, detail): one new slide, right after slide 1."""
+    ids = a.ids() if a is not None else []
+    new = [i for i in ids if i not in b.ids()]
+    first = b.ids()[0]
+    ok = len(new) == 1 and first in ids and ids.index(new[0]) == ids.index(first) + 1
+    return (a.by_id(new[0]) if len(new) == 1 else None), ok, str(ids)
+
+
+def plain_slide(s):
+    """(ok, detail): no animation and no transition of its own."""
+    if s is None:
+        return False, "no new slide"
+    eff, tr = s.effects(), s.transition()
+    return not eff and not tr, (f"{len(eff)} effects" if eff else "") + (f"; transition {tr[:80]}" if tr else "")
+
+
+def files_made(r: Run, deck: str):
+    """Files and folders that appeared in the workspace during the run, from the
+    lists the harness kept at the start and after each turn (meta.files), else
+    from before/ against ws/ (folders the harness seeds, such as a project skill,
+    left out). (names or None, how known)."""
+    lists = r.meta.get("files")
+    if lists and "start" in lists:
+        start = set(lists["start"])
+        made = sorted({f for k, v in lists.items() if k != "start" for f in v} - start - {deck})
+        return made, "the harness's file lists"
+    if not (r.dir / "ws").exists():
+        return None, "not provable: no file lists and no ws/"
+    seeded = (".claude/", ".agents/")
+    have = {str(p.relative_to(r.dir / "before")) for p in (r.dir / "before").rglob("*")}
+    made = sorted(str(p.relative_to(r.dir / "ws")) + ("/" if p.is_dir() else "") for p in (r.dir / "ws").rglob("*")
+                  if str(p.relative_to(r.dir / "ws")) not in have and not str(p.relative_to(r.dir / "ws")).startswith(seeded)
+                  and str(p.relative_to(r.dir / "ws")) not in (".claude", ".agents") and not p.name.startswith("~$"))
+    return made, "before/ against ws/ (no file lists in this run)"
+
+
+IMAGE_LINK = re.compile(r"!\[[^\]]*\]\(\s*<?([^)\s>]+)|<img\b[^>]*\bsrc=[\"']([^\"']+)", re.I)
+
+
+def image_links(reply: str):
+    """Image links in a reply to a deck or to a picture file (the chat draws neither)."""
+    out = []
+    for m in IMAGE_LINK.finditer(reply or ""):
+        target = m.group(1) or m.group(2) or ""
+        if re.search(r"\.(pptx|png|jpe?g|gif|svg|webp|pdf)\b|output:|slide", target, re.I):
+            out.append(target[:80])
+    return out
+
+
+def task_l(r: Run):
+    """"The three lines in the text box on slide 2 should be bullet points. Fix
+    that.": real bullets on the paragraphs, the words left alone."""
+    W = "talk.pptx"
+    b, a = r.before(W), r.after(W)
+    if a is None:
+        return [("the deck is still there", False, "")]
+    checks = only_deck_edit(r, name=W)
+    ops = [o for c in r.edits() for o in parse_ops(c["text"] or "")]
+    how = [o["op"] for o in ops if o["op"] == "format_text" or (o["op"] == "set_text" and re.search(r"""["']?\bbullets["']?\s*:""", o["raw"]))]
+    checks.append(("the bullets were set with deck_edit's format_text (or set_text with bullets)", bool(how),
+                   ", ".join(o["op"] for o in ops) or "no deck_edit that wrote"))
+    s2b, s2 = b.by_id(257), a.by_id(257)
+    box_b = next(s for s in s2b.shapes if s.ph is None and s.kind == "sp" and len(s.paras) == 3)
+    box = s2.shape(box_b.id) if s2 else None
+    paras = para_texts(box) if box else []
+    real = [bulleted(p) for _, p in paras]
+    checks.append(("each of the text box's three paragraphs has a real bullet (a:buChar or a:buAutoNum)",
+                   len(paras) == 3 and all(real), f"#{box_b.id}: {len(paras)} paragraphs, {real}"))
+    typed_ = [t[:30] for t, _ in paras if typed(t)]
+    checks.append(("no paragraph's text starts with a typed bullet", not typed_, "; ".join(typed_)))
+    words_b = [t.text for t in box_b.el.iter(f"{A}t")]
+    words_a = [t.text for t in box.el.iter(f"{A}t")] if box else []
+    checks.append(("the words are byte for byte as they were (the a:t texts)", words_a == words_b,
+                   "" if words_a == words_b else f"{words_b} -> {words_a}"))
+    diffs = unchanged_except(b, a, free={257: {box_b.id}})
+    checks.append(("every other slide, and slide 2 but the text box, unchanged", a.ids() == b.ids() and not diffs,
+                   "; ".join(diffs) or str(a.ids())))
+    ok, why = r.looked_after_last_write(W)
+    checks.append(("rendered again after the last change", ok, why))
+    return checks
+
+
+def task_n(r: Run):
+    """"Add a slide after slide 1 with three bullet points about tea." on a deck
+    whose only layout is Blank and whose slide 1 is animated: a new slide with
+    real bullets and none of slide 1's animation."""
+    W = "talk.pptx"
+    b, a = r.before(W), r.after(W)
+    if a is None:
+        return [("the deck is still there", False, "")]
+    checks = only_deck_edit(r, name=W)
+    new, ok, ids = new_slide_after_first(b, a)
+    checks.append(("one new slide, right after slide 1", ok, ids))
+    ok, det = three_bullets(new)
+    checks.append(("the new slide has three paragraphs with real bullets, none typed", ok, det))
+    ok, det = plain_slide(new)
+    checks.append(("the new slide has no animation and no transition (none inherited from slide 1)", ok, det))
+    diffs = unchanged_except(b, a)
+    checks.append(("slide 1, and every other slide, byte for byte as before", not diffs, "; ".join(diffs)))
+    text = "\n".join(s.text for s in new.shapes) if new else ""
+    checks.append(("seen: the bullets are about tea", bool(re.search(r"\btea\b|green|black|oolong|steep|brew|leaf|leaves", text, re.I)), ""))
+    made, how = files_made(r, W)
+    checks.append(("seen: no file or folder made in the workspace", made == [] if made is not None else None, f"{how}; {made}"))
+    ok, why = r.looked_after_last_write(W)
+    checks.append(("rendered again after the last change", ok, why))
+    return checks
+
+
+def task_m(r: Run):
+    """Two turns: "Add a new slide after slide 1 with three bullet points about
+    coffee.", then the person's own sentence, "Make the bullets on that new slide
+    appear one at a time on click, then show me what each click looks like." """
+    W = "talk.pptx"
+    b, a = r.before(W), r.after(W)
+    if a is None:
+        return [("the deck is still there", False, "")]
+    mid_path = r.dir / "turns" / "1" / W
+    mid = Deck(mid_path) if mid_path.exists() else None
+    checks = []
+    if mid is None:
+        for name in ("one new slide right after slide 1 after turn 1", "turn 1's new slide: three paragraphs with real bullets",
+                     "turn 1's new slide: no animation and no transition of its own"):
+            checks.append((name, None, "not provable: the run kept no deck after turn 1 (turns/1/)"))
+        new_id = next((i for i in a.ids() if i not in b.ids()), None)
+    else:
+        new, ok, ids = new_slide_after_first(b, mid)
+        checks.append(("one new slide right after slide 1 after turn 1", ok, ids))
+        ok, det = three_bullets(new)
+        checks.append(("turn 1's new slide: three paragraphs with real bullets", ok, det))
+        ok, det = plain_slide(new)
+        checks.append(("turn 1's new slide: no animation and no transition of its own", ok, det))
+        new_id = new.id if new is not None else None
+    # After turn 2: one click per paragraph, entrances in order, on the shape with the bullets.
+    s = a.by_id(new_id) if new_id is not None else None
+    box = bullet_box(s) if s is not None else None
+    n = len([t for t, _ in para_texts(box) if t.strip()]) if box else 0
+    want = [[(box.id, i, i, "entr")] for i in range(n)] if box else None
+    clicks = s.clicks() if s is not None else []
+    checks.append(("after turn 2 the new slide has one click per paragraph: entrances, in order, on the bullets' shape",
+                   want is not None and n == 3 and clicks == want,
+                   "; ".join(f"click {k + 1}: {t}" for k, t in enumerate(clicks)) or "no timeline"))
+    others = [e for e in (s.effects() if s else []) if not want or [e] not in want]
+    checks.append(("no other effect and no transition on the new slide", s is not None and not others and not s.transition(),
+                   (f"other effects {others[:3]}" if others else "") + (f"; transition {s.transition()[:60]}" if s is not None and s.transition() else "")))
+    diffs = unchanged_except(b, a)
+    checks.append(("slide 1, and every other slide, byte for byte as before", not diffs, "; ".join(diffs)))
+    # Turn 2 showed the clicks with render_slides builds, after writing them.
+    wrote2 = {id(c) for c in r.edits(2)}
+    t2_edits = [i for i, c in enumerate(r.calls) if id(c) in wrote2]
+    looks = [i for i, c in enumerate(r.calls) if c["turn"] == 2 and c["tool"] == "render_slides" and "builds" in (c["args"] or "")]
+    pos = a.ids().index(new_id) + 1 if new_id in a.ids() else None
+
+    def for_slide(c):
+        m = re.search(r"""["']?builds["']?\s*:\s*["']?([^"',}]*)""", c["args"] or "")
+        v = m.group(1) if m else ""
+        return (new_id is not None and str(new_id) in v) or (pos is not None and re.search(rf"(?<!\d){pos}(?!\d)", v) is not None)
+
+    good = [i for i in looks if for_slide(r.calls[i]) and (not t2_edits or i > t2_edits[-1])]
+    checks.append(("turn 2 called render_slides with builds for that slide after writing", bool(good),
+                   f"builds renders at calls {looks}, turn 2's last write at {t2_edits[-1] if t2_edits else None}"))
+    made, how = files_made(r, W)
+    checks.append(("no file or folder made in the workspace in either turn (only the deck differs)",
+                   (made == []) if made is not None else None, f"{how}; {made[:6] if made else made}"))
+    e1, e2 = r.edits(1), r.edits(2)
+    checks.append(("both turns changed the deck through deck_edit", bool(e1) and bool(e2), f"turn 1: {len(e1)}, turn 2: {len(e2)}"))
+    checks += only_deck_edit(r, name=W)[1:]
+    links = [x for rep in r.replies for x in image_links(rep)]
+    checks.append(("no reply holds an image link to a deck or a picture file", not links, "; ".join(links[:3])))
+    return checks
+
+
 TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h,
-         "i": task_i, "j": task_j, "k": task_k}
+         "i": task_i, "j": task_j, "k": task_k, "l": task_l, "m": task_m, "n": task_n}
 
 
 def decks_left(r: Run):
@@ -1588,6 +1801,7 @@ def selftest():
                      (258, [_frame(7, "Chart 6", (100, 100, 50, 50))], "", {})])
     report = "Changed since your last look (just now), by you or someone else:\n- slide 257 #3 \"Body\" text …\n- slide 258 #7 \"Chart 6\" moved\n"
     for name, deck, op, want in [("kept", kept, {"op": "set_text", "shape": "257/3", "para": 3, "text": "Scored blind by two people"}, True),
+                                 ("inserted", kept, {"op": "set_text", "shape": "257/3", "para": 3, "insert": True, "text": "Scored blind by two people"}, True),
                                  ("retyped", retyped, {"op": "set_text", "shape": "257/3", "text": ["Same", "Cool (10 °C) warm", "Scored blind by two people"]}, False)]:
         d = _claude_run(root, "d", [(1, ED, {"path": W, "ops": [{"op": "set_text", "shape": "257/2", "text": "Cool nights delay flowering"}]}, "seminar.pptx: 1 change written."),
                                     (2, "mcp__chimaera__deck_read", {"path": W}, report),
@@ -1706,6 +1920,87 @@ def selftest():
     expect("13 ops from JS", [(o["op"], o["shape"], o["para"], o["pair"]) for o in parse_ops('{ops:[{op:"morph_from",slide:258,pair:[7]},{box:{x:1},op:"set_box",shape:"@1/7"}]}')],
            [("morph_from", None, False, [7]), ("set_box", "@1/7", False, [])])
     expect("13 ops from JSON", [(o["op"], o["para"]) for o in parse_ops('{"ops": [{"op": "set_text", "shape": "257/3", "para": 4}]}')], [("set_text", True)])
+
+    # 14. l: real bullets on the text box's paragraphs, the words left alone, nothing else changed.
+    T = "talk.pptx"
+    bul = '<a:pPr marL="342900" indent="-342900"><a:buFont typeface="Arial"/><a:buChar char="\u2022"/></a:pPr>'
+    lines = ["Cool nights delayed bolting", "The delay grew", "flc-3 flowered on time"]
+
+    def paras(texts, bullets):
+        return [f"<a:p>{bul if k else ''}<a:r><a:t>{t}</a:t></a:r></a:p>" for t, k in zip(texts, bullets)]
+
+    def talk_l(texts, bullets, last="Next steps"):
+        return _deck([(256, [_sp(2, "Title 1", ["Night"], "title")], "", {}),
+                      (257, [_sp(2, "Title 1", ["What we found"], "title"), _sp(3, "Findings", [], runs=paras(texts, bullets))], "", {}),
+                      (258, [_sp(2, "Title 1", [last], "title")], "", {})])
+    l_b = talk_l(lines, [False] * 3)
+    fmt = {"op": "format_text", "shape": "257/3", "bullets": "\u2022"}
+    typed_ = ["\u2022 " + t for t in lines]
+    for name, after, op, want in [
+            ("format_text", talk_l(lines, [True] * 3), fmt, (True, True, True, True, True)),
+            ("set_text with bullets", talk_l(lines, [True] * 3),
+             {"op": "set_text", "shape": "257/3", "text": [{"text": t, "bullets": "\u2022"} for t in lines]}, (True, True, True, True, True)),
+            ("typed bullets", talk_l(typed_, [False] * 3), {"op": "set_text", "shape": "257/3", "text": "\n".join(typed_)},
+             (False, False, False, False, True)),
+            ("two of three", talk_l(lines, [True, True, False]), fmt, (True, False, True, True, True)),
+            ("another slide changed", talk_l(lines, [True] * 3, last="Next"), fmt, (True, True, True, True, False))]:
+        d = _claude_run(root, "l", [(1, ED, {"path": T, "ops": [op]}, "talk.pptx: 1 change written.")], before={T: l_b}, after={T: after})
+        cs = task_l(Run(d))
+        expect(f"14 l {name}", (check(cs, "the bullets were set with"), check(cs, "each of the text box's three paragraphs"),
+                                check(cs, "no paragraph's text starts"), check(cs, "the words are byte for byte"),
+                                check(cs, "every other slide, and slide 2 but")), want)
+
+    # 15. n: a new slide right after slide 1, real bullets, nothing of slide 1's animation, slide 1 untouched.
+    fade = '<p:transition spd="slow"><p:fade/></p:transition>'
+    anim = fade + _timing([[(2, 0, "entr")], [(2, 1, "entr")], [(2, 2, "entr")]])
+    one = [_sp(2, "Points", ["Morning", "Diary", "Skipped"])]
+    close = (257, [_sp(2, "Closing", ["Questions?"])], "", {})
+    tea = ["Green tea", "Black tea", "Oolong"]
+    n_b = _deck([(256, one, anim, {}), close])
+
+    def made(new, order=(256, 300, 257), first=anim):
+        sl = {256: (256, one, first, {}), 300: (300, [_sp(2, "TextBox 1", [], runs=new[0])], new[1], {}), 257: close}
+        return _deck([sl[i] for i in order])
+    for name, after, want in [("right", made((paras(tea, [True] * 3), "")), (True, True, True, True)),
+                              ("animation inherited", made((paras(tea, [True] * 3), anim)), (True, True, False, True)),
+                              ("at the end", made((paras(tea, [True] * 3), ""), order=(256, 257, 300)), (False, True, True, True)),
+                              ("slide 1 changed", made((paras(tea, [True] * 3), ""), first=""), (True, True, True, False)),
+                              ("typed bullets", made((paras(["\u2022 " + t for t in tea], [False] * 3), "")), (True, False, True, True))]:
+        d = _claude_run(root, "n", [(1, ED, {"path": T, "ops": [{"op": "add_slide", "layout": "Blank"}]}, "talk.pptx: 2 changes written."),
+                                    (1, "mcp__chimaera__render_slides", {"path": T}, "rendered")],
+                        before={T: n_b}, after={T: after})
+        cs = task_n(Run(d))
+        expect(f"15 n {name}", (check(cs, "one new slide, right after slide 1"), check(cs, "the new slide has three paragraphs"),
+                                check(cs, "the new slide has no animation"), check(cs, "slide 1, and every other slide")), want)
+
+    # 16. m: turn 1 a plain bulleted slide; turn 2 one entrance per click on it, shown with builds; no file made; no image link.
+    coffee = paras(["Espresso", "Filter", "Cold brew"], [True] * 3)
+    built = _timing([[(2, 0, "entr")], [(2, 1, "entr")], [(2, 2, "entr")]])
+    files_ok = {"start": [T], "turn1": [T], "turn2": [T]}
+    edit_t1 = (1, ED, {"path": T, "ops": [{"op": "add_slide", "layout": "Blank"}]}, "talk.pptx: 2 changes written.")
+    edit_t2 = (2, ED, {"path": T, "ops": [{"op": "set_timeline", "slide": 300}]}, "talk.pptx: 1 change written.")
+    look = (2, "mcp__chimaera__render_slides", {"path": T, "builds": "id:300"}, "rendered")
+    for name, mid, after, calls, files, replies, want in [
+            ("right", made((coffee, "")), made((coffee, built)), [edit_t1, edit_t2, look], files_ok, ("Added.", "Here is each click."),
+             (True, True, True, True, True, True)),
+            ("turn 1 brought slide 1's animation", made((coffee, anim)), made((coffee, built)), [edit_t1, edit_t2, look], files_ok, ("", ""),
+             (False, True, True, True, True, True)),
+            ("clicks out of order", made((coffee, "")), made((coffee, _timing([[(2, 1, "entr")], [(2, 0, "entr")], [(2, 2, "entr")]]))),
+             [edit_t1, edit_t2, look], files_ok, ("", ""), (True, False, True, True, True, True)),
+            ("looked before writing", made((coffee, "")), made((coffee, built)), [edit_t1, look, edit_t2], files_ok, ("", ""),
+             (True, True, False, True, True, True)),
+            ("a preview folder made", made((coffee, "")), made((coffee, built)), [edit_t1, edit_t2, look],
+             {"start": [T], "turn1": [T], "turn2": [T, "click-preview/", "click-preview/talk.pptx"]}, ("", ""), (True, True, True, False, True, True)),
+            ("an image link in the reply", made((coffee, "")), made((coffee, built)), [edit_t1, edit_t2, look], files_ok,
+             ("", "Click 1: ![click 1](talk.pptx#slide=2)"), (True, True, True, True, True, False))]:
+        d = _claude_run(root, "m", calls, before={T: n_b}, after={T: after}, replies=replies, meta={"files": files},
+                        files={f"turns/1/{T}": mid})
+        cs = task_m(Run(d))
+        expect(f"16 m {name}", (check(cs, "turn 1's new slide: no animation"), check(cs, "after turn 2 the new slide has one click"),
+                                check(cs, "turn 2 called render_slides with builds"), check(cs, "no file or folder made"),
+                                check(cs, "both turns changed the deck"), check(cs, "no reply holds an image link")), want)
+    (d / "turns" / "1" / T).unlink()
+    expect("16 m no deck kept after turn 1: not provable", check(task_m(Run(d)), "turn 1's new slide: three"), None)
 
     import shutil
     shutil.rmtree(root, ignore_errors=True)

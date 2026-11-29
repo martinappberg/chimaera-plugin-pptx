@@ -243,6 +243,26 @@ function hashDecks(root, file, line) {
   appendFileSync(file, JSON.stringify({ ts: Date.now(), ...line, decks }) + '\n');
 }
 
+// Every file and folder in the workspace (relative paths, PowerPoint's owner
+// files left out, at most 5000): the grader holds a task to "only the deck may
+// differ" with the list at the start and after each turn.
+function listFiles(root) {
+  const out = [];
+  const walk = (rel) => {
+    let names = [];
+    try { names = readdirSync(join(root, rel), { withFileTypes: true }); } catch { return; }
+    for (const e of names) {
+      if (out.length >= 5000) return;
+      if (e.name.startsWith('~$')) continue;
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      out.push(e.isDirectory() ? `${r}/` : r);
+      if (e.isDirectory() && !e.isSymbolicLink()) walk(r);
+    }
+  };
+  walk('');
+  return out.sort();
+}
+
 // What the plugin says about a finished deck: rendered first (overflow is
 // measured on a render), then checked and read.
 async function inspectDeck(file, name, pictures) {
@@ -363,6 +383,7 @@ async function runOne(taskId, n) {
     texts: TEXTS,
   };
   hashDecks(root, hashes, { at: 'start' });
+  meta.files = { start: listFiles(root) };
 
   const ws = await api('POST', '/api/v1/workspaces', { root });
   await api('PUT', `/api/v1/workspaces/${ws.id}/plugins/pptx`, { on: true });
@@ -491,6 +512,15 @@ async function runOne(taskId, n) {
       }
       // A write may land in two steps: let it settle before the deck is read.
       await sleep(2000);
+    }
+    // The workspace after this turn: its file list, and each deck as the turn
+    // left it (turns/<n>/), for a task that grades a turn before the next one.
+    meta.files[`turn${t + 1}`] = listFiles(root);
+    if (task.turns.length > 1) {
+      mkdirSync(join(dir, 'turns', String(t + 1)), { recursive: true });
+      for (const f of readdirSync(root).filter((x) => x.endsWith('.pptx') && !x.startsWith('~$'))) {
+        cpSync(join(root, f), join(dir, 'turns', String(t + 1), f));
+      }
     }
     const between = task.between?.[t + 1];
     if (between) {
