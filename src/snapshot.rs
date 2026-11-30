@@ -209,71 +209,209 @@ pub fn hash(s: &str) -> u64 {
 
 impl Snapshot {
     pub fn of(deck: &Deck, stamp: &str) -> Snapshot {
-        let slides = deck
-            .slides
-            .iter()
-            .take(SLIDES_MAX)
-            .map(|s| SlideSnap {
-                id: s.id,
-                pos: s.n,
-                cid: s.creation_id.clone(),
-                title: s.title().map(|t| excerpt(&t, TEXT_MAX)).unwrap_or_default(),
-                hidden: s.hidden,
-                // Under the cap the text read is the whole text.
-                notes: if s.notes.chars().count() < crate::pptx::NOTES_MAX {
-                    hash(&s.notes)
-                } else {
-                    s.notes_hash
-                },
-                notes_cut: Some(hash(&s.notes)),
-                transition: s.timeline.transition.as_ref().map(timing::transition_text),
-                effects: timing::effect_items(&s.timeline),
-                shapes: s
-                    .shapes
-                    .iter()
-                    .map(|sh| {
-                        let text = sh.text();
-                        ShapeSnap {
-                            id: sh.id,
-                            name: sh.name.clone(),
-                            cid: sh.creation_id.clone(),
-                            kind: sh.what(),
-                            rect: sh.rect.map(|r| [r.x, r.y, r.w, r.h]),
-                            text_hash: hash(&text),
-                            text: excerpt(&text, TEXT_MAX),
-                            rot: Some(sh.rot),
-                            cells: sh.guard.cells,
-                            format: sh.guard.format,
-                            image: sh.guard.image_stamp,
-                            crop: sh.guard.crop,
-                            paras: sh.guard.paras,
-                            para_hashes: Some(para_hashes(
-                                &sh.paras.iter().map(|p| p.text()).collect::<Vec<_>>(),
-                            )),
-                            spacing: sh.guard.spacing,
-                            text_links: sh.guard.text_links,
-                            link: sh.guard.link,
-                            para_texts: Now(sh
-                                .paras
-                                .iter()
-                                .take(PARA_HASHES_MAX)
-                                .map(|p| excerpt(&p.text(), PARA_TEXT_MAX))
-                                .collect()),
-                        }
-                    })
-                    .collect(),
-            })
-            .collect();
         Snapshot {
             stamp: stamp.to_string(),
             texts: true,
             notes_full: true,
-            slides,
+            slides: deck
+                .slides
+                .iter()
+                .take(SLIDES_MAX)
+                .map(SlideSnap::of)
+                .collect(),
         }
     }
+}
 
+/// A JSON string as serde_json writes it.
+fn json_str(o: &mut Vec<u8>, s: &str) {
+    o.extend_from_slice(Value::from(s).to_string().as_bytes());
+}
+
+fn json_opt_str(o: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        Some(s) => json_str(o, s),
+        None => o.extend_from_slice(b"null"),
+    }
+}
+
+/// A hash as the stored form keeps it: a string of its digits (JSON
+/// numbers lose precision past 2^53).
+fn json_num_str(o: &mut Vec<u8>, n: Option<u64>) {
+    match n {
+        Some(n) => {
+            o.push(b'"');
+            o.extend_from_slice(n.to_string().as_bytes());
+            o.push(b'"');
+        }
+        None => o.extend_from_slice(b"null"),
+    }
+}
+
+fn json_ints(o: &mut Vec<u8>, v: Option<&[i64]>) {
+    match v {
+        Some(v) => {
+            o.push(b'[');
+            for (i, n) in v.iter().enumerate() {
+                if i > 0 {
+                    o.push(b',');
+                }
+                o.extend_from_slice(n.to_string().as_bytes());
+            }
+            o.push(b']');
+        }
+        None => o.extend_from_slice(b"null"),
+    }
+}
+
+impl SlideSnap {
+    /// This slide as `Snapshot::json` writes it (keys in serde_json's
+    /// order); None once the whole is over `max`.
+    fn write(&self, o: &mut Vec<u8>, with_text: bool, with_paras: bool, max: usize) -> Option<()> {
+        o.extend_from_slice(b"{\"cid\":");
+        json_opt_str(o, self.cid.as_deref());
+        o.extend_from_slice(b",\"effects\":[");
+        for (i, e) in self.effects.iter().enumerate() {
+            if i > 0 {
+                o.push(b',');
+            }
+            json_str(o, e);
+        }
+        o.extend_from_slice(b"],\"hidden\":");
+        o.extend_from_slice(if self.hidden { b"true" } else { b"false" });
+        o.extend_from_slice(format!(",\"id\":{},\"notes\":", self.id).as_bytes());
+        json_num_str(o, Some(self.notes));
+        o.extend_from_slice(b",\"notes_cut\":");
+        json_num_str(o, self.notes_cut);
+        o.extend_from_slice(format!(",\"pos\":{},\"shapes\":[", self.pos).as_bytes());
+        for (i, sh) in self.shapes.iter().enumerate() {
+            if i > 0 {
+                o.push(b',');
+            }
+            o.extend_from_slice(format!("[{},", sh.id).as_bytes());
+            json_str(o, &sh.name);
+            o.push(b',');
+            json_opt_str(o, sh.cid.as_deref());
+            o.push(b',');
+            json_str(o, &sh.kind);
+            o.push(b',');
+            json_ints(o, sh.rect.as_ref().map(|r| &r[..]));
+            o.push(b',');
+            json_num_str(o, Some(sh.text_hash));
+            o.push(b',');
+            json_str(o, if with_text { sh.text.as_str() } else { "" });
+            o.push(b',');
+            match sh.rot {
+                Some(r) => o.extend_from_slice(r.to_string().as_bytes()),
+                None => o.extend_from_slice(b"null"),
+            }
+            o.push(b',');
+            json_num_str(o, sh.cells);
+            o.push(b',');
+            json_num_str(o, sh.format);
+            o.push(b',');
+            match sh.image {
+                Some((size, crc)) => o.extend_from_slice(format!("[{size},{crc}]").as_bytes()),
+                None => o.extend_from_slice(b"null"),
+            }
+            o.push(b',');
+            json_ints(o, sh.crop.as_ref().map(|r| &r[..]));
+            o.push(b',');
+            json_num_str(o, sh.paras);
+            o.push(b',');
+            match sh.para_hashes.as_ref().filter(|_| with_paras) {
+                Some(v) => {
+                    o.push(b'[');
+                    for (k, h) in v.iter().enumerate() {
+                        if k > 0 {
+                            o.push(b',');
+                        }
+                        json_num_str(o, Some(*h));
+                    }
+                    o.push(b']');
+                }
+                None => o.extend_from_slice(b"null"),
+            }
+            o.push(b',');
+            json_num_str(o, sh.spacing);
+            o.push(b',');
+            json_num_str(o, sh.text_links);
+            o.push(b',');
+            json_num_str(o, sh.link);
+            o.push(b']');
+            if o.len() > max {
+                return None;
+            }
+        }
+        o.extend_from_slice(b"],\"title\":");
+        json_str(o, &self.title);
+        o.extend_from_slice(b",\"transition\":");
+        json_opt_str(o, self.transition.as_deref());
+        o.push(b'}');
+        (o.len() <= max).then_some(())
+    }
+
+    /// One slide's part of `Snapshot::of`: a deck read a slide at a time
+    /// is snapshotted as it goes.
+    pub fn of(s: &crate::pptx::Slide) -> SlideSnap {
+        SlideSnap {
+            id: s.id,
+            pos: s.n,
+            cid: s.creation_id.clone(),
+            title: s.title().map(|t| excerpt(&t, TEXT_MAX)).unwrap_or_default(),
+            hidden: s.hidden,
+            // Under the cap the text read is the whole text.
+            notes: if s.notes.chars().count() < crate::pptx::NOTES_MAX {
+                hash(&s.notes)
+            } else {
+                s.notes_hash
+            },
+            notes_cut: Some(hash(&s.notes)),
+            transition: s.timeline.transition.as_ref().map(timing::transition_text),
+            effects: timing::effect_items(&s.timeline),
+            shapes: s
+                .shapes
+                .iter()
+                .map(|sh| {
+                    let text = sh.text();
+                    ShapeSnap {
+                        id: sh.id,
+                        name: sh.name.clone(),
+                        cid: sh.creation_id.clone(),
+                        kind: sh.what(),
+                        rect: sh.rect.map(|r| [r.x, r.y, r.w, r.h]),
+                        text_hash: hash(&text),
+                        text: excerpt(&text, TEXT_MAX),
+                        rot: Some(sh.rot),
+                        cells: sh.guard.cells,
+                        format: sh.guard.format,
+                        image: sh.guard.image_stamp,
+                        crop: sh.guard.crop,
+                        paras: sh.guard.paras,
+                        para_hashes: Some(para_hashes(
+                            &sh.paras.iter().map(|p| p.text()).collect::<Vec<_>>(),
+                        )),
+                        spacing: sh.guard.spacing,
+                        text_links: sh.guard.text_links,
+                        link: sh.guard.link,
+                        para_texts: Now(sh
+                            .paras
+                            .iter()
+                            .take(PARA_HASHES_MAX)
+                            .map(|p| excerpt(&p.text(), PARA_TEXT_MAX))
+                            .collect()),
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+impl Snapshot {
     /// The stored form: `with_text` keeps the shapes' text excerpts,
     /// `with_paras` the per-paragraph hashes (null in their place without).
+    /// `write` writes it; this is the reference it is held to.
+    #[cfg(test)]
     fn json(&self, with_text: bool, with_paras: bool) -> Value {
         json!({
             "v": 2,
@@ -313,18 +451,74 @@ impl Snapshot {
     }
 
     /// The first of the stored forms, fullest first, that fits in `max`
-    /// bytes.
+    /// bytes. Written as `json` serializes, byte for byte, without the
+    /// value tree (a deck of many shapes made one of 40 MiB for 2 MiB).
     fn to_bytes_within(&self, max: usize) -> Option<Vec<u8>> {
         for (with_text, with_paras) in [(true, true), (false, true), (false, false)] {
-            let b = self.json(with_text, with_paras).to_string().into_bytes();
-            if b.len() <= max {
+            if let Some(b) = self.write(with_text, with_paras, max) {
                 return Some(b);
             }
         }
         None
     }
 
+    /// `json(with_text, with_paras).to_string()`, or None once it is over
+    /// `max` bytes.
+    fn write(&self, with_text: bool, with_paras: bool, max: usize) -> Option<Vec<u8>> {
+        // Its size first, a slide at a time: the bytes are then written into
+        // one buffer of that size (a growing one held twice its size).
+        let mut scratch = Vec::new();
+        let mut size = 128 + self.stamp.len() * 6;
+        for sl in &self.slides {
+            scratch.clear();
+            sl.write(&mut scratch, with_text, with_paras, max)?;
+            size += scratch.len() + 1;
+            if size > max.saturating_add(128 + self.stamp.len() * 6) {
+                return None;
+            }
+        }
+        drop(scratch);
+        let mut o: Vec<u8> = Vec::with_capacity(size);
+        o.extend_from_slice(b"{\"notes_full\":");
+        o.extend_from_slice(if self.notes_full { b"true" } else { b"false" });
+        o.extend_from_slice(b",\"slides\":[");
+        for (i, sl) in self.slides.iter().enumerate() {
+            if i > 0 {
+                o.push(b',');
+            }
+            sl.write(&mut o, with_text, with_paras, max)?;
+        }
+        o.extend_from_slice(b"],\"stamp\":");
+        json_str(&mut o, &self.stamp);
+        o.extend_from_slice(b",\"texts\":");
+        o.extend_from_slice(if with_text && self.texts {
+            b"true"
+        } else {
+            b"false"
+        });
+        o.extend_from_slice(b",\"v\":2}");
+        (o.len() <= max).then_some(o)
+    }
+
+    /// The smallest stored form's size of one slide (its share of
+    /// `to_bytes`), for a reader that stops keeping a snapshot that cannot
+    /// be stored.
+    pub fn slide_bytes(slide: &SlideSnap) -> usize {
+        let mut o = Vec::new();
+        let _ = slide.write(&mut o, false, false, usize::MAX);
+        o.len() + 1
+    }
+
+    /// The stored form read back, as `from_value` reads it, without the
+    /// value tree (a 2 MiB snapshot took 15 MiB as one).
     pub fn from_bytes(b: &[u8]) -> Option<Snapshot> {
+        crate::snapjson::snapshot(b)
+    }
+
+    /// The reference reading of the stored form, through serde_json's value
+    /// tree: `snapjson` is held to it.
+    #[cfg(test)]
+    pub fn from_value(b: &[u8]) -> Option<Snapshot> {
         let v: Value = chimaera_plugin_api::serde_json::from_slice(b).ok()?;
         if v["v"] != 2 {
             return None;
@@ -990,6 +1184,67 @@ pub fn look(
     ago: &dyn Fn(u64) -> String,
     sha: &dyn Fn() -> Option<String>,
 ) -> String {
+    look_taken(
+        store,
+        session,
+        path,
+        deck_key,
+        &mut || Taken::Snap(Snapshot::of(deck, stamp)),
+        stamp,
+        now,
+        ago,
+        sha,
+    )
+}
+
+/// What a read took of the deck for a look: its snapshot, or only that the
+/// snapshot would be over `BYTES_MAX` (too many shapes to keep track of).
+#[derive(Debug, Clone)]
+pub enum Taken {
+    Snap(Snapshot),
+    TooLarge { shapes: usize, bytes: usize },
+}
+
+/// Whether a look at `path` under `stamp` needs the deck's snapshot: the
+/// session's last look was at another version (or there is none).
+pub fn needs_snapshot(store: &dyn Store, session: Option<&str>, path: &str, stamp: &str) -> bool {
+    store.looks()[look_key(session, path)]["stamp"].as_str() != Some(stamp)
+}
+
+/// A deck whose snapshot is over `BYTES_MAX`, as a look answers it: read
+/// and checked, never changed by `deck_edit`.
+pub fn too_large_note(shapes: usize, bytes: usize) -> String {
+    format!(
+        "(This deck has {shapes} shapes: deck_edit's record of what you read of it would take {:.1} MiB, more than the {} MiB it keeps, so deck_edit can't change this deck (it could not tell your changes from a person's). Reading, checking and rendering it work as usual.)\n\n",
+        bytes as f64 / f64::from(1u32 << 20),
+        BYTES_MAX >> 20
+    )
+}
+
+/// The look's entry for a deck too large to snapshot (`Taken::TooLarge`):
+/// (shapes, bytes), when that is the session's last look.
+pub fn too_large(store: &dyn Store, session: Option<&str>, path: &str) -> Option<(usize, usize)> {
+    let v = &store.looks()[look_key(session, path)]["large"];
+    Some((
+        v["shapes"].as_u64()? as usize,
+        v["bytes"].as_u64()? as usize,
+    ))
+}
+
+/// As `look`, with the snapshot taken by `take` (asked only when the look
+/// is new).
+#[allow(clippy::too_many_arguments)]
+pub fn look_taken(
+    store: &mut dyn Store,
+    session: Option<&str>,
+    path: &str,
+    deck_key: &str,
+    take: &mut dyn FnMut() -> Taken,
+    stamp: &str,
+    now: u64,
+    ago: &dyn Fn(u64) -> String,
+    sha: &dyn Fn() -> Option<String>,
+) -> String {
     let lk = look_key(session, path);
     let mut looks = store.looks().as_object().cloned().unwrap_or_default();
     let seen = looks.get(&lk).cloned().unwrap_or(Value::Null);
@@ -1004,9 +1259,40 @@ pub fn look(
             }
         }
         let _ = store.keep_looks(&Value::Object(looks));
-        return String::new();
+        let large = &seen["large"];
+        return match (large["shapes"].as_u64(), large["bytes"].as_u64()) {
+            (Some(n), Some(b)) => too_large_note(n as usize, b as usize),
+            _ => String::new(),
+        };
     }
-    let new = Snapshot::of(deck, stamp);
+    let new = match take() {
+        Taken::Snap(s) => s,
+        Taken::TooLarge { shapes, bytes } => {
+            let dir = format!("snapshots/{deck_key}/{:016x}", hash(session.unwrap_or("")));
+            let mut entry = json!({"stamp": stamp, "at": now, "dir": dir,
+                                   "large": {"shapes": shapes, "bytes": bytes}});
+            if let Some(s) = sha().filter(|s| is_sha(s)) {
+                entry["sha"] = json!(s);
+            }
+            looks.insert(lk, entry);
+            while looks.len() > LOOKS_KEPT {
+                let oldest = looks
+                    .iter()
+                    .min_by_key(|(_, v)| v["at"].as_u64().unwrap_or(0))
+                    .map(|(k, _)| k.clone());
+                match oldest.and_then(|o| looks.remove(&o)) {
+                    Some(v) => {
+                        if let Some(d) = v["dir"].as_str() {
+                            store.remove(d);
+                        }
+                    }
+                    None => break,
+                }
+            }
+            let _ = store.keep_looks(&Value::Object(looks));
+            return too_large_note(shapes, bytes);
+        }
+    };
     let mut text = seen["file"]
         .as_str()
         .and_then(|f| store.read(f))
@@ -1091,6 +1377,58 @@ pub fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stored form is written as the value tree serializes, byte for
+    /// byte, in each of its three forms; a form over the cap is None.
+    #[test]
+    fn the_stored_form_is_the_json_of_old_byte_for_byte() {
+        let mut decks: Vec<Snapshot> = [
+            "transitions",
+            "agent-written-raw",
+            "interactive",
+            "paragraphs",
+        ]
+        .iter()
+        .filter_map(|n| {
+            let p = format!(
+                "{}/tests/fixtures/timing/decks/{n}.pptx",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let bytes = std::fs::read(p).ok()?;
+            let z = zip::Zip::open(&bytes).ok()?;
+            Some(Snapshot::of(&pptx::read(&z, &bytes).ok()?, "123:456"))
+        })
+        .collect();
+        assert!(decks.len() >= 3);
+        // Odd strings and every optional field on and off.
+        let mut odd = decks[0].clone();
+        odd.stamp = "a\"b\\c\n\u{1}\u{7f}é😀/".into();
+        if let Some(s) = odd.slides.first_mut() {
+            s.cid = Some("{\"x\"}".into());
+            s.transition = None;
+            s.notes_cut = None;
+            s.effects = vec!["\t".into(), "ü".into()];
+            if let Some(sh) = s.shapes.first_mut() {
+                sh.text = "line\r\nnext\u{8}\u{c}\u{1f}".into();
+                sh.rect = None;
+                sh.rot = None;
+                sh.image = Some((u64::MAX, u32::MAX));
+                sh.crop = Some([-1, 0, i64::MAX, i64::MIN]);
+                sh.para_hashes = Some(vec![u64::MAX, 0]);
+                sh.cells = Some(1);
+            }
+        }
+        odd.texts = false;
+        decks.push(odd);
+        for d in &decks {
+            for (t, p) in [(true, true), (false, true), (false, false), (true, false)] {
+                let want = d.json(t, p).to_string().into_bytes();
+                assert_eq!(d.write(t, p, usize::MAX).unwrap(), want);
+                assert_eq!(d.write(t, p, want.len()).unwrap(), want);
+                assert!(d.write(t, p, want.len() - 1).is_none());
+            }
+        }
+    }
     use crate::{pptx, zip};
 
     fn corpus(name: &str) -> pptx::Deck {

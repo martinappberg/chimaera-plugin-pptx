@@ -49,6 +49,70 @@ pub struct Zip {
     pub entries: Vec<Entry>,
     /// Lowercased name → index: part names compare without case (OPC).
     index: std::collections::HashMap<String, usize>,
+    /// Each part read is held to the directory's size and CRC-32: set for a
+    /// file read by range while others may write it (`Ranged`), so a part
+    /// of a newer version is never taken for one of the version listed.
+    pub verify: bool,
+}
+
+/// What a part that does not match its directory entry says (with
+/// `verify`): the file changed while it was read, or it is damaged.
+pub const MISMATCH: &str =
+    "does not match the package's directory (the file changed while it was read, or it is damaged)";
+
+/// What a local header's extra field takes, as most zips write it.
+const LOCAL_EXTRA_GUESS: u64 = 64;
+/// What one host read returns at most.
+pub const HOST_READ_MAX: usize = 8 << 20;
+
+/// A file read by range through `read(offset, cap)` (the host's ranged
+/// read of a workspace file): never held whole, only what is asked for.
+pub struct Ranged<'a> {
+    pub len: u64,
+    read: Box<dyn Fn(u64, u32) -> Result<Vec<u8>, String> + 'a>,
+    /// Host reads made.
+    pub calls: std::cell::Cell<usize>,
+}
+
+impl<'a> Ranged<'a> {
+    pub fn new(
+        len: u64,
+        read: Box<dyn Fn(u64, u32) -> Result<Vec<u8>, String> + 'a>,
+    ) -> Ranged<'a> {
+        Ranged {
+            len,
+            read,
+            calls: Default::default(),
+        }
+    }
+
+    fn fetch(&self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+        let mut out: Vec<u8> = Vec::new();
+        while out.len() < len {
+            let want = (len - out.len()).min(HOST_READ_MAX) as u32;
+            self.calls.set(self.calls.get() + 1);
+            let got = (self.read)(offset + out.len() as u64, want)?;
+            if got.is_empty() {
+                break;
+            }
+            if out.is_empty() && got.len() >= len {
+                return Ok(got);
+            }
+            out.reserve_exact(got.len());
+            out.extend_from_slice(&got);
+        }
+        Ok(out)
+    }
+}
+
+impl Source for Ranged<'_> {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+        let end = offset.saturating_add(len as u64).min(self.len);
+        self.fetch(offset, end.saturating_sub(offset) as usize)
+    }
 }
 
 /// An XML part larger than this is not an XML part an agent wrote.
@@ -129,7 +193,11 @@ impl Zip {
         for (i, e) in entries.iter().enumerate() {
             index.entry(e.name.to_lowercase()).or_insert(i);
         }
-        Ok(Zip { entries, index })
+        Ok(Zip {
+            entries,
+            index,
+            verify: false,
+        })
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -168,14 +236,25 @@ impl Zip {
         })
     }
 
+    /// The entry's stored bytes. Its local header and data come in one read
+    /// when the header's name and extra field are as long as is usual (a
+    /// file read by range costs one host call a part, never two).
     fn stored(&self, src: &dyn Source, e: &Entry) -> Result<Vec<u8>, String> {
         let name = &e.name;
-        let head = src.read(e.local, 30)?;
-        if head.len() < 30 || head[..4] != [0x50, 0x4b, 0x03, 0x04] {
+        let guess = 30 + e.name.len() as u64 + LOCAL_EXTRA_GUESS;
+        let want = (guess + e.compressed).min(src.len().saturating_sub(e.local));
+        let mut got = src.read(e.local, want as usize)?;
+        if got.len() < 30 || got[..4] != [0x50, 0x4b, 0x03, 0x04] {
             return Err(format!("{name}: damaged local header"));
         }
-        let data_at = e.local + 30 + u16le(&head, 26) as u64 + u16le(&head, 28) as u64;
-        let raw = src.read(data_at, e.compressed as usize)?;
+        let skip = 30 + u16le(&got, 26) as u64 + u16le(&got, 28) as u64;
+        if skip + e.compressed <= got.len() as u64 {
+            got.truncate((skip + e.compressed) as usize);
+            got.drain(..skip as usize);
+            return Ok(got);
+        }
+        drop(got);
+        let raw = src.read(e.local + skip, e.compressed as usize)?;
         if raw.len() as u64 != e.compressed {
             return Err(format!("{name}: cut short"));
         }
@@ -190,13 +269,28 @@ impl Zip {
         if e.size > PART_MAX || e.compressed > PART_MAX {
             return Err(format!("{name} is over {} MiB", PART_MAX >> 20));
         }
-        let raw = self.stored(src, e)?;
-        match e.method {
-            0 => Ok(raw),
-            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(&raw, e.size as usize + 1)
-                .map_err(|err| format!("{name}: can't inflate ({err:?})")),
-            m => Err(format!("{name}: compression method {m} is not supported")),
+        let raw = self.stored(src, e);
+        if self.verify && raw.is_err() {
+            return Err(format!("{name} {MISMATCH}"));
         }
+        let raw = raw?;
+        let out = match e.method {
+            0 => Ok(raw),
+            8 => {
+                let out =
+                    miniz_oxide::inflate::decompress_to_vec_with_limit(&raw, e.size as usize + 1);
+                drop(raw);
+                match out {
+                    Err(_) if self.verify => return Err(format!("{name} {MISMATCH}")),
+                    o => o.map_err(|err| format!("{name}: can't inflate ({err:?})")),
+                }
+            }
+            m => Err(format!("{name}: compression method {m} is not supported")),
+        }?;
+        if self.verify && (out.len() as u64 != e.size || crc32(&out) != e.crc) {
+            return Err(format!("{name} {MISMATCH}"));
+        }
+        Ok(out)
     }
 
     pub fn read_text(&self, src: &dyn Source, name: &str) -> Result<String, String> {

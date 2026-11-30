@@ -13,12 +13,15 @@ pub mod edit;
 pub mod edit_tool;
 pub mod frames;
 pub mod icons;
+pub mod outline;
+pub mod pass;
 pub mod picture;
 pub mod plugin;
 pub mod pptx;
 pub mod queue;
 pub mod read;
 pub mod render;
+pub mod snapjson;
 pub mod snapshot;
 pub mod svgshapes;
 pub mod themes;
@@ -26,6 +29,13 @@ pub mod timing;
 pub mod timing_write;
 pub mod view;
 pub mod zip;
+
+#[cfg(test)]
+mod large_tests;
+#[cfg(test)]
+pub mod largedeck;
+#[cfg(test)]
+pub mod memtest;
 
 use plugin::Pptx;
 chimaera_plugin_api::export!(Pptx);

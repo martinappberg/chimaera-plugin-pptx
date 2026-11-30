@@ -2119,6 +2119,11 @@ struct Part {
 
 fn part(text: &str, colors: &Colors) -> Result<Part, String> {
     let doc = Document::parse(text).map_err(|e| format!("not XML: {e}"))?;
+    part_of(&doc, colors)
+}
+
+/// `part` of a part already parsed: a slide's XML is parsed once.
+fn part_of(doc: &Document, colors: &Colors) -> Result<Part, String> {
     let root = doc.root_element();
     let csld = child(root, "cSld").ok_or("no cSld")?;
     // A part's own colour mapping, when it overrides the master's.
@@ -2187,6 +2192,98 @@ struct Master {
 /// Everything read from the package, shared by its slides.
 pub fn read(zip: &Zip, src: &dyn Source) -> Result<Deck, String> {
     read_in(&Zipped { zip, src }, None)
+}
+
+/// A part's text as the reader parses it: the points of each custom
+/// geometry (`a:pathLst`'s content) blanked to spaces, byte for byte, so
+/// every element keeps its place (`Shape::at`, Morph's ranges into the
+/// text as written). Nothing the reader keeps is in them, and a drawing
+/// placed as native shapes is mostly points: parsed, they took ten times
+/// their text. Content that is not plain well-formed markup stays.
+pub fn unpathed(text: &str) -> Cow<'_, str> {
+    const OPEN: &str = "pathLst>";
+    let b = text.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    while let Some(i) = text[at..].find(OPEN).map(|i| i + at) {
+        let end_open = i + OPEN.len();
+        // `<pathLst>` or `<x:pathLst>`, never a closing tag.
+        let start = text[..i].rfind('<');
+        let ok = start.is_some_and(|st| {
+            let name = &text[st + 1..i];
+            !name.starts_with('/') && !name.contains(|c: char| c.is_whitespace() || c == '>')
+        });
+        if !ok {
+            at = end_open;
+            continue;
+        }
+        let prefix = &text[start.unwrap_or(0) + 1..i];
+        let close = format!("</{prefix}pathLst>");
+        let Some(c) = text[end_open..].find(&close).map(|c| c + end_open) else {
+            break;
+        };
+        if plain_markup(&text[end_open..c]) {
+            spans.push((end_open, c));
+        }
+        at = c + close.len();
+    }
+    if spans.iter().all(|(a, z)| z - a < 4096) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = b.to_vec();
+    for (a, z) in spans {
+        for x in &mut out[a..z] {
+            if *x != b'\n' {
+                *x = b' ';
+            }
+        }
+    }
+    // Only ASCII went in where the spans were.
+    Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| text.to_string()))
+}
+
+/// Elements and whitespace only, nested and closed in order, attribute
+/// values quoted: what blanking can not turn from broken into readable.
+fn plain_markup(s: &str) -> bool {
+    let mut stack: Vec<&str> = Vec::new();
+    let mut rest = s;
+    loop {
+        let Some(lt) = rest.find('<') else {
+            return stack.is_empty() && rest.trim().is_empty();
+        };
+        if !rest[..lt].trim().is_empty() {
+            return false;
+        }
+        let Some(gt) = rest[lt..].find('>').map(|g| g + lt) else {
+            return false;
+        };
+        let tag = &rest[lt + 1..gt];
+        if tag.contains('<') || tag.starts_with('!') || tag.starts_with('?') {
+            return false;
+        }
+        if !tag.matches('"').count().is_multiple_of(2)
+            || !tag.matches('\'').count().is_multiple_of(2)
+        {
+            return false;
+        }
+        if let Some(name) = tag.strip_prefix('/') {
+            if stack.pop() != Some(name.trim()) {
+                return false;
+            }
+        } else if !tag.ends_with('/') {
+            let name = tag.split_whitespace().next().unwrap_or("");
+            if name.is_empty() {
+                return false;
+            }
+            stack.push(name);
+        }
+        rest = &rest[gt + 1..];
+    }
+}
+
+/// `read` of any package's parts (an edit's `Pkg`).
+pub fn read_parts(parts: &dyn Parts) -> Result<Deck, String> {
+    read_in(parts, None)
 }
 
 /// One slide (by `p:sldId@id`) as `read` reads it, with its layout,
@@ -2259,7 +2356,8 @@ pub fn morph_look(parts: &dyn Parts, slide_part: &str) -> Option<MorphLook> {
         }
         Err(_) => return None,
     };
-    let doc = match Document::parse(&text) {
+    let parsed = unpathed(&text);
+    let doc = match Document::parse(&parsed) {
         Ok(d) => d,
         Err(_) if !laid_out => {
             return Some(MorphLook {
@@ -2286,6 +2384,49 @@ pub fn morph_look(parts: &dyn Parts, slide_part: &str) -> Option<MorphLook> {
 
 /// `read`, of every slide or of slide `only`.
 fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
+    let mut slides: Vec<Slide> = Vec::new();
+    let mut deck = read_each_in(parts, only, &mut |_, s| {
+        slides.push(s);
+        // Morph's shapes are let go as the deck is read; one slide read
+        // alone keeps its own.
+        if only.is_none() {
+            release_morph(&mut slides);
+        }
+        Ok(())
+    })?;
+    // The last slide shown is no slide's "shown before" past the end.
+    if let Some(j) = slides
+        .iter()
+        .rposition(|s| !s.hidden)
+        .filter(|_| only.is_none())
+    {
+        if !morph_needed(&slides, j) {
+            if let Some(s) = slides.get_mut(j) {
+                s.morph = timing::morph::Shapes::default();
+            }
+        }
+    }
+    deck.slides = slides;
+    Ok(deck)
+}
+
+/// `read`, a slide at a time: `each` gets the deck read so far (no slides:
+/// its size, embedded fonts, theme fonts) and each slide as `read` gives it,
+/// with its Morph shapes always kept, and owns it: a caller that lets each
+/// slide go holds one slide's model at a time, never the deck's. The deck
+/// returned has no slides.
+pub fn read_each(
+    parts: &dyn Parts,
+    each: &mut dyn FnMut(&Deck, Slide) -> Result<(), String>,
+) -> Result<Deck, String> {
+    read_each_in(parts, None, each)
+}
+
+fn read_each_in(
+    parts: &dyn Parts,
+    only: Option<u32>,
+    each: &mut dyn FnMut(&Deck, Slide) -> Result<(), String>,
+) -> Result<Deck, String> {
     let pres_part = "ppt/presentation.xml";
     let pres_text = parts.text(pres_part)?;
     let pres = Document::parse(&pres_text).map_err(|e| format!("presentation.xml: {e}"))?;
@@ -2325,13 +2466,6 @@ fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
         ..Deck::default()
     };
 
-    // Morph's shapes are let go as the deck is read; one slide read alone
-    // keeps its own.
-    let release = |slides: &mut Vec<Slide>| {
-        if only.is_none() {
-            release_morph(slides)
-        }
-    };
     for (i, (slide_id, slide_part)) in slide_parts.iter().take(SLIDES_MAX).enumerate() {
         if only.is_some_and(|o| o != *slide_id) {
             continue;
@@ -2368,16 +2502,14 @@ fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
                     }
                 }
             }
-            deck.slides.push(s);
-            release(&mut deck.slides);
+            each(&deck, s)?;
             continue;
         };
         if too_large {
             let mut s = unread("its XML is over 4 MiB");
             s.timeline.skipped = Some("part-too-large");
             s.morph = timing::morph::Shapes::refused("part-too-large");
-            deck.slides.push(s);
-            release(&mut deck.slides);
+            each(&deck, s)?;
             continue;
         }
         if !layouts.contains_key(&layout_part) {
@@ -2396,7 +2528,8 @@ fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
                     })
                     .clone();
                 let mtext = parts.text(&master_part)?;
-                let mdoc = Document::parse(&mtext).map_err(|e| format!("{master_part}: {e}"))?;
+                let mparsed = unpathed(&mtext);
+                let mdoc = Document::parse(&mparsed).map_err(|e| format!("{master_part}: {e}"))?;
                 let map = child(mdoc.root_element(), "clrMap")
                     .map(clr_map)
                     .unwrap_or_default();
@@ -2409,7 +2542,7 @@ fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
                     theme: theme_ref,
                     map: map.clone(),
                 };
-                let p = part(&mtext, &colors)?;
+                let p = part_of(&mdoc, &colors)?;
                 let tx = child(mdoc.root_element(), "txStyles");
                 masters.insert(
                     master_part.clone(),
@@ -2430,7 +2563,10 @@ fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
                 map: m.map.clone(),
             };
             let ltext = parts.text(&layout_part)?;
-            layouts.insert(layout_part.clone(), (master_part, part(&ltext, &colors)?));
+            layouts.insert(
+                layout_part.clone(),
+                (master_part, part(&unpathed(&ltext), &colors)?),
+            );
         }
         let (master_part, layout) = &layouts[&layout_part];
         let master = &masters[master_part];
@@ -2446,7 +2582,8 @@ fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
             map: base_map,
         };
         let stext = parts.text(slide_part)?;
-        let sdoc = Document::parse(&stext).map_err(|e| format!("{slide_part}: {e}"))?;
+        let sparsed = unpathed(&stext);
+        let sdoc = Document::parse(&sparsed).map_err(|e| format!("{slide_part}: {e}"))?;
         let hidden = matches!(sdoc.root_element().attribute("show"), Some("0" | "false"));
         let timeline = timing::parse_sized(sdoc.root_element(), stext.len());
         let morph =
@@ -2455,7 +2592,8 @@ fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
         let (notes, notes_hash) = rel_of_kind(&srels, "notesSlide")
             .map(|p| notes_text(parts, &p))
             .unwrap_or_else(|| (String::new(), crate::snapshot::hash("")));
-        let slide = part(&stext, &colors)?;
+        let slide = part_of(&sdoc, &colors)?;
+        drop(sdoc);
         let colors = Colors {
             theme,
             map: slide
@@ -2706,7 +2844,7 @@ fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
                 at: s.at,
             });
         }
-        deck.slides.push(Slide {
+        let s = Slide {
             n: i + 1,
             id: *slide_id,
             part: slide_part.clone(),
@@ -2728,21 +2866,8 @@ fn read_in(parts: &dyn Parts, only: Option<u32>) -> Result<Deck, String> {
             styles: theme.styles.clone(),
             states_cache: std::sync::OnceLock::new(),
             morph,
-        });
-        release(&mut deck.slides);
-    }
-    // The last slide shown is no slide's "shown before" past the end.
-    if let Some(j) = deck
-        .slides
-        .iter()
-        .rposition(|s| !s.hidden)
-        .filter(|_| only.is_none())
-    {
-        if !morph_needed(&deck.slides, j) {
-            if let Some(s) = deck.slides.get_mut(j) {
-                s.morph = timing::morph::Shapes::default();
-            }
-        }
+        };
+        each(&deck, s)?;
     }
     Ok(deck)
 }

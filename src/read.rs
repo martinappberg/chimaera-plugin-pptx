@@ -53,10 +53,16 @@ fn quote(s: &str) -> String {
 /// `"2-5,9"`, `"3"`, `"id:257"` (mixed, comma-separated) → positions in
 /// the show's order.
 pub fn pick(spec: &str, deck: &Deck) -> Result<Vec<usize>, String> {
-    let n = deck.slides.len();
+    let ids: Vec<u32> = deck.slides.iter().map(|s| s.id).collect();
+    pick_in(spec, &ids)
+}
+
+/// `pick` among slides known by their ids alone, in the deck's order.
+pub fn pick_in(spec: &str, ids: &[u32]) -> Result<Vec<usize>, String> {
+    let n = ids.len();
     let valid = format!(
         "give positions 1-{n} (\"3\", \"2-5,9\") or slide ids (\"id:{}\")",
-        deck.slides.first().map_or(256, |s| s.id)
+        ids.first().copied().unwrap_or(256)
     );
     let mut out = Vec::new();
     for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
@@ -65,10 +71,9 @@ pub fn pick(spec: &str, deck: &Deck) -> Result<Vec<usize>, String> {
                 .trim()
                 .parse()
                 .map_err(|_| format!("{part}: a slide id is a number; {valid}"))?;
-            let pos = deck
-                .slides
+            let pos = ids
                 .iter()
-                .position(|s| s.id == id)
+                .position(|s| *s == id)
                 .ok_or_else(|| format!("no slide has id {id}; {valid}"))?;
             if !out.contains(&(pos + 1)) {
                 out.push(pos + 1);
@@ -1485,6 +1490,11 @@ pub fn full(deck: &Deck, slide: &Slide) -> Vec<String> {
 
 /// As `full`, with the group `open` listed whole.
 pub fn full_of(deck: &Deck, slide: &Slide, open: Option<u32>) -> Vec<String> {
+    full_after(deck.shown_before(slide), slide, open)
+}
+
+/// As `full_of`, given the slide shown before (`Deck::shown_before`).
+pub fn full_after(prev: Option<&Slide>, slide: &Slide, open: Option<u32>) -> Vec<String> {
     let mut out = overview(slide);
     let rep = repeated(slide);
     out.push(
@@ -1498,7 +1508,7 @@ pub fn full_of(deck: &Deck, slide: &Slide, open: Option<u32>) -> Vec<String> {
     }
     out.extend(inventory_of(slide, open));
     if is_morph(slide) {
-        if let Some(prev) = deck.shown_before(slide) {
+        if let Some(prev) = prev {
             out.extend(morph_lines(prev, slide));
         }
     }
@@ -1528,113 +1538,209 @@ pub fn answer_of(
     budget: usize,
     open: Option<u32>,
 ) -> Result<String, String> {
-    let n = deck.slides.len();
-    let chosen = match slides.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(spec) => Some(pick(spec, deck)?),
-        None => None,
-    };
-    let start = from.unwrap_or(1);
-    if chosen.is_none() && n > 0 && (start == 0 || start > n) {
-        return Err(format!("overview_from={start}: the deck has slides 1-{n}"));
+    let ids: Vec<u32> = deck.slides.iter().map(|s| s.id).collect();
+    let plan = Plan::new(&ids, slides, from)?;
+    let mut blocks = Blocks::new(plan, budget, open);
+    for slide in &deck.slides {
+        blocks.slide(slide, deck.shown_before(slide));
     }
-    let mut t = format!(
-        "{path}: {n} slide{}, {} × {} in.",
-        if n == 1 { "" } else { "s" },
-        inches(deck.w),
-        inches(deck.h)
-    );
-    if deck.more > 0 {
-        t.push_str(&format!(
-            " Only the first {n} slides are read ({} more).",
-            deck.more
-        ));
-    }
-    t.push_str(" A slide is addressed by its id (slide 257, or slides=\"id:257\"), which stays when slides move; a shape by #id on its slide.\n\n");
-    let list: Vec<usize> = chosen.clone().unwrap_or_else(|| (start..=n).collect());
-    // Room for the paging line, the hint and the legend.
-    let room = budget.saturating_sub(t.len() + 1_500);
-    let mut used = 0;
-    let mut shown = 0;
-    let mut legend_keep = false;
-    let mut legend_held = false;
-    let mut legend_trigger = false;
-    let mut cut_at = None;
-    for (i, pos) in list.iter().enumerate() {
-        let Some(slide) = deck.slides.get(pos - 1) else {
-            continue;
+    Ok(blocks.answer(path, deck, budget))
+}
+
+/// Which slides `deck_read` covers, and how: chosen ones (the first
+/// `FULL_MAX` with their shapes), else every slide's overview from `from`.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    n: usize,
+    first_id: Option<u32>,
+    chosen: Option<Vec<usize>>,
+    list: Vec<usize>,
+}
+
+impl Plan {
+    /// `ids`: the slides read, in the deck's order.
+    pub fn new(ids: &[u32], slides: Option<&str>, from: Option<usize>) -> Result<Plan, String> {
+        let n = ids.len();
+        let chosen = match slides.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(spec) => Some(pick_in(spec, ids)?),
+            None => None,
         };
-        let lines = if chosen.is_some() && i < FULL_MAX {
-            full_of(deck, slide, open)
+        let start = from.unwrap_or(1);
+        if chosen.is_none() && n > 0 && (start == 0 || start > n) {
+            return Err(format!("overview_from={start}: the deck has slides 1-{n}"));
+        }
+        let list: Vec<usize> = chosen.clone().unwrap_or_else(|| (start..=n).collect());
+        Ok(Plan {
+            n,
+            first_id: ids.first().copied(),
+            chosen,
+            list,
+        })
+    }
+
+    /// Whether the slide at `pos` gets a block: Some(true) with its shapes.
+    fn kind(&self, pos: usize) -> Option<bool> {
+        let i = self.list.iter().position(|p| *p == pos)?;
+        Some(self.chosen.is_some() && i < FULL_MAX)
+    }
+}
+
+/// `deck_read`'s blocks, made a slide at a time (in the deck's order), and
+/// the answer from them. A slide's block is all of it the answer keeps.
+pub struct Blocks {
+    plan: Plan,
+    budget: usize,
+    open: Option<u32>,
+    made: std::collections::HashMap<usize, String>,
+    /// Bytes of the blocks made after the first, in the overview's order:
+    /// past the budget no block can be shown, so none is made.
+    made_bytes: usize,
+    animated: bool,
+}
+
+impl Blocks {
+    /// `budget`: at most the answer's own (blocks past it are not made).
+    pub fn new(plan: Plan, budget: usize, open: Option<u32>) -> Blocks {
+        Blocks {
+            plan,
+            budget,
+            open,
+            made: Default::default(),
+            made_bytes: 0,
+            animated: false,
+        }
+    }
+
+    /// One slide; `prev`: the slide shown before it.
+    pub fn slide(&mut self, slide: &Slide, prev: Option<&Slide>) {
+        self.animated |= slide.timeline.is_animated() || slide.timeline.transition.is_some();
+        let Some(full) = self.plan.kind(slide.n) else {
+            return;
+        };
+        if self.plan.chosen.is_none() && self.made_bytes > self.budget {
+            return;
+        }
+        let lines = if full {
+            full_after(prev, slide, self.open)
         } else {
             overview(slide)
         };
-        let mut block = lines.join("\n");
-        if used + block.len() > room {
-            if shown > 0 {
+        let block = lines.join("\n");
+        // The first block may be cut to fit and leave room after it: the
+        // budget counts the blocks after it.
+        if !self.made.is_empty() {
+            self.made_bytes += block.len() + 1;
+        }
+        self.made.insert(slide.n, block);
+    }
+
+    /// The answer within the budget; `deck` gives the slide size and how
+    /// many slides were not read (its slides are not used).
+    pub fn answer(mut self, path: &str, deck: &Deck, budget: usize) -> String {
+        let plan = std::mem::replace(
+            &mut self.plan,
+            Plan {
+                n: 0,
+                first_id: None,
+                chosen: None,
+                list: Vec::new(),
+            },
+        );
+        let n = plan.n;
+        let mut t = format!(
+            "{path}: {n} slide{}, {} × {} in.",
+            if n == 1 { "" } else { "s" },
+            inches(deck.w),
+            inches(deck.h)
+        );
+        if deck.more > 0 {
+            t.push_str(&format!(
+                " Only the first {n} slides are read ({} more).",
+                deck.more
+            ));
+        }
+        t.push_str(" A slide is addressed by its id (slide 257, or slides=\"id:257\"), which stays when slides move; a shape by #id on its slide.\n\n");
+        let list = &plan.list;
+        // Room for the paging line, the hint and the legend.
+        let room = budget.saturating_sub(t.len() + 1_500);
+        let mut used = 0;
+        let mut shown = 0;
+        let mut legend_keep = false;
+        let mut legend_held = false;
+        let mut legend_trigger = false;
+        let mut cut_at = None;
+        for (i, pos) in list.iter().enumerate() {
+            if *pos == 0 || *pos > n {
+                continue;
+            }
+            // A block not made lies past the budget: the answer is cut there.
+            let Some(mut block) = self.made.remove(pos) else {
                 cut_at = Some(i);
                 break;
+            };
+            if used + block.len() > room {
+                if shown > 0 {
+                    cut_at = Some(i);
+                    break;
+                }
+                // The first block alone is too large: it is cut to fit.
+                block = bound(&block, room);
+                block.truncate(block.trim_end().len());
             }
-            // The first block alone is too large: it is cut to fit.
-            block = bound(&block, room);
-            block.truncate(block.trim_end().len());
+            legend_keep |= block.contains("\n  keep ");
+            legend_held |= block.contains("\n  = ");
+            legend_trigger |= block.contains("\n  trigger ");
+            used += block.len() + 1;
+            shown += 1;
+            t.push_str(&block);
+            t.push('\n');
         }
-        legend_keep |= block.contains("\n  keep ");
-        legend_held |= block.contains("\n  = ");
-        legend_trigger |= block.contains("\n  trigger ");
-        used += block.len() + 1;
-        shown += 1;
-        t.push_str(&block);
-        t.push('\n');
-    }
-    if let Some(i) = cut_at {
-        let rest = &list[i..];
-        let s = if rest.len() == 1 { "" } else { "s" };
-        if chosen.is_some() {
+        if let Some(i) = cut_at {
+            let rest = &list[i..];
+            let s = if rest.len() == 1 { "" } else { "s" };
+            if plan.chosen.is_some() {
+                t.push_str(&format!(
+                    "\n{} more slide{s}: deck_read slides=\"{}\" (the first {FULL_MAX} of them with their shapes)\n",
+                    rest.len(),
+                    ranges(rest)
+                ));
+            } else {
+                t.push_str(&format!(
+                    "\n{} more slide{s}: deck_read overview_from={}\n",
+                    rest.len(),
+                    rest[0]
+                ));
+            }
+        }
+        if let Some(c) = &plan.chosen {
+            if c.len() > FULL_MAX && shown > FULL_MAX {
+                t.push_str(&format!(
+                    "\nShapes of the other {}: deck_read slides=\"{}\"\n",
+                    c.len() - FULL_MAX,
+                    ranges(&c[FULL_MAX..])
+                ));
+            }
+        } else if n > 0 {
             t.push_str(&format!(
-                "\n{} more slide{s}: deck_read slides=\"{}\" (the first {FULL_MAX} of them with their shapes)\n",
-                rest.len(),
-                ranges(rest)
-            ));
-        } else {
-            t.push_str(&format!(
-                "\n{} more slide{s}: deck_read overview_from={}\n",
-                rest.len(),
-                rest[0]
+                "\nShapes, boxes and Morph pairs of a slide: deck_read slides=\"3\" or \"id:{}\" (up to {FULL_MAX} at once).\n",
+                plan.first_id.unwrap_or(0)
             ));
         }
+        if self.animated {
+            t.push_str("\nTimeline lines: \"N click\" plays on the Nth click, \"on-load\" when the slide appears; \"with\" starts with the effect before it, \"after\" when everything before it has ended (+ a delay); ¶ counts paragraphs from 1; a duration ends each effect; \"part\" is a part of the shape (a chart series, a diagram node).");
+            if legend_keep {
+                t.push_str(" \"keep step.index\" lines are PowerPoint effects the text doesn't spell out (class preset/subtype as PowerPoint numbers them), kept as they are.");
+            }
+            if legend_trigger {
+                t.push_str(" \"trigger #id\" lines play when that shape is clicked.");
+            }
+            if legend_held {
+                t.push_str(" Lines starting \"=\" are derived, not timeline: what emphasis holds once that click has played (PowerPoint keeps a grow, a turn, transparency and colours until the slide is left), with all the shape holds then.");
+            }
+            t.push('\n');
+        }
+        bound(&t, budget)
     }
-    if let Some(c) = &chosen {
-        if c.len() > FULL_MAX && shown > FULL_MAX {
-            t.push_str(&format!(
-                "\nShapes of the other {}: deck_read slides=\"{}\"\n",
-                c.len() - FULL_MAX,
-                ranges(&c[FULL_MAX..])
-            ));
-        }
-    } else if n > 0 {
-        t.push_str(&format!(
-            "\nShapes, boxes and Morph pairs of a slide: deck_read slides=\"3\" or \"id:{}\" (up to {FULL_MAX} at once).\n",
-            deck.slides[0].id
-        ));
-    }
-    if deck
-        .slides
-        .iter()
-        .any(|s| s.timeline.is_animated() || s.timeline.transition.is_some())
-    {
-        t.push_str("\nTimeline lines: \"N click\" plays on the Nth click, \"on-load\" when the slide appears; \"with\" starts with the effect before it, \"after\" when everything before it has ended (+ a delay); ¶ counts paragraphs from 1; a duration ends each effect; \"part\" is a part of the shape (a chart series, a diagram node).");
-        if legend_keep {
-            t.push_str(" \"keep step.index\" lines are PowerPoint effects the text doesn't spell out (class preset/subtype as PowerPoint numbers them), kept as they are.");
-        }
-        if legend_trigger {
-            t.push_str(" \"trigger #id\" lines play when that shape is clicked.");
-        }
-        if legend_held {
-            t.push_str(" Lines starting \"=\" are derived, not timeline: what emphasis holds once that click has played (PowerPoint keeps a grow, a turn, transparency and colours until the slide is left), with all the shape holds then.");
-        }
-        t.push('\n');
-    }
-    Ok(bound(&t, budget))
 }
 
 #[cfg(test)]

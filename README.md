@@ -54,12 +54,14 @@ Themes: `.venv/bin/python themes/build.py --preview` (see [themes/README.md](the
 | `src/pptx.rs` | The deck model: slide → layout → master → theme inheritance; slide and shape ids, notes |
 | `src/timing.rs`, `src/timing/` | Animation and transitions as PowerPoint writes them and the state after each click (hidden, moved, and what emphasis holds), held to Chimaera's timing contract (`tests/fixtures/timing`) byte for byte; `text.rs` the timeline text and its reader, `golden.rs` the golden writer (tests only) |
 | `src/color.rs` | The viewer's colour model (scheme colours, modifiers, `hsl`/`rgb` offsets), held to vectors the viewer's TypeScript wrote (`tests/fixtures/color`, rebuilt by `make_vectors.py <pptxColor.ts> <commit>`) |
-| `src/read.rs` | `deck_read`'s answer: slides by id, shape inventory, Morph pairs |
-| `src/snapshot.rs` | Snapshots of a deck and what changed between two of them |
-| `src/edit.rs`, `src/edit/` | `deck_edit`'s core, pure: the package's XML in memory, splices, relationships and content types, id addressing (`257/5`, `@2`), the changed-file check, and the operations: `slides.rs` (slides, notes, `morph_from`), `shapes.rs` (text, formatting in `shapes/format.rs`, boxes, names, z-order, deletions, text boxes, tables); `accept.rs` the PowerPoint acceptance reader and comparison (tests only) |
+| `src/read.rs` | `deck_read`'s answer: slides by id, shape inventory, Morph pairs; its blocks made a slide at a time (`Plan`, `Blocks`) |
+| `src/pass.rs` | The read tools' one pass over a deck: read by range from the workspace file (each part held to the directory's CRC-32, so two versions never mix; no copy, no job), a slide at a time, taking what the call needs (the look's snapshot, the checks, `deck_read`'s blocks, timeline lines, a builds render's slides); `deck_read` and the look over any host |
+| `src/snapshot.rs`, `src/snapjson.rs` | Snapshots of a deck and what changed between two of them; the stored form written and read back in one pass, without a JSON value tree, byte for byte as serde_json |
+| `src/edit.rs`, `src/edit/` | `deck_edit`'s core, pure: the package's XML parts as an edit reads them (each when first asked for, a slide passed through and let go when the whole deck is read; `Pkg`), splices, relationships and content types, id addressing (`257/5`, `@2`), the changed-file check, and the operations: `slides.rs` (slides, notes, `morph_from`), `shapes.rs` (text, formatting in `shapes/format.rs`, boxes, names, z-order, deletions, text boxes, tables); `accept.rs` the PowerPoint acceptance reader and comparison (tests only) |
 | `src/timing_write.rs`, `src/timing_write/` | Animation written from the timeline text: transitions, effects added or removed, a whole timeline; `stencil.rs` and `stencils/`, the XML of each effect as recorded from PowerPoint's saves |
 | `src/picture.rs`, `src/picture/` | Pictures on slides: PNG, JPEG and SVG told by their bytes, placed in a box or a placeholder, or replaced in place; `host.rs` finds or makes an SVG's PNG fallback (LibreOffice) |
-| `src/edit_tool.rs` | The `deck_edit` tool: reads the package through the host, applies the operations, writes against the sha256 of the agent's last look, undo, `create`, and the tool's manual |
+| `src/outline.rs` | What `deck_edit` needs of a whole deck (its snapshot, each slide's outline), read a slide at a time |
+| `src/edit_tool.rs` | The `deck_edit` tool: reads the package through the host (its part list with the sha256, then each part by range as an operation or the reader asks for it), applies the operations, writes against the sha256 of the agent's last look, undo, `create`, and the tool's manual |
 | `crates/svgshape` | `deck-svgshape`: one SVG to one group of native shapes and a report of what was made, dropped and approximated; the shapes-or-picture rule; thumbnails (resvg). Pure, no host; a CLI for the harness (`svgshape convert`, `survey`) |
 | `crates/icons` | `deck-icons`: an icon pack's index, the search (held to `icons/tests/search_vectors.json`), credit lines, the contact sheet |
 | `src/svgshapes.rs`, `src/icons.rs` | The two in the plugin: an SVG spliced into a slide as shapes (`add_picture {as: "shapes"}`), and `deck_icons` and `add_icon` over the installed packs |
@@ -67,7 +69,8 @@ Themes: `.venv/bin/python themes/build.py --preview` (see [themes/README.md](the
 | `src/checks.rs` | The checks (static, and measured on the render) |
 | `src/render.rs` | PDF → PNG, contact sheets, rendered text lines |
 | `src/frames.rs`, `src/builds.rs` | A slide's builds as frames (its XML with a state applied: hidden, moved, grown, turned, faded, recoloured) packed into a small deck for LibreOffice; which states an answer shows |
-| `src/zip.rs` | A small range-reading zip reader, and a writer that copies parts as stored |
+| `src/zip.rs` | A small range-reading zip reader (`Ranged`: a workspace file read by range, a part's header and bytes in one host read, each part held to the directory with `verify`), and a writer that copies parts as stored |
+| `src/memtest.rs`, `src/largedeck.rs`, `src/large_tests.rs` | Tests only: a counting allocator (a call's peak heap), a deck of a real long talk's size profile made at test time (`tests/make_large_deck.py` makes it for a daemon) and a host that serves it as the real one does, and each tool call on it held to a memory ceiling |
 | `src/view.rs`, `src/themes.rs`, `src/guide.md` | Screens, embedded themes, the agent guide |
 | `agent/skills/decks/scripts/themekit.py` | The layouts, the eight theme specs, the generator and `make` (a theme from a description) |
 | `tests/fixtures/timing/` | Chimaera's timing contract, vendored at the commit in `SOURCE`: the corpus decks, cases and goldens both parsers must match |
