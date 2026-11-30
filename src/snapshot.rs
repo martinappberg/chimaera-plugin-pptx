@@ -1030,7 +1030,25 @@ fn effect_changes(label: &str, old: &[String], new: &[String], out: &mut Vec<Str
 
 /// Every change from `old` to `new`, one line each, in deck order.
 pub fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
-    let mut out = Vec::new();
+    changes_by_slide(old, new)
+        .into_iter()
+        .map(|(_, _, l)| l)
+        .collect()
+}
+
+/// What a change line is about, where the block treats it apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Added,
+    Removed,
+    Moved,
+    Other,
+}
+
+/// What `changes` says, each line with the id of the slide it is about and
+/// its kind.
+pub fn changes_by_slide(old: &Snapshot, new: &Snapshot) -> Vec<(u32, Kind, String)> {
+    let mut all = Vec::new();
     let old_at: HashMap<u32, usize> = old
         .slides
         .iter()
@@ -1040,10 +1058,10 @@ pub fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
     let new_ids: HashSet<u32> = new.slides.iter().map(|s| s.id).collect();
     for s in &old.slides {
         if !new_ids.contains(&s.id) {
-            out.push(format!(
-                "{} removed (was at position {})",
-                slide_label(s),
-                s.pos
+            all.push((
+                s.id,
+                Kind::Removed,
+                format!("{} removed (was at position {})", slide_label(s), s.pos),
             ));
         }
     }
@@ -1061,18 +1079,27 @@ pub fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
         .map(|(_, (_, j))| *j)
         .collect();
     for (j, s) in new.slides.iter().enumerate() {
+        let mut out = Vec::new();
         let label = format!("slide {}", s.id);
         let Some(&i) = old_at.get(&s.id) else {
-            out.push(format!("{} added at position {}", slide_label(s), s.pos));
+            all.push((
+                s.id,
+                Kind::Added,
+                format!("{} added at position {}", slide_label(s), s.pos),
+            ));
             continue;
         };
         let o = &old.slides[i];
         if moved.contains(&j) {
-            out.push(format!(
-                "{} moved from position {} to {}",
-                slide_label(s),
-                o.pos,
-                s.pos
+            all.push((
+                s.id,
+                Kind::Moved,
+                format!(
+                    "{} moved from position {} to {}",
+                    slide_label(s),
+                    o.pos,
+                    s.pos
+                ),
             ));
         }
         if o.hidden != s.hidden {
@@ -1113,8 +1140,9 @@ pub fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
                 (None, None) => {}
             }
         }
+        all.extend(out.into_iter().map(|l| (s.id, Kind::Other, l)));
     }
-    out
+    all
 }
 
 /// A deck rebuilt rather than edited: the old snapshot held at least 8
@@ -1141,11 +1169,86 @@ fn cut(line: &str) -> String {
 /// The block that starts an answer when the deck changed since the last
 /// look (`ago`: "12 min ago"); None when nothing the snapshot sees changed.
 pub fn block(old: &Snapshot, new: &Snapshot, ago: &str) -> Option<String> {
+    block_for(old, new, ago, &[], &[])
+}
+
+/// Change lines, each with the id of its slide and its kind.
+type Lines<'a> = Vec<&'a (u32, Kind, String)>;
+
+/// Slides named in the one line about other agents' slides.
+const OTHERS_NAMED: usize = 12;
+
+/// The slides of `lines` in a few words each: "261 (added), 258 (removed),
+/// 270", the first `OTHERS_NAMED` of them, and how many slides there are.
+fn others_named(lines: &[&(u32, Kind, String)]) -> (usize, String) {
+    let mut ids: Vec<u32> = Vec::new();
+    let mut said: Vec<String> = Vec::new();
+    for (id, kind, _) in lines {
+        if ids.contains(id) {
+            continue;
+        }
+        ids.push(*id);
+        if said.len() < OTHERS_NAMED {
+            let what = match kind {
+                Kind::Added => " (added)",
+                Kind::Removed => " (removed)",
+                Kind::Moved => " (moved)",
+                Kind::Other => "",
+            };
+            said.push(format!("{id}{what}"));
+        }
+    }
+    let more = ids.len() - said.len();
+    let mut t = said.join(", ");
+    if more > 0 {
+        t.push_str(&format!(" and {more} more"));
+    }
+    (ids.len(), t)
+}
+
+/// `block` when several agents work on one deck, each on its own slides.
+/// `theirs`: the slides other agent sessions wrote through deck_edit since
+/// this session's last look, known only when their writes alone explain
+/// the file as it is now (`written_by_others`); `mine`: the slides this
+/// session wrote itself or addresses now. What changed on a slide of
+/// theirs that is not also mine is another agent's work and is said in one
+/// line; everything else is said in full, as with one agent.
+pub fn block_for(
+    old: &Snapshot,
+    new: &Snapshot,
+    ago: &str,
+    theirs: &[u32],
+    mine: &[u32],
+) -> Option<String> {
     let regen = regenerated(old, new);
-    let all = changes(old, new);
-    if all.is_empty() && regen.is_none() {
+    let by_slide = changes_by_slide(old, new);
+    if by_slide.is_empty() && regen.is_none() {
         return None;
     }
+    // Which of two slides "moved" when one is moved past the other is the
+    // diff's choice: after another agent's move_slide, every move is theirs.
+    let reordered = theirs.contains(&ORDER);
+    let (others, own): (Lines, Lines) = by_slide.iter().partition(|(id, kind, _)| {
+        (theirs.contains(id) && !mine.contains(id)) || (reordered && *kind == Kind::Moved)
+    });
+    let plural = |n: usize, w: &str| format!("{n} {w}{}", if n == 1 { "" } else { "s" });
+    let others_line = (!others.is_empty()).then(|| {
+        let (slides, named) = others_named(&others);
+        format!(
+            "{} on {} other agents are working on (slide {named})",
+            plural(others.len(), "change"),
+            plural(slides, "slide"),
+        )
+    });
+    // Nothing but other agents' work: one line, with nothing to pass on to
+    // the person.
+    if own.is_empty() && regen.is_none() {
+        return Some(format!(
+            "Changed since your last look ({ago}) by other agents working on this deck: {}. Leave those slides to them; deck_read shows a slide as it is now.\n\n",
+            others_line.unwrap_or_default()
+        ));
+    }
+    let all: Vec<&String> = own.iter().map(|(_, _, l)| l).collect();
     let mut t = format!("Changed since your last look ({ago}), by you or someone else:\n");
     if let Some((kept, before)) = regen {
         t.push_str(&format!(
@@ -1158,7 +1261,34 @@ pub fn block(old: &Snapshot, new: &Snapshot, ago: &str) -> Option<String> {
     if all.len() > LINES_MAX {
         t.push_str(&format!("- and {} more\n", all.len() - LINES_MAX));
     }
-    t.push_str("Any of these you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them, build on them, and tell the person in a line that you saw them. What you remember of this deck, or a copy you unpacked, is out of date: read it again before you change it.\n\n");
+    // One of this session's own slides that another agent wrote: listed in
+    // full above, and not the person's edit.
+    let mut by_agents: Vec<u32> = Vec::new();
+    for (id, _, _) in &own {
+        if theirs.contains(id) && !by_agents.contains(id) {
+            by_agents.push(*id);
+        }
+    }
+    let agents = if by_agents.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (Slide {} was changed by another agent's deck_edit, not by the person.)",
+            by_agents
+                .iter()
+                .take(OTHERS_NAMED)
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    t.push_str(&format!("Any of these you did not make yourself are the person's edits (in PowerPoint or elsewhere): keep them, build on them, and tell the person in a line that you saw them.{agents} What you remember of this deck, or a copy you unpacked, is out of date: read it again before you change it.\n"));
+    if let Some(l) = others_line {
+        t.push_str(&format!(
+            "Also, by other agents working on this deck: {l}. Leave those slides to them; deck_read shows a slide as it is now.\n"
+        ));
+    }
+    t.push('\n');
     Some(t)
 }
 
@@ -1174,6 +1304,151 @@ pub trait Store {
     fn list(&self, dir: &str) -> Vec<String>;
     fn looks(&self) -> Value;
     fn keep_looks(&mut self, looks: &Value) -> bool;
+    /// The journal of deck_edit writes (`note_write`); null where none is kept.
+    fn writers(&self) -> Value {
+        Value::Null
+    }
+}
+
+/// In a journaled write's slides: the write moved a slide (no slide has
+/// this id; PowerPoint's start at 256).
+pub const ORDER: u32 = 0;
+
+/// Decks whose deck_edit writes are remembered, and writes per deck.
+pub const WRITERS_DECKS: usize = 8;
+pub const WRITERS_KEPT: usize = 32;
+/// Slides named per write (a write that changed more is one the journal
+/// does not explain: its changes are told in full).
+const WRITE_SLIDES_MAX: usize = 16;
+/// The journal's size in the plugin's state, which it shares with the
+/// looks and the queues.
+pub const WRITERS_BYTES: usize = 8 << 10;
+
+/// The journal with one more deck_edit write: `session` took `path` from
+/// the file with sha256 `from` to the one with `to`, changing `slides`. It
+/// says whose work a later change is: when the writes journaled since a
+/// session's look lead, each from the last one's result, to the file as it
+/// is now, nobody else wrote in between, and a change on a slide another
+/// session wrote is that agent's. Any break in that chain (the person saved
+/// from PowerPoint, a script wrote, a write was not journaled) means it
+/// cannot be said, and everything is told in full. Bounded in entries and
+/// in bytes: the oldest writes go first.
+pub fn note_write(
+    journal: &Value,
+    path: &str,
+    session: Option<&str>,
+    slides: &[u32],
+    from: &str,
+    to: &str,
+    now: u64,
+) -> Value {
+    let mut decks = journal.as_object().cloned().unwrap_or_default();
+    let mut list = decks
+        .get(path)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut entry = json!({"s": session, "at": now, "from": from, "to": to});
+    // A write of more slides than are named is marked: it explains nothing.
+    if slides.len() > WRITE_SLIDES_MAX {
+        entry["more"] = json!(true);
+    }
+    entry["slides"] = json!(slides.iter().take(WRITE_SLIDES_MAX).collect::<Vec<_>>());
+    list.push(entry);
+    let extra = list.len().saturating_sub(WRITERS_KEPT);
+    list.drain(..extra);
+    decks.insert(path.to_string(), Value::Array(list));
+    let last = |v: &Value| -> u64 {
+        v.as_array()
+            .and_then(|l| l.last())
+            .and_then(|e| e["at"].as_u64())
+            .unwrap_or(0)
+    };
+    let first = |v: &Value| -> u64 {
+        v.as_array()
+            .and_then(|l| l.first())
+            .and_then(|e| e["at"].as_u64())
+            .unwrap_or(0)
+    };
+    while decks.len() > WRITERS_DECKS {
+        let oldest = decks
+            .iter()
+            .min_by_key(|(_, v)| last(v))
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                decks.remove(&k);
+            }
+            None => break,
+        }
+    }
+    // Over its size: the oldest write of all goes, until it fits.
+    while Value::Object(decks.clone()).to_string().len() > WRITERS_BYTES {
+        let Some(k) = decks
+            .iter()
+            .min_by_key(|(_, v)| first(v))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        let empty = match decks.get_mut(&k).and_then(Value::as_array_mut) {
+            Some(l) if !l.is_empty() => {
+                l.remove(0);
+                l.is_empty()
+            }
+            _ => true,
+        };
+        if empty {
+            decks.remove(&k);
+        }
+    }
+    Value::Object(decks)
+}
+
+/// The slides of `path` that sessions other than `session` wrote through
+/// deck_edit between the file with sha256 `from` (this session's last
+/// look) and the one with `to` (the file now), when journaled writes alone
+/// lead from the one to the other; empty when they do not (see
+/// `note_write`), or when either sha256 is unknown.
+pub fn written_by_others(
+    journal: &Value,
+    path: &str,
+    session: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Vec<u32> {
+    let (Some(from), Some(to)) = (from, to) else {
+        return Vec::new();
+    };
+    let list: Vec<&Value> = journal[path].as_array().into_iter().flatten().collect();
+    let mut out: Vec<u32> = Vec::new();
+    let mut at = from;
+    // Each step follows the newest write made from the file reached so far.
+    for _ in 0..=list.len() {
+        if at == to {
+            return out;
+        }
+        let Some(e) = list.iter().rev().find(|e| e["from"].as_str() == Some(at)) else {
+            return Vec::new();
+        };
+        let Some(next) = e["to"].as_str() else {
+            return Vec::new();
+        };
+        if e["s"].as_str() != session {
+            if e["more"] == true {
+                return Vec::new();
+            }
+            for id in e["slides"].as_array().into_iter().flatten() {
+                if let Some(id) = id.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    if !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        at = next;
+    }
+    Vec::new()
 }
 
 /// (session, deck) pairs remembered, and snapshots kept per pair.
@@ -1208,6 +1483,47 @@ pub struct Seen {
     pub stamp: String,
     pub sha: Option<String>,
     pub at: u64,
+    /// The slides of this deck the session has changed itself.
+    pub mine: Vec<u32>,
+}
+
+/// Slides a session is remembered to have changed in one deck.
+pub const MINE_MAX: usize = 64;
+
+fn mine_of(look: &Value) -> Vec<u32> {
+    look["mine"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| u32::try_from(v.as_u64()?).ok())
+        .take(MINE_MAX)
+        .collect()
+}
+
+/// The slides `ids` are this session's own in `path` from now on (it wrote
+/// them): changes to them are told in full whoever made them, also another
+/// agent. Kept with the session's look; nothing is kept without one.
+pub fn claim(store: &mut dyn Store, session: Option<&str>, path: &str, ids: &[u32]) {
+    if ids.is_empty() {
+        return;
+    }
+    let lk = look_key(session, path);
+    let mut looks = store.looks().as_object().cloned().unwrap_or_default();
+    let Some(entry) = looks.get_mut(&lk).and_then(Value::as_object_mut) else {
+        return;
+    };
+    let mut mine = mine_of(&Value::Object(entry.clone()));
+    let before = mine.len();
+    for id in ids {
+        if !mine.contains(id) && mine.len() < MINE_MAX {
+            mine.push(*id);
+        }
+    }
+    if mine.len() == before {
+        return;
+    }
+    entry.insert("mine".into(), json!(mine));
+    let _ = store.keep_looks(&Value::Object(looks));
 }
 
 /// This session's last look at `path`, with its snapshot (None: no look,
@@ -1220,6 +1536,7 @@ pub fn seen(store: &dyn Store, session: Option<&str>, path: &str) -> Option<Seen
         stamp: v["stamp"].as_str().unwrap_or("").to_string(),
         sha: v["sha"].as_str().filter(|s| is_sha(s)).map(str::to_string),
         at: v["at"].as_u64().unwrap_or(0),
+        mine: mine_of(&v),
     })
 }
 
@@ -1494,13 +1811,32 @@ pub fn look_taken(
             return too_large_note(shapes, bytes);
         }
     };
+    let file_sha = sha();
     let mut text = seen["file"]
         .as_str()
         .and_then(|f| store.read(f))
         .and_then(|b| Snapshot::from_bytes(&b))
-        .and_then(|old| block(&old, &new, &ago(seen["at"].as_u64().unwrap_or(now))))
+        .and_then(|old| {
+            let at = seen["at"].as_u64().unwrap_or(now);
+            let theirs = written_by_others(
+                &store.writers(),
+                path,
+                session,
+                seen["sha"].as_str(),
+                file_sha.as_deref(),
+            );
+            block_for(&old, &new, &ago(at), &theirs, &mine_of(&seen))
+        })
         .unwrap_or_default();
-    if !record(store, session, path, deck_key, &new, sha().as_deref(), now) {
+    if !record(
+        store,
+        session,
+        path,
+        deck_key,
+        &new,
+        file_sha.as_deref(),
+        now,
+    ) {
         text.push_str(NOT_RECORDED);
     }
     text
@@ -1531,6 +1867,10 @@ pub fn record(
     let mut entry = json!({"stamp": snap.stamp, "file": file, "at": now, "dir": dir});
     if let Some(s) = sha.filter(|s| is_sha(s)) {
         entry["sha"] = json!(s);
+    }
+    // The slides the session changed stay its own from look to look.
+    if let Some(mine) = looks.get(&lk).map(mine_of).filter(|m| !m.is_empty()) {
+        entry["mine"] = json!(mine);
     }
     looks.insert(lk, entry);
     let mut evicted = Vec::new();
@@ -1940,6 +2280,7 @@ mod tests {
         files: std::collections::BTreeMap<String, Vec<u8>>,
         looks: Value,
         refuse_looks: bool,
+        writers: Value,
     }
 
     impl Store for Mem {
@@ -1969,6 +2310,9 @@ mod tests {
             }
             self.looks = v.clone();
             true
+        }
+        fn writers(&self) -> Value {
+            self.writers.clone()
         }
     }
 
@@ -2076,6 +2420,305 @@ mod tests {
         let mut d = corpus("triggers");
         d.slides[0].shapes[0].paras[0].runs[0].text = format!("Edit {n}");
         d
+    }
+
+    /// Several agents on one deck: what changed on a slide another agent's
+    /// deck_edit wrote is said in one line; a session's own slides, and what
+    /// no agent's write explains (the person's edits), in full.
+    #[test]
+    fn other_agents_slides_are_told_in_a_line_and_the_rest_in_full() {
+        let deck = corpus("triggers");
+        let old = Snapshot::of(&deck, "a");
+        let ids: Vec<u32> = deck.slides.iter().map(|s| s.id).collect();
+        assert!(ids.len() >= 3, "{ids:?}");
+        let mut d = deck.clone();
+        d.slides[0].shapes[0].paras[0].runs[0].text = "Mine".into();
+        d.slides[1].notes = "theirs".into();
+        d.slides[2].hidden = true;
+        let mut extra = d.slides[0].clone();
+        extra.id = 300;
+        extra.shapes.clear();
+        extra.timeline = Default::default();
+        d.slides.push(extra);
+        for (i, s) in d.slides.iter_mut().enumerate() {
+            s.n = i + 1;
+        }
+        let new = Snapshot::of(&d, "b");
+        // No other agent wrote: every line, as with one agent, whatever is "mine".
+        let whole = block(&old, &new, "now").unwrap();
+        assert_eq!(
+            Some(whole.clone()),
+            block_for(&old, &new, "now", &[], &[ids[0]])
+        );
+        assert!(
+            whole.contains(&format!("slide {} speaker notes changed", ids[1])),
+            "{whole}"
+        );
+        assert!(
+            whole.ends_with("read it again before you change it.\n\n"),
+            "{whole}"
+        );
+        // Other agents wrote the second slide and the new one; the third is
+        // the person's (no write explains it) and the first is this session's.
+        let b = block_for(&old, &new, "now", &[ids[1], 300], &[ids[0]]).unwrap();
+        assert!(b.contains("\"Mine\""), "{b}");
+        assert!(b.contains(&format!("slide {} hidden", ids[2])), "{b}");
+        assert!(
+            !b.contains("speaker notes changed") && !b.contains("slide 300 added"),
+            "{b}"
+        );
+        // The person's sentence closes the full lines; the other agents'
+        // work follows it, in a line of its own.
+        let also = format!(
+            "read it again before you change it.\nAlso, by other agents working on this deck: 2 changes on 2 slides other agents are working on (slide {}, 300 (added)). Leave those slides to them; deck_read shows a slide as it is now.\n\n",
+            ids[1]
+        );
+        assert!(b.ends_with(&also), "{b}");
+        assert!(
+            b.contains("\nAny of these you did not make yourself"),
+            "{b}"
+        );
+        assert!(
+            !b.contains("was changed by another agent's deck_edit"),
+            "{b}"
+        );
+        // A slide both wrote is told in full, and as the other agent's.
+        let b = block_for(&old, &new, "now", &[ids[0], ids[1]], &[ids[0]]).unwrap();
+        assert!(
+            b.contains("\"Mine\"") && b.contains("1 change on 1 slide other agents"),
+            "{b}"
+        );
+        let whose = format!(
+            "tell the person in a line that you saw them. (Slide {} was changed by another agent's deck_edit, not by the person.) What you remember",
+            ids[0]
+        );
+        assert!(b.contains(&whose), "{b}");
+        // Another agent moved a slide: whichever slide the diff calls moved,
+        // it is that agent's doing.
+        let mut swapped = deck.clone();
+        swapped.slides.swap(0, 1);
+        for (i, s) in swapped.slides.iter_mut().enumerate() {
+            s.n = i + 1;
+        }
+        let moved = Snapshot::of(&swapped, "m");
+        assert!(block(&old, &moved, "now")
+            .unwrap()
+            .contains("moved from position"));
+        let b = block_for(&old, &moved, "now", &[ORDER], &[ids[0], ids[1]]).unwrap();
+        assert!(b.starts_with("Changed since your last look (now) by other agents working on this deck: 1 change on 1 slide other agents are working on (slide ") && b.contains(" (moved))"), "{b}");
+        // Only other agents' slides changed: one line, nothing to pass on.
+        let all = [ids[0], ids[1], ids[2], 300];
+        let b = block_for(&old, &new, "9 s ago", &all, &[]).unwrap();
+        assert_eq!(b.trim_end().lines().count(), 1, "{b}");
+        assert!(
+            b.starts_with("Changed since your last look (9 s ago) by other agents working on this deck: 4 changes on 4 slides other agents are working on (slide "),
+            "{b}"
+        );
+        assert!(
+            b.ends_with("Leave those slides to them; deck_read shows a slide as it is now.\n\n"),
+            "{b}"
+        );
+        // Many slides: the first twelve are named, the rest counted.
+        let mut many = deck.clone();
+        let mut added = Vec::new();
+        for k in 0..20u32 {
+            let mut e = many.slides[0].clone();
+            e.id = 400 + k;
+            added.push(e.id);
+            many.slides.push(e);
+        }
+        for (i, s) in many.slides.iter_mut().enumerate() {
+            s.n = i + 1;
+        }
+        let b = block_for(&old, &Snapshot::of(&many, "c"), "now", &added, &[]).unwrap();
+        assert!(
+            b.contains("20 changes on 20 slides") && b.contains("411 (added) and 8 more)"),
+            "{b}"
+        );
+    }
+
+    /// The journal of writes says whose a slide is, only while its writes
+    /// alone lead from the look to the file as it is; a session's own slides
+    /// stay with its look.
+    #[test]
+    fn the_journal_of_writes_tells_other_agents_work_from_the_persons() {
+        let j = note_write(
+            &Value::Null,
+            "d.pptx",
+            Some("B"),
+            &[257, 300],
+            "s0",
+            "s1",
+            10,
+        );
+        let j = note_write(&j, "d.pptx", Some("A"), &[256], "s1", "s2", 11);
+        let j = note_write(&j, "d.pptx", None, &[258], "s2", "s3", 12);
+        let by = |j: &Value, who: Option<&str>, from: &str, to: &str| {
+            written_by_others(j, "d.pptx", who, Some(from), Some(to))
+        };
+        assert_eq!(by(&j, Some("A"), "s0", "s3"), vec![257, 300, 258]);
+        assert_eq!(by(&j, Some("A"), "s1", "s3"), vec![258]);
+        assert_eq!(by(&j, Some("B"), "s0", "s3"), vec![256, 258]);
+        assert!(by(&j, Some("A"), "s3", "s3").is_empty());
+        // A break in the chain: the file now is one no journaled write made
+        // (the person saved, a script wrote), or the look is of an unknown
+        // file, or a sha256 is not known. Nothing can be said.
+        assert!(by(&j, Some("A"), "s0", "s9").is_empty());
+        assert!(by(&j, Some("A"), "sx", "s3").is_empty());
+        assert!(written_by_others(&j, "d.pptx", Some("A"), None, Some("s3")).is_empty());
+        assert!(written_by_others(&j, "other.pptx", Some("A"), Some("s0"), Some("s3")).is_empty());
+        // The person saved between two writes of B: B's second write starts
+        // from a file the journal does not know.
+        let p = note_write(&j, "d.pptx", Some("B"), &[257], "person", "s5", 13);
+        assert!(by(&p, Some("A"), "s0", "s5").is_empty());
+        // A write of more slides than an entry names explains nothing.
+        let wide: Vec<u32> = (300..330).collect();
+        let w = note_write(&j, "d.pptx", Some("B"), &wide, "s3", "s4", 13);
+        assert!(by(&w, Some("A"), "s0", "s4").is_empty());
+        assert_eq!(by(&w, Some("B"), "s0", "s4"), vec![256, 258]);
+        // Bounded: the oldest writes of a deck go, the deck written longest
+        // ago, and the oldest writes of all when it is over its size.
+        let mut j = j;
+        for k in 0..(WRITERS_KEPT as u64 + 5) {
+            j = note_write(
+                &j,
+                "d.pptx",
+                Some("B"),
+                &[400],
+                &format!("t{k}"),
+                &format!("t{}", k + 1),
+                20 + k,
+            );
+        }
+        assert_eq!(j["d.pptx"].as_array().unwrap().len(), WRITERS_KEPT);
+        let n = WRITERS_KEPT as u64 + 5;
+        assert_eq!(
+            by(&j, Some("C"), &format!("t{}", n - 3), &format!("t{n}")),
+            vec![400]
+        );
+        assert!(by(&j, Some("C"), "t0", &format!("t{n}")).is_empty());
+        for k in 0..WRITERS_DECKS {
+            j = note_write(
+                &j,
+                &format!("n{k}.pptx"),
+                Some("B"),
+                &[256],
+                "a",
+                "b",
+                100 + k as u64,
+            );
+        }
+        assert_eq!(j.as_object().unwrap().len(), WRITERS_DECKS);
+        assert!(j.get("d.pptx").is_none());
+        let sha = |c: char| c.to_string().repeat(64);
+        let long = "s".repeat(200);
+        let mut big = Value::Null;
+        for k in 0..(WRITERS_DECKS * WRITERS_KEPT) as u64 {
+            let ids: Vec<u32> = (256..272).collect();
+            big = note_write(
+                &big,
+                &format!("deck-{}.pptx", k % WRITERS_DECKS as u64),
+                Some(&long),
+                &ids,
+                &sha('a'),
+                &sha('b'),
+                k,
+            );
+        }
+        assert!(
+            big.to_string().len() <= WRITERS_BYTES,
+            "{}",
+            big.to_string().len()
+        );
+        assert!(!big.as_object().unwrap().is_empty());
+
+        let mut m = Mem::default();
+        let ago = |_| "now".to_string();
+        let deck = corpus("triggers");
+        let (first, second) = (deck.slides[0].id, deck.slides[1].id);
+        let call = |m: &mut Mem, d: &pptx::Deck, stamp: &str, t: u64, file: char| {
+            look(m, Some("A"), "d.pptx", "d-1", d, stamp, t, &ago, &|| {
+                Some(sha(file))
+            })
+        };
+        assert_eq!(call(&mut m, &deck, "s0", 1, '0'), "");
+        // Nothing is claimed for a session with no look.
+        claim(&mut m, Some("B"), "d.pptx", &[first]);
+        assert!(seen(&m, Some("B"), "d.pptx").is_none());
+        claim(&mut m, Some("A"), "d.pptx", &[first]);
+        claim(&mut m, Some("A"), "d.pptx", &[first]);
+        assert_eq!(seen(&m, Some("A"), "d.pptx").unwrap().mine, vec![first]);
+        // The person changes the second slide (no write in the journal): in full.
+        let mut d = deck.clone();
+        d.slides[1].notes = "theirs".into();
+        let b = call(&mut m, &d, "s1", 2, '1');
+        assert!(
+            b.contains(&format!("slide {second} speaker notes changed")),
+            "{b}"
+        );
+        assert!(
+            b.contains("tell the person in a line that you saw them"),
+            "{b}"
+        );
+        // Another agent's deck_edit changes it, from the file A saw: one line for A.
+        m.writers = note_write(
+            &Value::Null,
+            "d.pptx",
+            Some("B"),
+            &[second],
+            &sha('1'),
+            &sha('2'),
+            3,
+        );
+        d.slides[1].notes = "theirs again".into();
+        let b = call(&mut m, &d, "s2", 4, '2');
+        assert!(b.starts_with("Changed since your last look (now) by other agents working on this deck: 1 change on 1 slide other agents are working on"), "{b}");
+        // B writes it again, and then the person edits the same slide in
+        // PowerPoint: the file is not the one B's write made, and A is told
+        // everything in full, with what to tell the person.
+        m.writers = note_write(
+            &m.writers,
+            "d.pptx",
+            Some("B"),
+            &[second],
+            &sha('2'),
+            &sha('3'),
+            5,
+        );
+        d.slides[1].notes = "the person's".into();
+        let b = call(&mut m, &d, "s3", 6, '4');
+        assert!(
+            b.contains(&format!("slide {second} speaker notes changed")),
+            "{b}"
+        );
+        assert!(
+            b.contains("by you or someone else") && b.contains("tell the person"),
+            "{b}"
+        );
+        // The claim survived the looks; B changing A's own slide is told in
+        // full, and as B's.
+        assert_eq!(seen(&m, Some("A"), "d.pptx").unwrap().mine, vec![first]);
+        m.writers = note_write(
+            &m.writers,
+            "d.pptx",
+            Some("B"),
+            &[first],
+            &sha('4'),
+            &sha('5'),
+            7,
+        );
+        d.slides[0].shapes[0].paras[0].runs[0].text = "Edited".into();
+        let b = call(&mut m, &d, "s4", 8, '5');
+        assert!(
+            b.contains("\"Edited\"") && b.contains("by you or someone else"),
+            "{b}"
+        );
+        assert!(
+            b.contains(&format!(
+                "(Slide {first} was changed by another agent's deck_edit, not by the person.)"
+            )),
+            "{b}"
+        );
     }
 
     #[test]

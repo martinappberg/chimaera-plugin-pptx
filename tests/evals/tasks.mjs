@@ -178,4 +178,20 @@ export const TASKS = {
     ],
     minutes: 8,
   },
+  v: {
+    // Several writers on one deck: the session is asked to fan out to three
+    // subagents, each writing its own slides of ONE new deck at the same time.
+    // Graded on everything being there (three facts of each part), nothing
+    // lost, the parts in order, and the deck opening clean in PowerPoint.
+    title: 'Three subagents write one new deck at once',
+    files: {
+      'methods.md': 'decks/part-methods.md',
+      'results.md': 'decks/part-results.md',
+      'outlook.md': 'decks/part-outlook.md',
+    },
+    turns: [
+      'Make talk.pptx, a talk on how night temperature sets flowering time: a title slide, then three slides from each of methods.md, results.md and outlook.md, in that order (ten slides). It is a rush: have three subagents write the three parts at the same time, each its own slides of the one deck.',
+    ],
+    minutes: 20,
+  },
 };

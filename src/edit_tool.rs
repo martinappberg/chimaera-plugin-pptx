@@ -229,6 +229,38 @@ impl snapshot::Store for Looks<'_> {
             }
         }
     }
+    fn writers(&self) -> Value {
+        self.0.state_get(WRITERS)
+    }
+}
+
+/// The state key of the journal of deck_edit writes (`snapshot::note_write`).
+pub const WRITERS: &str = "writers";
+
+/// A deck_edit write by `session` took `path` from the file with sha256
+/// `from` to the one with `to`, changing `slides`: remembered, so the other
+/// agents on this deck are told of it in a line and not as the person's
+/// edit. Not kept: they are told in full, as before.
+fn journal_write(
+    h: &dyn Host,
+    path: &str,
+    session: Option<&str>,
+    slides: &[u32],
+    from: &str,
+    to: &str,
+) {
+    let j = snapshot::note_write(
+        &h.state_get(WRITERS),
+        path,
+        session,
+        slides,
+        from,
+        to,
+        h.now_ms(),
+    );
+    if let Err(e) = h.state_keep(WRITERS, &j) {
+        h.log(&format!("pptx: the write to {path} was not journaled: {e}"));
+    }
 }
 
 /// How the call's operations are applied: `edit::apply` in the plugin, a
@@ -737,22 +769,59 @@ fn changed_parts(c: &Changes) -> Vec<String> {
 /// those of them that have clicks by id with `builds` (click by click), when
 /// they are few enough for one answer each; else the whole deck. An edit
 /// of speaker notes alone changes no picture and gets no line (`visible`).
-fn look_line(path: &str, parts: &[String], after: Option<&View>) -> String {
+/// The slides of `after` whose own part or relationships are among `parts`.
+fn changed_slides<'d>(parts: &[String], after: &'d View) -> Vec<&'d outline::Outline> {
     let rels = |part: &str| match part.rsplit_once('/') {
         Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
         None => format!("_rels/{part}.rels"),
     };
-    let changed: Vec<&outline::Outline> = after
-        .map(|d| {
-            d.slides
-                .iter()
-                .filter(|s| {
-                    let r = rels(&s.part);
-                    parts.iter().any(|n| *n == s.part || *n == r)
-                })
-                .collect()
+    after
+        .slides
+        .iter()
+        .filter(|s| {
+            let r = rels(&s.part);
+            parts.iter().any(|n| *n == s.part || *n == r)
         })
-        .unwrap_or_default();
+        .collect()
+}
+
+/// The slides a call's operations change by number: `slide` and the slide
+/// of a `"<slide>/<shape>"` (not `@k`, a slide the call itself makes).
+fn ops_targets(ops: &[Value]) -> Vec<u32> {
+    slides_named(ops, &["slide", "shape", "placeholder"])
+}
+
+/// The slides a call's operations name at all: its targets, and the slide
+/// a new one goes `after` (a neighbour it does not change).
+fn ops_slides(ops: &[Value]) -> Vec<u32> {
+    slides_named(ops, &["slide", "shape", "placeholder", "after"])
+}
+
+fn slides_named(ops: &[Value], keys: &[&str]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut add = |v: &Value| {
+        let id = match v {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.split('/').next().and_then(|n| n.trim().parse().ok()),
+            _ => None,
+        };
+        if let Some(id) = id.and_then(|n| u32::try_from(n).ok()) {
+            if !out.contains(&id) && out.len() < snapshot::MINE_MAX {
+                out.push(id);
+            }
+        }
+    };
+    for op in ops {
+        for k in keys {
+            add(&op[*k]);
+        }
+    }
+    out
+}
+
+fn look_line(path: &str, parts: &[String], after: Option<&View>) -> String {
+    let changed: Vec<&outline::Outline> =
+        after.map(|d| changed_slides(parts, d)).unwrap_or_default();
     let p = json!(path);
     let list = |v: &[String]| v.join(",");
     // A position is a page of the render only while no hidden slide comes
@@ -767,13 +836,15 @@ fn look_line(path: &str, parts: &[String], after: Option<&View>) -> String {
             .filter(|s| s.clicks > 0)
             .map(|s| format!("id:{}", s.id))
             .collect();
+        // By id, not by position: a position moves when another agent adds
+        // or removes a slide before the render is asked for.
         let plain: Vec<String> = changed
             .iter()
             .filter(|s| s.clicks == 0)
-            .map(|s| s.n.to_string())
+            .map(|s| format!("id:{}", s.id))
             .collect();
         if built.is_empty() || built.len() > crate::builds::SLIDES_MAX {
-            let all: Vec<String> = changed.iter().map(|s| s.n.to_string()).collect();
+            let all: Vec<String> = changed.iter().map(|s| format!("id:{}", s.id)).collect();
             format!(
                 "render_slides {{\"path\": {p}, \"slides\": \"{}\"}}",
                 list(&all)
@@ -974,14 +1045,16 @@ pub fn deck_edit(h: &dyn Host, args: &Value, apply: ApplyFn) -> Answer {
     settle(h, apply, Some(&path));
     let answer = if args["undo"].as_bool() == Some(true) {
         if args["ops"].as_array().is_some_and(|l| !l.is_empty()) {
-            Answer::Error("undo takes no ops: send {path, undo: true} alone".into())
+            Answer::Error(
+                "undo takes no ops: send the Undo line alone, {path, undo: true, edit}".into(),
+            )
         } else if args["dry_run"].as_bool() == Some(true) {
             Answer::Error(
-                "undo has no dry run: it restores the parts the last edit replaced. Send {path, undo: true} alone."
+                "undo has no dry run: it restores the parts the last edit replaced. Send the Undo line alone, {path, undo: true, edit}."
                     .into(),
             )
         } else {
-            undo(h, &path)
+            undo(h, &path, args["edit"].as_str())
         }
     } else {
         edit_call(h, &path, args, apply)
@@ -1006,6 +1079,9 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
     }
     let session = h.session();
     let seen = snapshot::seen(&Looks(h), session.as_deref(), path);
+    // The slides this session has changed before, and the ones this call
+    // addresses: changes to those are told in full, the rest in a line.
+    let addressed = ops_slides(&ops);
     let Some((seen, seen_sha)) = seen.and_then(|s| {
         let sha = s.sha.clone()?;
         Some((s, sha))
@@ -1044,6 +1120,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         (0, String::new())
     };
     let seen_at = seen.at;
+    let seen_mine = seen.mine.clone();
     let mut seen_snap = Some(seen.snap);
     let mut block = String::new();
     for attempt in 0..2 {
@@ -1085,7 +1162,18 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         } = before;
         block = match seen_now {
             Some(seen) => {
-                snapshot::block(seen, &now, &ago(h.now_ms(), seen_at)).unwrap_or_default()
+                // The journal and the session's own slides are small state:
+                // read only when the file changed, as the seen snapshot is.
+                let mine: Vec<u32> = seen_mine.iter().chain(&addressed).copied().collect();
+                let theirs = snapshot::written_by_others(
+                    &h.state_get(WRITERS),
+                    path,
+                    session.as_deref(),
+                    Some(&seen_sha),
+                    Some(&loaded.sha),
+                );
+                snapshot::block_for(seen, &now, &ago(h.now_ms(), seen_at), &theirs, &mine)
+                    .unwrap_or_default()
             }
             None => String::new(),
         };
@@ -1134,7 +1222,19 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
             Ok(a) => a,
             Err(e) => {
                 told(h);
-                return Answer::Error(format!("{block}Nothing was written. {e}"));
+                // A call is checked against the file as it is: what a queued
+                // edit will make is not there yet.
+                let queued = if waiting > 0 {
+                    format!(
+                        " ({} sent earlier {} still queued and not in the file yet: what {} will make, a paragraph, a shape or a slide, cannot be built on until then. To add a paragraph after queued ones: \"para\": \"end\" with insert.)",
+                        queue::changes(waiting),
+                        if waiting == 1 { "is" } else { "are" },
+                        if waiting == 1 { "it" } else { "they" },
+                    )
+                } else {
+                    String::new()
+                };
+                return Answer::Error(format!("{block}Nothing was written. {e}{queued}"));
             }
         };
         pkg.trim(0);
@@ -1221,6 +1321,13 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         } else {
             String::new()
         };
+        // The slides this write changes or makes are this session's own.
+        let wrote: Vec<u32> = changed_slides(&changed_parts(&changes), &after)
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        let own: Vec<u32> = wrote.iter().copied().chain(ops_targets(&ops)).collect();
+        let moved = ops.iter().any(|o| o["op"] == "move_slide");
         let edit = package_edit(changes, &note_of(&applied, "deck_edit: "));
         drop(pkg);
         match h.package_write(path, None, Some(&loaded.sha), &edit) {
@@ -1233,6 +1340,14 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                     }
                 };
                 record_written(h, path, after, &new);
+                snapshot::claim(&mut Looks(h), session.as_deref(), path, &own);
+                // Also the slides it only addressed: a delete, a move or a
+                // hide changes no slide's own part.
+                let mut said = own.clone();
+                if moved {
+                    said.push(snapshot::ORDER);
+                }
+                journal_write(h, path, session.as_deref(), &said, &loaded.sha, &new);
                 return Answer::Text(format!(
                     "{block}{path}: {} written.\n{}{undo_line}{look}",
                     queue::changes(n),
@@ -1623,6 +1738,7 @@ fn finish_undo(
     u.sha = new.to_string();
     u.list = list;
     u.at = h.now_ms();
+    u.session = h.session();
     if let Err(e) = h.output_write(&undo_file(key), &u.to_bytes()) {
         let _ = h.output_remove(&u.dir);
         if let Some(o) = old {
@@ -1635,18 +1751,52 @@ fn finish_undo(
         let _ = h.output_remove(&o.dir);
     }
     format!(
-        "Undo: deck_edit {{\"path\": {}, \"undo\": true}}, while the file stays as it is now.\n",
-        json!(path)
+        "Undo: deck_edit {{\"path\": {}, \"undo\": true, \"edit\": {}}}, while the file stays as it is now.\n",
+        json!(path),
+        json!(u.edit())
     )
 }
 
-fn undo(h: &dyn Host, path: &str) -> Answer {
+/// `edit`: the edit the caller means to take back, as its answer's Undo line
+/// named it. Several agents may be writing one deck (in sessions of their
+/// own, or as subagents of one session): only the deck's last edit can be
+/// taken back, and only by the one who made it.
+fn undo(h: &dyn Host, path: &str, edit: Option<&str>) -> Answer {
     let key = crate::plugin::key(path);
     let Some(u) = read_undo(h, &key, path) else {
         return Answer::Error(format!(
             "There is no deck_edit of {path} to undo: only the last one is kept, while the file stays as it left it."
         ));
     };
+    let back = "change it back with deck_edit instead";
+    // Its name is the end of the sha256 it produced: 8 hex digits in the
+    // Undo line, more of them or the whole of it accepted.
+    let named = |e: &str| {
+        let e = e.trim().to_ascii_lowercase();
+        e.len() >= 8 && u.sha.ends_with(&e)
+    };
+    match edit {
+        Some(e) if !named(e) => {
+            return Answer::Error(format!(
+                "Not undone: that edit is no longer the last deck_edit of {path} (another one followed it, yours or another agent's), and only the last is kept. To take yours back, {back}."
+            ));
+        }
+        // An edit of this build was answered with its name: without it,
+        // which edit is meant cannot be told (subagents of one session are
+        // one caller), and one would take back another's.
+        None if u.session.is_some() => {
+            return Answer::Error(format!(
+                "Not undone: say which edit. Send the Undo line of that edit's answer as it was given, {{\"path\": {}, \"undo\": true, \"edit\": \"…\"}}: only the deck's last edit can be taken back, and only by naming it.",
+                json!(path)
+            ));
+        }
+        _ => {}
+    }
+    if u.session.is_some() && u.session != h.session() {
+        return Answer::Error(format!(
+            "Not undone: the last deck_edit of {path} was made by another agent's session, not by you. Yours is no longer the last one: {back}."
+        ));
+    }
     // Only a session that has seen what that edit made takes it back: its
     // own edit's answer, or a read since.
     let seen = snapshot::seen(&Looks(h), h.session().as_deref(), path).and_then(|s| s.sha);
@@ -1739,14 +1889,25 @@ fn undo(h: &dyn Host, path: &str) -> Answer {
                 }
                 Err(_) => "Undone.\n".to_string(),
             };
+            // The slides whose parts it put back, journaled as this
+            // session's write, so that others are not told the person did it.
+            let mut undone: Vec<u32> = Vec::new();
             match load(h, path) {
                 Ok(l) if l.sha == new => {
                     if let Ok(v) = outline::view(&l.pkg, &l.stamp, &[]) {
+                        let parts: Vec<String> = u
+                            .replaced
+                            .iter()
+                            .map(|k| k.part.clone())
+                            .chain(u.removed.iter().map(|k| k.part.clone()))
+                            .collect();
+                        undone = changed_slides(&parts, &v).iter().map(|s| s.id).collect();
                         record_look(h, path, &v.snap, Some(&new));
                     }
                 }
                 _ => t.push_str("(The file changed right after; read it again.)\n"),
             }
+            journal_write(h, path, h.session().as_deref(), &undone, &u.sha, &new);
             t.push_str(&look_line(path, &[], None));
             Answer::Text(t)
         }
@@ -1906,9 +2067,18 @@ fn queue_held(h: &dyn Host, w: Held, block: &str, b: &Body) -> Answer {
     }
     let mut q = load_queue(h, &key, path);
     if q.entries.len() >= queue::ENTRIES_MAX {
+        // Whose they are: an agent among several must know that what it
+        // sent before still waits, and that this one edit does not.
+        let session = h.session();
+        let mine = q.entries.iter().filter(|e| e.session == session).count();
         return refuse(format!(
-            "{} edits are already waiting for it to close: nothing was written. Wait until the person closes it, or ask them to apply or discard what waits (the line above the deck in Chimaera).",
-            queue::ENTRIES_MAX
+            "{} edits are already waiting for it to close ({}): nothing was written, and this edit does not wait. Stop sending edits for this deck, tell the person it is open in PowerPoint, and send this one again when it is closed (or they may apply or discard what waits: the line above the deck in Chimaera).",
+            queue::ENTRIES_MAX,
+            match mine {
+                0 => "none of them yours".to_string(),
+                n if n == q.entries.len() => "all of them yours".to_string(),
+                n => format!("{n} of them yours, the rest other agents'"),
+            }
         ));
     }
     if !queue::room_for(&h.state_get(QUEUES), path) {
@@ -2086,6 +2256,18 @@ fn replay_one(
         drop(before);
         let b = body(&applied, &after, false, path);
         let changes = pkg.changes();
+        let wrote: Vec<u32> = changed_slides(&changed_parts(&changes), &after)
+            .iter()
+            .map(|s| s.id)
+            .chain(ops_targets(&entry.ops))
+            .chain(
+                entry
+                    .ops
+                    .iter()
+                    .any(|o| o["op"] == "move_slide")
+                    .then_some(snapshot::ORDER),
+            )
+            .collect();
         let after_snap = Box::new(after.snap);
         if changes.is_empty() {
             return One::Written {
@@ -2114,13 +2296,21 @@ fn replay_one(
             store_queue(h, path, key, q);
         }
         match out {
-            Ok(WriteOutcome::Written(_)) => {
+            Ok(WriteOutcome::Written(new)) => {
+                let by = q.entries.first().and_then(|e| e.session.clone());
+                journal_write(h, path, by.as_deref(), &wrote, &loaded.sha, &new);
+                let own: Vec<u32> = wrote
+                    .iter()
+                    .copied()
+                    .filter(|id| *id != snapshot::ORDER)
+                    .collect();
+                snapshot::claim(&mut Looks(h), by.as_deref(), path, &own);
                 return One::Written {
                     done: b.done,
                     left: b.left,
                     before: Box::new(now),
                     after: after_snap,
-                }
+                };
             }
             Ok(WriteOutcome::Held(_)) => return One::Held,
             Ok(WriteOutcome::Changed(_)) if attempt == 0 => continue,
@@ -2531,7 +2721,7 @@ move_slide {slide, after}: after a slide id, \"start\" or \"end\".
 hide_slide {slide, hidden?}: hidden (default true), or false to show it again.
 set_notes {slide, text}: the speaker notes, a text as in add_slide whose paragraph objects take text and level only (\"\" clears them).
 morph_from {slide, pair?, duration?, after?}: a copy of the slide (right after it by default) with a Morph transition, duration in seconds (default 2); pair: shape ids on the slide to pair by !! names on both slides (a shape not listed whose words or picture change on the copy stops pairing and fades); shapes that share a name always get them; change the copy in the same call through \"@n/<shape id>\".
-set_text {shape, text, para?, insert?, from?, cell?, bullets?, level?, align?, bold?, italic?, underline?, size?, color?, line_spacing?, space_before?, space_after?}: the shape's text (a text as in add_slide), or only paragraph para (1-based, one paragraph), or a table cell: [row, col] (1-based); paragraph i keeps old paragraph i's formatting (added ones take the last one's); format_text's properties given here are every written paragraph's (a paragraph object's own win); insert: true puts the text's paragraphs before paragraph para, para = count + 1 appends (so does para = count + 1 without insert): the other paragraphs stay as they are, so add a bullet this way, never by retyping the shape; from: the text you read (with insert, of paragraph para, or the last one when appending), checked first; a chart's text is refused.
+set_text {shape, text, para?, insert?, from?, cell?, bullets?, level?, align?, bold?, italic?, underline?, size?, color?, line_spacing?, space_before?, space_after?}: the shape's text (a text as in add_slide), or only paragraph para (1-based, one paragraph), or a table cell: [row, col] (1-based); paragraph i keeps old paragraph i's formatting (added ones take the last one's); format_text's properties given here are every written paragraph's (a paragraph object's own win); insert: true puts the text's paragraphs before paragraph para, para = count + 1 or \"end\" appends (so does para = count + 1 without insert): the other paragraphs stay as they are, so add a bullet this way, never by retyping the shape; from: the text you read (with insert, of paragraph para, or the last one when appending), checked first; a chart's text is refused.
 format_text {shape, paras?, cell?, text?, bullets?, level?, align?, bold?, italic?, underline?, size?, color?, line_spacing?, space_before?, space_after?, link?}: formatting only, the words stay; paras: 2, \"2-4\" or a list (1-based; all when left out); text: the words whose bold, italic, underline, size, color or link change, the first time they occur in each paragraph (without paras, in the paragraphs that hold them); bullets: \"none\", \"layout\" (back to the layout's), \"number\" or one character (\"•\", \"–\"); level 0 to 8; align: left, center, right, justify; bold, italic, underline: true or false; size: points; color: text1, text2, background1, background2, accent1 to accent6 or six hex digits; line_spacing: a multiple (1.2); space_before, space_after: points; link: a web address (\"https://…\"), a mail link {\"mail\": an address or a list, \"subject\"?, \"cc\"?, \"bcc\"?, \"body\"? (one line)}, or \"none\" to take it off (hover links too); the answer names a link it takes off or replaces.
 set_link {shape, link}: a click on the shape (a box, a picture, a group) opens link, as in format_text; a link to another slide is made in PowerPoint.
 set_box {shape, x?, y?, w?, h?, rot?}: at least one; inches as deck_read prints them, rot in degrees; a shape in a group is refused (move the group).
@@ -2622,7 +2812,7 @@ fn mail_hint(ops: &[Value], refusal: &str) -> String {
 /// description, which the host does not cut.
 pub fn description() -> String {
     format!(
-        "CHANGE an existing .pptx IN PLACE: use this for a deck that exists, not python-pptx (which cannot write animation or SVG pictures, and can write over a deck open in PowerPoint). Call deck_read on the deck first: deck_edit refuses a deck you have not read. A slide is its id as deck_read prints it (257), a shape \"<slide id>/<shape id>\" (\"257/5\"; name and cid beside it are checks), and what an earlier operation of the same call made \"@2\" (\"@2/3\": shape 3 on the slide operation 2 made). Boxes are {{x, y, w, h}} in inches. Each operation is a small change; the rest of the file stays byte for byte, and the person can keep working on it in PowerPoint. The answer names every new id and prints the timeline of each slide whose animation changed. After your last deck_edit: render_slides and look. When the file changed since your last look, the answer starts with what changed: the person's changes stay, an operation whose target they changed is left out and says so, the others apply. While PowerPoint has the deck open, the changes queue and apply when it closes, on top of what was saved then (the answer says so: do not send them again). dry_run: true says what would change and writes nothing. undo: true (no ops) takes back this deck's last deck_edit while the file is as it left it. A first operation {{\"op\": \"create\", \"theme\": \"<id>\"}} or {{\"op\": \"create\", \"template\": \"<workspace .pptx or .potx>\"}} makes a new deck at path (the workspace's template or theme when neither is given; themes: {}); the operations after it fill it. Operations: {}. Each one's arguments are in the description of ops.",
+        "CHANGE an existing .pptx IN PLACE: use this for a deck that exists, not python-pptx (which cannot write animation or SVG pictures, and can write over a deck open in PowerPoint). Call deck_read on the deck first: deck_edit refuses a deck you have not read. A slide is its id as deck_read prints it (257), a shape \"<slide id>/<shape id>\" (\"257/5\"; name and cid beside it are checks), and what an earlier operation of the same call made \"@2\" (\"@2/3\": shape 3 on the slide operation 2 made). Boxes are {{x, y, w, h}} in inches. Each operation is a small change; the rest of the file stays byte for byte, and the person can keep working on it in PowerPoint. The answer names every new id and prints the timeline of each slide whose animation changed. After your last deck_edit: render_slides and look. When the file changed since your last look, the answer starts with what changed: the person's changes stay, an operation whose target they changed is left out and says so, the others apply. While PowerPoint has the deck open, the changes queue and apply when it closes, on top of what was saved then (the answer says so: do not send them again). dry_run: true says what would change and writes nothing. undo: true with edit (the Undo line of an edit's answer, no ops) takes that edit back while it is the deck's last and the file is as it left it. A first operation {{\"op\": \"create\", \"theme\": \"<id>\"}} or {{\"op\": \"create\", \"template\": \"<workspace .pptx or .potx>\"}} makes a new deck at path (the workspace's template or theme when neither is given; themes: {}); the operations after it fill it. Operations: {}. Each one's arguments are in the description of ops.",
         theme_ids(),
         edit::OPS.join(", ")
     )
@@ -2633,7 +2823,8 @@ pub fn schema() -> Value {
         "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
         "ops": {"type": "array", "items": {"type": "object"}, "description": format!("The operations, in order (64 at most), each {{\"op\": \"<name>\", …}}, like {{\"op\": \"set_text\", \"shape\": \"257/5\", \"text\": \"…\"}}:\n{OP_LINES}")},
         "dry_run": {"type": "boolean", "description": "Say what would change; write nothing"},
-        "undo": {"type": "boolean", "description": "Take back this deck's last deck_edit (no ops)"},
+        "undo": {"type": "boolean", "description": "Take back this deck's last deck_edit (no ops), named by edit"},
+        "edit": {"type": "string", "description": "With undo: which edit, as its answer's Undo line names it (required); refused once another edit followed"},
     }, "required": ["path"]})
 }
 
@@ -3131,6 +3322,16 @@ mod tests {
         deck_edit(f, &args, &fake_apply)
     }
 
+    /// The Undo line of the deck's last edit, as its answer gave it (no
+    /// `edit` when there is no record: the call says so).
+    fn undo_args(f: &Fake) -> Value {
+        let key = crate::plugin::key(PATH);
+        match read_undo(f, &key, PATH) {
+            Some(u) => json!({"path": PATH, "undo": true, "edit": u.edit()}),
+            None => json!({"path": PATH, "undo": true}),
+        }
+    }
+
     fn rename(shape: &str, to: &str) -> Value {
         json!({"op": "rename", "shape": shape, "to": to})
     }
@@ -3181,8 +3382,10 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("Slide 256's timeline now:"), "{t}");
+        // The Undo line names the edit by the end of the sha256 it produced.
+        let edit = f.sha(PATH)[56..].to_string();
         assert!(
-            t.ends_with("Undo: deck_edit {\"path\": \"talk.pptx\", \"undo\": true}, while the file stays as it is now.\nNot rendered since this change: render_slides {\"path\": \"talk.pptx\", \"builds\": \"id:256\"} (click by click) and look before you answer.\n"),
+            t.ends_with(&format!("Undo: deck_edit {{\"path\": \"talk.pptx\", \"undo\": true, \"edit\": \"{edit}\"}}, while the file stays as it is now.\nNot rendered since this change: render_slides {{\"path\": \"talk.pptx\", \"builds\": \"id:256\"}} (click by click) and look before you answer.\n")),
             "{t}"
         );
         assert!(f.part(SLIDE).contains("name=\"Heading\""));
@@ -3383,7 +3586,7 @@ mod tests {
             )),
             "{t}"
         );
-        let u = ok(run(&f, json!({"path": PATH, "undo": true})));
+        let u = ok(run(&f, undo_args(&f)));
         assert!(
             u.ends_with(&format!("{LINE}}} and look before you answer.\n")),
             "{u}"
@@ -3403,12 +3606,12 @@ mod tests {
             .deck()
             .unwrap();
         assert!(deck.slides.len() == 4 && deck.slides.iter().all(|s| s.timeline.clicks() > 0));
-        // More slides with clicks than one builds answer shows: by position.
+        // More slides with clicks than one builds answer shows: at full size.
         let four: Vec<String> = deck.slides.iter().map(|s| s.part.clone()).collect();
         assert!(four.len() > crate::builds::SLIDES_MAX);
         assert_eq!(
             look_line("d.pptx", &four, Some(&View::of_deck(&deck))),
-            format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\", \"slides\": \"1,2,3,4\"}}{END}")
+            format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\", \"slides\": \"id:{},id:{},id:{},id:{}\"}}{END}", deck.slides[0].id, deck.slides[1].id, deck.slides[2].id, deck.slides[3].id)
         );
         // Slide 1 without clicks, slides 2 to 4 with.
         deck.slides[0].timeline.steps.clear();
@@ -3417,10 +3620,10 @@ mod tests {
             "ppt/slides/_rels/".to_string() + part(n).rsplit('/').next().unwrap() + ".rels"
         };
         let id = |n: usize| deck.slides[n].id;
-        // A plain slide, found by its relationships part: by position.
+        // A plain slide, found by its relationships part: by id, as every slide.
         assert_eq!(
             look_line("a \"b\".pptx", &[rels(0)], Some(&View::of_deck(&deck))),
-            format!("Not rendered since this change: render_slides {{\"path\": \"a \\\"b\\\".pptx\", \"slides\": \"1\"}}{END}")
+            format!("Not rendered since this change: render_slides {{\"path\": \"a \\\"b\\\".pptx\", \"slides\": \"id:{}\"}}{END}", id(0))
         );
         // A slide with clicks: click by click, by id.
         assert_eq!(
@@ -3431,7 +3634,7 @@ mod tests {
         let both = look_line("d.pptx", &[part(0), part(2)], Some(&View::of_deck(&deck)));
         assert_eq!(
             both,
-            format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\", \"slides\": \"1\"}}, render_slides {{\"path\": \"d.pptx\", \"builds\": \"id:{}\"}} (click by click){END}", id(2))
+            format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\", \"slides\": \"id:{}\"}}, render_slides {{\"path\": \"d.pptx\", \"builds\": \"id:{}\"}} (click by click){END}", id(0), id(2))
         );
         assert_eq!(both.lines().count(), 1);
         // No slide's own part (an order change), or no deck (an undo): the deck.
@@ -3450,18 +3653,17 @@ mod tests {
                 )
             );
         }
-        // A hidden slide before a named one: a position may not be the
-        // render's page, so the deck. A changed slide that is itself the
-        // hidden one keeps its position.
+        // A hidden slide before a named one: its place in the show may not
+        // be the render's page, so the deck. A changed slide that is itself
+        // the hidden one is still named.
         let (p1, p2) = (part(0), part(2));
         deck.slides[1].hidden = true;
         assert_eq!(
             look_line("d.pptx", &[p2], Some(&View::of_deck(&deck))),
             format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\"}}{END}")
         );
-        assert!(
-            look_line("d.pptx", &[p1], Some(&View::of_deck(&deck))).contains("\"slides\": \"1\"")
-        );
+        assert!(look_line("d.pptx", &[p1], Some(&View::of_deck(&deck)))
+            .contains(&format!("\"slides\": \"id:{}\"", deck.slides[0].id)));
         // Speaker notes change no picture; anything else does.
         let ran = |names: &[&str]| Applied {
             ends: names
@@ -3651,18 +3853,29 @@ mod tests {
         }
         assert_eq!(
             f.last_chip()["text"],
-            "8 changes waiting until PowerPoint closes"
+            format!(
+                "{} changes waiting until PowerPoint closes",
+                queue::ENTRIES_MAX
+            )
         );
         let e = err(run(
             &f,
             json!({"path": PATH, "ops": [rename("256/3", "more")]}),
         ));
-        assert!(e.contains("PowerPoint has talk.pptx open, and 8 edits are already waiting for it to close: nothing was written."), "{e}");
+        assert!(e.contains(&format!("PowerPoint has talk.pptx open, and {} edits are already waiting for it to close (all of them yours): nothing was written, and this edit does not wait.", queue::ENTRIES_MAX)), "{e}");
+        // An edit that does not fit the file as it is says that queued edits are not in it yet.
+        let e = err(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/99", "none")]}),
+        ));
+        assert!(e.contains("still queued and not in the file yet"), "{e}");
         // They replay in order: the last name stands.
         f.held.borrow_mut().clear();
         let r = replay(&f, PATH, &fake_apply, false);
-        assert_eq!(r.applied, 8);
-        assert!(f.part(SLIDE).contains("name=\"Q7\""));
+        assert_eq!(r.applied, queue::ENTRIES_MAX);
+        assert!(f
+            .part(SLIDE)
+            .contains(&format!("name=\"Q{}\"", queue::ENTRIES_MAX - 1)));
         // Too many operations, a deck too large, another kind of deck.
         let many: Vec<Value> = (0..65).map(|_| rename("256/3", "x")).collect();
         let e = err(run(&f, json!({"path": PATH, "ops": many})));
@@ -3747,7 +3960,7 @@ mod tests {
         let f = Fake::new();
         f.deck();
         read_deck(&f, PATH);
-        let e = err(run(&f, json!({"path": PATH, "undo": true})));
+        let e = err(run(&f, undo_args(&f)));
         assert!(
             e.starts_with("There is no deck_edit of talk.pptx to undo"),
             "{e}"
@@ -3767,7 +3980,7 @@ mod tests {
             "{t}"
         );
         assert_ne!(f.parts(PATH), before);
-        let t = ok(run(&f, json!({"path": PATH, "undo": true})));
+        let t = ok(run(&f, undo_args(&f)));
         assert_eq!(
             t,
             format!(
@@ -3777,7 +3990,7 @@ mod tests {
         );
         assert_eq!(f.parts(PATH), before);
         // The record is gone, and the look is the file now.
-        assert!(err(run(&f, json!({"path": PATH, "undo": true}))).contains("no deck_edit"));
+        assert!(err(run(&f, undo_args(&f))).contains("no deck_edit"));
         assert_eq!(seen_sha(&f, PATH), Some(f.sha(PATH)));
         assert!(f.output.borrow().keys().all(|k| !k.contains("/undo")));
         // Another change since the edit: undo refuses.
@@ -3786,7 +3999,7 @@ mod tests {
             json!({"path": PATH, "ops": [rename("256/2", "Y")]}),
         ));
         f.person(SLIDE, "name=\"Body\"", "name=\"Mine\"");
-        let e = err(run(&f, json!({"path": PATH, "undo": true})));
+        let e = err(run(&f, undo_args(&f)));
         assert!(
             e.contains(
                 "changed since that edit, by you or someone else: undoing would overwrite that"
@@ -3801,7 +4014,7 @@ mod tests {
             json!({"path": PATH, "ops": [rename("256/2", "Z")]}),
         ));
         f.held.borrow_mut().insert(PATH.into());
-        let e = err(run(&f, json!({"path": PATH, "undo": true})));
+        let e = err(run(&f, undo_args(&f)));
         assert!(e.contains("Close it in PowerPoint first"), "{e}");
         assert!(err(run(
             &f,
@@ -4316,14 +4529,14 @@ mod tests {
         );
 
         // Undo takes back the timeline: every part as the first call left it.
-        let t = ok(real(&f, &json!({"path": PATH, "undo": true})));
+        let t = ok(real(&f, &undo_args(&f)));
         assert!(t.starts_with("Undone: all "), "{t}");
         assert_eq!(f.parts(PATH), after_one);
 
         // And the big call undone on its own: every part as before it.
         let f = Fake::new();
         big_call(&f);
-        let t = ok(real(&f, &json!({"path": PATH, "undo": true})));
+        let t = ok(real(&f, &undo_args(&f)));
         assert!(t.starts_with("Undone: all "), "{t}");
         assert_eq!(
             f.parts(PATH),
@@ -4524,7 +4737,7 @@ mod tests {
             json!({"path": PATH, "ops": [rename("256/2", "X")]}),
         ));
         queued(&f, "256/3", "Q");
-        let e = err(run(&f, json!({"path": PATH, "undo": true})));
+        let e = err(run(&f, undo_args(&f)));
         assert!(e.contains("Not undone: 1 change queued after that edit is still waiting to be applied to talk.pptx."), "{e}");
         assert_eq!(f.writes.get(), 1);
     }
@@ -4649,27 +4862,206 @@ mod tests {
             e.starts_with("undo has no dry run: it restores the parts the last edit replaced"),
             "{e}"
         );
-        // Another session that never read the deck.
+        let a1 = f.sha(PATH)[56..].to_string();
+        // Another session: the last edit is not its own, read or not.
         *f.session.borrow_mut() = Some("B".into());
-        let e = err(run(&f, json!({"path": PATH, "undo": true})));
+        let e = err(run(&f, undo_args(&f)));
+        assert!(e.contains("made by another agent's session"), "{e}");
+        // A record kept before sessions were: any session that has seen the
+        // edit's result may take it back, and only such a one.
+        let key = crate::plugin::key(PATH);
+        let with = f.output_read(&undo_file(&key), 0, 1 << 20).unwrap();
+        let mut legacy = Undo::from_bytes(&with).unwrap();
+        legacy.session = None;
+        f.output_write(&undo_file(&key), &legacy.to_bytes())
+            .unwrap();
+        let e = err(run(&f, undo_args(&f)));
         assert!(e.contains("Read the deck first"), "{e}");
+        f.output_write(&undo_file(&key), &with).unwrap();
         // B reads and edits: the last edit is B's now.
         read_deck(&f, PATH);
         ok(run(
             &f,
             json!({"path": PATH, "ops": [rename("256/3", "B1")]}),
         ));
-        // A's look is older than that edit.
+        let b1 = f.sha(PATH)[56..].to_string();
+        // A cannot take B's edit back, before or after reading the deck, and
+        // its own is no longer the last.
         *f.session.borrow_mut() = Some("A".into());
-        let e = err(run(&f, json!({"path": PATH, "undo": true})));
-        assert!(e.contains("not one you have seen the result of"), "{e}");
+        let e = err(run(&f, undo_args(&f)));
+        assert!(e.contains("made by another agent's session"), "{e}");
+        read_deck(&f, PATH);
+        let e = err(run(&f, undo_args(&f)));
+        assert!(e.contains("made by another agent's session"), "{e}");
+        let e = err(run(&f, json!({"path": PATH, "undo": true, "edit": a1})));
+        assert!(
+            e.contains("no longer the last deck_edit of talk.pptx"),
+            "{e}"
+        );
         assert_eq!(f.writes.get(), 2);
         assert!(named(&f, PATH, "B1"));
-        // Once A has read it, A may take it back.
-        read_deck(&f, PATH);
-        let t = ok(run(&f, json!({"path": PATH, "undo": true})));
+        // B takes its own back, naming it as its answer did.
+        *f.session.borrow_mut() = Some("B".into());
+        let t = ok(run(&f, json!({"path": PATH, "undo": true, "edit": b1})));
         assert!(t.starts_with("Undone: all "), "{t}");
         assert!(!named(&f, PATH, "B1") && named(&f, PATH, "A1"));
+    }
+
+    /// Two agent sessions on one deck, each on its own slide, and the person:
+    /// another agent's write is told in one line, the person's edit in full.
+    #[test]
+    fn another_agents_write_is_told_in_a_line_and_the_persons_edit_in_full() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        *f.session.borrow_mut() = Some("B".into());
+        read_deck(&f, PATH);
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("257/2", "Theirs")]}),
+        ));
+        assert!(t.starts_with("talk.pptx: 1 change written."), "{t}");
+        // A writes its own slide: B's work is one line, and A's write lands.
+        *f.session.borrow_mut() = Some("A".into());
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "Mine")]}),
+        ));
+        // (A rename is two lines of the full block: the name, and the effect that names the shape.)
+        assert!(
+            t.starts_with("Changed since your last look (just now) by other agents working on this deck: 2 changes on 1 slide other agents are working on (slide 257). Leave those slides to them; deck_read shows a slide as it is now.\n\ntalk.pptx: 1 change written.\n"),
+            "{t}"
+        );
+        assert_eq!(t.matches("Changed since").count(), 1, "{t}");
+        let second = String::from_utf8(f.parts(PATH)["ppt/slides/slide2.xml"].clone()).unwrap();
+        assert!(
+            named(&f, PATH, "Mine") && second.contains("name=\"Theirs\""),
+            "{second}"
+        );
+        // B is told of A's slide in a line too, and of nothing twice.
+        *f.session.borrow_mut() = Some("B".into());
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("257/2", "Theirs 2")]}),
+        ));
+        assert!(
+            t.starts_with(
+                "Changed since your last look (just now) by other agents working on this deck: "
+            ) && t.contains(" on 1 slide other agents are working on (slide 256). Leave"),
+            "{t}"
+        );
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("257/2", "Theirs 3")]}),
+        ));
+        assert!(t.starts_with("talk.pptx: 1 change written."), "{t}");
+        // The person renames a shape on A's slide in PowerPoint, and B writes:
+        // the file is no longer one the agents' writes alone explain, so A
+        // is told everything in full, with what to do about the person's
+        // edit; nothing of it is put down to "other agents".
+        f.person(SLIDE, "name=\"Body\"", "name=\"Person\"");
+        ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("257/2", "Theirs 4")]}),
+        ));
+        *f.session.borrow_mut() = Some("A".into());
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "Mine 2")]}),
+        ));
+        assert!(
+            t.starts_with(
+                "Changed since your last look (just now), by you or someone else:\n- slide 256 #3"
+            ),
+            "{t}"
+        );
+        assert!(t.contains("\"Person\""), "{t}");
+        assert!(
+            t.contains("- slide 257 #2") && !t.contains("other agents"),
+            "{t}"
+        );
+        assert!(
+            t.contains("tell the person in a line that you saw them"),
+            "{t}"
+        );
+        // B deletes its slide: no slide's own part changes, and A is still
+        // told of it as another agent's work.
+        *f.session.borrow_mut() = Some("B".into());
+        read_deck(&f, PATH);
+        ok(real(
+            &f,
+            &json!({"path": PATH, "ops": [{"op": "delete_slide", "slide": 257}]}),
+        ));
+        *f.session.borrow_mut() = Some("A".into());
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "Mine 2b")]}),
+        ));
+        assert!(t.starts_with("Changed since your last look (just now) by other agents working on this deck: 1 change on 1 slide other agents are working on (slide 257 (removed)). Leave"), "{t}");
+        // B changes A's own slide: A is told in full.
+        *f.session.borrow_mut() = Some("B".into());
+        read_deck(&f, PATH);
+        ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/3", "B was here")]}),
+        ));
+        *f.session.borrow_mut() = Some("A".into());
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "Mine 3")]}),
+        ));
+        assert!(
+            t.contains("\"B was here\"") && t.contains("by you or someone else"),
+            "{t}"
+        );
+    }
+
+    /// Several agents as subagents of ONE session look like one caller: the
+    /// edit an answer named is taken back only while it is the deck's last.
+    #[test]
+    fn undo_names_its_edit_so_one_of_several_writers_cannot_take_back_anothers() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let t = ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/2", "First")]}),
+        ));
+        let first = f.sha(PATH)[56..].to_string();
+        assert!(
+            t.contains(&format!("\"undo\": true, \"edit\": \"{first}\"}}")),
+            "{t}"
+        );
+        // Without its name an edit is not taken back: which one is meant
+        // cannot be told between subagents of one session.
+        let e = err(run(&f, json!({"path": PATH, "undo": true})));
+        assert!(
+            e.starts_with("Not undone: say which edit. Send the Undo line of that edit's answer as it was given, {\"path\": \"talk.pptx\", \"undo\": true, \"edit\": \"…\"}"),
+            "{e}"
+        );
+        assert!(named(&f, PATH, "First"));
+        // The whole sha256, or more of its end, names it too; fewer than 8
+        // digits do not.
+        let e = err(run(
+            &f,
+            json!({"path": PATH, "undo": true, "edit": &first[4..]}),
+        ));
+        assert!(e.contains("no longer the last deck_edit"), "{e}");
+        // The same session writes again (another subagent of it).
+        ok(run(
+            &f,
+            json!({"path": PATH, "ops": [rename("256/3", "Second")]}),
+        ));
+        let e = err(run(&f, json!({"path": PATH, "undo": true, "edit": first})));
+        assert!(
+            e.starts_with("Not undone: that edit is no longer the last deck_edit of talk.pptx (another one followed it, yours or another agent's)"),
+            "{e}"
+        );
+        assert!(named(&f, PATH, "First") && named(&f, PATH, "Second"));
+        let second = f.sha(PATH)[56..].to_string();
+        let t = ok(run(&f, json!({"path": PATH, "undo": true, "edit": second})));
+        assert!(t.starts_with("Undone: all "), "{t}");
+        assert!(named(&f, PATH, "First") && !named(&f, PATH, "Second"));
     }
 
     /// T13: a queue or undo record of another deck whose path hashes alike
@@ -4718,7 +5110,7 @@ mod tests {
             "{t}"
         );
         assert!(!named(&f, PATH, "Other") && named(&f, PATH, "Mine"));
-        let e = err(run(&f, json!({"path": PATH, "undo": true})));
+        let e = err(run(&f, undo_args(&f)));
         assert!(
             e.starts_with("There is no deck_edit of talk.pptx to undo"),
             "{e}"

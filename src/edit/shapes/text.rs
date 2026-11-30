@@ -20,6 +20,8 @@ pub(crate) const PARAS_MAX: usize = 1_000;
 /// The most paragraphs a text edited here has: no paragraph number is
 /// past it (and none wraps on a 32-bit target).
 pub(crate) const PARA_NUM_MAX: usize = PARAS_MAX * 10;
+/// `para: "end"` until the shape's paragraphs are counted.
+const PARA_END: usize = usize::MAX;
 /// The deepest list level (`a:pPr@lvl` is 0 to 8).
 pub(crate) const LEVEL_MAX: u64 = 8;
 
@@ -346,8 +348,13 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
             p.fmt = p.fmt.or(&rest);
         }
     }
+    // "end": after the last paragraph, however many there are when the edit
+    // is applied (an edit queued while PowerPoint has the deck open is
+    // applied later, on top of what was queued before it).
+    let at_end = a["para"].as_str().is_some_and(|s| s.trim() == "end");
     let para = match &a["para"] {
         Value::Null => None,
+        _ if at_end => Some(PARA_END),
         v => Some(
             v.as_u64()
                 .filter(|n| *n >= 1)
@@ -355,7 +362,7 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
                 .filter(|n| *n <= PARA_NUM_MAX)
                 .ok_or_else(|| {
                     Fail::Bad(format!(
-                        "para: give a paragraph number, from 1 (at most {PARA_NUM_MAX})"
+                        "para: give a paragraph number, from 1 (at most {PARA_NUM_MAX}), or \"end\" with insert to append"
                     ))
                 })?,
         ),
@@ -367,7 +374,12 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     };
     if insert && para.is_none() {
         return Err(Fail::Bad(
-            "insert: give `para`, the paragraph the new ones go before (its count + 1 appends after the last)".into(),
+            "insert: give `para`, the paragraph the new ones go before (its count + 1, or \"end\", appends after the last)".into(),
+        ));
+    }
+    if at_end && !insert {
+        return Err(Fail::Bad(
+            "para: \"end\" appends new paragraphs: add \"insert\": true".into(),
         ));
     }
     if para.is_some() && !insert && paras.len() != 1 {
@@ -495,12 +507,13 @@ pub fn set_text(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     if olds.len() > PARA_NUM_MAX {
         return Err(Fail::Bad(format!("{me}: too many paragraphs to edit here")));
     }
+    let para = if at_end { Some(olds.len() + 1) } else { para };
     // `para` one past the last, one paragraph: an append, as with insert.
     let insert = insert || para.is_some_and(|n| n == olds.len() + 1 && !olds.is_empty());
     if let (true, Some(n)) = (insert, para) {
         if n > olds.len() + 1 {
             return Err(Fail::Gone(format!(
-                "{me} has {} paragraph{}: insert at ¶1 to ¶{} (¶{} appends after the last)",
+                "{me} has {} paragraph{}: insert at ¶1 to ¶{} (¶{}, or \"para\": \"end\", appends after the last)",
                 olds.len(),
                 if olds.len() == 1 { "" } else { "s" },
                 olds.len() + 1,

@@ -2147,9 +2147,116 @@ def task_u(r: Run):
     return checks
 
 
+# Three facts of each note that no other note holds (flc-3, Col-0 and "cool nights" are in two of them).
+PARTS_V = (("methods", ("16 h", "96 plants", "daily")),
+           ("results", ("44.5", "31 days", "16.4")),
+           ("outlook", ("ramp", "2027", "barley")))
+
+
+def subagent_calls(d: Path):
+    """What each subagent of a Claude session called, from the transcripts run.mjs keeps beside the session's
+    (`subagents/agent-*.jsonl`): per subagent, its tool calls in order as {tool, args, text, at (ms), out}."""
+    out = {}
+    for f in sorted((d / "subagents").glob("agent-*.jsonl")) if (d / "subagents").is_dir() else []:
+        calls, by_id = [], {}
+        for line in f.read_text(errors="replace").splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            content = (e.get("message") or {}).get("content")
+            if not isinstance(content, list):
+                continue
+            at = 0
+            m = re.match(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d+))?", e.get("timestamp") or "")
+            if m:
+                import calendar
+                at = calendar.timegm(tuple(int(x) for x in m.groups()[:6]) + (0, 0, 0)) * 1000 + int((m.group(7) or "0")[:3].ljust(3, "0"))
+            for b in content:
+                if b.get("type") == "tool_use":
+                    name = b.get("name", "")
+                    c = {"tool": name.replace("mcp__chimaera__", ""), "args": json.dumps(b.get("input") or {}),
+                         "text": (b.get("input") or {}).get("command", "") if name == "Bash" else "", "at": at, "out": ""}
+                    calls.append(c)
+                    by_id[b.get("id")] = c
+                elif b.get("type") == "tool_result" and b.get("tool_use_id") in by_id:
+                    r = b.get("content")
+                    by_id[b["tool_use_id"]]["out"] = r if isinstance(r, str) else " ".join(
+                        x.get("text", "") for x in (r or []) if isinstance(x, dict))
+        out[f.stem] = calls
+    return out
+
+
+def task_v(r: Run):
+    """Three subagents write one new deck at once, each its own slides: everything is there, nothing is lost,
+    the parts stand in the order asked, and the deck is whole."""
+    a = r.after("talk.pptx")
+    if a is None:
+        others = [p.name for p in (r.dir / "ws").glob("*.pptx")]
+        return [("talk.pptx exists", False, f"found {others}")]
+    texts = [" ".join(x.text for x in s.shapes).lower() for s in a.slides]
+    checks = [("ten slides", len(a.slides) == 10, str(len(a.slides)))]
+    where = {}
+    for part, facts in PARTS_V:
+        at = {f: [i + 1 for i, t in enumerate(texts) if f.lower() in t] for f in facts}
+        missing = [f for f, pos in at.items() if not pos]
+        where[part] = sorted({p for pos in at.values() for p in pos})
+        checks.append((f"the three facts of {part}.md are on the slides", not missing,
+                       "missing: " + ", ".join(missing) if missing else f"on slides {where[part]}"))
+    # A part written twice (two agents on the same slides, or a write that landed twice) shows as a slide that is
+    # there twice, or as a paragraph twice on one slide.
+    same = [i + 1 for i, t in enumerate(texts) if t.strip() and t in texts[:i]]
+    doubled = sorted({i + 1 for i, sl in enumerate(a.slides) for x in sl.shapes
+                      for p in x.paras if p.strip() and x.paras.count(p) > 1})
+    checks.append(("no part was written twice", not same and not doubled,
+                   (f"slides with the text of an earlier one: {same}; " if same else "") + (f"a paragraph twice on slides {doubled}" if doubled else "")))
+    m, res, o = (where[p] for p, _ in PARTS_V)
+    ordered = bool(m and res and o) and max(m) < min(res) and max(res) < min(o)
+    checks.append(("the parts stand in the order asked: methods, results, outlook", ordered, f"methods {m}, results {res}, outlook {o}"))
+    ids = [s.id for s in a.slides]
+    checks.append(("slide ids are unique", len(ids) == len(set(ids)), str(ids)))
+    layouts = [s.layout for s in a.slides]
+    checks.append(("every slide comes from a theme layout", all(l in CURATED for l in layouts), ", ".join(layouts)))
+    started = [c for c in r.calls if c["tool"] in ("Agent", "Task")]
+    checks.append(("three subagents were started", len(started) >= 3, f"{len(started)} started"))
+    errs, text = r.errors_left("talk.pptx")
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    ok, why = r.looked_after_last_write("talk.pptx")
+    checks.append(("rendered again after the last change", ok, why))
+    # What the subagents did is in their own transcripts (a Claude run keeps them; without them it cannot be said).
+    subs = subagent_calls(r.dir)
+    if not subs:
+        checks.append(("the subagents wrote their slides through deck_edit, none by a script that saves the deck", None,
+                       "no subagent transcript was kept"))
+        return checks
+    wrote = {a: [c for c in calls if c["tool"] == "deck_edit" and re.search(r": \d+ changes? written\.", c["out"])] for a, calls in subs.items()}
+    scripts = [(a, shell_writes_deck(c["text"])) for a, calls in subs.items() for c in calls if c["tool"] == "Bash" and shell_writes_deck(c["text"])]
+    writers = [a for a, w in wrote.items() if w]
+    checks.append(("the subagents wrote their slides through deck_edit, none by a script that saves the deck",
+                   len(writers) >= 3 and not scripts,
+                   f"{len(writers)} of {len(subs)} subagents wrote with deck_edit ({', '.join(str(len(w)) for w in wrote.values())} written calls)"
+                   + (f"; scripts: {scripts[:3]}" if scripts else "")))
+    # A subagent's work on the deck: from its first call of a deck tool to its last.
+    deck_tools = ("deck_read", "deck_edit", "render_slides", "check_deck")
+    spans = sorted((c[0]["at"], c[-1]["at"]) for c in ([x for x in calls if x["tool"] in deck_tools] for calls in subs.values()) if c)
+    overlap = any(b0 <= a1 for (a0, a1), (b0, b1) in zip(spans, spans[1:]))
+    checks.append(("seen: the subagents worked on the deck at the same time", overlap,
+                   "; ".join(f"{(a - spans[0][0]) / 1000:.0f}-{(b - spans[0][0]) / 1000:.0f} s" for a, b in spans)))
+    edits = [c for calls in subs.values() for c in calls if c["tool"] == "deck_edit"]
+    refused = [c for c in edits if "keeps changing" in c["out"]]
+    limited = [c for c in edits if "too many package writes" in c["out"]]
+    checks.append(("seen: no write was refused because the file kept changing", not refused, f"{len(refused)} of {len(edits)} deck_edit calls"))
+    checks.append(("seen: no write was refused by the host's write limit", not limited, f"{len(limited)} of {len(edits)} deck_edit calls"))
+    undone = [c for c in edits if '"undo"' in c["args"]]
+    checks.append(("seen: no subagent used undo", not undone, f"{len(undone)} undo calls"))
+    renders = {a: sum(1 for c in calls if c["tool"] == "render_slides") for a, calls in subs.items()}
+    checks.append(("seen: each subagent rendered", all(renders.values()), ", ".join(str(n) for n in renders.values())))
+    return checks
+
+
 TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h,
          "i": task_i, "j": task_j, "k": task_k, "l": task_l, "m": task_m, "n": task_n, "o": task_o, "p": task_p, "q": task_q, "r": task_r,
-         "s": task_s, "t": task_t, "u": task_u}
+         "s": task_s, "t": task_t, "u": task_u, "v": task_v}
 
 
 def decks_left(r: Run):

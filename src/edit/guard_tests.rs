@@ -1336,6 +1336,43 @@ fn an_insert_or_a_paragraph_set_by_number_is_checked_in_text_a_person_changed() 
     .unwrap();
     assert!(left(&a, 0).contains("its text changed"), "{}", left(&a, 0));
     assert_eq!(body_text(&pkg), "First point\nSecond point and third");
+    // "end" appends whatever the number of paragraphs is by then, also when
+    // the text changed since the look (a person's edit, another agent's
+    // append): it stands beside the change, as an append by number does.
+    // Two sent against the same look stay in the order sent.
+    let mut pkg = pkg_of(&corpus("paragraphs"));
+    let seen = snap(&pkg);
+    edit_part(
+        &mut pkg,
+        &part,
+        "Third point",
+        "Third point, reworded by the person",
+    );
+    for text in ["Fourth", "Fifth"] {
+        let a = agent(
+            &mut pkg,
+            json!([{"op": "set_text", "shape": "256/3", "para": "end", "insert": true, "text": text}]),
+            &seen,
+        )
+        .unwrap();
+        assert!(matches!(a.ends[0].1, End::Done(_)), "{:?}", a.ends[0].1);
+    }
+    assert!(
+        body_text(&pkg).ends_with("Third point, reworded by the person\nFourth\nFifth"),
+        "{}",
+        body_text(&pkg)
+    );
+    let seen = snap(&pkg);
+    let e = agent(
+        &mut pkg,
+        json!([{"op": "set_text", "shape": "256/3", "para": "end", "text": "x"}]),
+        &seen,
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("\"end\" appends new paragraphs: add \"insert\": true"),
+        "{e}"
+    );
     // (b) The person deletes ¶2: the agent's ¶3 is no longer one past the
     // last, and is not appended beside the old third line.
     let mut pkg = pkg_of(&corpus("paragraphs"));

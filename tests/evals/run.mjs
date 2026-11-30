@@ -18,7 +18,7 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { TASKS } from './tasks.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -28,7 +28,7 @@ if (process.argv.includes('--help') || process.argv.includes('-h')) {
   console.log(`node tests/evals/run.mjs [--agent claude|codex] [--tasks a,b,…] [--runs N] [--first N] [--label NAME]
   [--model ID] [--skill installed|tree|bundled] [--dist DIR] [--out DIR] [--settle SECONDS] [--max-tools N] [--keep]
   [--no-powerpoint] [--inspect DIR] [--probe FILE.json] [--packs DIR|download]
-  [--ask FILE.json] [--stop-on REGEX]
+  [--ask FILE.json] [--stop-on REGEX] [--writers SCRIPT.mjs --n 2,6,12]
 BILLED: every run starts a real agent session. Needs CHIMAERA_BIN. See tests/evals/README.md.`);
   process.exit(0);
 }
@@ -104,6 +104,12 @@ const PROBE = arg('probe', '');
 // sha256 as it streams and unpacks it. What each install answered is logged
 // and saved (packs.json under the label); a pack that fails stays missing.
 const PACKS = arg('packs', process.env.EVAL_PACKS ?? '');
+// --writers SCRIPT.mjs: no agent either. For each N of --n (default 2,6,12):
+// one workspace with the plugin on and N sessions whose "agent" only sleeps,
+// each a separate caller of the plugin; the script's default export gets a
+// toolkit (writersKit below) and drives them. tests/writers/README.md.
+const WRITERS = arg('writers', '');
+const WRITER_NS = arg('n', '2,6,12').split(',').map(Number).filter((x) => x > 0);
 
 // ---- the browser a skill starts -------------------------------------------
 
@@ -789,8 +795,11 @@ async function runOne(taskId, n) {
 
   for (let t = 0; ready && t < task.turns.length; t++) {
     const turn = { prompt: sub(task.turns[t]), reply: '', started: Date.now() };
+    let working = 0;
+    let fanned = false;
     send({ type: 'send', blocks: [{ type: 'text', text: turn.prompt }] });
-    const end = await until(Date.now() + task.minutes * 60_000, (ev) => {
+    const deadline = Date.now() + task.minutes * 60_000;
+    const onTurn = (ev) => {
       switch (ev.type) {
         case 'message_chunk': turn.reply += ev.text; break;
         case 'tool_call_update':
@@ -832,9 +841,21 @@ async function runOne(taskId, n) {
         case 'elicitation_request':
           send({ type: 'elicitation', request_id: ev.request_id, action: 'decline', content: {} });
           break;
+        case 'background_tasks':
+          // Subagents the agent started and left working: its turn ends, and
+          // it is called again when they report.
+          working = (ev.tasks ?? []).filter((x) => x.status === 'running').length;
+          break;
         case 'turn_completed':
-          turn.usage = ev.usage;
           meta.cost_usd += ev.usage?.cost_usd ?? 0;
+          // Several turns on one prompt: the numbers add up, the rest is the last turn's.
+          turn.usage = turn.usage
+            ? Object.fromEntries(Object.keys({ ...turn.usage, ...ev.usage }).map((k) => [k,
+              typeof turn.usage[k] === 'number' && typeof ev.usage?.[k] === 'number' ? turn.usage[k] + ev.usage[k] : (ev.usage?.[k] ?? turn.usage[k])]))
+            : ev.usage;
+          // The prompt is answered only when nothing it started is still
+          // working: an agent that fans out ends several turns on one prompt.
+          if (working > 0) { fanned = true; meta.turns_while_subagents_worked = (meta.turns_while_subagents_worked ?? 0) + 1; break; }
           return 'completed';
         case 'turn_aborted': return `aborted (${ev.reason ?? ''})`;
         case 'exited': case 'socket_closed': return 'dead';
@@ -842,7 +863,23 @@ async function runOne(taskId, n) {
         default:
       }
       return null;
-    });
+    };
+    let end = await until(deadline, onTurn);
+    // The last subagent may report while the agent is in a turn: that turn
+    // ends with nothing working, and the agent is called once more for the
+    // report right after. That turn answers the prompt too (its last look at
+    // the deck is in it), so a fan-out's end is a turn no other follows.
+    while (end === 'completed' && fanned) {
+      // Whatever comes before that turn starts (a permission asked, a
+      // subagent's state) is handled as in a turn; only its start matters here.
+      const again = await until(Math.min(deadline, Date.now() + 20_000), (ev) => {
+        if (ev.type === 'turn_started') return 'again';
+        const other = onTurn(ev);
+        return other && other !== 'completed' ? other : null;
+      });
+      if (again !== 'again') { if (again !== 'timeout') end = again; break; }
+      end = await until(deadline, onTurn);
+    }
     turn.ended = Date.now();
     turn.end = end;
     meta.turns.push(turn);
@@ -940,6 +977,13 @@ function saveNative(id, dir) {
     const file = find(join(homedir(), '.claude/projects'), 1);
     if (!file) return;
     cpSync(file, join(dir, 'native.jsonl'));
+    // Subagents the session started keep transcripts of their own, beside
+    // the session's: what each of them called is only there.
+    const subs = join(file.replace(/\.jsonl$/, ''), 'subagents');
+    if (existsSync(subs)) {
+      mkdirSync(join(dir, 'subagents'), { recursive: true });
+      for (const f of readdirSync(subs).filter((n) => n.endsWith('.jsonl'))) cpSync(join(subs, f), join(dir, 'subagents', f));
+    }
     if (dirname(file).includes(`pptx-evals-${process.pid}-w-`) || dirname(file).includes(`a3e-${LABEL}-`)) {
       rmSync(dirname(file), { recursive: true, force: true });
     }
@@ -955,6 +999,197 @@ function ppt(cmd, file) {
   const r = spawnSync('python3', [join(HERE, 'powerpoint.py'), cmd, file], { encoding: 'utf8', timeout: 15 * 60_000 });
   const last = (r.stdout || '').trim().split('\n').pop();
   try { return JSON.parse(last); } catch { return { ok: false, problem: `powerpoint.py ${cmd}: ${(r.stderr || r.stdout || '').trim().slice(-300)}` }; }
+}
+
+// ---- several writers (--writers): N sessions on one deck -----------------
+
+// One JSON-RPC call to one session's own MCP endpoint: that session is the
+// caller the plugin sees (it keeps what each session last read of a deck).
+async function rpcAt(url, method, params) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method, params }),
+  });
+  let body = await res.text();
+  if (/^(event|data):/.test(body)) body = body.split('\n').filter((l) => l.startsWith('data:')).pop().slice(5);
+  const parsed = JSON.parse(body);
+  if (parsed.error) return { content: [{ type: 'text', text: `JSON-RPC error: ${JSON.stringify(parsed.error)}` }], isError: true, rpcError: true };
+  return parsed.result ?? {};
+}
+
+// An answer that says to call again (an SVG's PNG being made, slides still
+// rendering, a large deck being copied) is asked again until it is final;
+// the waits are counted and the time is the whole call's.
+const CALL_AGAIN = /call (deck_edit|render_slides|deck_read) again|again in a (few seconds|moment)|still rendering/;
+
+// N sessions in a workspace at `root`, each with a sleeper for an agent.
+async function sleeperSessions(root, n) {
+  const fake = join(HOME, 'sleeper.sh');
+  writeFileSync(fake, '#!/bin/sh\nexec sleep 100000\n', { mode: 0o755 });
+  await api('PUT', '/api/v1/settings', { 'agents.claude.path': fake });
+  try {
+    const ws = await api('POST', '/api/v1/workspaces', { root });
+    await api('PUT', `/api/v1/workspaces/${ws.id}/plugins/pptx`, { on: true });
+    const sessions = [];
+    for (let i = 0; i < n; i++) {
+      const s = await api('POST', '/api/v1/sessions', { workspace_id: ws.id, kind: 'agent', agent: 'claude', name: `writer ${i}` });
+      const cfg = join(HOME, `run/agents/${s.id}-mcp.json`);
+      for (let k = 0; k < 100 && !existsSync(cfg); k++) await sleep(100);
+      sessions.push({ id: s.id, url: Object.values(JSON.parse(readFileSync(cfg, 'utf8')).mcpServers)[0].url });
+    }
+    return { wsId: ws.id, sessions };
+  } finally {
+    await api('PUT', '/api/v1/settings', {});
+  }
+}
+
+// What one answer told its caller, read from its words only.
+function classify(tool, text, isError) {
+  const first = text.split('\n').find((l) => l.trim() && !/^Changed since your last look|^- |^Any of these you did not make/.test(l)) ?? '';
+  let status = 'answered';
+  if (tool === 'deck_edit') {
+    if (/: (\d+ changes?|a new deck .*) written\.|^Undone:/m.test(text)) status = 'written';
+    else if (/queued and will be applied|queued behind them/.test(text)) status = 'queued';
+    else if (/: nothing to write \(0 changes applied\)/.test(text)) status = 'not applied';
+    else if (isError || /nothing was written|Nothing was written|^Not undone|nothing to undo|no deck_edit of .* to undo/im.test(text)) status = 'refused';
+  } else if (isError) status = 'error';
+  const lines = text.split('\n');
+  let changedLines = 0;
+  if (text.startsWith('Changed since your last look')) {
+    // The block ends with its closing sentence, or, when it is the one line
+    // about other agents' slides, with the empty line after it.
+    const end = lines.findIndex((l) => l.startsWith('Any of these you did not make'));
+    const blank = lines.findIndex((l) => !l.trim());
+    changedLines = end >= 0 ? end + 1 : blank < 0 ? lines.length : blank;
+  }
+  return {
+    status,
+    first: first.slice(0, 300),
+    changed_lines: changedLines,
+    changed_items: changedLines ? lines.slice(1, changedLines - 1).filter((l) => l.startsWith('- ')).length : 0,
+    changed_more: /^- and (\d+) more$/m.exec(text)?.[1] ? Number(/^- and (\d+) more$/m.exec(text)[1]) : 0,
+    not_rendered_line: /\nNot rendered since this change: [^\n]*\n?$/.test(text) || /^Not rendered since this change: [^\n]*\n?$/.test(text),
+    left_out: /^Not applied|left out|since your last look/m.test(text.slice(changedLines ? lines.slice(0, changedLines).join('\n').length : 0)),
+    asked_to_read: /call deck_read \{[^}]*\} first|Read it again \(deck_read\)/.test(text),
+    chars: text.length,
+  };
+}
+
+// The toolkit a --writers script gets, for one N.
+function writersKit({ n, root, sessions, out }) {
+  mkdirSync(out, { recursive: true });
+  const callsFile = join(out, 'calls.jsonl');
+  const answersDir = join(out, 'answers');
+  mkdirSync(answersDir, { recursive: true });
+  let seq = 0;
+  const kitLog = (...a) => {
+    log(`[n=${n}]`, ...a);
+    appendFileSync(join(out, 'log.txt'), `${new Date().toISOString()} ${a.join(' ')}\n`);
+  };
+  const ctx = { round: '', burst: '' };
+  const writers = sessions.map((s, i) => ({
+    i,
+    session: s.id,
+    async call(tool, args, tag = '') {
+      const id = ++seq;
+      const t0 = Date.now();
+      let result;
+      let waits = 0;
+      for (;;) {
+        try { result = await rpcAt(s.url, 'tools/call', { name: tool, arguments: args }); } catch (err) {
+          result = { content: [{ type: 'text', text: `transport error: ${err.message}` }], isError: true, transport: true };
+        }
+        const text = (result.content ?? []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+        if (!CALL_AGAIN.test(text) || waits >= 90 || result.transport) break;
+        waits += 1;
+        await sleep(2000);
+      }
+      const t1 = Date.now();
+      const text = (result.content ?? []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+      const isError = Boolean(result.isError);
+      const told = classify(tool, text, isError);
+      const rec = { id, writer: i, session: s.id, round: ctx.round, burst: ctx.burst, tag, tool, args, t0, t1, ms: t1 - t0, waits, isError, ...told };
+      const file = `${String(id).padStart(5, '0')}-w${String(i).padStart(2, '0')}-${tool}.txt`;
+      writeFileSync(join(answersDir, file), `${tool} ${JSON.stringify(args)}\n--- writer ${i} (${s.id}) · ${rec.ms} ms · isError ${isError} · ${told.status}\n${text}`);
+      appendFileSync(callsFile, JSON.stringify({ ...rec, answer: file }) + '\n');
+      return { ...rec, text };
+    },
+  }));
+  return {
+    n,
+    root,
+    out,
+    writers,
+    label: LABEL,
+    // A deck held in PowerPoint must be named a3e-* and sit in PowerPoint's
+    // folder: the workspace is there unless --no-powerpoint.
+    powerpoint: !NO_POWERPOINT,
+    prefix: NO_POWERPOINT ? '' : `a3e-${LABEL}-n${n}-`,
+    log: kitLog,
+    sleep,
+    // Names the round and burst every following call is recorded under.
+    at(round, burst = '') { ctx.round = round; ctx.burst = String(burst); },
+    hold: (file) => ppt('hold', file),
+    release: (file) => ppt('release', file),
+    // The plugin's verdict on a finished deck, through the inspector's own
+    // session and workspace (render, check_deck, deck_read), with isError.
+    async verdict(file, name, pictures) {
+      cpSync(file, join(inspectRoot, name));
+      const ask = async (tool, args) => {
+        let r;
+        for (let k = 0; k < 40; k++) {
+          r = await rpcAt(inspectUrl, 'tools/call', { name: tool, arguments: args });
+          const t = (r.content ?? []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+          if (!CALL_AGAIN.test(t) && !/so far/.test(t)) return { text: t, isError: Boolean(r.isError) };
+          await sleep(2000);
+        }
+        return { text: 'no final answer after 80 s', isError: true };
+      };
+      const render = await ask('render_slides', { path: name });
+      const drawn = /Every slide's picture: (.+)\/slide-NNN\.png/.exec(render.text)?.[1];
+      if (pictures && drawn && existsSync(drawn)) {
+        mkdirSync(pictures, { recursive: true });
+        for (const f of readdirSync(drawn).filter((x) => /^(sheet-\d+)\.png$/.test(x))) cpSync(join(drawn, f), join(pictures, f));
+      }
+      return { render, check: await ask('check_deck', { path: name }), read: await ask('deck_read', { path: name }) };
+    },
+    // Keeps a finished round where powerpoint.py accept finds it:
+    // <out>/../n<N>-<round>/{meta.json, ws/<deck>}.
+    roundDir(round) {
+      const dir = join(OUT, `n${n}-${round}`);
+      rmSync(dir, { recursive: true, force: true });
+      mkdirSync(join(dir, 'ws'), { recursive: true });
+      return dir;
+    },
+    python(script, ...args) {
+      const r = spawnSync('python3', [script, ...args], { encoding: 'utf8', maxBuffer: 64 << 20 });
+      return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+    },
+  };
+}
+
+async function runWriters() {
+  const scenario = (await import(pathToFileURL(resolve(WRITERS)).href)).default;
+  if (typeof scenario !== 'function') throw new Error(`${WRITERS}: its default export must be a function (kit) => …`);
+  for (const n of WRITER_NS) {
+    const root = NO_POWERPOINT ? join(HOME, 'writers', `n${n}`) : join(PPT_WORK, `a3e-${LABEL}-n${n}`);
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(root, { recursive: true });
+    const { wsId, sessions } = await sleeperSessions(root, n);
+    log(`writers: N=${n}, workspace ${root}, sessions ${sessions.map((s) => s.id).join(' ')}`);
+    try {
+      await scenario(writersKit({ n, root, sessions, out: join(OUT, `n${n}`) }));
+    } catch (err) {
+      log(`writers N=${n}: the script stopped: ${err.stack ?? err.message}`);
+      appendFileSync(join(OUT, `n${n}`, 'log.txt'), `SCRIPT STOPPED: ${err.stack ?? err.message}\n`);
+    } finally {
+      for (const s of sessions) await api('DELETE', `/api/v1/sessions/${s.id}`).catch(() => {});
+      await api('DELETE', `/api/v1/workspaces/${wsId}`).catch(() => {});
+      cpSync(root, join(OUT, `n${n}`, 'ws-end'), { recursive: true });
+      if (!NO_POWERPOINT) rmSync(root, { recursive: true, force: true });
+    }
+  }
 }
 
 // ---- main ----------------------------------------------------------------
@@ -1017,6 +1252,10 @@ try {
     if (existsSync(out)) cpSync(out, join(OUT, 'output'), { recursive: true });
     TASK_IDS.length = 0;
   }
+  if (WRITERS) {
+    await runWriters();
+    TASK_IDS.length = 0;
+  }
   for (const id of TASK_IDS) {
     if (!TASKS[id]) throw new Error(`no task ${id}`);
     for (let n = FIRST; n < FIRST + RUNS; n++) {
@@ -1029,7 +1268,7 @@ try {
 
 // Every deck the runs left, through real PowerPoint one at a time (opened with
 // no prompt, saved, closed), after the daemon is gone. Per run: powerpoint.json.
-if (!INSPECT && !NO_POWERPOINT && TASK_IDS.length) {
+if (!INSPECT && !NO_POWERPOINT && (TASK_IDS.length || WRITERS)) {
   log('PowerPoint: opening every deck the runs left, one at a time');
   // An hour at most: the batch waits up to 10 minutes per foreign deck and
   // accept_compare's cargo has its own 30 minutes (powerpoint.py).

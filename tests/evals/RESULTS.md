@@ -1,3 +1,32 @@
+# Several agents on one deck: the fan-out task v, 2026-11-29
+
+What this run establishes: one Claude session on Sonnet, asked to have three subagents write three parts of one new deck at the same time, did it the way the guide now describes, and the deck is whole: ten slides, every fact of the three notes on them, the parts in the order asked, nothing written twice, and PowerPoint opens it with no prompt. What it does not establish: a rate (three passing sessions, the last of them on the texts as merged), anything about Codex (not run), or agents in separate chats (the writers test in `tests/writers/` covers separate sessions, without agents).
+
+By the rule in README.md only this task ran. The texts every task reads changed in three places: the guide's new section on several agents, the Undo line of a written `deck_edit` answer (it now names its edit), and the render line (it names slides by id). No other task was run for them: no task uses undo, and the subagents of these runs followed the id form of the render line every time (`render_slides {"path": "talk.pptx", "slides": "id:257,id:260,id:261"}`), which is the one thing an agent has to do differently.
+
+Run with `tests/evals/run.mjs --skill bundled`, Claude Code 2.1.332 with `sonnet` (the subagents too), a debug Chimaera daemon built from chimaera `a8ac6063`.
+
+| Session | Result | What happened |
+|---|---|---|
+| 1 | cut by the harness | The agent started its three subagents in the background and ended its turn; the harness took that for the end of the run. Fixed: a prompt is answered when nothing it started is still working. |
+| 2 | not provable | The deck was right, but the subagents' own transcripts were not kept, so how they wrote could not be said. Fixed: `run.mjs` keeps them under `subagents/`, and the grader reads them. |
+| 3 | cut by the harness | The last subagent reported while the agent was in a turn; the harness ended the run before the turn that follows, in which the agent looked at the whole deck. Fixed: a fan-out ends with a turn no other follows. |
+| 4 | pass, $1.69, 53 s | On the texts as they were then (`facf2c5c68`), before the review's fixes. |
+| 5 | **pass**, $1.28, 55 s | The counted run, on the reviewed build (texts `03b129df22`: tools `7ab08b4d`, instructions `c782b6eb`, guide `8b8e0a77`, skills `f430f390`, kit `df18fd2b`). PowerPoint opened the deck with no prompt, saved and closed it, and the plugin read the save back the same. |
+| 6 | pass, $1.77, 73 s | On the build to be merged (on `main` with #24, the guide's fan-out recipe and end check in it; texts `62678d9979`). The main agent read the guide, made the deck and ALL ten slides in one `deck_edit` (create and ten `add_slide`), and gave each subagent the ids of its three slides. Each subagent read its slides by id, wrote them with one `deck_edit` (9, 16 and 6 operations; none refused) and rendered them by id; two of those renders came at the same moment and were each shown the slides both asked for, with the line that says so (the three subagents are one caller to the plugin). The main agent then ran `check_deck` (nothing to fix) and rendered the whole deck. No lock, no turn order, no wait loop. PowerPoint opened the deck with no prompt. |
+
+Sessions 1 to 3 are not results: the harness had never run an agent that fans out, and each showed one thing it could not yet follow. Their decks were whole too (ten slides, every fact, the parts in order), which is recorded here and counted nowhere.
+
+## What the agents did (the counted run)
+
+- **The main agent made the frame alone**: a title slide and one slide for each part (in session 4 with `deck_edit` `create`, in session 5 with the build kit before any subagent started), then `deck_read`, and each subagent was given the id of its slide and told to touch only its own.
+- **Each subagent**: read its note, `deck_read`, ONE `deck_edit` that set its first slide's text and added two slides after it (`add_slide` with `after`, filled through `@k`), then `render_slides` of its own three slides by id.
+- **They worked at the same time**: their spans on the deck overlapped (seconds 0 to 7, 4 to 15 and 6 to 11 from the first deck call); the three writes landed one after another, none was refused because the file kept changing, none by the host's write limit, none used undo.
+- **The main agent looked at the whole deck at the end**: `render_slides {path}` and `check_deck {path}`, nothing to fix.
+- **Subagents of one session are one caller to the plugin**: none of them was told "Changed since your last look", because they share the session's look. What keeps them apart is the rule they were given, their own slides.
+
+In sessions 3 and 5, two of the three subagents had a first `deck_edit` refused for a wrong `@k` ("@2: no earlier operation 2 of this call made a slide or shape"): they counted the new slides, where `@k` is what OPERATION k of the call made. Each sent it again correctly. It is not about several writers, but the new guide section had said "(@1)" and so invited it; the sentence was reworded after session 5 to say which number it is. That one sentence is the only text an agent reads that changed after the counted run.
+
 # After 0.3.0: Claude's two misses in the follow-up, looked at step by step, 2026-11-29
 
 What this establishes. Neither miss came from what the follow-up changed. Task f has a cause and a fix that held in every session since: a deck rebuilt by its script passed through no tool that could say "render again", and now the build kit says it. Task n has no cause among the things that changed, and no fix here: typing the SVG by hand after starting the schematic-figure skill is a shortcut Claude on Sonnet takes at draft depth in some sessions, 3 of 9, and it took it again in the confirming run on the new wording. One sentence in the skill's own text, tried on a copy, was followed by four sessions out of four that used the engine; that text is upstream's. What this does not establish: a rate for either. Six f sessions and thirteen n sessions are too few.

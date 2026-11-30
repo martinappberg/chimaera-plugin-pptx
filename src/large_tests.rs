@@ -166,16 +166,28 @@ fn every_tool_works_on_a_large_drawn_deck_within_its_ceiling() {
             "talk.pptx: 1 change written.",
         ),
     ];
+    let mut last = String::new();
     for (what, ceiling, args, starts) in calls {
         // A look first, as an agent would take one.
         read(&h, json!({"path": PATH})).unwrap();
         let t = under(what, ceiling, || edit(&h, args));
         assert!(t.starts_with(starts), "{what}: {t}");
+        last = t;
     }
-    // And undo of the last edit, within a small deck's memory.
-    let t = under("undo", 5.0, || {
-        edit(&h, json!({"path": PATH, "undo": true}))
-    });
+    // And undo of the last edit, named as its answer's Undo line names it,
+    // within a small deck's memory.
+    let line = last
+        .lines()
+        .find(|l| l.starts_with("Undo: deck_edit "))
+        .unwrap_or_else(|| panic!("{last}"));
+    let named: Value = chimaera_plugin_api::serde_json::from_str(
+        line.trim_start_matches("Undo: deck_edit ")
+            .split(", while")
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let t = under("undo", 5.0, || edit(&h, named));
     assert!(t.starts_with("Undone"), "{t}");
     // An SVG over the cap asked for as shapes is refused in words.
     read(&h, json!({"path": PATH})).unwrap();
