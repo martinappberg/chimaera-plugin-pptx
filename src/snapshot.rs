@@ -1842,6 +1842,64 @@ pub fn look_taken(
     text
 }
 
+/// The `prev` a new look at `file` (the file's sha256 `sha`) keeps of the
+/// look `old` it replaces: the old look itself when it was of another
+/// version, the old look's own `prev` when it was of this one. Its
+/// snapshot is named by the time in its file name (the folder is the
+/// look's).
+fn prev_of(old: &Value, file: &str, sha: Option<&str>) -> Option<Value> {
+    let old_sha = old["sha"].as_str().filter(|s| is_sha(s));
+    let old_file = old["file"].as_str()?;
+    if old_sha.is_some() && old_sha == sha {
+        return old.get("prev").cloned().filter(Value::is_object);
+    }
+    if old_file == file {
+        return None;
+    }
+    let ms: u64 = old_file
+        .rsplit('/')
+        .next()?
+        .strip_suffix(".json")?
+        .parse()
+        .ok()?;
+    Some(json!({"ms": ms, "sha": old_sha?}))
+}
+
+/// The snapshot of `path` at the file whose sha256 is `sha`, when the
+/// plugin still keeps one: this session's look or the one before it, then
+/// any other session's. Each look names at most two versions, and looks
+/// are `LOOKS_KEPT` at most: the search reads only the snapshot it finds.
+pub fn at_sha(store: &dyn Store, session: Option<&str>, path: &str, sha: &str) -> Option<Snapshot> {
+    if !is_sha(sha) {
+        return None;
+    }
+    let looks = store.looks();
+    let m = looks.as_object()?;
+    let own = look_key(session, path);
+    let of_deck = |k: &str| k == path || k.rsplit_once('\u{1f}').is_some_and(|(_, p)| p == path);
+    let mut keys: Vec<&String> = m.keys().filter(|k| of_deck(k)).collect();
+    // This session's own look first.
+    keys.sort_by_key(|k| **k != own);
+    for k in keys {
+        let v = &m[k.as_str()];
+        let mut files: Vec<String> = Vec::new();
+        if v["sha"].as_str() == Some(sha) {
+            files.extend(v["file"].as_str().map(str::to_string));
+        }
+        if v["prev"]["sha"].as_str() == Some(sha) {
+            if let (Some(dir), Some(ms)) = (v["dir"].as_str(), v["prev"]["ms"].as_u64()) {
+                files.push(format!("{dir}/{ms}.json"));
+            }
+        }
+        for f in files {
+            if let Some(snap) = store.read(&f).and_then(|b| Snapshot::from_bytes(&b)) {
+                return Some(snap);
+            }
+        }
+    }
+    None
+}
+
 /// Record `snap` as this session's look at `path` (with the file's sha256
 /// when known): the snapshot and the look stored together or not at all.
 /// Whether it was kept.
@@ -1865,8 +1923,20 @@ pub fn record(
         return false;
     }
     let mut entry = json!({"stamp": snap.stamp, "file": file, "at": now, "dir": dir});
-    if let Some(s) = sha.filter(|s| is_sha(s)) {
+    let sha = sha.filter(|s| is_sha(s));
+    if let Some(s) = sha {
         entry["sha"] = json!(s);
+    }
+    // The look before, when the look moves to another version: its snapshot
+    // file is the other one this pair's folder keeps, so a plan a script
+    // made from it can still be checked against it (`at_sha`).
+    let prev = looks.get(&lk).and_then(|old| prev_of(old, &file, sha));
+    let prev_file = prev
+        .as_ref()
+        .and_then(|p| p["ms"].as_u64())
+        .map(|ms| format!("{dir}/{ms}.json"));
+    if let Some(p) = prev {
+        entry["prev"] = p;
     }
     // The slides the session changed stay its own from look to look.
     if let Some(mine) = looks.get(&lk).map(mine_of).filter(|m| !m.is_empty()) {
@@ -1889,7 +1959,8 @@ pub fn record(
         return false;
     }
     // Snapshots no look refers to go: an evicted pair's folder, and in this
-    // pair's folder all but the newest two.
+    // pair's folder all but the newest two, or, when the look keeps the one
+    // before it, all but that one and the newest.
     let live: HashSet<String> = looks
         .values()
         .filter_map(|v| v["dir"].as_str().map(str::to_string))
@@ -1906,9 +1977,13 @@ pub fn record(
         .collect();
     times.sort_unstable();
     let extra = times.len().saturating_sub(SNAPSHOTS_KEPT);
-    for t in &times[..extra] {
+    for (i, t) in times.iter().enumerate() {
         let f = format!("{dir}/{t}.json");
-        if f != file {
+        let gone = match &prev_file {
+            Some(p) => f != file && f != *p,
+            None => i < extra && f != file,
+        };
+        if gone {
             store.remove(&f);
         }
     }
@@ -2314,6 +2389,115 @@ mod tests {
         fn writers(&self) -> Value {
             self.writers.clone()
         }
+    }
+
+    /// A plan a script made from an earlier version is checked against that
+    /// version: this session's look keeps the one before it when it moves
+    /// (its snapshot is the other file its folder keeps), and another
+    /// session's look serves too. A version no look names is not found.
+    #[test]
+    fn a_version_is_found_by_its_sha256_in_a_look_or_the_one_before() {
+        let mut m = Mem::default();
+        let sha = |n: u64| format!("{n:064x}");
+        let snap = |n: usize, stamp: &str| Snapshot::of(&edited(n), stamp);
+        assert!(record(
+            &mut m,
+            Some("A"),
+            "d.pptx",
+            "d-1",
+            &snap(0, "s0"),
+            Some(&sha(1)),
+            10
+        ));
+        // The same version looked at again keeps no "before".
+        assert!(record(
+            &mut m,
+            Some("A"),
+            "d.pptx",
+            "d-1",
+            &snap(0, "s0"),
+            Some(&sha(1)),
+            11
+        ));
+        assert!(m.looks[look_key(Some("A"), "d.pptx")]["prev"].is_null());
+        assert!(record(
+            &mut m,
+            Some("A"),
+            "d.pptx",
+            "d-1",
+            &snap(1, "s1"),
+            Some(&sha(2)),
+            20
+        ));
+        let lk = look_key(Some("A"), "d.pptx");
+        assert_eq!(m.looks[&lk]["prev"]["sha"], sha(1));
+        assert_eq!(
+            at_sha(&m, Some("A"), "d.pptx", &sha(1)).unwrap().stamp,
+            "s0"
+        );
+        assert_eq!(
+            at_sha(&m, Some("A"), "d.pptx", &sha(2)).unwrap().stamp,
+            "s1"
+        );
+        // Looked at again at the same version: the one before stays.
+        assert!(record(
+            &mut m,
+            Some("A"),
+            "d.pptx",
+            "d-1",
+            &snap(1, "s1"),
+            Some(&sha(2)),
+            25
+        ));
+        assert_eq!(m.looks[&lk]["prev"]["sha"], sha(1));
+        assert_eq!(
+            at_sha(&m, Some("A"), "d.pptx", &sha(1)).unwrap().stamp,
+            "s0"
+        );
+        // Another session's look of the deck serves; not of another deck.
+        assert!(record(
+            &mut m,
+            Some("B"),
+            "d.pptx",
+            "d-1",
+            &snap(2, "s2"),
+            Some(&sha(3)),
+            30
+        ));
+        assert!(record(
+            &mut m,
+            Some("B"),
+            "e.pptx",
+            "e-1",
+            &snap(3, "s3"),
+            Some(&sha(4)),
+            31
+        ));
+        assert_eq!(
+            at_sha(&m, Some("A"), "d.pptx", &sha(3)).unwrap().stamp,
+            "s2"
+        );
+        assert!(at_sha(&m, Some("A"), "d.pptx", &sha(4)).is_none());
+        // Two moves on: the oldest version is swept with its file.
+        assert!(record(
+            &mut m,
+            Some("A"),
+            "d.pptx",
+            "d-1",
+            &snap(4, "s4"),
+            Some(&sha(5)),
+            40
+        ));
+        assert!(at_sha(&m, Some("A"), "d.pptx", &sha(1)).is_none());
+        assert_eq!(
+            at_sha(&m, Some("A"), "d.pptx", &sha(2)).unwrap().stamp,
+            "s1"
+        );
+        assert_eq!(
+            m.list(m.looks[&lk]["dir"].as_str().unwrap()).len(),
+            SNAPSHOTS_KEPT
+        );
+        assert!(at_sha(&m, Some("A"), "d.pptx", "not a sha").is_none());
     }
 
     /// A look kept as too large by a build with a smaller bound is no look

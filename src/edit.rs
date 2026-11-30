@@ -26,8 +26,12 @@ use crate::snapshot::{self, ShapeSnap, SlideSnap, Snapshot};
 use crate::timing;
 use crate::zip;
 
-/// Operations in one call.
+/// Operations in one call, typed.
 pub const OPS_MAX: usize = 64;
+/// Operations in one call from files (`ops_file`): a script worked them out,
+/// so the agent does not type them. Every count kept per call (a queued
+/// entry's operations and lines, the SVGs prepared) follows this one.
+pub const OPS_FROM_FILES_MAX: usize = 256;
 /// One call's operations as JSON.
 pub const OPS_BYTES_MAX: usize = 256 << 10;
 /// Text given to one operation (a shape's text, notes, a timeline).
@@ -1625,6 +1629,11 @@ pub struct Cx<'a, 'h> {
     /// component is stopped at 5 s): `apply` then refuses the call in
     /// words instead of being cut off. None: no limit (tests).
     pub late: Option<&'a dyn Fn() -> bool>,
+    /// The deck a file of operations was planned against, when that is not
+    /// the version this session last looked at, and the deck now: an
+    /// operation whose target changed between them is left out, as one
+    /// whose target changed since the session's look is (`apply`).
+    pub planned: Option<(&'a Snapshot, &'a Snapshot)>,
     /// One slide's model, its id and the (`restores`, `pkg.gen`) it was
     /// built at.
     model: Option<((u64, u64), u32, Option<Slide>)>,
@@ -1648,6 +1657,7 @@ impl<'a, 'h> Cx<'a, 'h> {
             seed,
             made: Vec::new(),
             late: None,
+            planned: None,
             model: None,
             morph_seen: None,
             #[cfg(test)]
@@ -2615,6 +2625,13 @@ pub fn check_ops(ops: &Value) -> Result<&Vec<Value>, String> {
             OPS_BYTES_MAX >> 10
         ));
     }
+    check_each(list)?;
+    Ok(list)
+}
+
+/// Each operation of a list names a known `op` with known keys (`create`
+/// only first); the refusal names the operation by its place in `list`.
+pub fn check_each(list: &[Value]) -> Result<(), String> {
     for (i, op) in list.iter().enumerate() {
         let name = op["op"].as_str().unwrap_or("");
         if name != "create" && op_fn(name).is_none() {
@@ -2630,7 +2647,49 @@ pub fn check_ops(ops: &Value) -> Result<&Vec<Value>, String> {
         }
         check_keys(op).map_err(|f| format!("operation {}: {}", i + 1, f.text()))?;
     }
-    Ok(list)
+    Ok(())
+}
+
+/// A reason to leave an operation out, found against the version a file of
+/// operations was planned from, in the words of a plan: what changed since
+/// the plan was made, not since the agent's look.
+pub fn as_planned(why: &str) -> String {
+    why.replace("since your last look", "since the plan was made")
+        .replace(
+            "is not in what you last read: deck_read, then send it again",
+            "is not in the deck the plan was made from: run the script again on the deck as it is",
+        )
+}
+
+/// Why `op` is left out, judged against `seen` (what was read or planned
+/// from) and `now`; `op_now`: a `set_text` to run instead (an append
+/// moved after the last paragraph now).
+fn left_out(
+    cx: &Cx,
+    name: &str,
+    op: &Value,
+    seen: &Snapshot,
+    now: &Snapshot,
+    op_now: &mut Option<Value>,
+) -> Option<String> {
+    let why = unseen(cx, op, seen).or_else(|| {
+        touches(cx, name, op, seen)
+            .iter()
+            .find_map(|t| conflict(seen, now, t))
+    });
+    match (why, name) {
+        (Some(why), _) => Some(why),
+        (None, "set_text") => match set_text_now(cx, op, seen) {
+            Ok(v) => {
+                if v.is_some() {
+                    *op_now = v;
+                }
+                None
+            }
+            Err(why) => Some(why),
+        },
+        _ => None,
+    }
 }
 
 /// Apply `ops` (after `check_ops`; a leading `create` is the tool's and is
@@ -2667,40 +2726,40 @@ pub fn apply(
             ));
         }
         let mut now_op = None;
-        if let Some((seen, now)) = changed {
-            let why = unseen(cx, op, seen).or_else(|| {
-                touches(cx, &name, op, seen)
-                    .iter()
-                    .find_map(|t| conflict(seen, now, t))
+        // Judged against the version a file was planned from (its paragraph
+        // numbers are that version's), or the session's own look, as every
+        // typed operation is (the tool gives one of them: both, for a test).
+        let planned = cx.planned;
+        let why = planned
+            .and_then(|(p, now)| left_out(cx, &name, op, p, now, &mut now_op))
+            .map(|w| as_planned(&w))
+            .or_else(|| {
+                let (seen, now) = changed?;
+                // An append already moved for the plan is not moved again.
+                let mut again = None;
+                let w = left_out(cx, &name, op, seen, now, &mut again);
+                if now_op.is_none() {
+                    now_op = again;
+                }
+                w
             });
-            let why = match (why, name.as_str()) {
-                (Some(why), _) => Some(why),
-                (None, "set_text") => match set_text_now(cx, op, seen) {
-                    Ok(v) => {
-                        now_op = v;
-                        None
-                    }
-                    Err(why) => Some(why),
-                },
-                _ => None,
-            };
-            if let Some(why) = why {
-                cx.made.push(None);
-                out.ends.push((name, End::Left(why)));
-                continue;
-            }
+        if let Some(why) = why {
+            cx.made.push(None);
+            out.ends.push((name, End::Left(why)));
+            continue;
         }
         let op = now_op.as_ref().unwrap_or(op);
+        let lenient = changed.is_some() || planned.is_some();
         // An operation that fails leaves the package as it was: kept only
         // when the call goes on after a failure (otherwise any failure
         // refuses the whole call, and nothing of it is written).
-        let keep = changed.is_some().then(|| cx.pkg.clone());
+        let keep = lenient.then(|| cx.pkg.clone());
         match run(cx, op) {
             Ok(done) => {
                 cx.made.push(done.made);
                 out.ends.push((name, End::Done(done)));
             }
-            Err(Fail::Gone(why)) if changed.is_some() => {
+            Err(Fail::Gone(why)) if lenient => {
                 if let Some(keep) = keep {
                     cx.restore(keep);
                 }

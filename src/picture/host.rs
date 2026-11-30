@@ -43,7 +43,7 @@ pub enum Prep {
 /// operations clean them, each once.
 pub fn svgs(ops: &[Value]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for op in ops.iter().take(edit::OPS_MAX) {
+    for op in ops.iter().take(edit::OPS_FROM_FILES_MAX) {
         if !matches!(op["op"].as_str(), Some("add_picture" | "replace_picture")) {
             continue;
         }

@@ -197,6 +197,29 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
 - dry_run: true says what a call would change and writes nothing. To take an
   edit back, send the Undo line its answer gave you ({path, undo: true, edit:
   "…"}): it works while that edit is still the deck's last one.
+- MANY CHANGES A SCRIPT WORKED OUT (new titles from a table, the same fix on 40
+  slides, 60 labels): send them from a file instead of typing them. A file of
+  operations is many deck_edit changes sent as one call, written by a script:
+  the operations ops takes, as a JSON list, or {"planned": "<sha256 of the deck
+  file the script read>", "ops": [...]}; "@2" is what operation 2 of the same
+  file made. Not for a few changes: type those in ops. The whole loop:
+
+      # the script, with the ids deck_read printed
+      import hashlib, json
+      planned = hashlib.sha256(open("talk.pptx", "rb").read()).hexdigest()
+      ops = [dict(op="set_text", shape=f"{slide}/{shape}", text=text)
+             for slide, shape, text in rows]
+      json.dump({"planned": planned, "ops": ops}, open("plan/titles.json", "w"))
+
+      deck_edit {path: "talk.pptx", ops_file: "plan/titles.json", dry_run: true}
+      deck_edit {path: "talk.pptx", ops_file: "plan/titles.json"}
+      render_slides as its answer's last line says, and look
+
+  Up to 8 files in one call are one edit, in the order given (256 operations
+  in all). With planned, an operation whose target a person changed since the
+  script read the deck is left out and named, and the rest land; without it, a
+  file older than the deck is refused (write it after reading the deck). A
+  file already applied to the deck is refused: the same changes again go in ops.
 - A native chart on a deck that exists is the one job for python-pptx in place:
   open the file itself (Presentation(path)), add the chart with the helper
   (PYTHON-PPTX RECIPE below; slide_by_id(prs, 258) finds deck_read's slide 258),
@@ -226,7 +249,8 @@ the tools are made for that. What is true, so that you plan on it:
   whole workspace ("too many package writes … try again shortly": wait a few
   seconds and send the SAME call again), and a short queue of picture jobs
   ("already has 8 jobs waiting": the same). So put many operations in one
-  call (64 at most) rather than many small calls.
+  call (64 typed, or 256 from a script's file: ops_file) rather than many
+  small calls.
 THE WAY TO FAN OUT: one agent lays the deck out, the others fill their slides.
 - The agent that leads makes EVERY slide first, alone: the deck (create, or
   the deck that exists), then each slide from its layout in the order of the

@@ -665,6 +665,169 @@ fn a_look_never_pairs_one_version_with_anothers_sha() {
     );
 }
 
+/// 256 operations as a script would plan them for a whole long talk: each
+/// slide's title and second bullet, a box moved and a text box added on
+/// every slide (the 1 MiB one too), four new slides, four titles in bold.
+fn a_scripts_plan(planned: Option<&str>) -> Vec<u8> {
+    let mut ops: Vec<Value> = Vec::new();
+    for id in 257..=318u32 {
+        ops.push(json!({"op": "set_text", "shape": format!("{id}/2"), "text": format!("Planned title {id}")}));
+        ops.push(json!({"op": "set_text", "shape": format!("{id}/3"), "para": 2, "text": format!("Point {id} b, as planned")}));
+        ops.push(json!({"op": "set_box", "shape": format!("{id}/4"), "x": 0.5}));
+        ops.push(
+            json!({"op": "add_text", "slide": id, "box": {"x": 9, "y": 6.6, "w": 3.5, "h": 0.5},
+                        "text": format!("Source: run {id}"), "size": 10}),
+        );
+    }
+    for n in 0..4 {
+        ops.push(
+            json!({"op": "add_slide", "layout": "Title and Content", "after": 318 - n,
+                        "title": format!("Added {n}"), "body": ["One", "Two", "Three"]}),
+        );
+    }
+    for id in [257, 270, 288, 300] {
+        ops.push(json!({"op": "format_text", "shape": format!("{id}/2"), "bold": true}));
+    }
+    assert_eq!(ops.len(), edit::OPS_FROM_FILES_MAX);
+    let v = match planned {
+        Some(p) => json!({"planned": p, "ops": ops}),
+        None => Value::Array(ops),
+    };
+    v.to_string().into_bytes()
+}
+
+fn sha_of(h: &DiskHost) -> String {
+    use crate::edit_tool::Host;
+    h.package_read(PATH, &[], 0, 0).unwrap().sha256
+}
+
+/// The most operations a call takes from files, on the long drawn deck: as
+/// last seen, after someone else wrote (each operation then judged against
+/// the look, the package kept to roll one back), and from a plan made
+/// before someone else's write with the agent's look moved since (the
+/// version planned from read back too). Each within its ceiling; the time
+/// each took is printed with SHOW_PEAKS.
+#[test]
+fn the_most_operations_from_files_apply_to_a_long_deck_within_their_ceiling() {
+    let h = host(largedeck::deck(DRAWN));
+    let timed = |what: &str, ceiling: f64, args: Value| -> String {
+        let at = std::time::Instant::now();
+        let t = under(what, ceiling, || edit(&h, args));
+        if std::env::var_os("SHOW_PEAKS").is_some() {
+            println!("TIME {what}: {} ms", at.elapsed().as_millis());
+        }
+        t
+    };
+    read(&h, json!({"path": PATH})).unwrap();
+    h.file("plan/all.json", &a_scripts_plan(None));
+    let t = timed(
+        "256 operations from a file, the file as last seen",
+        33.0,
+        json!({"path": PATH, "ops_file": "plan/all.json"}),
+    );
+    assert!(
+        t.starts_with("256 operations from plan/all.json.\ntalk.pptx: 256 changes written."),
+        "{t:.600}"
+    );
+    // Someone else writes: the same bytes put back are a new version.
+    read(&h, json!({"path": PATH})).unwrap();
+    h.put(PATH, host_side(|| h.bytes(PATH)));
+    h.file(
+        "plan/again.json",
+        &a_scripts_plan(None).replace_text("Planned", "Again"),
+    );
+    let t = timed(
+        "256 operations from a file after someone else wrote",
+        33.0,
+        json!({"path": PATH, "ops_file": "plan/again.json"}),
+    );
+    assert!(t.contains("talk.pptx: 256 changes written."), "{t:.600}");
+    // A plan from the deck as read, someone else's write, a look since, a
+    // second write: judged against the version planned from and the look.
+    read(&h, json!({"path": PATH})).unwrap();
+    let planned = sha_of(&h);
+    h.file(
+        "plan/stale.json",
+        &a_scripts_plan(Some(&planned)).replace_text("Planned", "Stale"),
+    );
+    h.put(PATH, host_side(|| h.bytes(PATH)));
+    read(&h, json!({"path": PATH})).unwrap();
+    h.put(PATH, host_side(|| h.bytes(PATH)));
+    let t = timed(
+        "256 operations from a plan older than the look, after two writes",
+        33.0,
+        json!({"path": PATH, "ops_file": "plan/stale.json"}),
+    );
+    assert!(t.contains("talk.pptx: 256 changes written."), "{t:.600}");
+}
+
+/// The same plan on a deck at the look's bound (some 9,200 text boxes),
+/// where the snapshots a call holds are the largest: after someone else
+/// wrote, and from a plan older than the look (the version planned from in
+/// hand instead of the look). What it holds past a single edit is the
+/// slides it changes, as for 62 typed operations on 62 slides, measured
+/// beside it.
+#[test]
+fn the_most_operations_from_files_apply_to_a_deck_at_the_bound_within_their_ceiling() {
+    let bytes = at_the_bound();
+    let timed = |h: &DiskHost, what: &str, ceiling: f64, args: Value| -> String {
+        let at = std::time::Instant::now();
+        let t = under(what, ceiling, || edit(h, args));
+        if std::env::var_os("SHOW_PEAKS").is_some() {
+            println!("TIME {what}: {} ms", at.elapsed().as_millis());
+        }
+        t
+    };
+    let h = host(&bytes);
+    read(&h, json!({"path": PATH})).unwrap();
+    h.put(PATH, host_side(|| h.bytes(PATH)));
+    let typed: Vec<Value> = (257..=318u32)
+        .map(|id| json!({"op": "set_text", "shape": format!("{id}/2"), "text": format!("Typed {id}")}))
+        .collect();
+    let t = timed(
+        &h,
+        "62 typed operations on 62 slides after someone else wrote, a deck at the bound",
+        46.0,
+        json!({"path": PATH, "ops": typed}),
+    );
+    assert!(t.contains("talk.pptx: 62 changes written."), "{t:.600}");
+    let h = host(&bytes);
+    read(&h, json!({"path": PATH})).unwrap();
+    h.put(PATH, host_side(|| h.bytes(PATH)));
+    h.file("plan/all.json", &a_scripts_plan(None));
+    let t = timed(
+        &h,
+        "256 operations from a file after someone else wrote, a deck at the bound",
+        46.0,
+        json!({"path": PATH, "ops_file": "plan/all.json"}),
+    );
+    assert!(t.contains("talk.pptx: 256 changes written."), "{t:.600}");
+    let h = host(&bytes);
+    read(&h, json!({"path": PATH})).unwrap();
+    let planned = sha_of(&h);
+    h.file("plan/stale.json", &a_scripts_plan(Some(&planned)));
+    h.put(PATH, host_side(|| h.bytes(PATH)));
+    read(&h, json!({"path": PATH})).unwrap();
+    h.put(PATH, host_side(|| h.bytes(PATH)));
+    let t = timed(
+        &h,
+        "256 operations from a plan older than the look, after two writes, a deck at the bound",
+        46.0,
+        json!({"path": PATH, "ops_file": "plan/stale.json"}),
+    );
+    assert!(t.contains("talk.pptx: 256 changes written."), "{t:.600}");
+}
+
+trait ReplaceText {
+    fn replace_text(&self, from: &str, to: &str) -> Vec<u8>;
+}
+
+impl ReplaceText for Vec<u8> {
+    fn replace_text(&self, from: &str, to: &str) -> Vec<u8> {
+        String::from_utf8_lossy(self).replace(from, to).into_bytes()
+    }
+}
+
 /// By hand: what the look's record of decks on disk takes, by form and by
 /// kind of shape, and what each call takes on them
 /// (`MEASURE_DECKS=a.pptx,b.pptx cargo test measure_peaks -- --ignored --nocapture`;

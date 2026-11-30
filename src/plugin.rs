@@ -10,7 +10,8 @@
 //! across restarts: `looks` (per session and deck: the snapshot an agent's
 //! answer was last made from, its stamp, the file's sha256 and when) and
 //! `queues` (the decks with `deck_edit` changes waiting for PowerPoint to
-//! close them, or results waiting for a session; `edit_tool`).
+//! close them, or results waiting for a session; `edit_tool`), and `applied`
+//! (the files of operations applied to each deck, 16 at most; `opsfile`).
 //! Files: the output folder's `decks/<key>/` (the PDF, `slide-NNN.png`,
 //! `sheet-N.png`, `m-NNN.json` per page, `deck.pptx` for a large deck),
 //! `snapshots/<key>/<ms>.json` (the newest 8 per deck), `themes/` (each
@@ -280,10 +281,16 @@ fn edit_answer(cx: &Context, args: &Value, answer: edit_tool::Answer) -> ToolRes
     match answer {
         edit_tool::Answer::Text(t) => ToolResult::text(t),
         edit_tool::Answer::Error(t) => ToolResult::error(t),
-        edit_tool::Answer::Wait { job, text } => {
+        edit_tool::Answer::Wait { job, text, keep } => {
             let path = edit_tool::tool_path(args).unwrap_or_default();
             remember_job(cx, &job, &path, "edit");
-            remember_wait(cx, &job, args);
+            let mut args = args.clone();
+            for (k, v) in keep.as_object().into_iter().flatten() {
+                if k.starts_with('_') {
+                    args[k] = v.clone();
+                }
+            }
+            remember_wait(cx, &job, &args);
             ToolResult::wait(job, text)
         }
     }
@@ -299,12 +306,14 @@ fn wait_key(session: Option<&str>, job: &str) -> String {
     format!("{job}\u{1f}{}", session.unwrap_or(""))
 }
 
-/// A call's arguments without the change block a waiting call carries
-/// (`builds::carry`): the block differs from call to call, the call does not.
+/// A call's arguments without what a waiting call carries beside them: the
+/// change block (`builds::carry`) and what its files of operations held
+/// (`_ops`) differ from call to call, the call does not.
 fn bare(args: &Value) -> Value {
     let mut v = args.clone();
     if let Some(o) = v.as_object_mut() {
         o.remove("_block");
+        o.remove("_ops");
     }
     v
 }
@@ -3314,6 +3323,21 @@ mod tests {
         waits_with(&mut w2, Some("A"), "j-9", &again, None, false, 40_000);
         match one(&w2, Some("A"), "j-9", 41_000) {
             Waited::One(args, _) => assert_eq!(args["_block"], "Changed since…\n"),
+            other => panic!("{other:?}"),
+        }
+        // What a call's files of operations held is no part of the call:
+        // sent again with the file changed it is one call, holding the
+        // newer content's identity (that call read it).
+        let mut w3 = Obj::new();
+        let call = json!({"path": "d.pptx", "ops_file": "plan/a.json"});
+        let mut a1 = call.clone();
+        a1["_ops"] = json!("1111");
+        let mut a2 = call.clone();
+        a2["_ops"] = json!("2222");
+        waits_with(&mut w3, Some("A"), "j-7", &a1, None, false, 1000);
+        waits_with(&mut w3, Some("A"), "j-7", &a2, None, false, 2000);
+        match one(&w3, Some("A"), "j-7", 3000) {
+            Waited::One(args, _) => assert_eq!(args["_ops"], "2222"),
             other => panic!("{other:?}"),
         }
         // Two calls of ONE session (its subagents, or two calls of one turn)
