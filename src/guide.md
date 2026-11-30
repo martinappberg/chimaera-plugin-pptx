@@ -171,7 +171,8 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
   transparency, teeter, fill-color/2, darken and path:N. Transparency is
   written at 50% and fill-color/2 in the theme's accent 2; other amounts and
   colours, repeats and smooth starts are set in PowerPoint's Animation Pane.
-  A refusal ends with the form that effect takes and a line that is written.
+  An effect line's refusal ends with the form that effect takes and a line
+  that is written.
   Bullets one per click: one effect per paragraph (¶1, ¶2, …), each on its own
   click line. "at": "2.1" is click 2's first effect; "2" is the end of click 2;
   no "at" is a new click at the end. morph_from puts a copy of the slide right

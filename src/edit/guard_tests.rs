@@ -1854,7 +1854,46 @@ fn at_as_a_number_places_an_effect_like_its_text() {
     )
     .unwrap_err();
     assert!(
-        e.contains("at: a click (\"2\") or click.effect (\"2.1\")"),
+        e.contains(
+            "at: a click, as a number or text (2 or \"2\"), or a click's effect as text (\"2.1\")"
+        ),
         "{e}"
     );
+}
+
+/// A number is a double: 2.10 arrives as 2.1, so a fractional `at` is
+/// refused in words rather than read as another effect; a whole number
+/// (2, or 2.0) is a click.
+#[test]
+fn at_as_a_fractional_number_is_refused_and_a_whole_one_is_a_click() {
+    let run = |op: Value| -> Result<String, String> {
+        let mut pkg = pkg_of(&corpus("paragraphs"));
+        let seen = snap(&pkg);
+        let a = agent(&mut pkg, json!([op]), &seen)?;
+        match &a.ends[0].1 {
+            End::Done(d) => Ok(d.line.clone()),
+            End::Left(w) => Err(format!("left out: {w}")),
+        }
+    };
+    let add = |at: Value| {
+        run(json!({"op": "add_effect", "slide": 256, "effect": "with: fade-in #2 0.5s", "at": at}))
+    };
+    assert_eq!(add(json!(1.0)).unwrap(), add(json!("1")).unwrap());
+    for at in [json!(2.10), json!(1.1)] {
+        let e = add(at).unwrap_err();
+        assert!(e.contains("a click's effect is text, like \"2.10\""), "{e}");
+    }
+    let e = add(json!(-1)).unwrap_err();
+    assert!(e.contains("leave it out to add at the end"), "{e}");
+    let remove = |at: Value| run(json!({"op": "remove_effect", "slide": 256, "at": at}));
+    let e = remove(json!(1.10)).unwrap_err();
+    assert!(e.contains("a click's effect is text"), "{e}");
+    let e = run(json!({"op": "remove_effect", "slide": 256})).unwrap_err();
+    assert!(
+        e.contains("remove_effect needs at: the effect to remove, as text"),
+        "{e}"
+    );
+    assert!(!e.contains("leave it out"), "{e}");
+    let e = remove(json!(true)).unwrap_err();
+    assert!(e.contains("at: the effect to remove"), "{e}");
 }

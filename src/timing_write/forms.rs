@@ -159,8 +159,16 @@ pub(super) fn names() -> String {
 /// A vocabulary name close to an unknown one.
 fn suggest(name: &str) -> Option<String> {
     let low = name.to_ascii_lowercase();
+    let case = if low == name {
+        ""
+    } else {
+        " (names are lower case)"
+    };
+    if timing::unvocab(&low).is_some() {
+        return Some(format!("{low}{case}"));
+    }
     if timing::unvocab(&format!("{low}-in")).is_some() {
-        return Some(format!("{low}-in or {low}-out"));
+        return Some(format!("{low}-in or {low}-out{case}"));
     }
     // `fly-in-left`, `fly-in-from-left`: the side is a word of its own.
     for n in ["fly-in", "fly-out", "wipe-in", "wipe-out"] {
@@ -200,15 +208,26 @@ pub(super) fn ended(m: &str, tail: &str) -> String {
 
 /// What a refusal ends with: the form, and a line that would be written
 /// on shape `id` (None: no example, the slide has no shape to animate).
-pub(super) fn tail(within: &Within, id: Option<u32>) -> String {
+/// `lead`: in a timeline, what starts the refused line's step in place of
+/// `click: ` (`2 click: `), so an example is a line the timeline takes.
+pub(super) fn tail(within: &Within, id: Option<u32>, lead: Option<&str>) -> String {
+    let as_line = |ex: String| match (lead, ex.strip_prefix("click: ")) {
+        (Some(l), Some(rest)) => format!("{l}{rest}"),
+        _ => ex,
+    };
     let general = || {
         let mut s = String::from(
             " An effect line: click|with|after [+0.5s]: <name> [side or amount] #id [¶2|¶2-4|¶bg] [0.5s]",
         );
         if let Some(id) = id {
-            s.push_str(&format!(
-                ", like \"click: fade-in #{id} 0.5s\" or \"with +0.5s: grow-shrink 150% #{id} 2s\""
-            ));
+            match lead {
+                Some(l) => s.push_str(&format!(
+                    ", like \"{l}fade-in #{id} 0.5s\" or \"{l}fade-in #{id} 0.5s; with +0.5s: grow-shrink 150% #{id} 2s\""
+                )),
+                None => s.push_str(&format!(
+                    ", like \"click: fade-in #{id} 0.5s\" or \"with +0.5s: grow-shrink 150% #{id} 2s\""
+                )),
+            }
         }
         s.push('.');
         s
@@ -229,7 +248,7 @@ pub(super) fn tail(within: &Within, id: Option<u32>) -> String {
             Some(f) => {
                 let mut s = format!(" {n} is written as: {f}");
                 if let Some(ex) = id.and_then(|id| example(n, id)) {
-                    s.push_str(&format!("; like \"{ex}\""));
+                    s.push_str(&format!("; like \"{}\"", as_line(ex)));
                 }
                 s.push('.');
                 s
@@ -251,6 +270,21 @@ mod tests {
             assert!(form(base).is_some(), "{n}");
             let ex = example(base, 5).unwrap();
             assert!(ex.starts_with("click: "), "{ex}");
+        }
+    }
+
+    /// The text's own word on which effects take a duration agrees with
+    /// what the writer's stencils record.
+    #[test]
+    fn the_text_knows_which_effects_take_a_duration() {
+        for n in names().split(", ") {
+            let base = n.split(['/', ':']).next().unwrap();
+            let d = recorded(base).unwrap().dur;
+            assert_eq!(
+                timing::takes_duration(base),
+                matches!(d, Some(d) if d > 0),
+                "{base}: {d:?}"
+            );
         }
     }
 }

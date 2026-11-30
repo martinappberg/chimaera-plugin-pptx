@@ -551,15 +551,21 @@ fn kind_of(xml: &str, spid: u32) -> Kind {
     }
 }
 
+/// The slide's shapes, at most `SHAPES_LISTED` of them: the refusal they
+/// are in ends with the effect's form, which must still be read.
 fn shape_list(shapes: &[ShapeInfo]) -> String {
-    let mut s: Vec<String> = shapes
+    const SHAPES_LISTED: usize = 8;
+    let named: Vec<&ShapeInfo> = shapes
         .iter()
         .filter(|s| s.paras > 0 || !s.name.is_empty())
-        .take(20)
+        .collect();
+    let mut s: Vec<String> = named
+        .iter()
+        .take(SHAPES_LISTED)
         .map(|s| format!("#{} {}", s.id, timing::label(&s.name)))
         .collect();
-    if shapes.len() > 20 {
-        s.push(format!("… and {} more", shapes.len() - 20));
+    if named.len() > SHAPES_LISTED {
+        s.push(format!("and {} more", named.len() - SHAPES_LISTED));
     }
     if s.is_empty() {
         "it has none".into()
@@ -573,7 +579,15 @@ fn shape_list(shapes: &[ShapeInfo]) -> String {
 /// A new effect checked against the slide and given what the stencil
 /// writes when the text leaves it out (its recorded duration, a grow's
 /// 150 %, a spin's 360°), so the read-back compares like with like.
-fn complete(e: &mut Effect, shapes: &[ShapeInfo], xml: &str) -> Result<(), Fail> {
+///
+/// `lead`: in a timeline, what starts the effect's step (`2 click: `), so
+/// the example the refusal ends with is a line the timeline takes.
+fn complete(
+    e: &mut Effect,
+    shapes: &[ShapeInfo],
+    xml: &str,
+    lead: Option<&str>,
+) -> Result<(), Fail> {
     complete_checked(e, shapes, xml).map_err(|f| match f {
         Fail::Bad(m) => {
             let within = if e.as_keep() || timing::unvocab(&e.name).is_none() {
@@ -584,7 +598,7 @@ fn complete(e: &mut Effect, shapes: &[ShapeInfo], xml: &str) -> Result<(), Fail>
             let found = e.target.as_ref().and_then(Target::id);
             Fail::Bad(forms::ended(
                 &m,
-                &forms::tail(&within, example_id(found, shapes, xml)),
+                &forms::tail(&within, example_id(found, shapes, xml), lead),
             ))
         }
         other => other,
@@ -614,7 +628,16 @@ fn first_id(line: &str) -> Option<u32> {
 
 /// A refused timeline text: its reason, and the form of the effect it was
 /// about, with an example on a shape the line names or the slide has.
-fn refused(m: String, within: &Within, text: &str, shapes: &[ShapeInfo], xml: &str) -> Fail {
+/// `timeline`: the text is a whole timeline, whose examples are given as
+/// the refused line's step would write them.
+fn refused(
+    m: String,
+    within: &Within,
+    text: &str,
+    shapes: &[ShapeInfo],
+    xml: &str,
+    timeline: bool,
+) -> Fail {
     // `line N: …` names the line the reason is about.
     let line = m
         .strip_prefix("line ")
@@ -623,7 +646,41 @@ fn refused(m: String, within: &Within, text: &str, shapes: &[ShapeInfo], xml: &s
         .and_then(|n| text.lines().nth(n.checked_sub(1)?))
         .unwrap_or(text);
     let id = example_id(first_id(line), shapes, xml);
-    Fail::Bad(forms::ended(&m, &forms::tail(within, id)))
+    let lead = timeline.then(|| line_lead(line));
+    Fail::Bad(forms::ended(&m, &forms::tail(within, id, lead.as_deref())))
+}
+
+/// What starts a timeline step's line: `on-load: ` or `2 click: `.
+fn step_lead(k: usize) -> String {
+    if k == 0 {
+        "on-load: ".into()
+    } else {
+        format!("{k} click: ")
+    }
+}
+
+/// What starts a timeline line as the refused one gives it: its step
+/// (`2 click: `, `on-load: `, a keep line's step) or its trigger shape.
+fn line_lead(line: &str) -> String {
+    let mut w = line.split_whitespace();
+    let first = w.next().unwrap_or("");
+    let digits = |v: &str| !v.is_empty() && v.len() <= 4 && v.bytes().all(|b| b.is_ascii_digit());
+    match first {
+        "keep" => {
+            let k = w.next().and_then(|a| a.split_once('.')).map(|(k, _)| k);
+            match k.filter(|k| digits(k)).and_then(|k| k.parse().ok()) {
+                Some(k) => step_lead(k),
+                None => step_lead(1),
+            }
+        }
+        "trigger" => match w.next().filter(|t| t.starts_with('#') && t.len() <= 12) {
+            Some(t) => format!("trigger {t} click: "),
+            None => step_lead(1),
+        },
+        f if f.starts_with("on-load") => step_lead(0),
+        f if digits(f) => step_lead(f.parse().unwrap_or(1)),
+        _ => step_lead(1),
+    }
 }
 
 fn complete_checked(e: &mut Effect, shapes: &[ShapeInfo], xml: &str) -> Result<(), Fail> {
@@ -732,9 +789,10 @@ fn complete_checked(e: &mut Effect, shapes: &[ShapeInfo], xml: &str) -> Result<(
             )
         } else {
             format!(
-                "{} can't be written yet: write {} instead, or add it in PowerPoint's Animation Pane",
+                "{} can't be written yet: the person can add it in PowerPoint's Animation Pane. Written here: {}; if you use {} instead, say so",
                 unwritten_name(e),
-                alts.join(" or ")
+                alts.join(" or "),
+                if alts.len() == 1 { "it" } else { "one" }
             )
         })
     })?;
@@ -961,6 +1019,9 @@ struct Writer<'a> {
     /// New build entries to write: (spid, grp) → its XML.
     new_bld: Vec<((u64, u32), String, String)>,
     kinds: HashMap<u32, Kind>,
+    /// In a timeline, what starts the step being written (`2 click: `),
+    /// for the example a refusal ends with.
+    lead: Option<String>,
 }
 
 impl Writer<'_> {
@@ -1086,7 +1147,7 @@ impl Writer<'_> {
                 let id = target.id();
                 Fail::Bad(forms::ended(
                     &m,
-                    &forms::tail(&Within::Named(e.name.clone()), id),
+                    &forms::tail(&Within::Named(e.name.clone()), id, self.lead.as_deref()),
                 ))
             }
             other => other,
@@ -1134,14 +1195,18 @@ fn verbatim(cur: &Cur, k: usize, row: &[Item]) -> Option<usize> {
 /// The slide with its main sequence written as `ask` says. `drop`: the
 /// shape whose build entries all go (a deleted shape). Interactive
 /// sequences are copied through.
+///
+/// `timeline`: the asked text is a whole timeline (set_timeline), so a
+/// refusal's example is given as its step's line.
 fn write_main(
     xml: &str,
     shapes: &[ShapeInfo],
     ask: &mut Timeline,
     drop: Option<&str>,
+    timeline: bool,
 ) -> Result<(String, Stats), Fail> {
     let cur = read_cur(xml)?;
-    write_main_read(xml, &cur, shapes, ask, drop)
+    write_main_read(xml, &cur, shapes, ask, drop, timeline)
 }
 
 /// `write_main` with the slide already read (`read_cur(xml)`): a large
@@ -1152,6 +1217,7 @@ fn write_main_read(
     shapes: &[ShapeInfo],
     ask: &mut Timeline,
     drop: Option<&str>,
+    timeline: bool,
 ) -> Result<(String, Stats), Fail> {
     let total: usize = ask.steps.iter().map(Vec::len).sum();
     if total > timing::EFFECTS_MAX {
@@ -1172,6 +1238,7 @@ fn write_main_read(
     }
     let rows = plan(cur, ask)?;
     let mut stats = Stats::default();
+    let lead_at = |k: usize| timeline.then(|| step_lead(k));
     // Complete and check what is new; check the trigger order of every
     // step that gets rebuilt.
     let mut verb: Vec<Option<usize>> = Vec::new();
@@ -1180,7 +1247,7 @@ fn write_main_read(
         verb.push(v);
         for (i, it) in row.iter().enumerate() {
             if matches!(it, Item::New) {
-                complete(&mut ask.steps[k][i], shapes, xml)?;
+                complete(&mut ask.steps[k][i], shapes, xml, lead_at(k).as_deref())?;
             }
         }
         if v.is_none() {
@@ -1267,6 +1334,7 @@ fn write_main_read(
         groups: HashMap::new(),
         new_bld: Vec::new(),
         kinds: HashMap::new(),
+        lead: None,
     };
     for it in rows.iter().flatten() {
         if let Item::Reuse { cur: g, .. } = it {
@@ -1299,6 +1367,7 @@ fn write_main_read(
         if row.is_empty() {
             continue;
         }
+        w.lead = lead_at(k);
         if let Some(g) = verb[k] {
             body.push_str(&xml[cur.groups[g].range.clone()]);
             continue;
@@ -1342,7 +1411,7 @@ fn write_main_read(
                     None => {
                         // No slot to set in place: rewritten from its stencil.
                         let mut e2 = e.clone();
-                        complete(&mut e2, shapes, xml)?;
+                        complete(&mut e2, shapes, xml, w.lead.as_deref())?;
                         stats.retimed = stats.retimed.saturating_sub(1);
                         stats.written += 1;
                         w.new_effect(&e2)?
@@ -1807,7 +1876,9 @@ fn one_effect(text: &str) -> Result<(Effect, bool), Fail> {
     one_effect_bounded(text)?.map_err(|(m, _)| Fail::Bad(m))
 }
 
-type Read1 = Result<(Effect, bool), (String, Within)>;
+/// A refusal and what it was about.
+type Refusal = (String, Within);
+type Read1 = Result<(Effect, bool), Refusal>;
 
 /// One effect's text checked for size and read: the outer error is the
 /// text's size or emptiness, the inner the text's own refusal.
@@ -1843,14 +1914,57 @@ fn one_effect_within(t: &str) -> Result<(Effect, bool), (String, Within)> {
     };
     match read(t) {
         Ok(e) => Ok((e, true)),
-        Err(first) => match read(&format!("click: {t}")) {
+        Err(lead_err) => match read(&format!("click: {t}")) {
             Ok(e) => Ok((e, false)),
             // A line without a lead (`fade-in #5 50%`) is refused for what
             // follows its name, not for its missing trigger.
             Err(second) if !has_lead(t) => Err(second),
-            Err(_) => Err(first),
+            Err(_) => Err(step_copied(t, &read).unwrap_or(lead_err)),
         },
     }
+}
+
+/// A line copied from deck_read with its step in front (`2 click: …`):
+/// the step goes in `at`, the line starts with its trigger.
+fn step_copied(
+    t: &str,
+    read: &dyn Fn(&str) -> Result<Effect, Refusal>,
+) -> Option<(String, Within)> {
+    let (n, rest) = t.split_once(' ')?;
+    let rest = rest.trim();
+    let k: usize =
+        (n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok())??;
+    if !has_lead(rest) {
+        return None;
+    }
+    Some(match read(rest) {
+        Ok(e) => {
+            let place = if e.trigger == Trigger::Click {
+                format!(
+                    "\"at\": \"{k}.1\" makes it click {k} (a click {k} there now comes after it)"
+                )
+            } else {
+                format!("\"at\": {k} adds it at the end of {}", step_name(k))
+            };
+            let line = if rest.len() <= 120 {
+                format!(": \"{rest}\"")
+            } else {
+                String::new()
+            };
+            (
+                format!(
+                    "{n}: the step goes in at, not in the line: {place}; the line starts with its trigger{line}"
+                ),
+                Within::Line,
+            )
+        }
+        Err((m, within)) => (
+            format!(
+                "{n}: the step goes in at (\"at\": {k}), not in the line, which starts with its trigger; {m}"
+            ),
+            within,
+        ),
+    })
 }
 
 /// A line that gives its trigger or delay: it starts with one, or a `:`
@@ -1904,18 +2018,19 @@ pub fn add_effect(
     let cur = read_cur(slide_xml)?;
     let (e, _) = match one_effect_bounded(effect)? {
         Ok(got) => got,
-        Err((m, within)) => return Err(refused(m, &within, effect, shapes, slide_xml)),
+        Err((m, within)) => return Err(refused(m, &within, effect, shapes, slide_xml, false)),
     };
     if e.as_keep() {
         return Err(refused(
             format!(
                 "{} is outside the vocabulary Chimaera writes: a keep line stands for XML kept as it is and can't be added (leave it as deck_read printed it)",
-                body_of(&seg_of(&e)).trim()
+                timing::cut(body_of(&seg_of(&e)).trim())
             ),
             &Within::Effect,
             effect,
             shapes,
             slide_xml,
+            false,
         ));
     }
     let mut ask = cur.tl.clone();
@@ -2002,7 +2117,7 @@ pub fn add_effect(
         format!("{k}.{}", i + 1)
     };
     let inter = cur.tl.interactive.clone();
-    let (out, mut stats) = write_main_read(slide_xml, &cur, shapes, &mut ask, None)?;
+    let (out, mut stats) = write_main_read(slide_xml, &cur, shapes, &mut ask, None, false)?;
     check_back(&out, shapes, &ask, &inter)?;
     let names = names_of(shapes);
     let (k, i) = parse_at(&label)?;
@@ -2080,7 +2195,7 @@ pub fn remove_effect(
         ask.steps.remove(k);
     }
     let inter = cur.tl.interactive.clone();
-    let (out, _) = write_main_read(slide_xml, &cur, shapes, &mut ask, None)?;
+    let (out, _) = write_main_read(slide_xml, &cur, shapes, &mut ask, None, false)?;
     check_back(&out, shapes, &ask, &inter)?;
     let after = Timeline {
         steps: ask.steps.clone(),
@@ -2139,7 +2254,7 @@ pub fn set_timeline(
         }
     }
     let mut ask = timing::parse_text_within(text)
-        .map_err(|(m, within)| refused(m, &within, text, shapes, slide_xml))?;
+        .map_err(|(m, within)| refused(m, &within, text, shapes, slide_xml, true))?;
     if !ask.interactive.is_empty() {
         let mine = Timeline {
             steps: vec![Vec::new()],
@@ -2168,7 +2283,7 @@ pub fn set_timeline(
         }
     }
     let inter = cur.tl.interactive.clone();
-    let (out, stats) = write_main(&xml, shapes, &mut ask, None)?;
+    let (out, stats) = write_main(&xml, shapes, &mut ask, None, true)?;
     let got = check_back(&out, shapes, &ask, &inter)?;
     if let Some(n) = &tr_note {
         let want = n
@@ -2250,7 +2365,7 @@ pub fn drop_shape(slide_xml: &str, spid: u32) -> Result<Option<String>, Fail> {
         let first = ask.steps.remove(0);
         ask.steps.retain(|s| !s.is_empty());
         ask.steps.insert(0, first);
-        let (out, _) = write_main(&xml, &[], &mut ask, Some(&id))?;
+        let (out, _) = write_main(&xml, &[], &mut ask, Some(&id), false)?;
         let inter = cur.tl.interactive.clone();
         check_back(&out, &[], &ask, &inter)?;
         xml = out;

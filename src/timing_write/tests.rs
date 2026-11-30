@@ -1569,18 +1569,21 @@ fn a_refused_effect_line_ends_with_its_form_and_a_line_that_is_written() {
         (
             "click: fill-color #3",
             &[
-                "write fill-color/2 instead",
+                "the person can add it in PowerPoint's Animation Pane. Written here: fill-color/2; if you use it instead, say so",
                 "accent 2",
                 "click: fill-color/2 #3 2s",
             ],
         ),
         (
             "click: fill-color/2 #3 red",
-            &["red: unexpected", "no other colour"],
+            &[
+                "red: fill-color is written in the theme's accent 2 only",
+                "no other colour",
+            ],
         ),
         (
             "click: zoom-in/32 #3",
-            &["write zoom-in or zoom-in/528 instead"],
+            &["Written here: zoom-in or zoom-in/528; if you use one instead, say so"],
         ),
         ("click: entr 25/0 #3", &["keep line", "An effect line:"]),
         // Paths.
@@ -1617,6 +1620,99 @@ fn a_refused_effect_line_ends_with_its_form_and_a_line_that_is_written() {
                 "click: grow-shrink 150% #3 2s",
             ],
         ),
+        // An exit's side is a to- word, whatever the agent wrote.
+        (
+            "click: fly-out #3 to-left",
+            &[
+                "fly-out needs its side right after the name: to-top, to-right, to-bottom or to-left",
+                "click: fly-out to-left #3 0.5s",
+            ],
+        ),
+        (
+            "click: fly-out/4 #3 from-right",
+            &["from-right: the side comes right after the name (fly-out to-right #id)"],
+        ),
+        (
+            "click: fly-in/4 #3 to-top",
+            &["to-top: the side comes right after the name (fly-in from-top #id)"],
+        ),
+        (
+            "click: fly-out/left #3",
+            &[
+                "a side is a word after the name: to-top, to-right, to-bottom or to-left (fly-out to-left #id)",
+                "fly-out is written as: fly-out to-top|to-right|to-bottom|to-left",
+            ],
+        ),
+        // A step copied from deck_read.
+        (
+            "2 click: fade-in #3",
+            &[
+                "2: the step goes in at, not in the line: \"at\": \"2.1\" makes it click 2",
+                "the line starts with its trigger: \"click: fade-in #3\"",
+            ],
+        ),
+        (
+            "1 with: fade-in #3",
+            &["\"at\": 1 adds it at the end of click 1", "\"with: fade-in #3\""],
+        ),
+        (
+            "2 click: fade-in #3 50%",
+            &["2: the step goes in at (\"at\": 2)", "fade-in takes no amount"],
+        ),
+        // Names.
+        (
+            "click: grow/shrink #3",
+            &["grow/shrink: no effect has that name", "The name may be grow-shrink."],
+        ),
+        (
+            "click: Fade-In #3",
+            &["Fade-In: no effect has that name", "The name may be fade-in (names are lower case)."],
+        ),
+        (
+            "click: Fade #3",
+            &["The name may be fade-in or fade-out (names are lower case)."],
+        ),
+        // A number where the shape goes, or after it.
+        (
+            "click: transparency 50 #3",
+            &["50: transparency's amount can't be chosen here (it is written at 50%)"],
+        ),
+        (
+            "click: transparency #3 50",
+            &["50: transparency's amount can't be chosen here"],
+        ),
+        (
+            "click: fade-in 50 #3",
+            &["50: the shape goes here, like #5 (a duration ends in s and comes after the shape)"],
+        ),
+        ("click: appear 50 #3", &["50: the shape goes here, like #5."]),
+        (
+            "click: appear #3 0.5",
+            &["0.5: appear is instant and takes no duration", "click: appear #3\""],
+        ),
+        ("click: teeter #3 5", &["5: a duration ends in s (5s)"]),
+        // Words the lead must not guess at.
+        (
+            "click: fill-color red #3",
+            &["red: fill-color is written in the theme's accent 2 only", "fill-color/2 #id"],
+        ),
+        (
+            "click: fill-color/2 accent3 #3",
+            &["accent3: fill-color is written in the theme's accent 2 only"],
+        ),
+        (
+            "click: fill-color/2 #3 #ff0000",
+            &["#ff0000: fill-color is written in the theme's accent 2 only"],
+        ),
+        ("click: fade-in blue #3", &["blue: the shape goes here, like #5"]),
+        (
+            "click: grow-shrink 150%x #3",
+            &["150%x: grow-shrink's size is a percentage, like 150%, or a width and a height, like 150%x50%"],
+        ),
+        (
+            "click: grow-shrink 150x50% #3",
+            &["150x50%: grow-shrink's size is a percentage, like 150%"],
+        ),
     ];
     for (line, wants) in cases {
         let m = bad(add_effect(&s.xml, &s.shapes, None, line));
@@ -1637,14 +1733,14 @@ fn a_refused_effect_line_ends_with_its_form_and_a_line_that_is_written() {
         None,
     ));
     assert!(m.starts_with("line 2: 50%: transparency's amount"), "{m}");
-    assert!(m.contains("\"click: transparency #3\""), "{m}");
+    assert!(m.contains("\"2 click: transparency #3\""), "{m}");
     let m = bad(set_timeline(
         &s.xml,
         &s.shapes,
         "1 click: spin #2 90°",
         None,
     ));
-    assert!(m.contains("\"click: spin 90° #2 2s\""), "{m}");
+    assert!(m.contains("\"1 click: spin 90° #2 2s\""), "{m}");
     // A refused `at` says the form it takes.
     let m = bad(add_effect(
         &s.xml,
@@ -1663,7 +1759,7 @@ fn every_form_example_is_written() {
         let base = n.split(['/', ':']).next().unwrap();
         let ex = forms::example(base, 3).unwrap();
         add_effect(&s.xml, &s.shapes, None, &ex).unwrap_or_else(|e| panic!("{ex}: {e:?}"));
-        let tail = forms::tail(&timing::Within::Named(base.into()), Some(3));
+        let tail = forms::tail(&timing::Within::Named(base.into()), Some(3), None);
         assert!(tail.contains(&ex), "{tail}");
     }
 }
@@ -1705,4 +1801,179 @@ fn every_effect_line_the_descriptions_show_is_written() {
         }
     }
     assert!(n >= 12, "{n} lines");
+}
+
+/// A refusal repeats an agent's word cut short: a line may be 4 KiB.
+#[test]
+fn a_refusal_repeats_a_long_word_cut_short() {
+    let s = slide("paragraphs", 4);
+    let long = "x".repeat(1500);
+    for line in [
+        format!("click: fade-in #3 {long}"),
+        format!("click: fade-in {long} #3"),
+        format!("click: {long} #3"),
+        format!("click: fade-in/{long} #3"),
+        format!("{long}: fade-in #3"),
+        format!("click: grow-shrink {long}% #3"),
+        format!("click: fade-in #3 0.5s {long} {long}"),
+    ] {
+        let m = bad(add_effect(&s.xml, &s.shapes, None, &line));
+        assert!(m.contains("…"), "{m}");
+        assert!(m.len() < 1400, "{} bytes: {m}", m.len());
+    }
+    let m = bad(set_timeline(
+        &s.xml,
+        &s.shapes,
+        &format!("1 click: fade-in #3 {long}"),
+        None,
+    ));
+    assert!(m.len() < 1400, "{} bytes", m.len());
+}
+
+/// A shape that isn't on the slide: the shapes it has, at most 8 of
+/// them, and how many more, before the form.
+#[test]
+fn a_missing_shape_lists_a_few_of_the_slides_shapes() {
+    let s = slide("paragraphs", 4);
+    let mut shapes = s.shapes.clone();
+    for id in 100..130 {
+        shapes.push(ShapeInfo {
+            id,
+            name: format!("{} {id}", "a long shape name ".repeat(5)),
+            paras: 1,
+        });
+    }
+    let named = shapes
+        .iter()
+        .filter(|s| s.paras > 0 || !s.name.is_empty())
+        .count();
+    let m = bad(add_effect(&s.xml, &shapes, None, "click: fade-in #99"));
+    assert!(m.contains(&format!("and {} more", named - 8)), "{m}");
+    assert_eq!(m.matches(", #").count(), 7, "{m}");
+    assert!(m.contains("fade-in is written as:"), "{m}");
+}
+
+/// grow-shrink's width and height, as its form offers them, are written.
+#[test]
+fn a_grow_shrink_of_width_and_height_is_written() {
+    let s = slide("paragraphs", 4);
+    let w = add_effect(&s.xml, &s.shapes, None, "click: grow-shrink 150%x50% #3").unwrap();
+    assert!(w.line.contains("grow-shrink 150%x50% #3"), "{}", w.line);
+}
+
+/// One form's choices as lines: `a|b`, `[optional]` and the `/N` variants
+/// it lists, each line on shape #3.
+fn form_lines(form: &str) -> Vec<String> {
+    let (head, _) = form.split_once(": ").unwrap_or((form, ""));
+    // The path's [M …] is the path itself, not an optional part.
+    let head = head.replace("[M 0 0 L 0.25 0 E]", "PATH");
+    let mut lines = vec![String::new()];
+    for tok in head.split_whitespace() {
+        let choices: Vec<String> = if tok == "PATH" {
+            vec!["[M 0 0 L 0.25 0 E]".into()]
+        } else if tok == "#id" {
+            vec!["#3".into()]
+        } else if tok.starts_with('(') {
+            // `(instant: no duration)` is said, not written.
+            break;
+        } else if let Some(inner) = tok.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+            std::iter::once(String::new())
+                .chain(inner.split('|').map(str::to_string))
+                .collect()
+        } else if let Some((base, alts)) = tok.split_once('[') {
+            // `zoom-in[/528]`: the name, or the name with a variant.
+            std::iter::once(base.to_string())
+                .chain(
+                    alts.trim_end_matches(']')
+                        .split('|')
+                        .map(|a| format!("{base}{a}")),
+                )
+                .collect()
+        } else {
+            tok.split('|').map(str::to_string).collect()
+        };
+        lines = lines
+            .iter()
+            .flat_map(|l| {
+                choices.iter().map(move |c| {
+                    if c.is_empty() {
+                        l.clone()
+                    } else if l.is_empty() {
+                        c.clone()
+                    } else {
+                        format!("{l} {c}")
+                    }
+                })
+            })
+            .collect();
+    }
+    lines
+}
+
+/// Every form's choices are written: the forms are bound to the parser
+/// and the writer, not only their examples.
+#[test]
+fn every_choice_a_form_offers_is_written() {
+    let s = slide("paragraphs", 4);
+    let mut n = 0;
+    for name in forms::names().split(", ") {
+        let base = name.split(['/', ':']).next().unwrap();
+        let form = forms::form(base).unwrap();
+        let mut lines = form_lines(&form);
+        if base == "path" {
+            // `path:N`: N is each preset the form lists.
+            lines = stencil::PATHS
+                .iter()
+                .flat_map(|(p, _)| {
+                    lines
+                        .iter()
+                        .map(move |l| l.replace("path:N", &format!("path:{p}")))
+                })
+                .collect();
+        }
+        assert!(!lines.is_empty(), "{form}");
+        for l in lines {
+            // The test slide's #3 has 3 paragraphs: a range within them.
+            let line = format!("click: {}", l.replace("¶2-4", "¶2-3"));
+            add_effect(&s.xml, &s.shapes, None, &line)
+                .unwrap_or_else(|e| panic!("{form}\n{line}: {e:?}"));
+            n += 1;
+        }
+    }
+    assert!(n > 200, "{n} lines");
+}
+
+/// In a timeline, a refusal's example is the line its step would be:
+/// put in place of the refused line, the timeline is written.
+#[test]
+fn a_timeline_refusal_gives_its_example_as_a_timeline_line() {
+    let s = slide("paragraphs", 4);
+    for (text, bad_line) in [
+        ("1 click: fade-in #2\n2 click: transparency 50% #3", 2),
+        ("1 click: fade-in #2\n2 click: blorp #3", 2),
+        ("1 click: spin #2 90°", 1),
+        ("1 click: fade-in #2\n2 click: appear #3 0.5s", 2),
+        ("1 click: fade-in #2\n2 click: fill-color #3", 2),
+        ("1 click: fade-in #2\n2 click: fade-in #99", 2),
+    ] {
+        let m = bad(set_timeline(&s.xml, &s.shapes, text, None));
+        let offered = m
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .filter(|q| q.starts_with(&format!("{bad_line} click: ")))
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert!(!offered.is_empty(), "{text}: {m}");
+        assert!(
+            !m.contains("\"click: ") && !m.contains("\"with +0.5s:"),
+            "{text}: an add_effect line offered: {m}"
+        );
+        for ex in offered {
+            let mut lines: Vec<&str> = text.lines().collect();
+            lines[bad_line - 1] = &ex;
+            set_timeline(&s.xml, &s.shapes, &lines.join("\n"), None)
+                .unwrap_or_else(|e| panic!("{text}: offered {ex:?}, refused: {e:?}"));
+        }
+    }
 }
