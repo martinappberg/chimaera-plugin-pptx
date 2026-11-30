@@ -698,10 +698,14 @@ fn complete_checked(e: &mut Effect, shapes: &[ShapeInfo], xml: &str) -> Result<(
         }
         if !stencil::path_preset(e.preset) {
             // The presets are listed in the form that follows.
-            return Err(Fail::Bad(format!(
-                "path{} can't be written: name one of PowerPoint's saved presets as path:N, with any [path]",
-                if e.preset == 0 { String::new() } else { format!(":{}", e.preset) },
-            )));
+            return Err(Fail::Bad(if e.preset == 0 {
+                "a motion path is written with the number of one of PowerPoint's own paths and the path the shape takes, like path:63 [M 0 0 L 0.25 0 E]".to_string()
+            } else {
+                format!(
+                    "path:{} is not one of PowerPoint's motion paths this tool writes: use one of the numbers below, with the path the shape takes in [ ], like path:63 [M 0 0 L 0.25 0 E]",
+                    e.preset
+                )
+            }));
         }
     }
     match e.name.as_str() {

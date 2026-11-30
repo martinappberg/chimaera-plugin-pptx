@@ -876,10 +876,26 @@ fn effect_text(
         e.name = vocab(e.class_str(), p, s).0;
     } else {
         let (base, sub) = match head.split_once('/') {
-            Some((b, s)) => (
-                b.to_string(),
-                Some(preset_num(s).ok_or_else(|| format!("{head}: /N is 1–9 digits"))?),
-            ),
+            Some((b, s)) => {
+                let Some(n) = preset_num(s) else {
+                    // The refusal ends with that effect's own form when the
+                    // name before the slash is one this tool writes.
+                    let name = b.split(':').next().unwrap_or(b);
+                    if unvocab(name).is_some() {
+                        *within = Within::Named(name.to_string());
+                    }
+                    let sided = matches!(name, "fly-in" | "fly-out" | "wipe-in" | "wipe-out");
+                    return Err(format!(
+                        "{head}: after the / comes a number (PowerPoint's own variant of the effect){}",
+                        if sided {
+                            "; a side is a word after the name: from-top, from-right, from-bottom or from-left"
+                        } else {
+                            ""
+                        }
+                    ));
+                };
+                (b.to_string(), Some(n))
+            }
             None => (head.clone(), None),
         };
         let (name, preset) = match base.split_once(':') {
@@ -894,7 +910,7 @@ fn effect_text(
         }
         let Some((class, pid)) = unvocab(&name) else {
             *within = Within::Unknown(name.clone());
-            return Err(format!("{name}: not an effect Chimaera knows"));
+            return Err(format!("{name}: no effect has that name"));
         };
         *within = Within::Named(name.clone());
         if t.word()

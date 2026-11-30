@@ -281,7 +281,10 @@ fn effects_the_corpus_holds_no_save_of_are_refused_in_words() {
         None,
         "click: path:2 [M 0 0 L 0.1 0 E] #3",
     ));
-    assert!(m.contains("path:2 can't be written"), "{m}");
+    assert!(
+        m.contains("path:2 is not one of PowerPoint's motion paths this tool writes"),
+        "{m}"
+    );
     let m = bad(add_effect(&s.xml, &s.shapes, None, "click: entr 25/0 #3"));
     assert!(m.contains("keep line"), "{m}");
     let m = bad(add_effect(&s.xml, &s.shapes, None, "click: fill-color #3"));
@@ -1429,6 +1432,29 @@ fn a_refused_effect_line_ends_with_its_form_and_a_line_that_is_written() {
         ("fade-in #3 50%", &["fade-in takes no amount"]),
         // Sides.
         (
+            "with: wipe-in/up #3",
+            &[
+                "after the / comes a number",
+                "a side is a word after the name: from-top, from-right, from-bottom or from-left",
+                "wipe-in is written as:",
+            ],
+        ),
+        (
+            "click: fade-in/x #3",
+            &["after the / comes a number", "fade-in is written as:"],
+        ),
+        (
+            "click: fade #3",
+            &["fade: no effect has that name", "fade-in"],
+        ),
+        (
+            "click: path:999 [M 0 0 L 0.25 0 E] #3",
+            &[
+                "path:999 is not one of PowerPoint's motion paths this tool writes",
+                "path:63 [M 0 0 L 0.25 0 E]",
+            ],
+        ),
+        (
             "click: fly-in #3 from-left",
             &[
                 "side right after the name",
@@ -1568,7 +1594,10 @@ fn a_refused_effect_line_ends_with_its_form_and_a_line_that_is_written() {
         ),
         (
             "click: path [M 0 0 L 0.1 0 E] #3",
-            &["saved presets as path:N", "24 loop de loop"],
+            &[
+                "a motion path is written with the number of one of PowerPoint's own paths",
+                "24 loop de loop",
+            ],
         ),
         (
             "click: path:63 #3 [M 0 0 L 0.1 0 E]",
