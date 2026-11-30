@@ -56,13 +56,14 @@ pub(super) fn parse_ms(t: &str) -> Result<i64, String> {
         && int.bytes().all(|b| b.is_ascii_digit())
         && frac.bytes().all(|b| b.is_ascii_digit())
         && (t.contains('.') == !frac.is_empty());
+    let c = cut(t);
     if !ok {
-        return Err(format!("{t}: a time is like 0.5 (seconds)"));
+        return Err(format!("{c}: a time is like 0.5 (seconds)"));
     }
     if frac.len() > 3 {
-        return Err(format!("{t}: at most 3 decimals (milliseconds)"));
+        return Err(format!("{c}: at most 3 decimals (milliseconds)"));
     }
-    let whole: i64 = int.parse().map_err(|_| format!("{t}: too large"))?;
+    let whole: i64 = int.parse().map_err(|_| format!("{c}: too large"))?;
     let mut f: i64 = if frac.is_empty() {
         0
     } else {
@@ -74,9 +75,9 @@ pub(super) fn parse_ms(t: &str) -> Result<i64, String> {
     let v = whole
         .checked_mul(1000)
         .and_then(|v| v.checked_add(f))
-        .ok_or_else(|| format!("{t}: too large"))?;
+        .ok_or_else(|| format!("{c}: too large"))?;
     if v > TEXT_TIME_MAX {
-        return Err(format!("{t}s: over an hour"));
+        return Err(format!("{c}s: over an hour"));
     }
     Ok(v)
 }
@@ -99,7 +100,7 @@ fn parse_milli(t: &str) -> Result<i64, String> {
         || !frac.bytes().all(|b| b.is_ascii_digit())
         || (body.contains('.') && frac.is_empty())
     {
-        return Err(format!("{t}: a number with at most 3 decimals"));
+        return Err(format!("{}: a number with at most 3 decimals", cut(t)));
     }
     let mut f: i64 = if frac.is_empty() {
         0
@@ -111,6 +112,19 @@ fn parse_milli(t: &str) -> Result<i64, String> {
     }
     let v = int.parse::<i64>().unwrap_or(0) * 1000 + f;
     Ok(if neg { -v } else { v })
+}
+
+/// An agent's word repeated in a refusal is cut to this many characters:
+/// a line may be 4 KiB, and the answer repeats only what locates the error.
+pub const ECHO_MAX: usize = 40;
+
+/// A word of the agent's as a refusal repeats it, cut to `ECHO_MAX`.
+pub fn cut(w: &str) -> String {
+    if w.chars().count() > ECHO_MAX {
+        format!("{}…", w.chars().take(ECHO_MAX - 1).collect::<String>())
+    } else {
+        w.to_string()
+    }
 }
 
 /// A name or class in quotes, every control character escaped.
@@ -590,6 +604,307 @@ fn numbers_pair(w: &str) -> Option<(i64, i64)> {
     Some((preset_num(a)?, preset_num(b)?))
 }
 
+/// What a refused line was about when it was refused: the writer answers
+/// with the form that effect takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Within {
+    /// The line's own frame (its step, its order, a transition).
+    Line,
+    /// An effect whose name was not read yet (its trigger, delay or name).
+    Effect,
+    /// An effect named so, outside the vocabulary.
+    Unknown(String),
+    /// A vocabulary effect: its name.
+    Named(String),
+}
+
+/// Digits with an optional point: `50`, `0.5`.
+fn bare_number(w: &str) -> bool {
+    !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// An effect the text gives a duration: not an instant one (appear,
+/// disappear) and not transparency, which holds until the slide ends. The
+/// writer's stencils record the same (a test holds the two together).
+pub fn takes_duration(name: &str) -> bool {
+    !matches!(name, "appear" | "disappear" | "transparency")
+}
+
+/// A word where an effect's shape goes that isn't one. The lead says
+/// what goes there, not what the word was meant to be: the form that
+/// follows says the rest.
+fn target_answer(w: &str, name: &str) -> String {
+    let c = cut(w);
+    if w.is_empty() {
+        format!("{name} needs its shape, like #5")
+    } else if w.contains('¶') {
+        if w.starts_with('#') {
+            format!("{c}: a space goes between the shape and ¶ (#id ¶2)")
+        } else {
+            format!("{c}: the shape comes first, then the paragraph (#id ¶2)")
+        }
+    } else if name == "fill-color" && colour_word(w) {
+        colour_answer(w)
+    } else if w.starts_with('#') {
+        format!("{c}: a shape is #id (1–10 digits)")
+    } else if amount_like(w)
+        || (bare_number(w) && matches!(name, "spin" | "grow-shrink" | "transparency"))
+    {
+        amount_here(w, name)
+    } else if bare_number(w) {
+        if takes_duration(name) {
+            format!(
+                "{c}: the shape goes here, like #5 (a duration ends in s and comes after the shape)"
+            )
+        } else {
+            format!("{c}: the shape goes here, like #5")
+        }
+    } else if let Some(m) = misplaced(w, name) {
+        m
+    } else if w.strip_suffix('s').is_some_and(|d| parse_ms(d).is_ok()) {
+        format!("{c}: the duration comes after the shape ({name} #id {c})")
+    } else {
+        format!("{c}: the shape goes here, like #5")
+    }
+}
+
+/// An effect with sides, written without one.
+fn side_needed(name: &str, class: &str) -> String {
+    let d = if class == "exit" { "to" } else { "from" };
+    format!(
+        "{name} needs its side right after the name: {d}-top, {d}-right, {d}-bottom or {d}-left"
+    )
+}
+
+/// The side word an effect with sides takes: `from-` for an entrance,
+/// `to-` for an exit (a name ending in `-out`).
+fn side_kind(name: &str) -> &'static str {
+    if name.ends_with("-out") {
+        "to"
+    } else {
+        "from"
+    }
+}
+
+/// Words that name an amount: `50%`, `150%x`, `90°`, `to=150%`, `to`, `by`.
+fn amount_like(w: &str) -> bool {
+    let key = w.split_once('=').map(|(k, _)| k);
+    w.contains('%')
+        || w.ends_with('°')
+        || w.ends_with("deg")
+        || matches!(w, "to" | "by")
+        || key.is_some_and(|k| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "to" | "by"
+                    | "amount"
+                    | "scale"
+                    | "size"
+                    | "angle"
+                    | "degrees"
+                    | "opacity"
+                    | "transparency"
+                    | "percent"
+                    | "color"
+                    | "colour"
+            )
+        })
+}
+
+/// A colour an agent may give fill-color: a name, a hex colour, `accent2`,
+/// `rgb(…)`, `color=…`.
+fn colour_word(w: &str) -> bool {
+    let low = w.to_ascii_lowercase();
+    let (key, val) = low.split_once('=').unwrap_or(("", low.as_str()));
+    if matches!(key, "color" | "colour" | "fill") {
+        return true;
+    }
+    // `#ff0000`; one of digits only is a shape id and never reaches here.
+    val.strip_prefix('#').is_some_and(|hex| {
+        matches!(hex.len(), 3 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    }) || val.starts_with("rgb(")
+        || val
+            .strip_prefix("accent")
+            .is_some_and(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit()))
+        || matches!(
+            val,
+            "red"
+                | "green"
+                | "blue"
+                | "yellow"
+                | "orange"
+                | "purple"
+                | "violet"
+                | "pink"
+                | "brown"
+                | "black"
+                | "white"
+                | "gray"
+                | "grey"
+                | "cyan"
+                | "magenta"
+                | "gold"
+                | "teal"
+                | "navy"
+        )
+}
+
+/// What fill-color writes, to a colour the agent gave it.
+fn colour_answer(w: &str) -> String {
+    format!(
+        "{}: fill-color is written in the theme's accent 2 only, with no colour in the line (fill-color/2 #id)",
+        cut(w)
+    )
+}
+
+/// An amount in its place, right after the name, that isn't one this
+/// effect takes there.
+fn amount_here(w: &str, name: &str) -> String {
+    let c = cut(w);
+    match name {
+        "grow-shrink" => format!(
+            "{c}: grow-shrink's size is a percentage, like 150%, or a width and a height, like 150%x50% (under 100% shrinks)"
+        ),
+        "spin" => format!("{c}: spin's turn is in degrees, like 90°"),
+        "transparency" | "fill-color" => amount_answer(w, name),
+        _ => format!("{c}: {name} takes no amount"),
+    }
+}
+
+/// An amount after the shape: where it goes, or that the effect takes none.
+fn amount_answer(w: &str, name: &str) -> String {
+    let c = cut(w);
+    match name {
+        "grow-shrink" => format!(
+            "{c}: grow-shrink's size is a percentage right after the name, before the shape (grow-shrink 150%; under 100% shrinks)"
+        ),
+        "spin" => format!(
+            "{c}: spin's turn is degrees right after the name, before the shape (spin 90°)"
+        ),
+        // What the writer writes (its stencil's `opacity: 0.5`).
+        "transparency" => {
+            format!("{c}: transparency's amount can't be chosen here (it is written at 50%)")
+        }
+        _ => format!("{c}: {name} takes no amount here"),
+    }
+}
+
+/// A word that doesn't belong after an effect's shape, answered with
+/// where it goes; None: no better answer than "unexpected". Only words the
+/// text never accepts reach here.
+fn misplaced(w: &str, name: &str) -> Option<String> {
+    let low = w.to_ascii_lowercase();
+    let key = low.split_once('=').map_or(low.as_str(), |(k, _)| k);
+    let c = cut(w);
+    if name == "fill-color" && colour_word(w) {
+        return Some(colour_answer(w));
+    }
+    if amount_like(w) {
+        return Some(amount_answer(w, name));
+    }
+    if w.starts_with('+') || matches!(key, "delay" | "wait" | "start") {
+        return Some(format!(
+            "{c}: a delay goes in front, before the colon (after +0.5s: {name} …)"
+        ));
+    }
+    if low.strip_suffix("ms").is_some_and(bare_number) {
+        return Some(format!(
+            "{c}: a duration is in seconds (0.5s), after the shape"
+        ));
+    }
+    if bare_number(w) {
+        return Some(if name == "transparency" {
+            amount_answer(w, name)
+        } else if takes_duration(name) {
+            format!("{c}: a duration ends in s ({c}s)")
+        } else {
+            format!("{c}: {name} is instant and takes no duration")
+        });
+    }
+    if matches!(key, "dur" | "duration" | "time" | "length" | "speed") {
+        return Some(format!("{c}: give the duration alone, like 0.5s"));
+    }
+    if [
+        "repeat", "loop", "rewind", "autorev", "auto-rev", "accel", "decel", "smooth", "bounce",
+    ]
+    .iter()
+    .any(|r| key.starts_with(r))
+    {
+        return Some(format!(
+            "{c}: a repeat, rewind or smooth start/end can't be written here: set it in PowerPoint's Animation Pane (Timing, Effect Options)"
+        ));
+    }
+    if key.starts_with("from-")
+        || key.starts_with("to-")
+        || matches!(key, "side" | "dir" | "direction" | "from")
+    {
+        return Some(if has_sides(name) {
+            // The side the agent wrote, as the kind of word this effect takes.
+            let d = side_kind(name);
+            let given = key
+                .strip_prefix("from-")
+                .or_else(|| key.strip_prefix("to-"))
+                .or_else(|| low.split_once('=').map(|(_, v)| v));
+            let sd = given
+                .filter(|s| matches!(*s, "top" | "right" | "bottom" | "left"))
+                .unwrap_or("left");
+            format!("{c}: the side comes right after the name ({name} {d}-{sd} #id)")
+        } else {
+            format!("{c}: {name} has no side")
+        });
+    }
+    if matches!(
+        key,
+        "p" | "para" | "paras" | "paragraph" | "paragraphs" | "bullet" | "bullets"
+    ) || (low.starts_with('p') && bare_number(&low[1..]))
+    {
+        return Some(format!(
+            "{c}: a paragraph is ¶2, a range ¶2-4, or ¶bg (the box's background), after the shape"
+        ));
+    }
+    if key.starts_with("part") {
+        return Some(format!(
+            "{c}: part takes nothing after it, and an effect on a part of a shape can't be written yet: animate the whole shape"
+        ));
+    }
+    if Trigger::from_word(key).is_some()
+        || matches!(
+            key,
+            "on-click"
+                | "onclick"
+                | "with-previous"
+                | "withprevious"
+                | "after-previous"
+                | "afterprevious"
+                | "trigger"
+        )
+    {
+        return Some(format!(
+            "{c}: the trigger goes in front, before the colon (with: {name} …)"
+        ));
+    }
+    None
+}
+
+/// A word in front of the colon that is no trigger and no delay.
+fn lead_answer(w: &str) -> String {
+    let low = w.to_ascii_lowercase();
+    let key = low.split_once('=').map_or(low.as_str(), |(k, _)| k);
+    let c = cut(w);
+    let number = |v: &str| bare_number(v.strip_suffix('s').unwrap_or(v));
+    if w.starts_with('+') {
+        format!("{c}: a delay is seconds with s, like +0.5s")
+    } else if number(w) || matches!(key, "delay" | "wait") {
+        format!("{c}: a delay is +0.5s, with its plus, before the colon (after +0.5s:)")
+    } else if unvocab(w.split([':', '/']).next().unwrap_or(w)).is_some() {
+        format!("{c}: a colon ends the trigger (click: {c} …)")
+    } else {
+        format!(
+            "{c}: the trigger is click, with or after, then a delay like +0.5s if any, then `:`"
+        )
+    }
+}
+
 /// The lead before `:`: trigger words and a `+0.2s` delay.
 fn lead(t: &mut Toks, default: Trigger) -> Result<(Trigger, i64), String> {
     let mut trig = None;
@@ -603,22 +918,22 @@ fn lead(t: &mut Toks, default: Trigger) -> Result<(Trigger, i64), String> {
             Some(Tok::Word(w)) => {
                 if let Some(tr) = Trigger::from_word(w) {
                     if trig.is_some() || delay.is_some() {
-                        return Err(format!("{w}: one trigger, before the delay"));
+                        return Err(format!("{}: one trigger, before the delay", cut(w)));
                     }
                     trig = Some(tr);
                 } else if let Some(d) = w.strip_prefix('+').and_then(|d| d.strip_suffix('s')) {
                     if delay.is_some() {
-                        return Err(format!("{w}: one delay"));
+                        return Err(format!("{}: one delay", cut(w)));
                     }
                     delay = Some(parse_ms(d)?);
                 } else if w.starts_with('-') {
-                    return Err(format!("{w}: a delay can't be negative"));
+                    return Err(format!("{}: a delay can't be negative", cut(w)));
                 } else {
-                    return Err(format!("{w}: expected click, with, after, +0.5s or `:`"));
+                    return Err(lead_answer(w));
                 }
                 t.next();
             }
-            _ => return Err(format!("expected `:` at \"{}\"", t.rest())),
+            _ => return Err(format!("expected `:` at \"{}\"", cut(&t.rest()))),
         }
     }
 }
@@ -651,7 +966,13 @@ fn blank_effect(trigger: Trigger, delay: i64) -> Effect {
     }
 }
 
-fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, String> {
+fn effect_text(
+    t: &mut Toks,
+    trigger: Trigger,
+    delay: i64,
+    within: &mut Within,
+) -> Result<Effect, String> {
+    *within = Within::Effect;
     let mut e = blank_effect(trigger, delay);
     let head = t.next().ok_or("no effect after `:`")?;
     let raw_class = match &head {
@@ -672,12 +993,17 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
     let head = match head {
         Tok::Word(w) => w,
         Tok::Quoted(_) => String::new(),
-        other => return Err(format!("{other:?}: an effect starts with its name")),
+        other => {
+            return Err(format!(
+                "{}: an effect starts with its name",
+                cut(&format!("{other:?}"))
+            ))
+        }
     };
     if let Some(class) = raw_class {
         let nums = t.word().unwrap_or("").to_string();
         let (p, s) = numbers_pair(&nums)
-            .ok_or_else(|| format!("{nums}: preset/subtype, 1–9 digits each"))?;
+            .ok_or_else(|| format!("{}: preset/subtype, 1–9 digits each", cut(&nums)))?;
         t.next();
         e.class = (!class.is_empty()).then_some(class);
         e.preset = p;
@@ -685,24 +1011,52 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
         e.name = vocab(e.class_str(), p, s).0;
     } else {
         let (base, sub) = match head.split_once('/') {
-            Some((b, s)) => (
-                b.to_string(),
-                Some(preset_num(s).ok_or_else(|| format!("{head}: /N is 1–9 digits"))?),
-            ),
+            Some((b, s)) => {
+                let Some(n) = preset_num(s) else {
+                    let name = b.split(':').next().unwrap_or(b);
+                    if unvocab(name).is_none() {
+                        // `grow/shrink`: no name of the vocabulary before
+                        // the slash, so the whole word is an unknown name.
+                        *within = Within::Unknown(head.clone());
+                        return Err(format!("{}: no effect has that name", cut(&head)));
+                    }
+                    // The refusal ends with that effect's own form.
+                    *within = Within::Named(name.to_string());
+                    let side_word = if has_sides(name) {
+                        let d = side_kind(name);
+                        let given = matches!(s, "top" | "right" | "bottom" | "left")
+                            .then(|| format!(" ({name} {d}-{s} #id)"))
+                            .unwrap_or_default();
+                        format!(
+                            "; a side is a word after the name: {d}-top, {d}-right, {d}-bottom or {d}-left{given}"
+                        )
+                    } else {
+                        String::new()
+                    };
+                    return Err(format!(
+                        "{}: after the / comes a number (PowerPoint's own variant of the effect){side_word}",
+                        cut(&head)
+                    ));
+                };
+                (b.to_string(), Some(n))
+            }
             None => (head.clone(), None),
         };
         let (name, preset) = match base.split_once(':') {
             Some((n, p)) => (
                 n.to_string(),
-                Some(preset_num(p).ok_or_else(|| format!("{head}: :N is 1–9 digits"))?),
+                Some(preset_num(p).ok_or_else(|| format!("{}: :N is 1–9 digits", cut(&head)))?),
             ),
             None => (base, None),
         };
         if preset.is_some() && name != "path" {
-            return Err(format!("{head}: only path takes :N"));
+            return Err(format!("{}: only path takes :N", cut(&head)));
         }
-        let (class, pid) =
-            unvocab(&name).ok_or_else(|| format!("{name}: not an effect Chimaera knows"))?;
+        let Some((class, pid)) = unvocab(&name) else {
+            *within = Within::Unknown(name.clone());
+            return Err(format!("{}: no effect has that name", cut(&name)));
+        };
+        *within = Within::Named(name.clone());
         if t.word()
             .is_some_and(|n| numbers_pair(n).is_some() || n.contains('/'))
         {
@@ -716,19 +1070,22 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
         if let Some(w) = t.word() {
             if let Some(sd) = w.strip_prefix("from-").or_else(|| w.strip_prefix("to-")) {
                 if !has_sides(&name) {
-                    return Err(format!("{name} has no side"));
+                    return Err(format!("{}: {name} has no side", cut(w)));
                 }
                 if (class == "exit") != w.starts_with("to-") {
-                    return Err(format!("{w}: an entrance comes from-, an exit goes to-"));
+                    return Err(format!(
+                        "{}: an entrance comes from-, an exit goes to-",
+                        cut(w)
+                    ));
                 }
                 e.subtype = side_subtype(sd)
-                    .ok_or_else(|| format!("{w}: a side is top, right, bottom or left"))?;
+                    .ok_or_else(|| format!("{}: a side is top, right, bottom or left", cut(w)))?;
                 t.next();
             } else if has_sides(&name) && sub.is_none() {
-                return Err(format!("{name} needs a side (from-left, …) or /N"));
+                return Err(side_needed(&name, class));
             }
         } else if has_sides(&name) && sub.is_none() {
-            return Err(format!("{name} needs a side (from-left, …) or /N"));
+            return Err(side_needed(&name, class));
         }
         if has_sides(&name) {
             e.dir = side(e.subtype);
@@ -747,6 +1104,15 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
                         (x.clone(), x)
                     }
                 };
+                // `150x50%`: not a size the text writes; the answer says
+                // the forms it takes.
+                let numeric = |v: &str| {
+                    v.bytes()
+                        .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+                };
+                if !numeric(&x) || !numeric(&y) {
+                    return Err(amount_here(&w, &name));
+                }
                 e.param = Some(Param::Scale(parse_milli(&x)?, parse_milli(&y)?));
                 t.next();
             }
@@ -767,9 +1133,9 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
     e.target = if target == "#none" {
         None
     } else {
-        Some(Target::Shape(spid(target.strip_prefix('#')).ok_or_else(
-            || format!("{target}: a shape is #id (1–10 digits)"),
-        )?))
+        Some(Target::Shape(
+            spid(target.strip_prefix('#')).ok_or_else(|| target_answer(&target, &e.name))?,
+        ))
     };
     t.next();
     if let Some(Tok::Quoted(_)) = t.peek() {
@@ -780,11 +1146,17 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
         let w = match t.peek() {
             None | Some(Tok::Semi) => break,
             Some(Tok::Word(w)) => w.clone(),
-            Some(_) => return Err(format!("unexpected \"{}\"", t.rest())),
+            Some(Tok::Path(_)) => {
+                return Err(format!(
+                    "a [path] comes right after path:N, before the shape: unexpected \"{}\"",
+                    cut(&t.rest())
+                ))
+            }
+            Some(_) => return Err(format!("unexpected \"{}\"", cut(&t.rest()))),
         };
         if let Some(p) = w.strip_prefix('¶') {
             if paras {
-                return Err(format!("{w}: one ¶"));
+                return Err(format!("{}: one ¶", cut(&w)));
             }
             paras = true;
             let id = e
@@ -799,13 +1171,16 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
                 let (a, b) = p.split_once('-').unwrap_or((p, p));
                 let num = |v: &str| -> Result<u32, String> {
                     if v.is_empty() || v.len() > 9 || !v.bytes().all(|b| b.is_ascii_digit()) {
-                        return Err(format!("{w}: ¶ takes numbers from 1"));
+                        return Err(format!(
+                            "{}: a paragraph is ¶2, a range ¶2-4, or ¶bg (the box's background)",
+                            cut(&w)
+                        ));
                     }
-                    v.parse().map_err(|_| format!("{w}: too large"))
+                    v.parse().map_err(|_| format!("{}: too large", cut(&w)))
                 };
                 let (a, b) = (num(a)?, num(b)?);
                 if a == 0 || b < a {
-                    return Err(format!("{w}: ¶ counts from 1, low to high"));
+                    return Err(format!("{}: ¶ counts from 1, low to high", cut(&w)));
                 }
                 Target::Paras(id, a - 1, b - 1)
             });
@@ -822,22 +1197,32 @@ fn effect_text(t: &mut Toks, trigger: Trigger, delay: i64) -> Result<Effect, Str
                 "visible" => Some(true),
                 "hidden" => Some(false),
                 "none" => None,
-                _ => return Err(format!("{w}: sets=visible, hidden or none")),
+                _ => return Err(format!("{}: sets=visible, hidden or none", cut(&w))),
             });
+        } else if e.name == "fill-color" && colour_word(&w) {
+            return Err(colour_answer(&w));
+        } else if w.starts_with('#') {
+            return Err(format!(
+                "{}: one shape per effect (add another with `with:` for a second shape)",
+                cut(&w)
+            ));
+        } else if let Some(m) = misplaced(&w, &e.name) {
+            // Never a word the text accepts: a valid duration answers None.
+            return Err(m);
         } else if w == "indefinite" || w.ends_with('s') {
             if dur.is_some() {
-                return Err(format!("{w}: one duration"));
+                return Err(format!("{}: one duration", cut(&w)));
             }
             dur = Some(if w == "indefinite" {
                 None
             } else {
                 if w.starts_with('-') {
-                    return Err(format!("{w}: a duration can't be negative"));
+                    return Err(format!("{}: a duration can't be negative", cut(&w)));
                 }
                 Some(parse_ms(&w[..w.len() - 1])?)
             });
         } else {
-            return Err(format!("{w}: unexpected"));
+            return Err(format!("{}: unexpected", cut(&w)));
         }
         t.next();
     }
@@ -876,17 +1261,24 @@ fn raw_class_is_none(e: &Effect) -> bool {
 }
 
 /// Effects separated by `;`, then nothing.
-fn effects_line(t: &mut Toks, default: Trigger) -> Result<Vec<Effect>, String> {
+fn effects_line(
+    t: &mut Toks,
+    default: Trigger,
+    within: &mut Within,
+) -> Result<Vec<Effect>, String> {
     let mut out = Vec::new();
+    *within = Within::Effect;
     let (tr, d) = lead(t, default)?;
-    out.push(effect_text(t, tr, d)?);
+    out.push(effect_text(t, tr, d, within)?);
     while let Some(Tok::Semi) = t.peek() {
         t.next();
+        *within = Within::Effect;
         let (tr, d) = lead(t, Trigger::With)?;
-        out.push(effect_text(t, tr, d)?);
+        out.push(effect_text(t, tr, d, within)?);
     }
+    *within = Within::Line;
     if t.peek().is_some() {
-        return Err(format!("unexpected \"{}\"", t.rest()));
+        return Err(format!("unexpected \"{}\"", cut(&t.rest())));
     }
     Ok(out)
 }
@@ -1020,6 +1412,16 @@ fn parse_transition(t: &mut Toks) -> Result<Transition, String> {
 /// would have to guess: each error names the line and the reason. Names in
 /// quotes are labels only; ids carry the meaning.
 pub fn parse_text(text: &str) -> Result<Timeline, String> {
+    parse_text_within(text).map_err(|(m, _)| m)
+}
+
+/// `parse_text`, a refusal with what it was about.
+pub fn parse_text_within(text: &str) -> Result<Timeline, (String, Within)> {
+    let mut within = Within::Line;
+    parse_lines(text, &mut within).map_err(|m| (m, within))
+}
+
+fn parse_lines(text: &str, within: &mut Within) -> Result<Timeline, String> {
     let mut tl = Timeline::default();
     let mut keeps: Vec<(usize, usize, Effect)> = Vec::new();
     let mut step_seen: HashSet<usize> = HashSet::new();
@@ -1028,6 +1430,7 @@ pub fn parse_text(text: &str) -> Result<Timeline, String> {
     let mut triggers_started = false;
     for (n, line) in text.lines().enumerate() {
         let at = |e: String| format!("line {}: {e}", n + 1);
+        *within = Within::Line;
         let line = line.trim();
         // Empty, or derived (`= after click 2: …`, what emphasis holds):
         // nothing to read back.
@@ -1078,7 +1481,12 @@ pub fn parse_text(text: &str) -> Result<Timeline, String> {
                         .then(|| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))?
                 })
                 .filter(|(_, i)| *i >= 1)
-                .ok_or_else(|| at(format!("{addr}: keep is addressed step.index (from 1)")))?;
+                .ok_or_else(|| {
+                    at(format!(
+                        "{}: keep is addressed step.index (from 1)",
+                        cut(&addr)
+                    ))
+                })?;
             if k > CLICKS_MAX {
                 return Err(at(format!("more than {CLICKS_MAX} clicks")));
             }
@@ -1086,11 +1494,13 @@ pub fn parse_text(text: &str) -> Result<Timeline, String> {
             if !keep_seen.insert((k, i)) {
                 return Err(at(format!("keep {k}.{i} twice")));
             }
+            *within = Within::Effect;
             let (tr, d) = lead(&mut t, Trigger::Click).map_err(at)?;
-            let mut e = effect_text(&mut t, tr, d).map_err(at)?;
+            let mut e = effect_text(&mut t, tr, d, within).map_err(at)?;
+            *within = Within::Line;
             e.keep = true;
             if t.peek().is_some() {
-                return Err(at(format!("unexpected \"{}\"", t.rest())));
+                return Err(at(format!("unexpected \"{}\"", cut(&t.rest()))));
             }
             keeps.push((k, i, e));
         } else if first == "trigger" {
@@ -1100,13 +1510,16 @@ pub fn parse_text(text: &str) -> Result<Timeline, String> {
             let id = if who == "#none" {
                 None
             } else {
-                Some(spid(who.strip_prefix('#')).ok_or_else(|| at(format!("{who}: trigger #id")))?)
+                Some(
+                    spid(who.strip_prefix('#'))
+                        .ok_or_else(|| at(format!("{}: trigger #id", cut(&who))))?,
+                )
             };
             t.next();
             if let Some(Tok::Quoted(_)) = t.peek() {
                 t.next();
             }
-            let mut effects = effects_line(&mut t, Trigger::Click).map_err(at)?;
+            let mut effects = effects_line(&mut t, Trigger::Click, within).map_err(at)?;
             lay_out(&mut effects);
             match tl.interactive.last_mut() {
                 Some(last) if last.trigger == id => last.clicks.push(effects),
@@ -1131,7 +1544,8 @@ pub fn parse_text(text: &str) -> Result<Timeline, String> {
                 t.next();
                 if !ok || k == 0 || t.word() != Some("click") {
                     return Err(at(format!(
-                        "\"{line}\": a line is on-load:, N click:, keep N.i, trigger #id or transition:"
+                        "\"{}\": a line is on-load:, N click:, keep N.i, trigger #id or transition:",
+                        cut(line)
                     )));
                 }
                 t.next();
@@ -1151,13 +1565,14 @@ pub fn parse_text(text: &str) -> Result<Timeline, String> {
                     }
                 )));
             }
-            let effects = effects_line(&mut t, default).map_err(at)?;
+            let effects = effects_line(&mut t, default, within).map_err(at)?;
             if tl.steps.len() <= k {
                 tl.steps.resize(k + 1, Vec::new());
             }
             tl.steps[k] = effects;
         }
     }
+    *within = Within::Line;
     keeps.sort_by_key(|(k, i, _)| (*k, *i));
     for (k, i, e) in keeps {
         if tl.steps.len() <= k {
