@@ -668,9 +668,10 @@ fn a_look_never_pairs_one_version_with_anothers_sha() {
 /// 256 operations as a script would plan them for a whole long talk: each
 /// slide's title and second bullet, a box moved and a text box added on
 /// every slide (the 1 MiB one too), four new slides, four titles in bold.
-fn a_scripts_plan(planned: Option<&str>) -> Vec<u8> {
+fn a_scripts_plan(planned: Option<&str>, ids: std::ops::RangeInclusive<u32>) -> Vec<u8> {
+    let (first, last) = (*ids.start(), *ids.end());
     let mut ops: Vec<Value> = Vec::new();
-    for id in 257..=318u32 {
+    for id in ids {
         ops.push(json!({"op": "set_text", "shape": format!("{id}/2"), "text": format!("Planned title {id}")}));
         ops.push(json!({"op": "set_text", "shape": format!("{id}/3"), "para": 2, "text": format!("Point {id} b, as planned")}));
         ops.push(json!({"op": "set_box", "shape": format!("{id}/4"), "x": 0.5}));
@@ -681,14 +682,14 @@ fn a_scripts_plan(planned: Option<&str>) -> Vec<u8> {
     }
     for n in 0..4 {
         ops.push(
-            json!({"op": "add_slide", "layout": "Title and Content", "after": 318 - n,
+            json!({"op": "add_slide", "layout": "Title and Content", "after": last - n,
                         "title": format!("Added {n}"), "body": ["One", "Two", "Three"]}),
         );
     }
-    for id in [257, 270, 288, 300] {
+    for id in [first, first + 1, first + 2, last] {
         ops.push(json!({"op": "format_text", "shape": format!("{id}/2"), "bold": true}));
     }
-    assert_eq!(ops.len(), edit::OPS_FROM_FILES_MAX);
+    assert!(ops.len() <= edit::OPS_FROM_FILES_MAX);
     let v = match planned {
         Some(p) => json!({"planned": p, "ops": ops}),
         None => Value::Array(ops),
@@ -719,10 +720,10 @@ fn the_most_operations_from_files_apply_to_a_long_deck_within_their_ceiling() {
         t
     };
     read(&h, json!({"path": PATH})).unwrap();
-    h.file("plan/all.json", &a_scripts_plan(None));
+    h.file("plan/all.json", &a_scripts_plan(None, 257..=318));
     let t = timed(
         "256 operations from a file, the file as last seen",
-        33.0,
+        25.0,
         json!({"path": PATH, "ops_file": "plan/all.json"}),
     );
     assert!(
@@ -734,11 +735,11 @@ fn the_most_operations_from_files_apply_to_a_long_deck_within_their_ceiling() {
     h.put(PATH, host_side(|| h.bytes(PATH)));
     h.file(
         "plan/again.json",
-        &a_scripts_plan(None).replace_text("Planned", "Again"),
+        &a_scripts_plan(None, 257..=318).replace_text("Planned", "Again"),
     );
     let t = timed(
         "256 operations from a file after someone else wrote",
-        33.0,
+        25.0,
         json!({"path": PATH, "ops_file": "plan/again.json"}),
     );
     assert!(t.contains("talk.pptx: 256 changes written."), "{t:.600}");
@@ -748,74 +749,115 @@ fn the_most_operations_from_files_apply_to_a_long_deck_within_their_ceiling() {
     let planned = sha_of(&h);
     h.file(
         "plan/stale.json",
-        &a_scripts_plan(Some(&planned)).replace_text("Planned", "Stale"),
+        &a_scripts_plan(Some(&planned), 257..=318).replace_text("Planned", "Stale"),
     );
     h.put(PATH, host_side(|| h.bytes(PATH)));
     read(&h, json!({"path": PATH})).unwrap();
     h.put(PATH, host_side(|| h.bytes(PATH)));
     let t = timed(
         "256 operations from a plan older than the look, after two writes",
-        33.0,
+        25.0,
         json!({"path": PATH, "ops_file": "plan/stale.json"}),
     );
     assert!(t.contains("talk.pptx: 256 changes written."), "{t:.600}");
 }
 
-/// The same plan on a deck at the look's bound (some 9,200 text boxes),
-/// where the snapshots a call holds are the largest: after someone else
-/// wrote, and from a plan older than the look (the version planned from in
-/// hand instead of the look). What it holds past a single edit is the
-/// slides it changes, as for 62 typed operations on 62 slides, measured
-/// beside it.
+/// A deck at the look's bound (some 9,200 text boxes), where a call's
+/// snapshots are the largest and the change budget the smallest
+/// (`edit_tool::change_budget`): a call just under the budget lands under
+/// its ceiling, typed and from a file, also from a plan older than the
+/// look; one that changes every slide is refused in words, typed and from
+/// a file, before it holds more.
 #[test]
-fn the_most_operations_from_files_apply_to_a_deck_at_the_bound_within_their_ceiling() {
+fn the_change_budget_holds_a_call_on_a_deck_at_the_bound() {
     let bytes = at_the_bound();
-    let timed = |h: &DiskHost, what: &str, ceiling: f64, args: Value| -> String {
-        let at = std::time::Instant::now();
-        let t = under(what, ceiling, || edit(h, args));
-        if std::env::var_os("SHOW_PEAKS").is_some() {
-            println!("TIME {what}: {} ms", at.elapsed().as_millis());
-        }
-        t
+    let fresh = || {
+        let h = host(&bytes);
+        read(&h, json!({"path": PATH})).unwrap();
+        h.put(PATH, host_side(|| h.bytes(PATH)));
+        h
     };
-    let h = host(&bytes);
-    read(&h, json!({"path": PATH})).unwrap();
-    h.put(PATH, host_side(|| h.bytes(PATH)));
-    let typed: Vec<Value> = (257..=318u32)
-        .map(|id| json!({"op": "set_text", "shape": format!("{id}/2"), "text": format!("Typed {id}")}))
-        .collect();
-    let t = timed(
-        &h,
-        "62 typed operations on 62 slides after someone else wrote, a deck at the bound",
-        46.0,
-        json!({"path": PATH, "ops": typed}),
+    // The most slides from the first whose old and new bytes stay under
+    // 7.5 MiB: just under the budget, which is 8 MiB or more.
+    let sizes = slide_sizes(&bytes);
+    let mut sum = 0u64;
+    let fit = sizes
+        .iter()
+        .take_while(|(_, n)| {
+            sum += 2 * n + (4 << 10);
+            sum < 15 << 19
+        })
+        .count();
+    let last = sizes[fit - 1].0;
+    assert!(fit > 30 && last >= 288, "{fit} slides fit, to {last}");
+    let titles = |ids: std::ops::RangeInclusive<u32>| -> Vec<Value> {
+        ids.map(|id| json!({"op": "set_text", "shape": format!("{id}/2"), "text": format!("Typed {id}")}))
+            .collect()
+    };
+    let h = fresh();
+    let t = under(
+        "typed operations just under the budget after someone else wrote, a deck at the bound",
+        43.0,
+        || edit(&h, json!({"path": PATH, "ops": titles(257..=last)})),
     );
-    assert!(t.contains("talk.pptx: 62 changes written."), "{t:.600}");
-    let h = host(&bytes);
-    read(&h, json!({"path": PATH})).unwrap();
-    h.put(PATH, host_side(|| h.bytes(PATH)));
-    h.file("plan/all.json", &a_scripts_plan(None));
-    let t = timed(
-        &h,
-        "256 operations from a file after someone else wrote, a deck at the bound",
-        46.0,
-        json!({"path": PATH, "ops_file": "plan/all.json"}),
+    assert!(
+        t.contains(&format!("talk.pptx: {fit} changes written.")),
+        "{t:.600}"
     );
-    assert!(t.contains("talk.pptx: 256 changes written."), "{t:.600}");
+    let h = fresh();
+    let t = under(
+        "62 typed operations on 62 slides, over the budget, a deck at the bound",
+        34.0,
+        || edit(&h, json!({"path": PATH, "ops": titles(257..=318)})),
+    );
+    let said = |t: &str| {
+        t.starts_with("Nothing was written. ")
+            && t.contains("with it these changes rewrite ")
+            && t.contains(" of the deck, more than one call may change (")
+            && t.contains("): send them in two or more calls (the ")
+            && t.ends_with(" before it fit in one)")
+    };
+    assert!(said(&t), "{t}");
+    let h = fresh();
+    h.file("plan/half.json", &a_scripts_plan(None, 257..=last));
+    let t = under(
+        "operations from a file just under the budget after someone else wrote, a deck at the bound",
+        43.0,
+        || edit(&h, json!({"path": PATH, "ops_file": "plan/half.json"})),
+    );
+    assert!(
+        t.contains(&format!("talk.pptx: {} changes written.", 4 * fit + 8)),
+        "{t:.600}"
+    );
+    let h = fresh();
+    h.file("plan/all.json", &a_scripts_plan(None, 257..=318));
+    let t = under(
+        "256 operations from a file, over the budget, a deck at the bound",
+        34.0,
+        || edit(&h, json!({"path": PATH, "ops_file": "plan/all.json"})),
+    );
+    assert!(said(&t) && t.contains("plan/all.json operation "), "{t}");
+    // From a plan older than the look, after two writes: the version
+    // planned from in hand instead of the look.
     let h = host(&bytes);
     read(&h, json!({"path": PATH})).unwrap();
     let planned = sha_of(&h);
-    h.file("plan/stale.json", &a_scripts_plan(Some(&planned)));
+    h.file(
+        "plan/stale.json",
+        &a_scripts_plan(Some(&planned), 257..=last),
+    );
     h.put(PATH, host_side(|| h.bytes(PATH)));
     read(&h, json!({"path": PATH})).unwrap();
     h.put(PATH, host_side(|| h.bytes(PATH)));
-    let t = timed(
-        &h,
-        "256 operations from a plan older than the look, after two writes, a deck at the bound",
-        46.0,
-        json!({"path": PATH, "ops_file": "plan/stale.json"}),
+    let t = under(
+        "operations from a plan older than the look, just under the budget, after two writes, a deck at the bound",
+        43.0,
+        || edit(&h, json!({"path": PATH, "ops_file": "plan/stale.json"})),
     );
-    assert!(t.contains("talk.pptx: 256 changes written."), "{t:.600}");
+    assert!(
+        t.contains(&format!("talk.pptx: {} changes written.", 4 * fit + 8)),
+        "{t:.600}"
+    );
 }
 
 trait ReplaceText {
@@ -826,6 +868,110 @@ impl ReplaceText for Vec<u8> {
     fn replace_text(&self, from: &str, to: &str) -> Vec<u8> {
         String::from_utf8_lossy(self).replace(from, to).into_bytes()
     }
+}
+
+/// By hand: what one call that changes a slide's title on many slides
+/// holds, by the bytes of the slides it changes (old and new), as last
+/// seen and after someone else wrote, on decks on disk and the made ones
+/// (`MEASURE_DECKS=a.pptx,b.pptx cargo test measure_changed -- --ignored
+/// --nocapture`; `made` for `largedeck`'s decks).
+#[test]
+#[ignore]
+fn measure_changed() {
+    let Ok(list) = std::env::var("MEASURE_DECKS") else {
+        return;
+    };
+    for f in list.split(',') {
+        let bytes = match f {
+            "drawn" => largedeck::deck(DRAWN).clone(),
+            "bound" => at_the_bound(),
+            _ => std::fs::read(f).unwrap(),
+        };
+        let weight = host_side(|| crate::snapshot::weight_of(&bytes));
+        let sizes: Vec<(u32, u64)> = host_side(|| slide_sizes(&bytes));
+        println!(
+            "{f}: {} slides, {:.1} MiB of slide XML, snapshot {:.0} % of the bound",
+            sizes.len(),
+            sizes.iter().map(|s| s.1).sum::<u64>() as f64 / 1048576.0,
+            weight as f64 * 100.0 / crate::snapshot::BYTES_MAX as f64
+        );
+        let h = host(&bytes);
+        for n in [1usize, 16, 32, 64, 128, 256] {
+            let n = n.min(sizes.len());
+            let changed: u64 = sizes[..n].iter().map(|s| 2 * s.1).sum();
+            for (case, other) in [("as last seen", false), ("after someone else wrote", true)] {
+                read(&h, json!({"path": PATH})).unwrap();
+                if other {
+                    h.put(PATH, host_side(|| h.bytes(PATH)));
+                }
+                let ops: Vec<Value> = sizes[..n]
+                    .iter()
+                    .map(|(id, _)| json!({"op": "set_text", "shape": format!("{id}/2"), "text": format!("T {n} {case}")}))
+                    .collect();
+                h.file("plan/m.json", Value::Array(ops).to_string().as_bytes());
+                let (t, p) = peak(|| edit(&h, json!({"path": PATH, "ops_file": "plan/m.json"})));
+                println!(
+                    "  MEASURE {n} slides, {:.1} MiB changed, {case}: {} ({:.60})",
+                    changed as f64 / 1048576.0,
+                    mib(p),
+                    t.lines().nth(1).unwrap_or("")
+                );
+                if n == sizes.len() && other {
+                    break;
+                }
+            }
+            if n == sizes.len() {
+                break;
+            }
+        }
+    }
+}
+
+/// Each slide's id and the bytes of its XML, in the deck's order.
+fn slide_sizes(bytes: &[u8]) -> Vec<(u32, u64)> {
+    let src = bytes.to_vec();
+    let z = crate::zip::Zip::open(&src).unwrap();
+    let text = |n: &str| String::from_utf8(z.read(&src, n).unwrap()).unwrap();
+    let pres = text("ppt/presentation.xml");
+    let rels = text("ppt/_rels/presentation.xml.rels");
+    let mut out = Vec::new();
+    for m in pres.split("<p:sldId ").skip(1) {
+        let id: u32 = m
+            .split("id=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let rid = m
+            .split("r:id=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+        let target = rels
+            .split("<Relationship ")
+            .find(|r| r.contains(&format!("Id=\"{rid}\"")))
+            .and_then(|r| r.split("Target=\"").nth(1))
+            .and_then(|t| t.split('"').next())
+            .unwrap()
+            .trim_start_matches('/')
+            .trim_start_matches("ppt/")
+            .to_string();
+        let part = format!("ppt/{target}");
+        let size = z
+            .entries
+            .iter()
+            .find(|e| e.name == part)
+            .map(|e| e.size)
+            .unwrap_or(0);
+        out.push((id, size));
+    }
+    out
 }
 
 /// By hand: what the look's record of decks on disk takes, by form and by

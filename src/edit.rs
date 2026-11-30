@@ -145,6 +145,9 @@ pub struct Pkg<'h> {
     removed: BTreeSet<String>,
     /// Counts changes: a model built at one count is stale at another.
     pub gen: u64,
+    /// Bytes the edit's changes hold in memory: each changed part's old
+    /// and new bytes, and each part added in memory (`changed_bytes`).
+    held: u64,
 }
 
 /// Clean parts read, with when each was last asked for.
@@ -160,6 +163,19 @@ impl std::fmt::Debug for Src<'_> {
         } else {
             "Src(none)"
         })
+    }
+}
+
+/// Bytes as MiB, one decimal.
+pub fn mib(n: u64) -> String {
+    format!("{:.1} MiB", n as f64 / f64::from(1u32 << 20))
+}
+
+/// The bytes a part's new content holds in memory (a streamed file none).
+fn mem_len(b: &Bytes) -> u64 {
+    match b {
+        Bytes::Mem(v) => v.len() as u64,
+        _ => 0,
     }
 }
 
@@ -319,6 +335,7 @@ impl<'h> Pkg<'h> {
     pub fn set(&mut self, name: &str, bytes: Vec<u8>) -> Result<(), String> {
         self.gen += 1;
         if let Some(a) = self.added.get_mut(name) {
+            self.held = self.held.saturating_sub(mem_len(a)) + bytes.len() as u64;
             *a = Bytes::Mem(bytes);
             return Ok(());
         }
@@ -335,6 +352,14 @@ impl<'h> Pkg<'h> {
         let Some(old) = old else {
             return Err(format!("{} was not loaded", q(name)));
         };
+        // Changed before: its earlier new bytes give way to these; first
+        // changed now: its old bytes are held too, for the undo.
+        if self.before.contains_key(name) {
+            self.held = self.held.saturating_sub(old.len() as u64);
+        } else {
+            self.held += old.len() as u64;
+        }
+        self.held += bytes.len() as u64;
         self.parts.insert(name.to_string(), Rc::from(bytes));
         self.before.entry(name.to_string()).or_insert(old);
         self.trim(CACHE_MAX);
@@ -345,14 +370,26 @@ impl<'h> Pkg<'h> {
     pub fn swap(&mut self, name: &str, with: Bytes) -> Result<(), String> {
         self.gen += 1;
         if let Some(a) = self.added.get_mut(name) {
+            self.held = self.held.saturating_sub(mem_len(a)) + mem_len(&with);
             *a = with;
             return Ok(());
         }
         if !self.has(name) {
             return Err(format!("{} is not in the deck", q(name)));
         }
-        self.swapped.insert(name.to_string(), with);
+        self.held += mem_len(&with);
+        if let Some(was) = self.swapped.insert(name.to_string(), with) {
+            self.held = self.held.saturating_sub(mem_len(&was));
+        }
         Ok(())
+    }
+
+    /// What the edit's changes hold in memory so far, in bytes: every
+    /// changed part's bytes as on disk and as they are now, and the parts
+    /// added in memory. It is what a call's memory grows with (`apply`
+    /// holds it to a budget).
+    pub fn changed_bytes(&self) -> u64 {
+        self.held
     }
 
     /// Add a part the package lacks. A name that was on disk (even removed
@@ -368,6 +405,7 @@ impl<'h> Pkg<'h> {
             ensure_rels_type(self, name)?;
         }
         self.gen += 1;
+        self.held += mem_len(&bytes);
         self.added.insert(name.to_string(), bytes);
         Ok(())
     }
@@ -381,9 +419,14 @@ impl<'h> Pkg<'h> {
             drop_override(self, name)?;
         }
         self.gen += 1;
-        if self.added.remove(name).is_none() {
-            self.removed.insert(name.to_string());
-            self.swapped.remove(name);
+        match self.added.remove(name) {
+            Some(b) => self.held = self.held.saturating_sub(mem_len(&b)),
+            None => {
+                self.removed.insert(name.to_string());
+                if let Some(b) = self.swapped.remove(name) {
+                    self.held = self.held.saturating_sub(mem_len(&b));
+                }
+            }
         }
         Ok(())
     }
@@ -470,6 +513,43 @@ impl<'h> Pkg<'h> {
             .map(|(n, b)| (n.clone(), b.clone()))
             .collect();
         c.removed = self.removed.iter().cloned().collect();
+        c
+    }
+
+    /// What the edit changes, moved out of the package: each changed part's
+    /// new bytes leave it as they go into the answer (`changes` copies
+    /// them, and for that moment holds them twice). What it changed from
+    /// stays (`before`, for the undo); nothing else may be asked of the
+    /// package's changed parts afterwards.
+    pub fn take_changes(&mut self) -> Changes {
+        let mut c = Changes::default();
+        let names: Vec<String> = self
+            .before
+            .keys()
+            .filter(|n| !self.removed.contains(*n))
+            .cloned()
+            .collect();
+        for name in names {
+            let same = match (self.parts.get(&name), self.before.get(&name)) {
+                (Some(new), Some(old)) => new == old,
+                _ => true,
+            };
+            if same {
+                continue;
+            }
+            // One part at a time: its Rc goes as its Vec is made.
+            if let Some(new) = self.parts.remove(&name) {
+                let v = new.to_vec();
+                drop(new);
+                c.replaced.push((name, Bytes::Mem(v)));
+            }
+        }
+        for (name, with) in std::mem::take(&mut self.swapped) {
+            c.replaced.push((name, with));
+        }
+        c.added = std::mem::take(&mut self.added).into_iter().collect();
+        c.removed = self.removed.iter().cloned().collect();
+        self.held = 0;
         c
     }
 
@@ -1634,6 +1714,9 @@ pub struct Cx<'a, 'h> {
     /// operation whose target changed between them is left out, as one
     /// whose target changed since the session's look is (`apply`).
     pub planned: Option<(&'a Snapshot, &'a Snapshot)>,
+    /// The bytes the call's changes may hold (`Pkg::changed_bytes`); past
+    /// them `apply` refuses the call in words. None: no limit (tests).
+    pub budget: Option<u64>,
     /// One slide's model, its id and the (`restores`, `pkg.gen`) it was
     /// built at.
     model: Option<((u64, u64), u32, Option<Slide>)>,
@@ -1658,6 +1741,7 @@ impl<'a, 'h> Cx<'a, 'h> {
             made: Vec::new(),
             late: None,
             planned: None,
+            budget: None,
             model: None,
             morph_seen: None,
             #[cfg(test)]
@@ -2592,6 +2676,9 @@ pub enum End {
 pub struct Applied {
     /// One per operation, in order: its name and its end.
     pub ends: Vec<(String, End)>,
+    /// The operation that ran in place of the one sent, by its index (an
+    /// append moved after the last paragraph now): what a queued edit keeps.
+    pub ran: Vec<(usize, Value)>,
 }
 
 impl Applied {
@@ -2758,6 +2845,21 @@ pub fn apply(
             Ok(done) => {
                 cx.made.push(done.made);
                 out.ends.push((name, End::Done(done)));
+                if let Some(v) = &now_op {
+                    out.ran.push((i, v.clone()));
+                }
+                // What a call holds grows with the parts it changes: past the
+                // budget it is refused before it holds more.
+                let held = cx.pkg.changed_bytes();
+                if let Some(max) = cx.budget.filter(|m| held > *m) {
+                    let name = &out.ends[i].0;
+                    return Err(format!(
+                        "operation {} ({name}): with it these changes rewrite {} of the deck, more than one call may change ({}): send them in two or more calls (the {i} before it fit in one)",
+                        i + 1,
+                        mib(held),
+                        mib(max)
+                    ));
+                }
             }
             Err(Fail::Gone(why)) if lenient => {
                 if let Some(keep) = keep {

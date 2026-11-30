@@ -1865,39 +1865,71 @@ fn prev_of(old: &Value, file: &str, sha: Option<&str>) -> Option<Value> {
     Some(json!({"ms": ms, "sha": old_sha?}))
 }
 
-/// The snapshot of `path` at the file whose sha256 is `sha`, when the
-/// plugin still keeps one: this session's look or the one before it, then
-/// any other session's. Each look names at most two versions, and looks
-/// are `LOOKS_KEPT` at most: the search reads only the snapshot it finds.
-pub fn at_sha(store: &dyn Store, session: Option<&str>, path: &str, sha: &str) -> Option<Snapshot> {
+/// Where the plugin keeps a snapshot of one version of a deck.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Kept {
+    pub file: String,
+    /// It is this session's look, or the look before it.
+    pub own: bool,
+    /// When it was taken (ms): the version was the file then.
+    pub at: u64,
+}
+
+/// The snapshots of `path` at the file whose sha256 is `sha` the plugin
+/// still names: this session's look or the one before it first, then any
+/// other session's. Each look names at most two versions, and looks are
+/// `LOOKS_KEPT` at most; nothing is read here.
+pub fn kept_at_sha(store: &dyn Store, session: Option<&str>, path: &str, sha: &str) -> Vec<Kept> {
+    let mut out = Vec::new();
     if !is_sha(sha) {
-        return None;
+        return out;
     }
     let looks = store.looks();
-    let m = looks.as_object()?;
+    let Some(m) = looks.as_object() else {
+        return out;
+    };
     let own = look_key(session, path);
     let of_deck = |k: &str| k == path || k.rsplit_once('\u{1f}').is_some_and(|(_, p)| p == path);
     let mut keys: Vec<&String> = m.keys().filter(|k| of_deck(k)).collect();
-    // This session's own look first.
     keys.sort_by_key(|k| **k != own);
+    let ms_of = |f: &str| -> u64 {
+        f.rsplit('/')
+            .next()
+            .and_then(|n| n.strip_suffix(".json"))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
     for k in keys {
         let v = &m[k.as_str()];
-        let mut files: Vec<String> = Vec::new();
+        let mine = **k == own;
         if v["sha"].as_str() == Some(sha) {
-            files.extend(v["file"].as_str().map(str::to_string));
+            if let Some(f) = v["file"].as_str() {
+                out.push(Kept {
+                    file: f.to_string(),
+                    own: mine,
+                    at: ms_of(f),
+                });
+            }
         }
         if v["prev"]["sha"].as_str() == Some(sha) {
             if let (Some(dir), Some(ms)) = (v["dir"].as_str(), v["prev"]["ms"].as_u64()) {
-                files.push(format!("{dir}/{ms}.json"));
-            }
-        }
-        for f in files {
-            if let Some(snap) = store.read(&f).and_then(|b| Snapshot::from_bytes(&b)) {
-                return Some(snap);
+                out.push(Kept {
+                    file: format!("{dir}/{ms}.json"),
+                    own: mine,
+                    at: ms,
+                });
             }
         }
     }
-    None
+    out
+}
+
+/// The snapshot of `path` at the file whose sha256 is `sha`, the first of
+/// `kept_at_sha` that reads.
+pub fn at_sha(store: &dyn Store, session: Option<&str>, path: &str, sha: &str) -> Option<Snapshot> {
+    kept_at_sha(store, session, path, sha)
+        .iter()
+        .find_map(|k| store.read(&k.file).and_then(|b| Snapshot::from_bytes(&b)))
 }
 
 /// Record `snap` as this session's look at `path` (with the file's sha256

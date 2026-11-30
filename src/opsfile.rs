@@ -272,7 +272,18 @@ pub fn read(h: &dyn Host, args: &Value) -> Result<Plan, String> {
             ))
         })?;
         let id = content_id(&text);
-        let (planned, ops) = parse(p, &text).map_err(nothing)?;
+        // One file under two spellings (plan/a.json and plan/A.json on a
+        // disk that ignores case), or a copy of it: applied once, or twice.
+        if let Some(f) = plan.files.iter().find(|f| f.id == id) {
+            return Err(nothing(format!(
+                "{} and {} hold the same operations: name the file once",
+                shown(&f.path),
+                shown(p)
+            )));
+        }
+        // A byte-order mark some editors write is no part of the JSON.
+        let (planned, ops) =
+            parse(p, text.strip_prefix('\u{feff}').unwrap_or(&text)).map_err(nothing)?;
         drop(text);
         if ops.is_empty() {
             return Err(nothing(format!(
@@ -382,33 +393,47 @@ impl Plan {
 }
 
 /// `@n` and `operation n` in `text` for n in `offset+1..=offset+len`, in the
-/// file's own numbers.
+/// file's own numbers: only where a word starts, and never inside quotes
+/// (an answer quotes deck text, as `timing::label` does, and "cooperation
+/// 12" or a title "@12" is no reference).
 fn back(text: &str, offset: usize, len: usize) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find(['@', 'o']) {
-        let (head, tail) = rest.split_at(i);
-        out.push_str(head);
-        let lead = if tail.starts_with('@') {
-            "@"
-        } else if tail.starts_with("operation ") {
-            "operation "
-        } else {
-            out.push_str(&tail[..1]);
-            rest = &tail[1..];
-            continue;
-        };
-        let after = &tail[lead.len()..];
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        match after[..digits].parse::<usize>() {
-            Ok(n) if n > offset && n <= offset + len => {
-                out.push_str(&format!("{lead}{}", n - offset));
+    let (mut quoted, mut escaped, mut prev) = (false, false, ' ');
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let c = rest.chars().next().unwrap_or(' ');
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
             }
-            _ => out.push_str(&tail[..lead.len() + digits]),
+        } else if c == '"' {
+            quoted = true;
+        } else if !prev.is_alphanumeric() {
+            let lead = ["@", "operation "]
+                .into_iter()
+                .find(|l| rest.starts_with(l));
+            if let Some(lead) = lead {
+                let after = &rest[lead.len()..];
+                let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+                if let Ok(n) = after[..digits].parse::<usize>() {
+                    if n > offset && n <= offset + len {
+                        out.push_str(&format!("{lead}{}", n - offset));
+                        i += lead.len() + digits;
+                        prev = '0';
+                        continue;
+                    }
+                }
+            }
         }
-        rest = &after[digits..];
+        out.push(c);
+        prev = c;
+        i += c.len_utf8();
     }
-    out.push_str(rest);
     out
 }
 
@@ -439,6 +464,9 @@ pub fn basis(
         let b = match &f.planned {
             Some(s) if s == sha_now => Basis::Now,
             Some(s) => Basis::Old(s.clone()),
+            // Not before (>=, not >): a file system that keeps mtimes to the
+            // second gives a plan written in the second the deck was read the
+            // deck's own time, and an honest plan would be refused.
             None if f.mtime >= deck_mtime => Basis::Now,
             None => {
                 return Err(format!(
@@ -480,6 +508,12 @@ fn deck_id(path: &str) -> String {
     format!("{:016x}", snapshot::hash(path))
 }
 
+/// A mark's key: the deck and the file's content, so that one plan applied
+/// to two decks is two marks.
+fn mark_key(path: &str, id: &str) -> String {
+    format!("{}:{id}", deck_id(path))
+}
+
 /// The end of a deck's sha256 an applied mark keeps (an Undo line names an
 /// edit by fewer of its digits).
 fn sha_end(sha: &str) -> String {
@@ -496,17 +530,16 @@ pub fn already(
     path: &str,
     ago: &dyn Fn(u64) -> String,
 ) -> Option<String> {
-    let d = deck_id(path);
     plan.files.iter().find_map(|f| {
-        let e = &applied[&f.id];
-        if e["d"].as_str() != Some(d.as_str()) {
-            return None;
-        }
+        let e = applied.get(mark_key(path, &f.id))?;
         let n = e["n"].as_u64().unwrap_or(0) as usize;
-        let what = if e["q"].is_u64() {
-            format!("{} queued", crate::queue::changes(n))
+        let done = if e["q"].is_u64() { "queued" } else { "written" };
+        // The count is the whole edit's: with other files beside it, this
+        // file did not make them alone.
+        let what = if e["k"].as_u64().unwrap_or(1) > 1 {
+            format!("as part of an edit of {} {done}", crate::queue::changes(n))
         } else {
-            format!("{} written", crate::queue::changes(n))
+            format!("{} {done}", crate::queue::changes(n))
         };
         Some(format!(
             "Nothing was written: {} was already applied to {path} {} ({what}). To apply the same changes again on purpose, send them in ops, or have the script write a new plan.",
@@ -530,20 +563,20 @@ pub fn marked(
 ) -> Value {
     let mut m: Map<String, Value> = applied.as_object().cloned().unwrap_or_default();
     for f in &plan.files {
-        let mut e = json!({"d": deck_id(path), "at": now, "n": n});
+        let mut e = json!({"d": deck_id(path), "at": now, "n": n, "k": plan.files.len()});
         if let Some(s) = after {
             e["e"] = json!(sha_end(s));
         }
         if let Some(q) = queued {
             e["q"] = json!(q);
         }
-        m.insert(f.id.clone(), e);
+        m.insert(mark_key(path, &f.id), e);
     }
     bounded(m)
 }
 
 fn bounded(mut m: Map<String, Value>) -> Value {
-    // Each entry is about 90 bytes: no other bound is needed.
+    // Each entry is about 120 bytes: no other bound is needed.
     while m.len() > APPLIED_MAX {
         let oldest = m
             .iter()
@@ -626,6 +659,11 @@ mod tests {
             plan.relabel("the call ran out of time"),
             "the call ran out of time"
         );
+        // Not inside quoted deck text, nor inside a word.
+        assert_eq!(
+            plan.relabel("operation 12 (set_text): its text changed (now \"@12 and operation 13\") with cooperation 12"),
+            "plan/b.json operation 2 (set_text): its text changed (now \"@12 and operation 13\") with cooperation 12"
+        );
         assert_eq!(plan.num(12), "plan/b.json 3");
         assert_eq!(
             plan.head(),
@@ -656,10 +694,13 @@ mod tests {
         }
         let o = m.as_object().unwrap();
         assert_eq!(o.len(), APPLIED_MAX);
-        assert!(!o.contains_key(&file(0).id) && o.contains_key(&file(APPLIED_MAX + 8).id));
+        assert!(
+            !o.contains_key(&mark_key(&long, &file(0).id))
+                && o.contains_key(&mark_key(&long, &file(APPLIED_MAX + 8).id))
+        );
         // A deck's path is kept as a hash: an entry stays small whatever the path.
         assert!(
-            m.to_string().len() <= APPLIED_MAX * 110,
+            m.to_string().len() <= APPLIED_MAX * 130,
             "{}",
             m.to_string().len()
         );
@@ -680,5 +721,61 @@ mod tests {
             &ago
         )
         .is_none());
+    }
+
+    /// One plan applied to two decks is two marks: applied to a, then b, it
+    /// is still refused on a; and a mark of a call of several files says the
+    /// count is the whole edit's.
+    #[test]
+    fn a_plan_applied_to_two_decks_stays_marked_on_each() {
+        let f = |id: &str, p: &str| File {
+            path: p.into(),
+            id: id.into(),
+            planned: None,
+            mtime: 0,
+            offset: 0,
+            len: 1,
+        };
+        let one = Plan {
+            files: vec![f("aa10", "plan/a.json")],
+            ops: vec![],
+            id: String::new(),
+        };
+        let ago = |_| "just now".to_string();
+        let m = marked(
+            &json!({}),
+            &one,
+            "a.pptx",
+            2,
+            Some(&"1".repeat(64)),
+            None,
+            1,
+        );
+        let m = marked(&m, &one, "b.pptx", 2, Some(&"2".repeat(64)), None, 2);
+        assert!(already(&m, &one, "a.pptx", &ago).is_some());
+        assert!(already(&m, &one, "b.pptx", &ago).is_some());
+        // Undone on b: still applied to a.
+        let m = unmarked(&m, "b.pptx", Some(&"2".repeat(64)), None);
+        assert!(already(&m, &one, "a.pptx", &ago).is_some());
+        assert!(already(&m, &one, "b.pptx", &ago).is_none());
+        let two = Plan {
+            files: vec![f("aa10", "plan/a.json"), f("bb10", "plan/b.json")],
+            ops: vec![],
+            id: String::new(),
+        };
+        let m = marked(
+            &json!({}),
+            &two,
+            "c.pptx",
+            7,
+            Some(&"3".repeat(64)),
+            None,
+            3,
+        );
+        let t = already(&m, &one, "c.pptx", &ago).unwrap();
+        assert!(
+            t.contains("(as part of an edit of 7 changes written)"),
+            "{t}"
+        );
     }
 }
