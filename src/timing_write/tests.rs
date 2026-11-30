@@ -1977,3 +1977,58 @@ fn a_timeline_refusal_gives_its_example_as_a_timeline_line() {
         }
     }
 }
+
+/// A with: or after: effect on a line of its own (as an agent wrote it,
+/// bare and after its click's number) is answered with where it goes: the
+/// line of its click, after " ; ", given whole; that line is written.
+#[test]
+fn a_lone_with_line_is_answered_with_the_line_of_its_click() {
+    let s = slide("paragraphs", 4);
+    // (refused text, the line the answer ends with, the text with it in place)
+    for (text, offered, fixed) in [
+        (
+            "1 click: fade-in #2 0.5s\nwith: fade-in #3 0.5s",
+            "1 click: fade-in #2 0.5s ; with: fade-in #3 0.5s",
+            "",
+        ),
+        (
+            "1 click: fade-in #2 0.5s\n1 with: fade-in #3 0.5s",
+            "1 click: fade-in #2 0.5s ; with: fade-in #3 0.5s",
+            "",
+        ),
+        (
+            "1 click: fade-in #2\n2 click: appear #2\nafter +0.5s: fade-in #3",
+            "2 click: appear #2 ; after +0.5s: fade-in #3",
+            "1 click: fade-in #2\n2 click: appear #2 ; after +0.5s: fade-in #3",
+        ),
+        (
+            "on-load: fade-in #2\nwith: fade-in #3",
+            "on-load: fade-in #2 ; with: fade-in #3",
+            "",
+        ),
+        ("with: fade-in #3 0.5s", "on-load: fade-in #3 0.5s", ""),
+        (
+            "after +0.5s: fade-in #3",
+            "on-load after +0.5s: fade-in #3",
+            "",
+        ),
+        ("with +0.5s: fade-in #3", "on-load +0.5s: fade-in #3", ""),
+        // The effect itself can't be read: that is said, and the form's
+        // example continues the click's line.
+        (
+            "1 click: fade-in #2\nwith: transparency 30% #3",
+            "1 click: fade-in #2 ; with: transparency #3",
+            "",
+        ),
+    ] {
+        let m = bad(set_timeline(&s.xml, &s.shapes, text, None));
+        assert!(m.contains("continues the line of the click"), "{text}: {m}");
+        assert!(
+            m.trim_end_matches('.').ends_with(&format!("\"{offered}\"")),
+            "{text}: {m}"
+        );
+        let fixed = if fixed.is_empty() { offered } else { fixed };
+        set_timeline(&s.xml, &s.shapes, fixed, None)
+            .unwrap_or_else(|e| panic!("{text}: offered {fixed:?}, refused: {e:?}"));
+    }
+}

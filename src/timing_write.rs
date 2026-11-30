@@ -639,15 +639,53 @@ fn refused(
     timeline: bool,
 ) -> Fail {
     // `line N: …` names the line the reason is about.
-    let line = m
+    let n = m
         .strip_prefix("line ")
         .and_then(|r| r.split_once(':'))
         .and_then(|(n, _)| n.parse::<usize>().ok())
-        .and_then(|n| text.lines().nth(n.checked_sub(1)?))
-        .unwrap_or(text);
+        .filter(|n| *n >= 1);
+    let line = n.and_then(|n| text.lines().nth(n - 1)).unwrap_or(text);
     let id = example_id(first_id(line), shapes, xml);
-    let lead = timeline.then(|| line_lead(line));
+    let lead = timeline.then(|| {
+        n.and_then(|n| lone_lead(text, n, line))
+            .unwrap_or_else(|| line_lead(line))
+    });
     Fail::Bad(forms::ended(&m, &forms::tail(within, id, lead.as_deref())))
+}
+
+/// A `with:` or `after:` line of its own (line `n`, bare or after a step
+/// number): its effect goes after ` ; ` on the last step line before it,
+/// so an example continues that line; with none, it opens the on-load step.
+fn lone_lead(text: &str, n: usize, line: &str) -> Option<String> {
+    let digits = |v: &str| !v.is_empty() && v.len() <= 4 && v.bytes().all(|b| b.is_ascii_digit());
+    let line = line.trim();
+    let body = match line.split_once(char::is_whitespace) {
+        Some((f, r)) if digits(f) => r.trim_start(),
+        _ => line,
+    };
+    let word = body.split([' ', ':']).next().unwrap_or("");
+    if !matches!(word, "with" | "after") {
+        return None;
+    }
+    let head = &body[..body.find(':')? + 1];
+    let step = text
+        .lines()
+        .take(n - 1)
+        .map(str::trim)
+        .filter(|l| {
+            let mut w = l.split_whitespace();
+            let first = w.next().unwrap_or("");
+            first.starts_with("on-load")
+                || (digits(first) && w.next().is_some_and(|c| c.starts_with("click")))
+        })
+        .last();
+    Some(match step {
+        Some(s) => format!("{s} ; {head} "),
+        None => match head.strip_prefix("with") {
+            Some(r) => format!("on-load{r} "),
+            None => format!("on-load {head} "),
+        },
+    })
 }
 
 /// What starts a timeline step's line: `on-load: ` or `2 click: `.

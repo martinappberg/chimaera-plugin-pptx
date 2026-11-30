@@ -34,6 +34,7 @@ A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+C = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
 
 
 def curated_layouts():
@@ -100,6 +101,42 @@ class Shape:
         return canon(self.el)
 
 
+def _number(v: str):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def chart_contents(deck, parts):
+    """What a slide's charts show: their words (titles, category and series names) and, where a chart's data labels
+    show values, the numbers on its bars or points."""
+    words, values = [], []
+    for part in parts:
+        try:
+            root = ET.fromstring(deck.z.read(part))
+        except (KeyError, ET.ParseError):
+            continue
+        words += [t.text or "" for t in root.iter(f"{A}t")]
+        for cache in (*root.iter(f"{C}strCache"), *root.iter(f"{C}strLit")):
+            words += [v.text or "" for v in cache.iter(f"{C}v")]
+        # c:showVal's val is true when left out.
+        if any(e.get("val", "true") in ("1", "true") for e in root.iter(f"{C}showVal")):
+            for cache in (*root.iter(f"{C}numCache"), *root.iter(f"{C}numLit")):
+                values += [n for n in (_number(v.text) for v in cache.iter(f"{C}v")) if n is not None]
+    return words, values
+
+
+def shown_in_chart(slide, fact: str) -> bool:
+    """A fact a slide's chart carries: in its words, or its number (a label has no unit: "31 days" is 31) among
+    the values its data labels show."""
+    if any(fact.lower() in w.lower() for w in slide.chart_words):
+        return True
+    m = re.match(r"\d+(?:\.\d+)?", fact)
+    n = float(m.group()) if m else None
+    return n is not None and any(abs(v - n) < 1e-6 for v in slide.chart_values)
+
+
 class Slide:
     def __init__(self, deck, sid, part):
         self.id, self.part = sid, part
@@ -112,6 +149,7 @@ class Slide:
         self.rels = rels
         self.layout = next((deck.layout_name(t) for typ, t in rels.values() if typ.endswith("/slideLayout")), "")
         self.charts = [t for typ, t in rels.values() if typ.endswith("/chart")]
+        self.chart_words, self.chart_values = chart_contents(deck, self.charts)
         self.images = [t for typ, t in rels.values() if typ.endswith("/image")]
 
     def shape(self, sid):
@@ -2153,38 +2191,73 @@ PARTS_V = (("methods", ("16 h", "96 plants", "daily")),
            ("outlook", ("ramp", "2027", "barley")))
 
 
+def _stamp(e) -> int | None:
+    """A transcript line's timestamp in ms, or None when it has none."""
+    m = re.match(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d+))?", e.get("timestamp") or "")
+    if not m:
+        return None
+    import calendar
+    return calendar.timegm(tuple(int(x) for x in m.groups()[:6]) + (0, 0, 0)) * 1000 + int((m.group(7) or "0")[:3].ljust(3, "0"))
+
+
 def subagent_calls(d: Path):
     """What each subagent of a Claude session called, from the transcripts run.mjs keeps beside the session's
-    (`subagents/agent-*.jsonl`): per subagent, its tool calls in order as {tool, args, text, at (ms), out}."""
+    (`subagents/agent-*.jsonl`): per subagent, its tool calls in order as {tool, args, text, at, done (ms or None), out}.
+    A transcript can write a tool call twice, the second time without a timestamp: one call per id. A line without a
+    timestamp takes the last one before it."""
     out = {}
     for f in sorted((d / "subagents").glob("agent-*.jsonl")) if (d / "subagents").is_dir() else []:
-        calls, by_id = [], {}
+        calls, by_id, last = [], {}, None
         for line in f.read_text(errors="replace").splitlines():
             try:
                 e = json.loads(line)
             except ValueError:
                 continue
+            own = _stamp(e)
+            last = own if own is not None else last
             content = (e.get("message") or {}).get("content")
             if not isinstance(content, list):
                 continue
-            at = 0
-            m = re.match(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d+))?", e.get("timestamp") or "")
-            if m:
-                import calendar
-                at = calendar.timegm(tuple(int(x) for x in m.groups()[:6]) + (0, 0, 0)) * 1000 + int((m.group(7) or "0")[:3].ljust(3, "0"))
             for b in content:
                 if b.get("type") == "tool_use":
+                    if b.get("id") in by_id:
+                        c = by_id[b["id"]]
+                        if c["at"] is None:
+                            c["at"] = last
+                        continue
                     name = b.get("name", "")
                     c = {"tool": name.replace("mcp__chimaera__", ""), "args": json.dumps(b.get("input") or {}),
-                         "text": (b.get("input") or {}).get("command", "") if name == "Bash" else "", "at": at, "out": ""}
+                         "text": (b.get("input") or {}).get("command", "") if name == "Bash" else "", "at": last,
+                         "done": None, "out": ""}
                     calls.append(c)
-                    by_id[b.get("id")] = c
+                    if b.get("id"):
+                        by_id[b["id"]] = c
                 elif b.get("type") == "tool_result" and b.get("tool_use_id") in by_id:
+                    c = by_id[b["tool_use_id"]]
+                    c["done"] = c["done"] if c["done"] is not None else last
                     r = b.get("content")
-                    by_id[b["tool_use_id"]]["out"] = r if isinstance(r, str) else " ".join(
-                        x.get("text", "") for x in (r or []) if isinstance(x, dict))
+                    c["out"] = c["out"] or (r if isinstance(r, str) else " ".join(
+                        x.get("text", "") for x in (r or []) if isinstance(x, dict)))
         out[f.stem] = calls
     return out
+
+
+def deck_spans(subs):
+    """Each subagent's work on the deck, from its first deck tool call to the answer of its last (ms), and the
+    subagents whose calls carry no time."""
+    deck_tools = ("deck_read", "deck_edit", "render_slides", "check_deck")
+    spans, unread = [], []
+    for a, calls in subs.items():
+        mine = [c for c in calls if c["tool"] in deck_tools]
+        if not mine:
+            continue
+        starts = [c["at"] for c in mine if c["at"] is not None]
+        ends = [x for c in mine for x in (c["at"], c["done"]) if x is not None]
+        if not starts:
+            unread.append(a)
+            continue
+        spans.append((min(starts), max(ends)))
+    return sorted(spans), unread
 
 
 def task_v(r: Run):
@@ -2198,11 +2271,14 @@ def task_v(r: Run):
     checks = [("ten slides", len(a.slides) == 10, str(len(a.slides)))]
     where = {}
     for part, facts in PARTS_V:
-        at = {f: [i + 1 for i, t in enumerate(texts) if f.lower() in t] for f in facts}
+        # A number may be carried by a native chart's data labels instead of the slide's text.
+        at = {f: [i + 1 for i, t in enumerate(texts) if f.lower() in t or shown_in_chart(a.slides[i], f)] for f in facts}
+        charted = [f for f in facts if f.lower() not in " ".join(texts) and at[f]]
         missing = [f for f, pos in at.items() if not pos]
         where[part] = sorted({p for pos in at.values() for p in pos})
         checks.append((f"the three facts of {part}.md are on the slides", not missing,
-                       "missing: " + ", ".join(missing) if missing else f"on slides {where[part]}"))
+                       "missing: " + ", ".join(missing) if missing else
+                       f"on slides {where[part]}" + (f" ({', '.join(charted)} in a chart)" if charted else "")))
     # A part written twice (two agents on the same slides, or a write that landed twice) shows as a slide that is
     # there twice, or as a paragraph twice on one slide.
     same = [i + 1 for i, t in enumerate(texts) if t.strip() and t in texts[:i]]
@@ -2236,12 +2312,20 @@ def task_v(r: Run):
                    len(writers) >= 3 and not scripts,
                    f"{len(writers)} of {len(subs)} subagents wrote with deck_edit ({', '.join(str(len(w)) for w in wrote.values())} written calls)"
                    + (f"; scripts: {scripts[:3]}" if scripts else "")))
-    # A subagent's work on the deck: from its first call of a deck tool to its last.
-    deck_tools = ("deck_read", "deck_edit", "render_slides", "check_deck")
-    spans = sorted((c[0]["at"], c[-1]["at"]) for c in ([x for x in calls if x["tool"] in deck_tools] for calls in subs.values()) if c)
-    overlap = any(b0 <= a1 for (a0, a1), (b0, b1) in zip(spans, spans[1:]))
-    checks.append(("seen: the subagents worked on the deck at the same time", overlap,
-                   "; ".join(f"{(a - spans[0][0]) / 1000:.0f}-{(b - spans[0][0]) / 1000:.0f} s" for a, b in spans)))
+    # Two subagents overlap when one starts on the deck before an earlier one's last deck call is answered.
+    spans, unread = deck_spans(subs)
+    shown = "; ".join(f"{(a - spans[0][0]) / 1000:.0f}-{(b - spans[0][0]) / 1000:.0f} s" for a, b in spans)
+    if unread or len(spans) < 2:
+        checks.append(("seen: the subagents worked on the deck at the same time", None,
+                       f"not provable: {len(unread)} subagents' deck calls carry no time" + (f" ({shown})" if shown else "")
+                       if unread else "not provable: fewer than two subagents called a deck tool"))
+    else:
+        end = spans[0][1]
+        overlap = False
+        for a0, a1 in spans[1:]:
+            overlap = overlap or a0 <= end
+            end = max(end, a1)
+        checks.append(("seen: the subagents worked on the deck at the same time", overlap, shown))
     edits = [c for calls in subs.values() for c in calls if c["tool"] == "deck_edit"]
     refused = [c for c in edits if "keeps changing" in c["out"]]
     limited = [c for c in edits if "too many package writes" in c["out"]]
@@ -2555,8 +2639,9 @@ def _timing(clicks):
             f"<p:childTnLst>{pars}</p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>")
 
 
-def _deck(slides, media=None):
-    """A tiny .pptx: slides = [(slide id, [shape xml], timing xml, {rId: media name})]."""
+def _deck(slides, media=None, charts=None):
+    """A tiny .pptx: slides = [(slide id, [shape xml], timing xml, {rId: media name})]; charts = {slide index: chart
+    part xml}, one chart per slide."""
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w") as z:
         ids = "".join(f'<p:sldId id="{sid}" r:id="rId{n + 1}"/>' for n, (sid, *_r) in enumerate(slides))
@@ -2567,6 +2652,9 @@ def _deck(slides, media=None):
         for n, (sid, shapes, timing, imgs) in enumerate(slides):
             z.writestr(f"ppt/slides/slide{n + 1}.xml", f'<p:sld {_PNS}><p:cSld><p:spTree>{"".join(shapes)}</p:spTree></p:cSld>{timing}</p:sld>')
             rl = "".join(f'<Relationship Id="{k}" Type="{_RT}/image" Target="../media/{v}"/>' for k, v in (imgs or {}).items())
+            if n in (charts or {}):
+                rl += f'<Relationship Id="rIdC" Type="{_RT}/chart" Target="../charts/chart{n + 1}.xml"/>'
+                z.writestr(f"ppt/charts/chart{n + 1}.xml", charts[n])
             z.writestr(f"ppt/slides/_rels/slide{n + 1}.xml.rels", f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rl}</Relationships>')
         for k, v in (media or {}).items():
             z.writestr(f"ppt/media/{k}", v)
@@ -3176,6 +3264,54 @@ def selftest():
         expect(f"24 w {name}: verdict", verdict(cs), verdict_want)
         spent = next(det for n, _, det in cs if n.startswith("seen: characters"))
         expect(f"24 w {name}: characters counted", spent.startswith("0 ") == (via == "script"), True)
+
+    # 25. Task v: a number carried by a chart's data labels is on the slide (a label has no unit); the subagents'
+    # spans read through tool calls written twice, the second time without a timestamp.
+    def chart(values, cats=("Col-0", "flc-3"), show="1"):
+        pts = lambda vs, tag: "".join(f'<c:pt idx="{i}"><c:v>{v}</c:v></c:pt>' for i, v in enumerate(vs))
+        return ('<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:barChart>'
+                f'<c:ser><c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>Days to flower</c:v></c:pt></c:strCache></c:strRef></c:tx>'
+                f'<c:dLbls><c:showVal val="{show}"/></c:dLbls>'
+                f'<c:cat><c:strRef><c:strCache>{pts(cats, "s")}</c:strCache></c:strRef></c:cat>'
+                f'<c:val><c:numRef><c:numCache>{pts(values, "n")}</c:numCache></c:numRef></c:val></c:ser>'
+                '</c:barChart></c:plotArea></c:chart></c:chartSpace>')
+    texts_v = [["Methods", "16 h days"], ["Methods", "96 plants"], ["Methods", "scored daily"],
+               ["Results", "flowered at 44.5 days"], ["Results", "flowering time"], ["Results", "leaf number"],
+               ["Outlook", "a ramp"], ["Outlook", "in 2027"], ["Outlook", "barley"], ["Thanks", ""]]
+    slides_v = [(256 + i, [_sp(2, "Title", [t[0]], ph="title"), _sp(3, "Body", [t[1]])], "", None) for i, t in enumerate(texts_v)]
+    for name, charts, want in (("labelled charts", {4: chart([33.5, 31]), 5: chart([12.1, 16.4])}, True),
+                               ("charts without labels", {4: chart([33.5, 31], show="0"), 5: chart([12.1, 16.4], show="0")}, False),
+                               ("no charts", {}, False)):
+        d = _claude_run(root, "v", [], after={"talk.pptx": _deck(slides_v, charts=charts)})
+        expect(f"25 v {name}: results' facts found", check(task_v(Run(d)), "the three facts of results.md"), want)
+    expect("25 v a unit in a chart's words counts", shown_in_chart(Deck(_deck(slides_v, charts={4: chart([1], cats=("31 days", "x"), show="0")})).slides[4], "31 days"), True)
+
+    def sub(calls, stamped=True):
+        lines = []
+        for n, (tool, t) in enumerate(calls):
+            ts = {"timestamp": f"2026-11-30T06:14:{t:02d}.000Z"} if stamped else {}
+            lines.append({**ts, "message": {"content": [{"type": "tool_use", "id": f"u{n}", "name": f"mcp__chimaera__{tool}", "input": {}}]}})
+            lines.append({**ts, "message": {"content": [{"type": "tool_result", "tool_use_id": f"u{n}", "content": "ok"}]}})
+        # The transcript writes its tool calls once more, with no timestamp.
+        lines += [{"message": {"content": [{"type": "tool_use", "id": f"u{n}", "name": f"mcp__chimaera__{tool}", "input": {}}]}}
+                  for n, (tool, _) in enumerate(calls)]
+        return "\n".join(json.dumps(x) for x in lines)
+
+    SAME = "seen: the subagents worked on the deck at the same time"
+    for name, subs, want, shown in (
+            ("overlapping", [[("deck_read", 0), ("deck_edit", 6)], [("deck_edit", 5), ("render_slides", 10)], [("deck_edit", 7), ("render_slides", 12)]], True, "0-6 s; 5-10 s; 7-12 s"),
+            ("one after another", [[("deck_edit", 0), ("render_slides", 3)], [("deck_edit", 5), ("render_slides", 8)]], False, "0-3 s; 5-8 s"),
+            ("no times", None, None, None)):
+        files = ({f"subagents/agent-{i}.jsonl": sub(c) for i, c in enumerate(subs)} if subs else
+                 {f"subagents/agent-{i}.jsonl": sub([("deck_edit", 0)], stamped=False) for i in range(2)})
+        d = _claude_run(root, "v", [], after={"talk.pptx": _deck(slides_v)}, files=files)
+        hit = next(c for c in task_v(Run(d)) if c[0] == SAME)
+        expect(f"25 v {name}: same time", hit[1], want)
+        if shown:
+            expect(f"25 v {name}: spans", hit[2], shown)
+        else:
+            expect(f"25 v {name}: says not provable", hit[2].startswith("not provable"), True)
 
     import shutil
     shutil.rmtree(root, ignore_errors=True)

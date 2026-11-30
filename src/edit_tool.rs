@@ -4797,6 +4797,20 @@ mod tests {
             .find(|s| s.text() == "First\nSecond\nThird")
             .unwrap()
             .id;
+        // A with: effect on a line of its own is refused with its click's
+        // line, the effect after " ; ".
+        let lone = format!("1 click: fade-in #{body} ¶1\nwith: fade-in #{body} ¶2");
+        let m = err(real(
+            &f,
+            &json!({"path": PATH, "ops": [{"op": "set_timeline", "slide": 257, "timeline": lone}]}),
+        ));
+        assert!(
+            m.starts_with("Nothing was written. operation 1 (set_timeline): line 2: ")
+                && m.contains(&format!(
+                    "line 1 as \"1 click: fade-in #{body} ¶1 ; with: fade-in #{body} ¶2\""
+                )),
+            "{m}"
+        );
         let ask = format!(
             "1 click: fade-in #{body} ¶1\n2 click: fade-in #{body} ¶2\n3 click: fade-in #{body} ¶3"
         );
