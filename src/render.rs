@@ -278,14 +278,28 @@ pub fn producer(bytes: &[u8]) -> Option<String> {
     None
 }
 
+/// Whether the LibreOffice that wrote a PDF (its `producer`) surely takes
+/// filter options as JSON on its command line: 7.4 added them; the
+/// year-numbered releases (24.2 on) all do.
+pub fn takes_json_options(producer: &str) -> bool {
+    let Some(v) = producer.strip_prefix("LibreOffice ") else {
+        return false;
+    };
+    let mut parts = v.split(|c: char| !c.is_ascii_digit());
+    let major: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    major >= 24
+}
+
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// A pixmap's premultiplied pixels made straight (PNG wants straight).
+/// A pixmap's premultiplied pixels made straight (PNG wants straight), in
+/// its own buffer: a copy would hold a second page's worth (5.5 MiB at
+/// 1600 px) while the first is alive.
 fn straight(pixmap: Pixmap) -> (u32, u32, Vec<u8>) {
     let (w, h) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
-    let mut data = pixmap.data_as_u8_slice().to_vec();
+    let mut data = pixmap.take_rgba8(hayro::vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied);
     for px in data.as_chunks_mut::<4>().0 {
         let a = u32::from(px[3]);
         if a > 0 && a < 255 {
@@ -341,6 +355,124 @@ pub fn shrink(w: u32, h: u32, rgba: &[u8], tw: u32) -> (u32, u32, Vec<u8>) {
     (tw, th, out)
 }
 
+/// A page's measurement as written beside its picture (`m-NNN.json`, a
+/// frame's `<hash>.json`): its size in points and its text lines.
+pub fn measure_json(page: &Page) -> Vec<u8> {
+    use chimaera_plugin_api::serde_json::{json, Value};
+    let lines: Vec<Value> = page
+        .lines
+        .iter()
+        .map(|l| {
+            json!([
+                l.x0.round(),
+                l.y0.round(),
+                l.x1.round(),
+                l.y1.round(),
+                l.text
+            ])
+        })
+        .collect();
+    json!({"w": page.w, "h": page.h, "lines": lines})
+        .to_string()
+        .into_bytes()
+}
+
+/// A render's files, by name in the deck's folder: the plugin's output
+/// folder in the component, a map in tests.
+pub trait Files {
+    fn write(&mut self, name: &str, bytes: &[u8]);
+    fn read(&mut self, name: &str) -> Option<Vec<u8>>;
+    fn remove(&mut self, name: &str);
+}
+
+/// Draws pages `from..` of `doc`, each page once: its picture
+/// (`slide-NNN.png`, `width` wide), its measurement (`m-NNN.json`), and its
+/// cell of the contact sheet of 12 it belongs to (`cell-NNN.png`); the
+/// sheet (`sheet-S.png`) is made from its cells when its last page is drawn,
+/// and its cells removed. Starts no page that would end past `deadline`
+/// (judged by the slowest page so far), so a long deck goes on in the next
+/// call from the page returned. A page that can't be drawn is told to
+/// `undrawn` (its number, why) and still measured.
+///
+/// One page's pixels at a time: a sheet is never drawn from the PDF again
+/// (that drew every page twice), and only its cells (a sheet's twelfth
+/// each) are read back to make it.
+pub fn draw_deck(
+    doc: &Doc,
+    from: usize,
+    width: u32,
+    deadline: u64,
+    now: &dyn Fn() -> u64,
+    files: &mut dyn Files,
+    undrawn: &mut dyn FnMut(usize, String),
+) -> usize {
+    let pages = doc.pages();
+    let per = (SHEET_COLS * SHEET_ROWS) as usize;
+    crate::builds::draw_pages(from, pages, deadline, now, &mut |i| {
+        let n = i + 1;
+        let first = i / per * per;
+        let last = (first + per).min(pages);
+        let cell = format!("cell-{n:03}.png");
+        match doc.rgba(i, width) {
+            Ok((w, h, rgba)) => {
+                match png(w, h, &rgba) {
+                    Ok(p) => files.write(&format!("slide-{n:03}.png"), &p),
+                    Err(e) => undrawn(n, e),
+                }
+                let (tw, th, t) = shrink(w, h, &rgba, cell_width(width, (last - first) as u32));
+                drop(rgba);
+                match png(tw, th, &t) {
+                    Ok(p) => files.write(&cell, &p),
+                    Err(_) => files.remove(&cell),
+                }
+            }
+            Err(e) => {
+                // A picture or cell left by an earlier render of the deck is
+                // not this page.
+                files.remove(&format!("slide-{n:03}.png"));
+                files.remove(&cell);
+                undrawn(n, e);
+            }
+        }
+        files.write(&format!("m-{n:03}.json"), &measure_json(&doc.measure(i)));
+        if n == last {
+            make_sheet(files, width, first, last);
+        }
+    })
+}
+
+/// Sheet `first / 12 + 1` of pages `first..last` (0-based), from their
+/// cells, or from a page's picture when its cell is missing (a render
+/// begun by an older build); a page with neither leaves its place empty,
+/// a sheet without any is not written.
+fn make_sheet(files: &mut dyn Files, width: u32, first: usize, last: usize) {
+    let count = (last - first) as u32;
+    let mut sheet: Option<Sheet> = None;
+    for i in first..last {
+        let read = |files: &mut dyn Files, name: String| {
+            files.read(&name).and_then(|b| decode_png(&b).ok())
+        };
+        let Some((tw, th, t)) = read(files, format!("cell-{:03}.png", i + 1)).or_else(|| {
+            read(files, format!("slide-{:03}.png", i + 1))
+                .map(|(w, h, rgba)| shrink(w, h, &rgba, cell_width(width, count)))
+        }) else {
+            continue;
+        };
+        let s = sheet
+            .get_or_insert_with(|| Sheet::new(width, f64::from(tw) / f64::from(th.max(1)), count));
+        s.put((i - first) as u32, i + 1, tw, th, &t);
+    }
+    let per = (SHEET_COLS * SHEET_ROWS) as usize;
+    if let Some(s) = sheet {
+        if let Ok(p) = png(s.w, s.h, &s.rgba) {
+            files.write(&format!("sheet-{}.png", first / per + 1), &p);
+        }
+    }
+    for i in first..last {
+        files.remove(&format!("cell-{:03}.png", i + 1));
+    }
+}
+
 /// A contact sheet: `cells` (slide number, thumbnail) in a 4-wide grid on
 /// a neutral ground, each numbered in its top-left corner.
 pub struct Sheet {
@@ -354,6 +486,15 @@ pub struct Sheet {
 
 pub const SHEET_COLS: u32 = 4;
 pub const SHEET_ROWS: u32 = 3;
+/// The width of a cell in a sheet `width` wide of `cols` columns.
+fn grid_cell_width(width: u32, cols: u32) -> u32 {
+    (width - GAP * (cols + 1)) / cols
+}
+
+/// The width of a cell in `Sheet::new(width, _, count)`, without making it.
+pub fn cell_width(width: u32, count: u32) -> u32 {
+    grid_cell_width(width, count.clamp(1, SHEET_COLS))
+}
 const GAP: u32 = 16;
 /// Room above each slide for its number, so it never covers the slide.
 const LABEL: u32 = 26;
@@ -374,7 +515,7 @@ impl Sheet {
     pub fn grid(width: u32, aspect: f64, cols: u32, rows: u32) -> Sheet {
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let cell_w = (width - GAP * (cols + 1)) / cols;
+        let cell_w = grid_cell_width(width, cols);
         let cell_h = (f64::from(cell_w) / aspect).round() as u32;
         let h = GAP + rows * (LABEL + cell_h + GAP);
         let mut rgba = vec![0u8; (width * h * 4) as usize];
@@ -1058,6 +1199,280 @@ mod tests {
             Some("LO 26")
         );
         assert_eq!(producer(b"no info"), None);
+    }
+
+    /// A render's folder in memory. What it keeps is the host's; a read is
+    /// the plugin's (it holds what it is handed).
+    #[derive(Default)]
+    struct MapFiles {
+        pub files: std::collections::BTreeMap<String, Vec<u8>>,
+        pub writes: std::collections::BTreeMap<String, usize>,
+    }
+
+    impl Files for MapFiles {
+        fn write(&mut self, name: &str, bytes: &[u8]) {
+            crate::memtest::host_side(|| {
+                self.files.insert(name.to_string(), bytes.to_vec());
+                *self.writes.entry(name.to_string()).or_default() += 1;
+            });
+        }
+        fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+            self.files.get(name).map(|b| b.to_vec())
+        }
+        fn remove(&mut self, name: &str) {
+            crate::memtest::host_side(|| self.files.remove(name));
+        }
+    }
+
+    /// A deck of photographs as LibreOffice writes one: `pages` pages of
+    /// 960 × 540 pt, each with two pictures of its own (`w` × `h` RGB,
+    /// deflated) side by side.
+    fn photo_pdf(pages: usize, w: u32, h: u32) -> Vec<u8> {
+        let mut objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!(
+                "<< /Type /Pages /Count {pages} /Kids [{}] >>",
+                (0..pages)
+                    .map(|i| format!("{} 0 R", 3 + 4 * i))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+            .into_bytes(),
+        ];
+        let mut seed = 0x9E37_79B9u32;
+        for i in 0..pages {
+            let o = 3 + 4 * i;
+            objs.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 960 540] /Resources << /XObject << /A {} 0 R /B {} 0 R >> >> /Contents {} 0 R >>",
+                o + 2, o + 3, o + 1
+            ).into_bytes());
+            let c = b"q 465 0 0 300 10 120 cm /A Do Q q 465 0 0 300 485 120 cm /B Do Q";
+            let mut co = format!("<< /Length {} >>\nstream\n", c.len()).into_bytes();
+            co.extend_from_slice(c);
+            co.extend_from_slice(b"\nendstream");
+            objs.push(co);
+            for _ in 0..2 {
+                // A gradient with noise in its low bits: deflates about as
+                // far as a photograph's JPEG is small.
+                let mut raw = Vec::with_capacity((w * h * 3) as usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        let base = ((x + 2 * y) / 8) as u8;
+                        let grain = if seed.is_multiple_of(48) {
+                            (seed >> 8) as u8
+                        } else {
+                            0
+                        };
+                        raw.extend_from_slice(&[base ^ grain, base.wrapping_add(80), !base]);
+                    }
+                }
+                let body = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1);
+                let mut io = format!(
+                    "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+                    body.len()
+                )
+                .into_bytes();
+                io.extend_from_slice(&body);
+                io.extend_from_slice(b"\nendstream");
+                objs.push(io);
+            }
+        }
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut at = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            at.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend_from_slice(o);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for a in at {
+            out.extend_from_slice(format!("{a:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    /// `file` read as the plugin reads an output file, through `read_whole`.
+    fn read_as_plugin(file: &[u8], max: u64) -> Result<Vec<u8>, String> {
+        crate::plugin::read_whole(
+            &mut |at, cap| {
+                let a = (at as usize).min(file.len());
+                Ok(file[a..(a + cap as usize).min(file.len())].to_vec())
+            },
+            max,
+        )
+    }
+
+    /// A deck of photographs whose PDF is near the plugin's bound: read
+    /// in one buffer of its size, each page drawn once, the contact sheets
+    /// made from cells, with the drawing holding at most 16 MiB beside the
+    /// PDF and the whole under 48 MiB of the component's 64.
+    #[test]
+    fn a_long_deck_of_photographs_is_drawn_once_within_its_ceiling() {
+        use crate::memtest::{host_side, mib, peak};
+        let pages = 13;
+        let file = host_side(|| photo_pdf(pages, 2000, 1250));
+        let t0 = std::time::Instant::now();
+        let (bytes, read_peak) = peak(|| read_as_plugin(&file, crate::plugin::PDF_MAX).unwrap());
+        assert_eq!(bytes, file);
+        let mut files = MapFiles::default();
+        let mut undrawn = Vec::new();
+        let (next, draw_peak) = peak(|| {
+            let doc = Doc::open(bytes).unwrap();
+            draw_deck(&doc, 0, 1600, u64::MAX, &|| 0, &mut files, &mut |n, e| {
+                undrawn.push((n, e))
+            })
+        });
+        let took = t0.elapsed();
+        if std::env::var_os("SHOW_PEAKS").is_some() {
+            println!(
+                "PDF {}: read peak {}, drawing peak {} beside it, {} ms",
+                mib(file.len()),
+                mib(read_peak),
+                mib(draw_peak),
+                took.as_millis()
+            );
+        }
+        assert!(file.len() > 24 << 20, "{}", mib(file.len()));
+        assert!(file.len() as u64 <= crate::plugin::PDF_MAX);
+        assert!(
+            read_peak <= file.len() + (5 << 20) / 4,
+            "read: {}",
+            mib(read_peak)
+        );
+        assert!(draw_peak <= 16 << 20, "drawing: {}", mib(draw_peak));
+        assert!(read_peak.max(file.len() + draw_peak) <= 48 << 20);
+        assert_eq!((next, undrawn.len()), (pages, 0));
+        for n in 1..=pages {
+            assert_eq!(files.writes[&format!("slide-{n:03}.png")], 1, "{n}");
+            assert!(files.files.contains_key(&format!("m-{n:03}.json")));
+        }
+        let names: Vec<&String> = files
+            .files
+            .keys()
+            .filter(|k| k.starts_with("sheet-") || k.starts_with("cell-"))
+            .collect();
+        assert_eq!(names, ["sheet-1.png", "sheet-2.png"]);
+        let (w, _, _) = decode_png(&files.files["sheet-2.png"]).unwrap();
+        assert_eq!(w, 1600);
+        // Generous: a debug build on a slow runner; the release component
+        // in wasmtime is the one with 30 s.
+        assert!(took.as_secs() < 120, "{took:?}");
+    }
+
+    /// A deck drawn a few pages a call (each call's deadline) makes the
+    /// same files as one drawn at once; a page that can't be drawn is told,
+    /// leaves no cell and an empty place on its sheet.
+    #[test]
+    fn a_deck_drawn_over_several_calls_makes_the_same_files() {
+        let mut pages: Vec<String> = (0..14)
+            .map(|i| format!("{} 0 0 rg 100 100 {} 300 re f", i % 2, 200 + 40 * i))
+            .collect();
+        pages[4] = scatter(100_000);
+        let pdf = pdf_with(&pages, true);
+        let doc = Doc::open(pdf).unwrap();
+        let mut once = MapFiles::default();
+        let mut told = Vec::new();
+        let next = draw_deck(&doc, 0, 1600, u64::MAX, &|| 0, &mut once, &mut |n, _| {
+            told.push(n)
+        });
+        assert_eq!((next, told), (14, vec![5]));
+        let clock = std::cell::Cell::new(0u64);
+        let tick = || {
+            clock.set(clock.get() + 100);
+            clock.get()
+        };
+        let mut calls = MapFiles::default();
+        let (mut from, mut n_calls) = (0, 0);
+        while from < 14 {
+            let deadline = clock.get() + 1000;
+            from = draw_deck(
+                &doc,
+                from,
+                1600,
+                deadline,
+                &tick,
+                &mut calls,
+                &mut |_, _| {},
+            );
+            n_calls += 1;
+            assert!(n_calls < 14);
+            if n_calls == 1 {
+                // A render an older build began kept no cells: its pages'
+                // places come from their pictures, to the same pixels.
+                assert!(from > 1 && from < 12, "{from}");
+                calls.files.retain(|k, _| !k.starts_with("cell-"));
+            }
+        }
+        assert!(n_calls > 2, "{n_calls}");
+        assert_eq!(once.files, calls.files);
+        assert!(!once.files.contains_key("slide-005.png"));
+        assert!(once.files.contains_key("m-005.json"));
+        assert!(once.files.keys().all(|k| !k.starts_with("cell-")));
+        assert!(once.files.contains_key("sheet-2.png"));
+    }
+
+    /// An output file is read whole into one buffer of its size, whatever
+    /// its size; one over the bound is refused before it is read.
+    #[test]
+    fn a_file_is_read_in_one_buffer_of_its_size() {
+        use crate::memtest::{host_side, peak};
+        let piece = crate::plugin::READ_PIECE as usize;
+        for size in [
+            0,
+            1,
+            2,
+            piece - 1,
+            piece,
+            piece + 1,
+            3 * piece + 12_345,
+            8 * piece,
+        ] {
+            let file = host_side(|| (0..size).map(|i| (i * 31 % 251) as u8).collect::<Vec<u8>>());
+            let (got, p) = peak(|| read_as_plugin(&file, 48 << 20).unwrap());
+            assert_eq!(got.len(), size);
+            assert!(got == file, "{size}");
+            assert!(got.capacity() == size, "{size}: {}", got.capacity());
+            assert!(p <= size + piece + 4096, "{size}: {p}");
+        }
+        let file = vec![7u8; 5 * piece];
+        let mut pieces = 0;
+        let e = crate::plugin::read_whole(
+            &mut |at, cap| {
+                if cap > 1 {
+                    pieces += 1;
+                }
+                let a = (at as usize).min(file.len());
+                Ok(file[a..(a + cap as usize).min(file.len())].to_vec())
+            },
+            (4 * piece) as u64,
+        )
+        .unwrap_err();
+        assert!(e.contains(" is over "), "{e}");
+        assert_eq!(pieces, 0);
+    }
+
+    #[test]
+    fn a_year_numbered_libreoffice_takes_json_options() {
+        assert!(takes_json_options("LibreOffice 26.8.2.2 (AARCH64)"));
+        assert!(takes_json_options("LibreOffice 24.2"));
+        assert!(!takes_json_options("LibreOffice 7.3.7.2"));
+        assert!(!takes_json_options("LibreOffice 7.6.4.1"));
+        assert!(!takes_json_options("Microsoft Word"));
+        assert!(!takes_json_options(""));
     }
 
     #[test]

@@ -909,7 +909,7 @@ fn add_picture_refuses_in_words() {
     );
     refused(
         one(json!({"op": "add_picture", "slide": 999, "file": "figs/wide.png", "box": bx})),
-        "slide 999 is not in the deck",
+        "slide id 999 is not in the deck",
     );
     refused(
         one(

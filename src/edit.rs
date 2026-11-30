@@ -1404,7 +1404,7 @@ pub fn slide_at(pkg: &Pkg, id: u32) -> Result<SlideAt, Fail> {
         .map_err(Fail::Bad)?
         .into_iter()
         .find(|s| s.id == id)
-        .ok_or_else(|| Fail::Gone(format!("slide {id} is not in the deck")))
+        .ok_or_else(|| Fail::Gone(format!("slide id {id} is not in the deck")))
 }
 
 /// A shape element found in a slide's XML.
@@ -2438,7 +2438,7 @@ fn unseen(cx: &Cx, a: &Value, seen: &Snapshot) -> Option<String> {
     let shape_seen = |slide: u32, id: u32| {
         find_slide(seen, slide).is_some_and(|s| s.shapes.iter().any(|x| x.id == id))
     };
-    let slide_said = |id: u32| format!("slide {id} is not in what you last read: {again}");
+    let slide_said = |id: u32| format!("slide id {id} is not in what you last read: {again}");
     let shape_said = |slide: u32, id: u32| {
         if slide_seen(slide) {
             format!("slide {slide} #{id} is not in what you last read: {again}")
@@ -2521,7 +2521,7 @@ fn cut(s: &str) -> String {
 fn conflict(seen: &Snapshot, now: &Snapshot, t: &Touch) -> Option<String> {
     let slide_gone = |id: u32| {
         (find_slide(seen, id).is_some() && find_slide(now, id).is_none())
-            .then(|| format!("slide {id} was deleted since your last look"))
+            .then(|| format!("slide id {id} was deleted since your last look"))
     };
     let shape = |r: &ShapeRef, what: &dyn Fn(&ShapeSnap, &ShapeSnap) -> Option<String>| {
         if let Some(gone) = slide_gone(r.slide) {

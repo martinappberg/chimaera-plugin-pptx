@@ -49,3 +49,27 @@ opt-level = "s"
 opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
+# Tests draw long decks of pictures through the PDF rasterizer
+# (src/render.rs): optimised, a page takes milliseconds, not a second.
+[profile.dev.package.hayro]
+opt-level = 3
+[profile.dev.package.hayro-interpret]
+opt-level = 3
+[profile.dev.package.hayro-syntax]
+opt-level = 3
+[profile.dev.package.vello_cpu]
+opt-level = 3
+[profile.dev.package.vello_common]
+opt-level = 3
+[profile.dev.package.fearless_simd]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.zlib-rs]
+opt-level = 3
+[profile.dev.package.pic-scale]
+opt-level = 3
+[profile.dev.package.moxcms]
+opt-level = 3
