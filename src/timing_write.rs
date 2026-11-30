@@ -659,26 +659,38 @@ fn refused(
 fn lone_lead(text: &str, n: usize, line: &str) -> Option<String> {
     let digits = |v: &str| !v.is_empty() && v.len() <= 4 && v.bytes().all(|b| b.is_ascii_digit());
     let line = line.trim();
-    let body = match line.split_once(char::is_whitespace) {
-        Some((f, r)) if digits(f) => r.trim_start(),
-        _ => line,
+    let (num, body) = match line.split_once(char::is_whitespace) {
+        Some((f, r)) if digits(f) => (f.parse::<usize>().ok(), r.trim_start()),
+        _ => (None, line),
     };
     let word = body.split([' ', ':']).next().unwrap_or("");
     if !matches!(word, "with" | "after") {
         return None;
     }
     let head = &body[..body.find(':')? + 1];
-    let step = text
+    // The step lines before it, (step, line); on-load is step 0.
+    let steps: Vec<(usize, &str)> = text
         .lines()
         .take(n - 1)
         .map(str::trim)
-        .filter(|l| {
+        .filter_map(|l| {
             let mut w = l.split_whitespace();
             let first = w.next().unwrap_or("");
-            first.starts_with("on-load")
-                || (digits(first) && w.next().is_some_and(|c| c.starts_with("click")))
+            if first.starts_with("on-load") {
+                Some((0, l))
+            } else if digits(first) && w.next().is_some_and(|c| c.starts_with("click")) {
+                Some((first.parse().ok()?, l))
+            } else {
+                None
+            }
         })
-        .last();
+        .collect();
+    // `2 with:` continues step 2's line when there is one, as the parser does.
+    let step = steps
+        .iter()
+        .rfind(|(k, _)| num == Some(*k))
+        .or(steps.last())
+        .map(|(_, l)| *l);
     Some(match step {
         Some(s) => format!("{s} ; {head} "),
         None => match head.strip_prefix("with") {

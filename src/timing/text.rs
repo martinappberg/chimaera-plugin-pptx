@@ -1466,8 +1466,8 @@ fn parse_lines(text: &str, within: &mut Within) -> Result<Timeline, String> {
     let mut keep_seen: HashSet<(usize, usize)> = HashSet::new();
     let mut cur: Option<usize> = None;
     let mut triggers_started = false;
-    // The last step line read: its number and text.
-    let mut step_line: Option<(usize, String)> = None;
+    // The step lines read: (step, line number, text).
+    let mut step_lines: Vec<(usize, usize, String)> = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let at = |e: String| format!("line {}: {e}", n + 1);
         *within = Within::Line;
@@ -1591,8 +1591,16 @@ fn parse_lines(text: &str, within: &mut Within) -> Result<Timeline, String> {
                     )
                 };
                 if lone(Some(&first)) || (ok && lone(t.word())) {
-                    t.i = if lone(Some(&first)) { 0 } else { 1 };
-                    return Err(at(lone_effect(&mut t, line, step_line.as_ref(), within)));
+                    let numbered = !lone(Some(&first));
+                    t.i = if numbered { 1 } else { 0 };
+                    // `2 with:` continues step 2's line when there is one,
+                    // otherwise (and bare) the last step line.
+                    let step = step_lines
+                        .iter()
+                        .rfind(|(s, _, _)| numbered && *s == k)
+                        .or(step_lines.last())
+                        .map(|(_, n, l)| (*n, l.clone()));
+                    return Err(at(lone_effect(&mut t, line, step.as_ref(), within)));
                 }
                 if !ok || k == 0 || t.word() != Some("click") {
                     return Err(at(format!(
@@ -1622,7 +1630,7 @@ fn parse_lines(text: &str, within: &mut Within) -> Result<Timeline, String> {
                 tl.steps.resize(k + 1, Vec::new());
             }
             tl.steps[k] = effects;
-            step_line = Some((n + 1, line.to_string()));
+            step_lines.push((k, n + 1, line.to_string()));
         }
     }
     *within = Within::Line;

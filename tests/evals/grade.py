@@ -127,11 +127,13 @@ def chart_contents(deck, parts):
     return words, values
 
 
-def shown_in_chart(slide, fact: str) -> bool:
-    """A fact a slide's chart carries: in its words, or its number (a label has no unit: "31 days" is 31) among
-    the values its data labels show."""
+def shown_in_chart(slide, fact: str, numbers=True) -> bool:
+    """A fact a slide's chart carries: in its words, or (with `numbers`) its number among the values its data
+    labels show; a label has no unit, so "31 days" is 31."""
     if any(fact.lower() in w.lower() for w in slide.chart_words):
         return True
+    if not numbers:
+        return False
     m = re.match(r"\d+(?:\.\d+)?", fact)
     n = float(m.group()) if m else None
     return n is not None and any(abs(v - n) < 1e-6 for v in slide.chart_values)
@@ -2271,14 +2273,19 @@ def task_v(r: Run):
     checks = [("ten slides", len(a.slides) == 10, str(len(a.slides)))]
     where = {}
     for part, facts in PARTS_V:
-        # A number may be carried by a native chart's data labels instead of the slide's text.
-        at = {f: [i + 1 for i, t in enumerate(texts) if f.lower() in t or shown_in_chart(a.slides[i], f)] for f in facts}
-        charted = [f for f in facts if f.lower() not in " ".join(texts) and at[f]]
+        # A result may be carried by a native chart's data labels instead of the slide's text. Only the results
+        # are matched by number (the others' bare 16, 96 or 2027 could be any chart's value), and a slide found
+        # only by its chart does not place the part for the order check.
+        inline = {f: [i + 1 for i, t in enumerate(texts) if f.lower() in t] for f in facts}
+        at = {f: inline[f] + [i + 1 for i, sl in enumerate(a.slides)
+                              if i + 1 not in inline[f] and shown_in_chart(sl, f, numbers=part == "results")] for f in facts}
+        charted = [f for f in facts if not inline[f] and at[f]]
         missing = [f for f, pos in at.items() if not pos]
-        where[part] = sorted({p for pos in at.values() for p in pos})
+        where[part] = sorted({p for pos in inline.values() for p in pos})
         checks.append((f"the three facts of {part}.md are on the slides", not missing,
                        "missing: " + ", ".join(missing) if missing else
-                       f"on slides {where[part]}" + (f" ({', '.join(charted)} in a chart)" if charted else "")))
+                       f"on slides {where[part]}" + (f"; {', '.join(charted)} in a chart on slides {sorted({p for f in charted for p in at[f]})}"
+                                                     if charted else "")))
     # A part written twice (two agents on the same slides, or a write that landed twice) shows as a slide that is
     # there twice, or as a paragraph twice on one slide.
     same = [i + 1 for i, t in enumerate(texts) if t.strip() and t in texts[:i]]
@@ -2315,10 +2322,12 @@ def task_v(r: Run):
     # Two subagents overlap when one starts on the deck before an earlier one's last deck call is answered.
     spans, unread = deck_spans(subs)
     shown = "; ".join(f"{(a - spans[0][0]) / 1000:.0f}-{(b - spans[0][0]) / 1000:.0f} s" for a, b in spans)
-    if unread or len(spans) < 2:
+    if unread:
         checks.append(("seen: the subagents worked on the deck at the same time", None,
-                       f"not provable: {len(unread)} subagents' deck calls carry no time" + (f" ({shown})" if shown else "")
-                       if unread else "not provable: fewer than two subagents called a deck tool"))
+                       f"not provable: {len(unread)} subagents' deck calls carry no time" + (f" ({shown})" if shown else "")))
+    elif len(spans) < 2:
+        checks.append(("seen: the subagents worked on the deck at the same time", False,
+                       f"{len(spans)} subagent called a deck tool"))
     else:
         end = spans[0][1]
         overlap = False
@@ -3285,6 +3294,9 @@ def selftest():
                                ("no charts", {}, False)):
         d = _claude_run(root, "v", [], after={"talk.pptx": _deck(slides_v, charts=charts)})
         expect(f"25 v {name}: results' facts found", check(task_v(Run(d)), "the three facts of results.md"), want)
+    d = _claude_run(root, "v", [], after={"talk.pptx": _deck([sl if i != 1 else (sl[0], [_sp(2, "Title", ["Methods"], ph="title")], "", None)
+                                                              for i, sl in enumerate(slides_v)], charts={4: chart([33.5, 31, 96])})})
+    expect("25 v a methods number only in a chart is not found", check(task_v(Run(d)), "the three facts of methods.md"), False)
     expect("25 v a unit in a chart's words counts", shown_in_chart(Deck(_deck(slides_v, charts={4: chart([1], cats=("31 days", "x"), show="0")})).slides[4], "31 days"), True)
 
     def sub(calls, stamped=True):
@@ -3302,6 +3314,7 @@ def selftest():
     for name, subs, want, shown in (
             ("overlapping", [[("deck_read", 0), ("deck_edit", 6)], [("deck_edit", 5), ("render_slides", 10)], [("deck_edit", 7), ("render_slides", 12)]], True, "0-6 s; 5-10 s; 7-12 s"),
             ("one after another", [[("deck_edit", 0), ("render_slides", 3)], [("deck_edit", 5), ("render_slides", 8)]], False, "0-3 s; 5-8 s"),
+            ("one subagent on the deck", [[("deck_edit", 0), ("render_slides", 3)], [("Read", 1)]], False, None),
             ("no times", None, None, None)):
         files = ({f"subagents/agent-{i}.jsonl": sub(c) for i, c in enumerate(subs)} if subs else
                  {f"subagents/agent-{i}.jsonl": sub([("deck_edit", 0)], stamped=False) for i in range(2)})
@@ -3310,6 +3323,8 @@ def selftest():
         expect(f"25 v {name}: same time", hit[1], want)
         if shown:
             expect(f"25 v {name}: spans", hit[2], shown)
+        elif want is False:
+            expect(f"25 v {name}: says how many", hit[2], "1 subagent called a deck tool")
         else:
             expect(f"25 v {name}: says not provable", hit[2].startswith("not provable"), True)
 

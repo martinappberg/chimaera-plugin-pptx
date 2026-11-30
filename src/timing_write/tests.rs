@@ -2001,6 +2001,17 @@ fn a_lone_with_line_is_answered_with_the_line_of_its_click() {
             "2 click: appear #2 ; after +0.5s: fade-in #3",
             "1 click: fade-in #2\n2 click: appear #2 ; after +0.5s: fade-in #3",
         ),
+        // `1 with:` continues click 1, not the last click.
+        (
+            "1 click: fade-in #2\n2 click: appear #2\n1 with: fade-in #3",
+            "1 click: fade-in #2 ; with: fade-in #3",
+            "1 click: fade-in #2 ; with: fade-in #3\n2 click: appear #2",
+        ),
+        (
+            "1 click: fade-in #2\n2 click: appear #2\n1 with: transparency 30% #3",
+            "1 click: fade-in #2 ; with: transparency #3",
+            "1 click: fade-in #2 ; with: transparency #3\n2 click: appear #2",
+        ),
         (
             "on-load: fade-in #2\nwith: fade-in #3",
             "on-load: fade-in #2 ; with: fade-in #3",
