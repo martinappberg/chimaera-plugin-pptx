@@ -1283,6 +1283,44 @@ fn effects_line(
     Ok(out)
 }
 
+/// A `with:` or `after:` effect written on a line of its own (`t` at its
+/// trigger word; `line` may lead with a step number): it belongs on the
+/// line of the click it plays in, after ` ; `. The answer ends with that
+/// line, which is written; an effect that can't be read says why instead.
+fn lone_effect(
+    t: &mut Toks,
+    line: &str,
+    step: Option<&(usize, String)>,
+    within: &mut Within,
+) -> String {
+    let rest = if t.i == 0 {
+        line
+    } else {
+        line.split_once(char::is_whitespace)
+            .map_or(line, |(_, r)| r.trim_start())
+    };
+    let what = format!(
+        "\"{}\": a with: or after: effect continues the line of the click it plays in, after \" ; \"",
+        cut(line)
+    );
+    if let Err(e) = effects_line(t, Trigger::With, within) {
+        return format!("{what}; and {e}");
+    }
+    *within = Within::Line;
+    match step {
+        Some((n, s)) => format!("{what}: line {n} as \"{s} ; {rest}\""),
+        // Its trigger word becomes the on-load step's lead: `with +0.5s:`
+        // reads `on-load +0.5s:`, `after:` reads `on-load after:`.
+        None => {
+            let open = match rest.strip_prefix("with") {
+                Some(r) => format!("on-load{r}"),
+                None => format!("on-load {rest}"),
+            };
+            format!("{what}; with no click before it, it plays as the slide opens: \"{open}\"")
+        }
+    }
+}
+
 /// Starts from triggers, delays and durations, as PowerPoint lays them
 /// out: a `with` starts with its group, an `after` (or a click) starts a
 /// new group when everything before it has ended.
@@ -1428,6 +1466,8 @@ fn parse_lines(text: &str, within: &mut Within) -> Result<Timeline, String> {
     let mut keep_seen: HashSet<(usize, usize)> = HashSet::new();
     let mut cur: Option<usize> = None;
     let mut triggers_started = false;
+    // The step lines read: (step, line number, text).
+    let mut step_lines: Vec<(usize, usize, String)> = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let at = |e: String| format!("line {}: {e}", n + 1);
         *within = Within::Line;
@@ -1542,6 +1582,26 @@ fn parse_lines(text: &str, within: &mut Within) -> Result<Timeline, String> {
                     0
                 };
                 t.next();
+                // `with: …` or `2 with: …` on a line of its own: an effect
+                // that plays with or after another continues that one's line.
+                let lone = |w: Option<&str>| {
+                    matches!(
+                        w.and_then(Trigger::from_word),
+                        Some(Trigger::With | Trigger::After)
+                    )
+                };
+                if lone(Some(&first)) || (ok && lone(t.word())) {
+                    let numbered = !lone(Some(&first));
+                    t.i = if numbered { 1 } else { 0 };
+                    // `2 with:` continues step 2's line when there is one,
+                    // otherwise (and bare) the last step line.
+                    let step = step_lines
+                        .iter()
+                        .rfind(|(s, _, _)| numbered && *s == k)
+                        .or(step_lines.last())
+                        .map(|(_, n, l)| (*n, l.clone()));
+                    return Err(at(lone_effect(&mut t, line, step.as_ref(), within)));
+                }
                 if !ok || k == 0 || t.word() != Some("click") {
                     return Err(at(format!(
                         "\"{}\": a line is on-load:, N click:, keep N.i, trigger #id or transition:",
@@ -1570,6 +1630,7 @@ fn parse_lines(text: &str, within: &mut Within) -> Result<Timeline, String> {
                 tl.steps.resize(k + 1, Vec::new());
             }
             tl.steps[k] = effects;
+            step_lines.push((k, n + 1, line.to_string()));
         }
     }
     *within = Within::Line;

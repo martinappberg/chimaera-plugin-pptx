@@ -639,15 +639,65 @@ fn refused(
     timeline: bool,
 ) -> Fail {
     // `line N: …` names the line the reason is about.
-    let line = m
+    let n = m
         .strip_prefix("line ")
         .and_then(|r| r.split_once(':'))
         .and_then(|(n, _)| n.parse::<usize>().ok())
-        .and_then(|n| text.lines().nth(n.checked_sub(1)?))
-        .unwrap_or(text);
+        .filter(|n| *n >= 1);
+    let line = n.and_then(|n| text.lines().nth(n - 1)).unwrap_or(text);
     let id = example_id(first_id(line), shapes, xml);
-    let lead = timeline.then(|| line_lead(line));
+    let lead = timeline.then(|| {
+        n.and_then(|n| lone_lead(text, n, line))
+            .unwrap_or_else(|| line_lead(line))
+    });
     Fail::Bad(forms::ended(&m, &forms::tail(within, id, lead.as_deref())))
+}
+
+/// A `with:` or `after:` line of its own (line `n`, bare or after a step
+/// number): its effect goes after ` ; ` on the last step line before it,
+/// so an example continues that line; with none, it opens the on-load step.
+fn lone_lead(text: &str, n: usize, line: &str) -> Option<String> {
+    let digits = |v: &str| !v.is_empty() && v.len() <= 4 && v.bytes().all(|b| b.is_ascii_digit());
+    let line = line.trim();
+    let (num, body) = match line.split_once(char::is_whitespace) {
+        Some((f, r)) if digits(f) => (f.parse::<usize>().ok(), r.trim_start()),
+        _ => (None, line),
+    };
+    let word = body.split([' ', ':']).next().unwrap_or("");
+    if !matches!(word, "with" | "after") {
+        return None;
+    }
+    let head = &body[..body.find(':')? + 1];
+    // The step lines before it, (step, line); on-load is step 0.
+    let steps: Vec<(usize, &str)> = text
+        .lines()
+        .take(n - 1)
+        .map(str::trim)
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let first = w.next().unwrap_or("");
+            if first.starts_with("on-load") {
+                Some((0, l))
+            } else if digits(first) && w.next().is_some_and(|c| c.starts_with("click")) {
+                Some((first.parse().ok()?, l))
+            } else {
+                None
+            }
+        })
+        .collect();
+    // `2 with:` continues step 2's line when there is one, as the parser does.
+    let step = steps
+        .iter()
+        .rfind(|(k, _)| num == Some(*k))
+        .or(steps.last())
+        .map(|(_, l)| *l);
+    Some(match step {
+        Some(s) => format!("{s} ; {head} "),
+        None => match head.strip_prefix("with") {
+            Some(r) => format!("on-load{r} "),
+            None => format!("on-load {head} "),
+        },
+    })
 }
 
 /// What starts a timeline step's line: `on-load: ` or `2 click: `.
