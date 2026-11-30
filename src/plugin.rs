@@ -3439,6 +3439,30 @@ mod tests {
             one(&w, Some("A"), "j-1", 1000 + 3 * WAIT_LIVE_MS),
             Waited::None
         );
+        // Slides AND clicks: two sessions wait for one job, each for the
+        // builds of a slide of its own at clicks of its own.
+        let mut w4 = Obj::new();
+        let asks = [
+            (Some("A"), "id:257", "0-2"),
+            (Some("B"), "id:261", "3"),
+            (None, "id:263", "1"),
+        ];
+        for (n, (who, slide, clicks)) in asks.iter().enumerate() {
+            let args = builds::carry(
+                &json!({"path": "d.pptx", "builds": slide, "clicks": clicks}),
+                "",
+            );
+            waits_with(&mut w4, *who, "j-7", &args, None, false, 1000 + n as u64);
+        }
+        for (who, slide, clicks) in asks {
+            match one(&w4, who, "j-7", 2000) {
+                Waited::One(args, _) => {
+                    assert_eq!(args["builds"], slide, "{who:?}");
+                    assert_eq!(args["clicks"], clicks, "{who:?}");
+                }
+                other => panic!("{who:?}: {other:?}"),
+            }
+        }
         // A call told "it is being drawn again" is answered from that
         // drawing, also when the file changed again before it came back.
         let mut w3 = Obj::new();
