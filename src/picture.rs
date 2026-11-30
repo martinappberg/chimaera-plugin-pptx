@@ -1227,9 +1227,6 @@ fn as_shapes(
         ));
     }
     let (at, _) = cx.slide_xml(slide)?;
-    if let Some(why) = svgshapes::too_large(cx.files, file) {
-        return Ok(Err(format!("kept as a picture, not shapes: {why}")));
-    }
     let svg = svgshapes::read_svg(cx.files, file)?;
     let placed = match svgshapes::place(cx, &at.part, &svg, frame, name, tint.as_ref(), loose)? {
         Ok(p) => p,

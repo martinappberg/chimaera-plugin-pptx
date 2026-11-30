@@ -2,7 +2,7 @@
 //! plus overflow and font substitution measured on LibreOffice's render
 //! (`Measured`, from `render::measure`). Pure: data in, findings out.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::pptx::{Deck, Kind, Rect, Shape, Slide, EMU_PT};
 
@@ -284,36 +284,108 @@ fn quiet_ph(s: &Shape) -> bool {
 
 /// Everything the model alone can tell.
 pub fn static_checks(deck: &Deck) -> Vec<Finding> {
-    let mut out = Vec::new();
+    let mut c = Checker::default();
     for slide in &deck.slides {
-        off_slide(deck, slide, &mut out);
-        contrast(slide, &mut out);
-        small_type(slide, &mut out);
-        crowded(slide, &mut out);
-        placeholders(slide, &mut out);
-        animation(slide, &mut out);
-        transition_viewer_fade(slide, &mut out);
-        held(deck, slide, &mut out);
-        morph(deck, slide, &mut out);
+        c.slide(deck, slide, deck.shown_before(slide));
     }
-    out = fold_theme_contrast(deck, fold_contrast(deck, out));
-    fonts(deck, &mut out);
-    title_sizes(deck, &mut out);
-    if deck.more > 0 {
-        out.push(Finding::new(
-            0,
-            None,
-            "info",
-            "too-many",
-            format!(
-                "Only the first {} slides were checked ({} more).",
-                deck.slides.len(),
-                deck.more
-            ),
-            "Split the deck.",
-        ));
+    c.finish(deck, deck.slides.len())
+}
+
+/// What the folds of contrast findings ask of a finding's shape.
+#[derive(Debug, Clone)]
+struct ShapeLook {
+    paint: Option<String>,
+    style: Option<crate::pptx::StyleFill>,
+}
+
+type Looks = HashMap<(usize, u32), ShapeLook>;
+
+/// The shape a finding names, as the folds see it.
+fn look<'a>(looks: &'a Looks, f: &Finding) -> Option<&'a ShapeLook> {
+    f.id.and_then(|i| looks.get(&(f.slide, i)))
+}
+
+/// `static_checks` a slide at a time: a deck read slide by slide is
+/// checked as it goes, and what the deck-wide checks need of each slide is
+/// kept small (the shapes contrast findings name, the fonts, the title
+/// sizes), never the slide.
+#[derive(Default)]
+pub struct Checker {
+    out: Vec<Finding>,
+    looks: Looks,
+    fonts: BTreeSet<String>,
+    titles: BTreeMap<String, BTreeMap<u32, Vec<usize>>>,
+}
+
+impl Checker {
+    /// One slide's checks; `deck` gives the slide size, `prev` is the slide
+    /// shown before it (`Deck::shown_before`).
+    pub fn slide(&mut self, deck: &Deck, slide: &Slide, prev: Option<&Slide>) {
+        let from = self.out.len();
+        let out = &mut self.out;
+        off_slide(deck, slide, out);
+        contrast(slide, out);
+        small_type(slide, out);
+        crowded(slide, out);
+        placeholders(slide, out);
+        animation(slide, out);
+        transition_viewer_fade(slide, out);
+        held(deck, slide, out);
+        morph(prev, slide, out);
+        for f in &self.out[from..] {
+            if !matches!(f.code, "contrast" | "contrast-theme") {
+                continue;
+            }
+            let Some(id) = f.id else { continue };
+            if let Some(sh) = slide.shape(id) {
+                self.looks.entry((f.slide, id)).or_insert(ShapeLook {
+                    paint: sh.paint.as_ref().map(|p| p.xml("a:")),
+                    style: sh.style_fill.clone(),
+                });
+            }
+        }
+        self.fonts.extend(slide_fonts(slide));
+        title_sizes_of(slide, &mut self.titles);
     }
-    out
+
+    /// Every typeface the slides so far ask for (`Deck::fonts`).
+    pub fn fonts(&self) -> &BTreeSet<String> {
+        &self.fonts
+    }
+
+    /// The deck-wide checks; `deck` gives the embedded fonts and how many
+    /// slides were not read; `read` slides were.
+    pub fn finish(self, deck: &Deck, read: usize) -> Vec<Finding> {
+        let looks = self.looks;
+        let mut out = fold_theme_contrast(&looks, fold_contrast(&looks, self.out));
+        fonts(&self.fonts, &deck.embedded, &mut out);
+        title_sizes(self.titles, &mut out);
+        if deck.more > 0 {
+            out.push(Finding::new(
+                0,
+                None,
+                "info",
+                "too-many",
+                format!(
+                    "Only the first {} slides were checked ({} more).",
+                    read, deck.more
+                ),
+                "Split the deck.",
+            ));
+        }
+        out
+    }
+}
+
+/// The typefaces a slide's runs ask for (`Deck::fonts`, one slide).
+fn slide_fonts(slide: &Slide) -> impl Iterator<Item = String> + '_ {
+    slide
+        .shapes
+        .iter()
+        .flat_map(|sh| &sh.paras)
+        .flat_map(|p| &p.runs)
+        .filter(|r| !r.text.trim().is_empty())
+        .map(|r| r.font.clone())
 }
 
 /// What a shape covers on the slide once turned: its box's turned
@@ -761,7 +833,7 @@ const THEME_CONTRAST_FIX: &str =
 
 /// The theme-style contrast notes, folded into one for the deck: how many
 /// shapes, the styles they use, on which slides, and the lowest ratio.
-fn fold_theme_contrast(deck: &Deck, all: Vec<Finding>) -> Vec<Finding> {
+fn fold_theme_contrast(looks: &Looks, all: Vec<Finding>) -> Vec<Finding> {
     let (mut theme, mut rest): (Vec<Finding>, Vec<Finding>) =
         all.into_iter().partition(|f| f.code == "contrast-theme");
     if theme.is_empty() {
@@ -783,10 +855,8 @@ fn fold_theme_contrast(deck: &Deck, all: Vec<Finding>) -> Vec<Finding> {
     let styles: BTreeSet<String> = theme
         .iter()
         .filter_map(|f| {
-            deck.slides
-                .get(f.slide.wrapping_sub(1))
-                .and_then(|s| f.id.and_then(|i| s.shape(i)))
-                .and_then(|s| s.style_fill.as_ref())
+            look(looks, f)
+                .and_then(|s| s.style.as_ref())
                 .map(|st| st.name())
         })
         .collect();
@@ -822,17 +892,13 @@ fn fold_theme_contrast(deck: &Deck, all: Vec<Finding>) -> Vec<Finding> {
     rest
 }
 
-fn fold_contrast(deck: &Deck, all: Vec<Finding>) -> Vec<Finding> {
-    let shape_of = |f: &Finding| {
-        deck.slides
-            .get(f.slide.wrapping_sub(1))
-            .and_then(|s| f.id.and_then(|i| s.shape(i)))
-    };
+fn fold_contrast(looks: &Looks, all: Vec<Finding>) -> Vec<Finding> {
+    let shape_of = |f: &Finding| look(looks, f);
     type Key = (&'static str, String, String);
     let mut groups: BTreeMap<Key, Vec<(f64, Finding)>> = BTreeMap::new();
     let mut rest = Vec::new();
     for f in all {
-        let paint = shape_of(&f).and_then(|s| s.paint.as_ref().map(|p| p.xml("a:")));
+        let paint = shape_of(&f).and_then(|s| s.paint.clone());
         // "Text #FFFFFF over #67A2EA is 2.6:1 …": the text colour and ratio.
         let text = f.message.split(' ').nth(1).unwrap_or("").to_string();
         let ratio = f
@@ -857,7 +923,7 @@ fn fold_contrast(deck: &Deck, all: Vec<Finding>) -> Vec<Finding> {
         fs.sort_by(|a, b| a.0.total_cmp(&b.0));
         let style = fs
             .iter()
-            .find_map(|(_, f)| shape_of(f).and_then(|s| s.style_fill.clone()));
+            .find_map(|(_, f)| shape_of(f).and_then(|s| s.style.clone()));
         let mut slides: Vec<usize> = fs.iter().map(|(_, f)| f.slide).collect();
         slides.sort_unstable();
         slides.dedup();
@@ -984,9 +1050,8 @@ fn placeholders(slide: &Slide, out: &mut Vec<Finding>) {
     }
 }
 
-fn fonts(deck: &Deck, out: &mut Vec<Finding>) {
-    let used = deck.fonts();
-    let embedded: BTreeSet<String> = deck.embedded.iter().map(|f| norm_font(f)).collect();
+fn fonts(used: &BTreeSet<String>, embedded: &[String], out: &mut Vec<Finding>) {
+    let embedded: BTreeSet<String> = embedded.iter().map(|f| norm_font(f)).collect();
     let everywhere: BTreeSet<String> = EVERYWHERE.iter().map(|f| norm_font(f)).collect();
     let missing: Vec<&String> = used
         .iter()
@@ -1027,26 +1092,26 @@ fn fonts(deck: &Deck, out: &mut Vec<Finding>) {
     }
 }
 
-fn title_sizes(deck: &Deck, out: &mut Vec<Finding>) {
-    // Per layout: the slides whose titles use each size.
-    let mut by_layout: BTreeMap<&str, BTreeMap<u32, Vec<usize>>> = BTreeMap::new();
-    for slide in &deck.slides {
-        for s in slide.shapes.iter().filter(|s| s.is_title() && s.has_text()) {
-            if let Some(r) = s
-                .paras
-                .iter()
-                .flat_map(|p| &p.runs)
-                .find(|r| !r.text.trim().is_empty())
-            {
-                by_layout
-                    .entry(slide.layout.as_str())
-                    .or_default()
-                    .entry((r.size * 10.0).round() as u32)
-                    .or_default()
-                    .push(slide.n);
-            }
+/// Per layout: the slides whose titles use each size.
+fn title_sizes_of(slide: &Slide, by_layout: &mut BTreeMap<String, BTreeMap<u32, Vec<usize>>>) {
+    for s in slide.shapes.iter().filter(|s| s.is_title() && s.has_text()) {
+        if let Some(r) = s
+            .paras
+            .iter()
+            .flat_map(|p| &p.runs)
+            .find(|r| !r.text.trim().is_empty())
+        {
+            by_layout
+                .entry(slide.layout.clone())
+                .or_default()
+                .entry((r.size * 10.0).round() as u32)
+                .or_default()
+                .push(slide.n);
         }
     }
+}
+
+fn title_sizes(by_layout: BTreeMap<String, BTreeMap<u32, Vec<usize>>>, out: &mut Vec<Finding>) {
     for (layout, sizes) in by_layout {
         if sizes.len() < 2 {
             continue;
@@ -1069,7 +1134,7 @@ fn title_sizes(deck: &Deck, out: &mut Vec<Finding>) {
                     format!(
                         "The title is {} pt where other {} slides use {} pt.",
                         f64::from(*size) / 10.0,
-                        crate::timing::label(layout),
+                        crate::timing::label(&layout),
                         f64::from(common) / 10.0
                     ),
                     "Remove the size set on the title's text so the layout's size applies.",
@@ -1730,7 +1795,7 @@ fn held(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
 /// the slide shown before fades out and this one fades in. Names decide
 /// nothing unless both start with `!!`; otherwise shapes pair only while
 /// their kind and content (words, picture, a group's shapes) stay the same.
-fn morph(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
+fn morph(prev: Option<&Slide>, slide: &Slide, out: &mut Vec<Finding>) {
     let Some(t) = slide
         .timeline
         .transition
@@ -1739,7 +1804,7 @@ fn morph(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
     else {
         return;
     };
-    let Some(prev) = deck.shown_before(slide) else {
+    let Some(prev) = prev else {
         return;
     };
     // By word and by character PowerPoint moves a text box's words into a
@@ -1822,15 +1887,61 @@ fn morph(deck: &Deck, slide: &Slide, out: &mut Vec<Finding>) {
 /// belongs to the text shape whose text contains it and whose column it
 /// sits in; a shape whose lines end below (or right of) its box overflows.
 pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
-    let mut out = Vec::new();
-    let visible: Vec<&Slide> = deck.slides.iter().filter(|s| !s.hidden).collect();
-    // A render that left hidden slides out has one page per visible slide.
-    let slides: Vec<&Slide> = if measured.pages.len() == deck.slides.len() {
-        deck.slides.iter().collect()
-    } else {
-        visible
-    };
-    for (slide, page) in slides.iter().zip(&measured.pages) {
+    let mut m = Measuring::new(measured, deck.slides.len());
+    for slide in &deck.slides {
+        m.slide(deck, slide);
+    }
+    m.finish(&deck.fonts())
+}
+
+/// `measured_checks` a slide at a time (in the deck's order), as
+/// `Checker` checks.
+pub struct Measuring<'m> {
+    measured: &'m Measured,
+    /// One page per slide read (else one per slide shown).
+    every: bool,
+    shown: usize,
+    out: Vec<Finding>,
+}
+
+impl<'m> Measuring<'m> {
+    /// `read`: how many slides the deck's read gives.
+    pub fn new(measured: &'m Measured, read: usize) -> Measuring<'m> {
+        Measuring {
+            measured,
+            // A render that left hidden slides out has one page per visible slide.
+            every: measured.pages.len() == read,
+            shown: 0,
+            out: Vec::new(),
+        }
+    }
+
+    pub fn slide(&mut self, deck: &Deck, slide: &Slide) {
+        let k = if self.every {
+            slide.n - 1
+        } else if slide.hidden {
+            return;
+        } else {
+            self.shown += 1;
+            self.shown - 1
+        };
+        let Some(page) = self.measured.pages.get(k) else {
+            return;
+        };
+        measure_slide(deck, slide, page, &mut self.out);
+    }
+
+    /// The findings, the deck's fonts (`Deck::fonts`) checked against
+    /// what the render drew with.
+    pub fn finish(self, used: &BTreeSet<String>) -> Vec<Finding> {
+        let mut out = self.out;
+        font_stand_ins(self.measured, used, &mut out);
+        out
+    }
+}
+
+fn measure_slide(deck: &Deck, slide: &Slide, page: &Page, out: &mut Vec<Finding>) {
+    {
         let sx = page.w / pt(deck.w).max(1.0);
         let sy = page.h / pt(deck.h).max(1.0);
         let to_page = |r: Rect| {
@@ -1841,13 +1952,32 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
                 pt(r.bottom()) * sy,
             )
         };
-        for s in &slide.shapes {
+        // Each line's and each text shape's letters, once: a slide of
+        // thousands of text boxes compares every one with every line.
+        let line_letters: std::collections::HashMap<*const TextLine, String> = page
+            .lines
+            .iter()
+            .map(|l| (l as *const TextLine, letters(&l.text)))
+            .collect();
+        let of_line = |l: &TextLine| line_letters[&(l as *const TextLine)].as_str();
+        let shape_letters: Vec<String> = slide
+            .shapes
+            .iter()
+            .map(|o| {
+                if o.kind == Kind::Text {
+                    letters(&o.text())
+                } else {
+                    String::new()
+                }
+            })
+            .collect();
+        for (si, s) in slide.shapes.iter().enumerate() {
             if s.kind != Kind::Text || !s.has_text() {
                 continue;
             }
             let Some(rect) = s.rect else { continue };
             let (x0, y0, x1, y1) = to_page(rect);
-            let own = letters(&s.text());
+            let own = &shape_letters[si];
             let size_pt = s
                 .paras
                 .iter()
@@ -1863,12 +1993,12 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
                 .lines
                 .iter()
                 .filter(|l| {
-                    let t = letters(&l.text);
-                    t.chars().count() >= 3
-                        && l.x1 > x0 - 2.0
-                        && l.x0 < x1 + 2.0
-                        && l.y1 > y0 - 2.0
-                        && (own.contains(&t) || shares_a_run(&t, &own))
+                    // Where it is first: those are numbers.
+                    if !(l.x1 > x0 - 2.0 && l.x0 < x1 + 2.0 && l.y1 > y0 - 2.0) {
+                        return false;
+                    }
+                    let t = of_line(l);
+                    t.chars().count() >= 3 && (own.contains(t) || shares_a_run(t, own))
                 })
                 // A line outside this box that sits in another text box which
                 // has those very words is that box's. A short one in a table or
@@ -1881,8 +2011,8 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
                     if cy <= y1 && cx <= x1 {
                         return true;
                     }
-                    let t = letters(&l.text);
-                    !slide.shapes.iter().any(|o| {
+                    let t = of_line(l);
+                    !slide.shapes.iter().enumerate().any(|(oi, o)| {
                         if std::ptr::eq(o, s) {
                             return false;
                         }
@@ -1892,7 +2022,7 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
                         inside
                             && match o.kind {
                                 Kind::Frame => t.chars().count() < FRAME_LABEL,
-                                Kind::Text => letters(&o.text()).contains(&t),
+                                Kind::Text => shape_letters[oi].contains(t),
                                 _ => false,
                             }
                     })
@@ -1922,12 +2052,12 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
             // shape's text and ends inside another text box, with that box's
             // words, its end is the other shape's, not this one's running on.
             let ends_as_anothers = |l: &TextLine| {
-                let t = letters(&l.text);
-                if own.contains(&t) {
+                let t = of_line(l);
+                if own.contains(t) {
                     return false;
                 }
                 let n = t.chars().count();
-                let Some(end) = own_run_end(&t, &own) else {
+                let Some(end) = own_run_end(t, own) else {
                     return false;
                 };
                 if n - end < 3 {
@@ -1937,7 +2067,7 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
                 // (twelve at most): whose are they?
                 let tail: String = t.chars().skip(n - (n - end).min(12)).collect();
                 let (ex, cy) = (l.x1 - 1.0, (l.y0 + l.y1) / 2.0);
-                slide.shapes.iter().any(|o| {
+                slide.shapes.iter().enumerate().any(|(oi, o)| {
                     if std::ptr::eq(o, s) || o.kind != Kind::Text {
                         return false;
                     }
@@ -1947,7 +2077,7 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
                         && ex < ox1 + 2.0
                         && cy > oy0
                         && cy < oy1
-                        && letters(&o.text()).contains(&tail)
+                        && shape_letters[oi].contains(&tail)
                 })
             };
             let right = mine
@@ -1996,10 +2126,13 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
             }
         }
     }
-    // What the render drew with: a font it didn't have shows its stand-in.
+}
+
+/// What the render drew with: a font it didn't have shows its stand-in.
+fn font_stand_ins(measured: &Measured, used: &BTreeSet<String>, out: &mut Vec<Finding>) {
     let drawn: Vec<String> = measured.fonts.iter().map(|f| norm_font(f)).collect();
     let mut stand_ins = Vec::new();
-    for f in deck.fonts() {
+    for f in used.iter().cloned() {
         if f.is_empty() {
             continue;
         }
@@ -2029,7 +2162,6 @@ pub fn measured_checks(deck: &Deck, measured: &Measured) -> Vec<Finding> {
             "Use the theme's fonts, which every PowerPoint has and LibreOffice renders faithfully.",
         ));
     }
-    out
 }
 
 /// Findings in the order an agent should fix them.

@@ -14,7 +14,45 @@ use crate::read::{excerpt, inches};
 use crate::timing;
 
 pub const SLIDES_MAX: usize = 400;
-pub const BYTES_MAX: usize = 2 << 20;
+/// What a deck's snapshot may weigh (`Weight`): its record in the smallest
+/// stored form and the text a snapshot keeps beside it in memory. The
+/// plugin's own bound (the host would take 8 MiB a read), and a bound on
+/// memory: a call that compares the deck with the look holds the record
+/// read back, the deck as it is and the deck after the edit, each a whole
+/// snapshot; a queued edit's replay holds one more. So it is held on every
+/// snapshot a call takes, not only on the look it stores (`outline::view`).
+/// Measured natively with a counting allocator
+/// (`large_tests::measure_peaks`), an edit after someone else wrote: 20.6
+/// MiB at 77 % of the bound (9,170 text boxes), 18.4 MiB at 85 % (10,858
+/// shapes of a drawing's mix: freeforms, connectors, groups), 34 MiB at the
+/// bound (11,767 text boxes, one slide of 1 MiB), and the same for a queued
+/// edit's replay (`large_tests` holds both to 36). 3 MiB is as far as
+/// whole-deck snapshots go in 64 MiB; past it the record must be kept a
+/// slide at a time. A shape weighs 170 to 290 bytes (most of it hashes of
+/// empty values) and its text besides: 3 MiB is some 11,000 to 18,000
+/// shapes, about 12,700 of a drawing's mix.
+pub const BYTES_MAX: usize = 3 << 20;
+
+/// A deck's snapshot weighed a slide at a time against `BYTES_MAX`.
+pub struct Weight(pub usize);
+
+impl Default for Weight {
+    fn default() -> Weight {
+        // The record's head.
+        Weight(256)
+    }
+}
+
+impl Weight {
+    /// One more slide; whether the deck is still within the bound.
+    pub fn add(&mut self, slide: &SlideSnap) -> bool {
+        self.0 = self.0.saturating_add(Snapshot::slide_weight(slide));
+        self.0 <= BYTES_MAX
+    }
+}
+
+/// A deck in hand weighs more than `BYTES_MAX` (`outline::view`).
+pub const OVER: &str = "it has more shapes and text than deck_edit can keep track of";
 pub const LINES_MAX: usize = 40;
 /// Each line of the change block is cut at this many characters.
 pub const LINE_CHARS: usize = 300;
@@ -189,7 +227,7 @@ pub struct SlideSnap {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Snapshot {
     pub stamp: String,
-    /// The shapes' text excerpts were kept (dropped to fit 2 MiB).
+    /// The shapes' text excerpts were kept (dropped to fit `BYTES_MAX`).
     pub texts: bool,
     /// Slides' `notes` hash the whole notes text (false: a snapshot stored
     /// before, hashing the capped text).
@@ -209,71 +247,209 @@ pub fn hash(s: &str) -> u64 {
 
 impl Snapshot {
     pub fn of(deck: &Deck, stamp: &str) -> Snapshot {
-        let slides = deck
-            .slides
-            .iter()
-            .take(SLIDES_MAX)
-            .map(|s| SlideSnap {
-                id: s.id,
-                pos: s.n,
-                cid: s.creation_id.clone(),
-                title: s.title().map(|t| excerpt(&t, TEXT_MAX)).unwrap_or_default(),
-                hidden: s.hidden,
-                // Under the cap the text read is the whole text.
-                notes: if s.notes.chars().count() < crate::pptx::NOTES_MAX {
-                    hash(&s.notes)
-                } else {
-                    s.notes_hash
-                },
-                notes_cut: Some(hash(&s.notes)),
-                transition: s.timeline.transition.as_ref().map(timing::transition_text),
-                effects: timing::effect_items(&s.timeline),
-                shapes: s
-                    .shapes
-                    .iter()
-                    .map(|sh| {
-                        let text = sh.text();
-                        ShapeSnap {
-                            id: sh.id,
-                            name: sh.name.clone(),
-                            cid: sh.creation_id.clone(),
-                            kind: sh.what(),
-                            rect: sh.rect.map(|r| [r.x, r.y, r.w, r.h]),
-                            text_hash: hash(&text),
-                            text: excerpt(&text, TEXT_MAX),
-                            rot: Some(sh.rot),
-                            cells: sh.guard.cells,
-                            format: sh.guard.format,
-                            image: sh.guard.image_stamp,
-                            crop: sh.guard.crop,
-                            paras: sh.guard.paras,
-                            para_hashes: Some(para_hashes(
-                                &sh.paras.iter().map(|p| p.text()).collect::<Vec<_>>(),
-                            )),
-                            spacing: sh.guard.spacing,
-                            text_links: sh.guard.text_links,
-                            link: sh.guard.link,
-                            para_texts: Now(sh
-                                .paras
-                                .iter()
-                                .take(PARA_HASHES_MAX)
-                                .map(|p| excerpt(&p.text(), PARA_TEXT_MAX))
-                                .collect()),
-                        }
-                    })
-                    .collect(),
-            })
-            .collect();
         Snapshot {
             stamp: stamp.to_string(),
             texts: true,
             notes_full: true,
-            slides,
+            slides: deck
+                .slides
+                .iter()
+                .take(SLIDES_MAX)
+                .map(SlideSnap::of)
+                .collect(),
         }
     }
+}
 
+/// A JSON string as serde_json writes it.
+fn json_str(o: &mut Vec<u8>, s: &str) {
+    o.extend_from_slice(Value::from(s).to_string().as_bytes());
+}
+
+fn json_opt_str(o: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        Some(s) => json_str(o, s),
+        None => o.extend_from_slice(b"null"),
+    }
+}
+
+/// A hash as the stored form keeps it: a string of its digits (JSON
+/// numbers lose precision past 2^53).
+fn json_num_str(o: &mut Vec<u8>, n: Option<u64>) {
+    match n {
+        Some(n) => {
+            o.push(b'"');
+            o.extend_from_slice(n.to_string().as_bytes());
+            o.push(b'"');
+        }
+        None => o.extend_from_slice(b"null"),
+    }
+}
+
+fn json_ints(o: &mut Vec<u8>, v: Option<&[i64]>) {
+    match v {
+        Some(v) => {
+            o.push(b'[');
+            for (i, n) in v.iter().enumerate() {
+                if i > 0 {
+                    o.push(b',');
+                }
+                o.extend_from_slice(n.to_string().as_bytes());
+            }
+            o.push(b']');
+        }
+        None => o.extend_from_slice(b"null"),
+    }
+}
+
+impl SlideSnap {
+    /// This slide as `Snapshot::json` writes it (keys in serde_json's
+    /// order); None once the whole is over `max`.
+    fn write(&self, o: &mut Vec<u8>, with_text: bool, with_paras: bool, max: usize) -> Option<()> {
+        o.extend_from_slice(b"{\"cid\":");
+        json_opt_str(o, self.cid.as_deref());
+        o.extend_from_slice(b",\"effects\":[");
+        for (i, e) in self.effects.iter().enumerate() {
+            if i > 0 {
+                o.push(b',');
+            }
+            json_str(o, e);
+        }
+        o.extend_from_slice(b"],\"hidden\":");
+        o.extend_from_slice(if self.hidden { b"true" } else { b"false" });
+        o.extend_from_slice(format!(",\"id\":{},\"notes\":", self.id).as_bytes());
+        json_num_str(o, Some(self.notes));
+        o.extend_from_slice(b",\"notes_cut\":");
+        json_num_str(o, self.notes_cut);
+        o.extend_from_slice(format!(",\"pos\":{},\"shapes\":[", self.pos).as_bytes());
+        for (i, sh) in self.shapes.iter().enumerate() {
+            if i > 0 {
+                o.push(b',');
+            }
+            o.extend_from_slice(format!("[{},", sh.id).as_bytes());
+            json_str(o, &sh.name);
+            o.push(b',');
+            json_opt_str(o, sh.cid.as_deref());
+            o.push(b',');
+            json_str(o, &sh.kind);
+            o.push(b',');
+            json_ints(o, sh.rect.as_ref().map(|r| &r[..]));
+            o.push(b',');
+            json_num_str(o, Some(sh.text_hash));
+            o.push(b',');
+            json_str(o, if with_text { sh.text.as_str() } else { "" });
+            o.push(b',');
+            match sh.rot {
+                Some(r) => o.extend_from_slice(r.to_string().as_bytes()),
+                None => o.extend_from_slice(b"null"),
+            }
+            o.push(b',');
+            json_num_str(o, sh.cells);
+            o.push(b',');
+            json_num_str(o, sh.format);
+            o.push(b',');
+            match sh.image {
+                Some((size, crc)) => o.extend_from_slice(format!("[{size},{crc}]").as_bytes()),
+                None => o.extend_from_slice(b"null"),
+            }
+            o.push(b',');
+            json_ints(o, sh.crop.as_ref().map(|r| &r[..]));
+            o.push(b',');
+            json_num_str(o, sh.paras);
+            o.push(b',');
+            match sh.para_hashes.as_ref().filter(|_| with_paras) {
+                Some(v) => {
+                    o.push(b'[');
+                    for (k, h) in v.iter().enumerate() {
+                        if k > 0 {
+                            o.push(b',');
+                        }
+                        json_num_str(o, Some(*h));
+                    }
+                    o.push(b']');
+                }
+                None => o.extend_from_slice(b"null"),
+            }
+            o.push(b',');
+            json_num_str(o, sh.spacing);
+            o.push(b',');
+            json_num_str(o, sh.text_links);
+            o.push(b',');
+            json_num_str(o, sh.link);
+            o.push(b']');
+            if o.len() > max {
+                return None;
+            }
+        }
+        o.extend_from_slice(b"],\"title\":");
+        json_str(o, &self.title);
+        o.extend_from_slice(b",\"transition\":");
+        json_opt_str(o, self.transition.as_deref());
+        o.push(b'}');
+        (o.len() <= max).then_some(())
+    }
+
+    /// One slide's part of `Snapshot::of`: a deck read a slide at a time
+    /// is snapshotted as it goes.
+    pub fn of(s: &crate::pptx::Slide) -> SlideSnap {
+        SlideSnap {
+            id: s.id,
+            pos: s.n,
+            cid: s.creation_id.clone(),
+            title: s.title().map(|t| excerpt(&t, TEXT_MAX)).unwrap_or_default(),
+            hidden: s.hidden,
+            // Under the cap the text read is the whole text.
+            notes: if s.notes.chars().count() < crate::pptx::NOTES_MAX {
+                hash(&s.notes)
+            } else {
+                s.notes_hash
+            },
+            notes_cut: Some(hash(&s.notes)),
+            transition: s.timeline.transition.as_ref().map(timing::transition_text),
+            effects: timing::effect_items(&s.timeline),
+            shapes: s
+                .shapes
+                .iter()
+                .map(|sh| {
+                    let text = sh.text();
+                    ShapeSnap {
+                        id: sh.id,
+                        name: sh.name.clone(),
+                        cid: sh.creation_id.clone(),
+                        kind: sh.what(),
+                        rect: sh.rect.map(|r| [r.x, r.y, r.w, r.h]),
+                        text_hash: hash(&text),
+                        text: excerpt(&text, TEXT_MAX),
+                        rot: Some(sh.rot),
+                        cells: sh.guard.cells,
+                        format: sh.guard.format,
+                        image: sh.guard.image_stamp,
+                        crop: sh.guard.crop,
+                        paras: sh.guard.paras,
+                        para_hashes: Some(para_hashes(
+                            &sh.paras.iter().map(|p| p.text()).collect::<Vec<_>>(),
+                        )),
+                        spacing: sh.guard.spacing,
+                        text_links: sh.guard.text_links,
+                        link: sh.guard.link,
+                        para_texts: Now(sh
+                            .paras
+                            .iter()
+                            .take(PARA_HASHES_MAX)
+                            .map(|p| excerpt(&p.text(), PARA_TEXT_MAX))
+                            .collect()),
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+impl Snapshot {
     /// The stored form: `with_text` keeps the shapes' text excerpts,
     /// `with_paras` the per-paragraph hashes (null in their place without).
+    /// `write` writes it; this is the reference it is held to.
+    #[cfg(test)]
     fn json(&self, with_text: bool, with_paras: bool) -> Value {
         json!({
             "v": 2,
@@ -306,25 +482,99 @@ impl Snapshot {
         })
     }
 
-    /// The snapshot as stored: ≤ 2 MiB (text excerpts go first, then the
+    /// The snapshot as stored: within `BYTES_MAX` (text excerpts go first, then the
     /// per-paragraph hashes), or None.
     pub fn to_bytes(&self) -> Option<Vec<u8>> {
         self.to_bytes_within(BYTES_MAX)
     }
 
     /// The first of the stored forms, fullest first, that fits in `max`
-    /// bytes.
+    /// bytes. Written as `json` serializes, byte for byte, without the
+    /// value tree (a deck of many shapes made one of 40 MiB for 2 MiB).
     fn to_bytes_within(&self, max: usize) -> Option<Vec<u8>> {
         for (with_text, with_paras) in [(true, true), (false, true), (false, false)] {
-            let b = self.json(with_text, with_paras).to_string().into_bytes();
-            if b.len() <= max {
+            if let Some(b) = self.write(with_text, with_paras, max) {
                 return Some(b);
             }
         }
         None
     }
 
+    /// `json(with_text, with_paras).to_string()`, or None once it is over
+    /// `max` bytes.
+    fn write(&self, with_text: bool, with_paras: bool, max: usize) -> Option<Vec<u8>> {
+        // Its size first, a slide at a time: the bytes are then written into
+        // one buffer of that size (a growing one held twice its size).
+        let mut scratch = Vec::new();
+        let mut size = 128 + self.stamp.len() * 6;
+        for sl in &self.slides {
+            scratch.clear();
+            sl.write(&mut scratch, with_text, with_paras, max)?;
+            size += scratch.len() + 1;
+            if size > max.saturating_add(128 + self.stamp.len() * 6) {
+                return None;
+            }
+        }
+        drop(scratch);
+        let mut o: Vec<u8> = Vec::with_capacity(size);
+        o.extend_from_slice(b"{\"notes_full\":");
+        o.extend_from_slice(if self.notes_full { b"true" } else { b"false" });
+        o.extend_from_slice(b",\"slides\":[");
+        for (i, sl) in self.slides.iter().enumerate() {
+            if i > 0 {
+                o.push(b',');
+            }
+            sl.write(&mut o, with_text, with_paras, max)?;
+        }
+        o.extend_from_slice(b"],\"stamp\":");
+        json_str(&mut o, &self.stamp);
+        o.extend_from_slice(b",\"texts\":");
+        o.extend_from_slice(if with_text && self.texts {
+            b"true"
+        } else {
+            b"false"
+        });
+        o.extend_from_slice(b",\"v\":2}");
+        (o.len() <= max).then_some(o)
+    }
+
+    /// The smallest stored form's size of one slide (its share of
+    /// `to_bytes`), for a reader that stops keeping a snapshot that cannot
+    /// be stored.
+    pub fn slide_bytes(slide: &SlideSnap) -> usize {
+        let mut o = Vec::new();
+        let _ = slide.write(&mut o, false, false, usize::MAX);
+        o.len() + 1
+    }
+
+    /// What a slide's snapshot weighs against `BYTES_MAX`: its share of the
+    /// smallest stored form, and the text it keeps beside that in memory
+    /// (each shape's excerpt, its paragraphs' hashes and their texts for a
+    /// change report). A deck of long texts weighs what it takes: its
+    /// record alone would be 200 bytes a shape whatever the text.
+    pub fn slide_weight(slide: &SlideSnap) -> usize {
+        let kept: usize = slide
+            .shapes
+            .iter()
+            .map(|sh| {
+                sh.text.len()
+                    + sh.para_hashes.as_ref().map_or(0, |v| v.len() * 8)
+                    + sh.para_texts.0.iter().map(|t| 24 + t.len()).sum::<usize>()
+            })
+            .sum();
+        Self::slide_bytes(slide).saturating_add(kept)
+    }
+
+    /// The stored form read back, as `from_value` reads it, without the
+    /// value tree (a 2 MiB snapshot took 15 MiB as one).
     pub fn from_bytes(b: &[u8]) -> Option<Snapshot> {
+        crate::snapjson::snapshot(b)
+    }
+
+    /// The reference reading of the stored form, through serde_json's value
+    /// tree: `snapjson` is held to it.
+    #[cfg(test)]
+    pub fn from_value(b: &[u8]) -> Option<Snapshot> {
         let v: Value = chimaera_plugin_api::serde_json::from_slice(b).ok()?;
         if v["v"] != 2 {
             return None;
@@ -1307,10 +1557,216 @@ pub fn look(
     ago: &dyn Fn(u64) -> String,
     sha: &dyn Fn() -> Option<String>,
 ) -> String {
+    look_taken(
+        store,
+        session,
+        path,
+        deck_key,
+        &mut || Taken::Snap(Snapshot::of(deck, stamp)),
+        stamp,
+        now,
+        ago,
+        sha,
+    )
+}
+
+/// What a read took of the deck for a look: its snapshot, or only that the
+/// snapshot would be over `BYTES_MAX` (too many shapes to keep track of).
+#[derive(Debug, Clone)]
+pub enum Taken {
+    Snap(Snapshot),
+    TooLarge { shapes: usize, bytes: usize },
+}
+
+/// Whether a look at `path` under `stamp` needs the deck's snapshot: the
+/// session's last look was at another version (or there is none).
+pub fn needs_snapshot(store: &dyn Store, session: Option<&str>, path: &str, stamp: &str) -> bool {
+    let seen = &store.looks()[look_key(session, path)];
+    seen["stamp"].as_str() != Some(stamp) || within_now(seen)
+}
+
+/// A look kept as too large by a build with a smaller bound (or one that
+/// stopped counting at its bound), of a deck that is within the bound now:
+/// no look at all, so the deck is read again and its snapshot kept.
+fn within_now(seen: &Value) -> bool {
+    seen["large"]["bytes"]
+        .as_u64()
+        .is_some_and(|b| b as usize <= BYTES_MAX)
+}
+
+/// How a look's answer begins when it is `too_large_note`.
+pub const TOO_LARGE_LEAD: &str = "(deck_edit can't change this deck: ";
+
+fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "it has 22,808 shapes: about 1.6 times what deck_edit can keep track
+/// of": how far over a deck is, so an agent can plan a split, from what its
+/// snapshot weighs against `BYTES_MAX`. No number of shapes that would fit:
+/// that depends on the deck's kinds of shape and how much text they hold.
+pub fn too_large_words(shapes: usize, weight: usize) -> String {
+    let over = weight as f64 / BYTES_MAX as f64;
+    let much = if over < 1.15 {
+        "a little more than".to_string()
+    } else if over < 9.5 {
+        format!("about {over:.1} times what")
+    } else {
+        format!("about {over:.0} times what")
+    };
+    format!(
+        "it has {} shapes: {much} deck_edit can keep track of",
+        thousands(shapes)
+    )
+}
+
+/// Tests: a deck's slides as a snapshot takes them.
+#[cfg(test)]
+fn slides_of(deck: &[u8]) -> Vec<SlideSnap> {
+    use crate::largedeck::DiskHost;
+    let h = DiskHost::new();
+    h.put("d.pptx", deck.to_vec());
+    let (slides, _) = crate::pass::by_range(&h, "d.pptx", &mut |parts, _| {
+        let mut slides = Vec::new();
+        crate::pptx::read_each(parts, &mut |_, s| {
+            slides.push(SlideSnap::of(&s));
+            Ok(())
+        })?;
+        Ok(slides)
+    })
+    .unwrap();
+    slides
+}
+
+/// Tests: what a deck's snapshot weighs against `BYTES_MAX`.
+#[cfg(test)]
+pub fn weight_of(deck: &[u8]) -> usize {
+    let mut w = Weight::default();
+    for s in &slides_of(deck) {
+        w.add(s);
+    }
+    w.0
+}
+
+/// By hand (`large_tests::measure_peaks`): a deck's snapshot by stored form
+/// and by kind of shape, and what it weighs.
+#[cfg(test)]
+pub fn measured(deck: &[u8]) -> Vec<String> {
+    let snap = Snapshot {
+        stamp: "123456:1764460000000:v12".into(),
+        texts: true,
+        notes_full: true,
+        slides: slides_of(deck),
+    };
+    let shapes: usize = snap.slides.iter().map(|s| s.shapes.len()).sum();
+    let mut out = vec![format!("{} slides, {shapes} shapes", snap.slides.len())];
+    let mut w = Weight::default();
+    for s in &snap.slides {
+        w.add(s);
+    }
+    out.push(format!(
+        "weighs {:.2} MiB, {:.0} bytes a shape: {:.0} % of the bound",
+        w.0 as f64 / 1048576.0,
+        w.0 as f64 / shapes.max(1) as f64,
+        w.0 as f64 * 100.0 / BYTES_MAX as f64
+    ));
+    for (name, t, p) in [
+        ("with text excerpts", true, true),
+        ("without them", false, true),
+        ("in the smallest form", false, false),
+    ] {
+        let n = snap.write(t, p, usize::MAX).unwrap().len();
+        out.push(format!(
+            "stored {name}: {:.2} MiB, {:.0} bytes a shape",
+            n as f64 / 1048576.0,
+            n as f64 / shapes.max(1) as f64
+        ));
+    }
+    let Some(first) = snap.slides.first() else {
+        return out;
+    };
+    let empty = SlideSnap {
+        shapes: Vec::new(),
+        ..first.clone()
+    };
+    let base = Snapshot::slide_weight(&empty);
+    let mut kinds: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+    for sh in snap.slides.iter().flat_map(|s| s.shapes.iter()) {
+        let one = SlideSnap {
+            shapes: vec![sh.clone()],
+            ..empty.clone()
+        };
+        let e = kinds.entry(sh.kind.clone()).or_default();
+        e.0 += 1;
+        e.1 += Snapshot::slide_weight(&one) - base;
+    }
+    for (k, (n, b)) in kinds {
+        out.push(format!("{k}: {n}, {:.0} bytes each", b as f64 / n as f64));
+    }
+    out
+}
+
+/// A deck whose snapshot is over `BYTES_MAX`, as a look answers it: read
+/// and checked, never changed by `deck_edit`.
+pub fn too_large_note(shapes: usize, bytes: usize) -> String {
+    format!(
+        "{TOO_LARGE_LEAD}{}. Reading, checking and rendering work. To change it: split it into smaller decks, or ask the person to make the change in PowerPoint.)\n",
+        too_large_words(shapes, bytes)
+    )
+}
+
+/// This session's look at `path` is to be taken again (its snapshot and
+/// sha256 may be of two versions): the next look takes a new snapshot.
+pub fn forget_look(store: &mut dyn Store, session: Option<&str>, path: &str) {
+    let lk = look_key(session, path);
+    let mut looks = store.looks().as_object().cloned().unwrap_or_default();
+    if let Some(o) = looks.get_mut(&lk).and_then(Value::as_object_mut) {
+        o.insert("stamp".into(), json!(""));
+        o.remove("sha");
+        let _ = store.keep_looks(&Value::Object(looks));
+    }
+}
+
+/// The look's entry for a deck too large to snapshot (`Taken::TooLarge`):
+/// (shapes, bytes), when that is the session's last look.
+pub fn too_large(store: &dyn Store, session: Option<&str>, path: &str) -> Option<(usize, usize)> {
+    let seen = &store.looks()[look_key(session, path)];
+    if within_now(seen) {
+        return None;
+    }
+    let v = &seen["large"];
+    Some((
+        v["shapes"].as_u64()? as usize,
+        v["bytes"].as_u64()? as usize,
+    ))
+}
+
+/// As `look`, with the snapshot taken by `take` (asked only when the look
+/// is new).
+#[allow(clippy::too_many_arguments)]
+pub fn look_taken(
+    store: &mut dyn Store,
+    session: Option<&str>,
+    path: &str,
+    deck_key: &str,
+    take: &mut dyn FnMut() -> Taken,
+    stamp: &str,
+    now: u64,
+    ago: &dyn Fn(u64) -> String,
+    sha: &dyn Fn() -> Option<String>,
+) -> String {
     let lk = look_key(session, path);
     let mut looks = store.looks().as_object().cloned().unwrap_or_default();
     let seen = looks.get(&lk).cloned().unwrap_or(Value::Null);
-    if seen["stamp"].as_str() == Some(stamp) {
+    if seen["stamp"].as_str() == Some(stamp) && !within_now(&seen) {
         let missing = seen["sha"].as_str().is_none();
         if let Some(o) = looks.get_mut(&lk).and_then(Value::as_object_mut) {
             o.insert("at".into(), json!(now));
@@ -1321,9 +1777,40 @@ pub fn look(
             }
         }
         let _ = store.keep_looks(&Value::Object(looks));
-        return String::new();
+        let large = &seen["large"];
+        return match (large["shapes"].as_u64(), large["bytes"].as_u64()) {
+            (Some(n), Some(b)) => too_large_note(n as usize, b as usize),
+            _ => String::new(),
+        };
     }
-    let new = Snapshot::of(deck, stamp);
+    let new = match take() {
+        Taken::Snap(s) => s,
+        Taken::TooLarge { shapes, bytes } => {
+            let dir = format!("snapshots/{deck_key}/{:016x}", hash(session.unwrap_or("")));
+            let mut entry = json!({"stamp": stamp, "at": now, "dir": dir,
+                                   "large": {"shapes": shapes, "bytes": bytes}});
+            if let Some(s) = sha().filter(|s| is_sha(s)) {
+                entry["sha"] = json!(s);
+            }
+            looks.insert(lk, entry);
+            while looks.len() > LOOKS_KEPT {
+                let oldest = looks
+                    .iter()
+                    .min_by_key(|(_, v)| v["at"].as_u64().unwrap_or(0))
+                    .map(|(k, _)| k.clone());
+                match oldest.and_then(|o| looks.remove(&o)) {
+                    Some(v) => {
+                        if let Some(d) = v["dir"].as_str() {
+                            store.remove(d);
+                        }
+                    }
+                    None => break,
+                }
+            }
+            let _ = store.keep_looks(&Value::Object(looks));
+            return too_large_note(shapes, bytes);
+        }
+    };
     let file_sha = sha();
     let mut text = seen["file"]
         .as_str()
@@ -1431,6 +1918,58 @@ pub fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stored form is written as the value tree serializes, byte for
+    /// byte, in each of its three forms; a form over the cap is None.
+    #[test]
+    fn the_stored_form_is_the_json_of_old_byte_for_byte() {
+        let mut decks: Vec<Snapshot> = [
+            "transitions",
+            "agent-written-raw",
+            "interactive",
+            "paragraphs",
+        ]
+        .iter()
+        .filter_map(|n| {
+            let p = format!(
+                "{}/tests/fixtures/timing/decks/{n}.pptx",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let bytes = std::fs::read(p).ok()?;
+            let z = zip::Zip::open(&bytes).ok()?;
+            Some(Snapshot::of(&pptx::read(&z, &bytes).ok()?, "123:456"))
+        })
+        .collect();
+        assert!(decks.len() >= 3);
+        // Odd strings and every optional field on and off.
+        let mut odd = decks[0].clone();
+        odd.stamp = "a\"b\\c\n\u{1}\u{7f}é😀/".into();
+        if let Some(s) = odd.slides.first_mut() {
+            s.cid = Some("{\"x\"}".into());
+            s.transition = None;
+            s.notes_cut = None;
+            s.effects = vec!["\t".into(), "ü".into()];
+            if let Some(sh) = s.shapes.first_mut() {
+                sh.text = "line\r\nnext\u{8}\u{c}\u{1f}".into();
+                sh.rect = None;
+                sh.rot = None;
+                sh.image = Some((u64::MAX, u32::MAX));
+                sh.crop = Some([-1, 0, i64::MAX, i64::MIN]);
+                sh.para_hashes = Some(vec![u64::MAX, 0]);
+                sh.cells = Some(1);
+            }
+        }
+        odd.texts = false;
+        decks.push(odd);
+        for d in &decks {
+            for (t, p) in [(true, true), (false, true), (false, false), (true, false)] {
+                let want = d.json(t, p).to_string().into_bytes();
+                assert_eq!(d.write(t, p, usize::MAX).unwrap(), want);
+                assert_eq!(d.write(t, p, want.len()).unwrap(), want);
+                assert!(d.write(t, p, want.len() - 1).is_none());
+            }
+        }
+    }
     use crate::{pptx, zip};
 
     fn corpus(name: &str) -> pptx::Deck {
@@ -1775,6 +2314,106 @@ mod tests {
         fn writers(&self) -> Value {
             self.writers.clone()
         }
+    }
+
+    /// A look kept as too large by a build with a smaller bound is no look
+    /// once the deck is within the bound: the deck is read again, its
+    /// snapshot kept, and deck_edit is not refused for a deck it can change.
+    #[test]
+    fn a_too_large_look_of_a_deck_within_the_bound_now_is_taken_again() {
+        let mut m = Mem::default();
+        let ago = |_| "now".to_string();
+        let lk = look_key(Some("A"), "d.pptx");
+        // As the build with 2 MiB left it: counted to just over its bound.
+        m.looks = json!({lk.clone(): {"stamp": "s0", "at": 1, "dir": "snapshots/d-1/x",
+            "large": {"shapes": 10_858, "bytes": (2 << 20) + 300}}});
+        assert_eq!(too_large(&m, Some("A"), "d.pptx"), None);
+        assert!(needs_snapshot(&m, Some("A"), "d.pptx", "s0"));
+        let mut asked = 0;
+        let t = look_taken(
+            &mut m,
+            Some("A"),
+            "d.pptx",
+            "d-1",
+            &mut || {
+                asked += 1;
+                Taken::Snap(Snapshot::of(&edited(0), "s0"))
+            },
+            "s0",
+            2,
+            &ago,
+            &|| None,
+        );
+        assert_eq!((asked, t.as_str()), (1, ""));
+        assert!(m.looks[&lk]["large"].is_null() && m.looks[&lk]["file"].is_string());
+        // One that is over the bound as it is now stays what it is.
+        m.looks = json!({lk.clone(): {"stamp": "s0", "at": 1, "dir": "snapshots/d-1/x",
+            "large": {"shapes": 22_808, "bytes": BYTES_MAX * 2}}});
+        assert_eq!(
+            too_large(&m, Some("A"), "d.pptx"),
+            Some((22_808, BYTES_MAX * 2))
+        );
+        assert!(!needs_snapshot(&m, Some("A"), "d.pptx", "s0"));
+    }
+
+    /// The bound is on what a snapshot takes in a call, so the text it
+    /// keeps beside its record counts: a deck of long paragraphs is not
+    /// 200 bytes a shape.
+    #[test]
+    fn a_slide_weighs_its_record_and_the_text_kept_beside_it() {
+        let mut slide = SlideSnap::of(&edited(0).slides[0]);
+        let record = Snapshot::slide_bytes(&slide);
+        let plain = Snapshot::slide_weight(&slide);
+        assert!(plain >= record);
+        let sh = &mut slide.shapes[0];
+        sh.text = "t".repeat(60);
+        sh.para_hashes = Some(vec![7; PARA_HASHES_MAX]);
+        sh.para_texts = Now(vec!["p".repeat(PARA_TEXT_MAX); PARA_HASHES_MAX]);
+        let heavy = Snapshot::slide_weight(&slide);
+        assert!(
+            heavy >= plain + PARA_HASHES_MAX * (PARA_TEXT_MAX + 24 + 8),
+            "{plain} {heavy}"
+        );
+        // And the smallest stored form did not grow with it.
+        assert!(Snapshot::slide_bytes(&slide) <= record + 8, "{record}");
+        let mut w = Weight::default();
+        let mut slides = 0;
+        while w.add(&slide) {
+            slides += 1;
+        }
+        assert!(
+            slides < BYTES_MAX / heavy + 1 && w.0 > BYTES_MAX,
+            "{slides}"
+        );
+    }
+
+    #[test]
+    fn a_deck_over_the_bound_is_told_how_far() {
+        let w = |x: f64| too_large_words(22_808, (BYTES_MAX as f64 * x) as usize);
+        assert_eq!(
+            w(1.01),
+            "it has 22,808 shapes: a little more than deck_edit can keep track of"
+        );
+        assert_eq!(
+            w(1.149),
+            "it has 22,808 shapes: a little more than deck_edit can keep track of"
+        );
+        assert_eq!(
+            w(1.16),
+            "it has 22,808 shapes: about 1.2 times what deck_edit can keep track of"
+        );
+        assert_eq!(
+            w(1.64),
+            "it has 22,808 shapes: about 1.6 times what deck_edit can keep track of"
+        );
+        assert_eq!(
+            w(9.4),
+            "it has 22,808 shapes: about 9.4 times what deck_edit can keep track of"
+        );
+        assert_eq!(
+            w(512.3),
+            "it has 22,808 shapes: about 512 times what deck_edit can keep track of"
+        );
     }
 
     fn edited(n: usize) -> pptx::Deck {

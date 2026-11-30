@@ -21,7 +21,7 @@ const CHECK = join(HERE, 'check.py');
 // A writer that is refused does what the refusal says (deck_read, then the
 // same call again), up to this many tries in all.
 const MAX_TRIES = 10;
-const BURSTS = { r0: 4, r1: 8, r2: 3, r3: 2, r4: 3, r5: 2, r6: 3, r8: 3, r9: 3 };
+const BURSTS = { r0: 4, r1: 8, r2: 3, r3: 2, r4: 3, r5: 2, r6: 3, r8: 3, r9: 3, ra: 3, rt: 2, rf: 2 };
 // The daemon admits at most 30 package writes a minute per plugin and
 // workspace (chimaera's plugins/package.rs, WRITES_PER_MINUTE), counted per
 // attempt. Bursts are paced so that one burst fits in what is left of the
@@ -474,6 +474,184 @@ export default async function rounds(kit) {
     }
     r1Checks(R, W.slice(1).map((w) => w.i));
     R.extra.looks = looks;
+    await finish(R);
+  }
+
+  // ---- a: renders at once, during writes --------------------------------------
+  // Each writer changes its slides and at once asks for a render of them, by
+  // id, while the others do the same or write: how long a render takes, how
+  // often it answers "call again", whether any fails, and whether the
+  // pictures are of the file with the writer's own change in it.
+  if (want('ra')) {
+    const R = await newDeck('ra');
+    const renders = [];
+    const render = async (w, b, tag, args) => {
+      const o = R.own[w.i];
+      const c = await w.call('render_slides', args ?? { path: R.path, slides: `id:${o.A},id:${o.B}` }, tag);
+      const rec = {
+        burst: b, writer: w.i, tag, ms: c.ms, waits: c.waits, isError: c.isError, first: c.first,
+        pictures: (c.text.match(/!\[slides? \d+/g) ?? []).length, chars: c.chars,
+        // The slides it shows at full size, as places in the deck ("Slide 4:").
+        shown: (c.text.match(/^Slide (\d+):$/gm) ?? []).map((x) => Number(x.slice(6, -1))),
+        said_changed: /changed while|drawn again|as it was/.test(c.text),
+      };
+      renders.push(rec);
+      return rec;
+    };
+    // Whether this session's last render was of the file as it is now: with
+    // nobody else writing, check_deck says "The file changed since you last
+    // rendered it" exactly when it was not.
+    const stale = async (w) => /The file changed since you last rendered it/.test((await w.call('check_deck', { path: R.path }, 'was the render of this file?')).text);
+    // 0: a render of an older version is under way when a writer changes its
+    // slide and asks for one. Writer 0 asks first (not awaited); writer 1
+    // writes, then asks; nobody writes after that.
+    kit.at('ra', 0);
+    const first = render(W[0], 0, 'a render under way (whole deck)', { path: R.path });
+    await new Promise((r) => setTimeout(r, 400));
+    await r1Write(R, W[1], 10, 0);
+    const mine = await render(W[1], 0, 'asked right after its own write, another render under way');
+    mine.stale = await stale(W[1]);
+    await first;
+    kit.log(`ra 0: a render asked right after a write, with an older render under way: ${mine.ms} ms, ${mine.waits} "call again", ${mine.pictures} pictures, of the file ${mine.stale ? 'BEFORE its write (stale)' : 'with its write'}`);
+    // 1 to 3: every writer writes; 4, then 8, then all of them render their
+    // own slides at once, right after their write.
+    for (let b = 1; b <= BURSTS.ra; b++) {
+      const k = b === 1 ? 4 : b === 2 ? 8 : W.length;
+      await burst(R, b, async (w) => {
+        const rec = await r1Write(R, w, 10, b);
+        if (w.i < k) await render(w, b, `own slides, ${Math.min(k, W.length)} at once, right after a write`);
+        return rec;
+      });
+    }
+    // Quiet again: each writer in turn writes, renders, and the render must be of that file.
+    for (const w of W.slice(0, 4)) {
+      kit.at('ra', 9);
+      await r1Write(R, w, 10, 9);
+      const rec = await render(w, 9, 'alone, right after its own write');
+      rec.stale = await stale(w);
+    }
+    // All at once, the whole deck, nobody writing.
+    kit.at('ra', 10);
+    await Promise.all(W.map((w) => render(w, 10, 'whole deck, all at once, no writes', { path: R.path })));
+    r1Checks(R);
+    R.extra.renders = renders;
+    const sum = (tag) => {
+      const l = renders.filter((x) => tag(x));
+      const ms = l.map((x) => x.ms).sort((a, b) => a - b);
+      return { calls: l.length, failed: l.filter((x) => x.isError).length, no_pictures: l.filter((x) => !x.pictures).length,
+        again_max: Math.max(0, ...l.map((x) => x.waits)), ms_median: ms[Math.floor(ms.length / 2)] ?? 0, ms_max: ms[ms.length - 1] ?? 0,
+        stale: l.filter((x) => x.stale === true).length, checked_for_stale: l.filter((x) => x.stale !== undefined).length };
+    };
+    R.extra.render_summary = { during_writes: sum((x) => x.burst >= 1 && x.burst <= BURSTS.ra), alone: sum((x) => x.burst === 9), all_at_once: sum((x) => x.burst === 10), under_way: sum((x) => x.burst === 0 && x.writer === 1) };
+    kit.log(`ra renders: ${JSON.stringify(R.extra.render_summary)}`);
+    await finish(R);
+  }
+
+  // ---- t: strict turns, as agents run today -----------------------------------
+  // Sessions take turns, none overlapping: one reads its slides, writes them,
+  // renders one by id, and only then the next. How long is each answer, how
+  // much of it is about the others, and is anything refused?
+  if (want('rt')) {
+    const R = await newDeck('rt');
+    const turns = [];
+    const cut = (c) => ({ chars: c.chars, changed_lines: c.changed_lines, ms: c.ms, waits: c.waits, isError: c.isError, first: c.first });
+    for (let b = 1; b <= BURSTS.rt; b++) {
+      for (const w of W) {
+        await pace(1);
+        kit.at('rt', `${b}-${w.i}`);
+        const o = R.own[w.i];
+        const read = await w.call('deck_read', { path: R.path, slides: `id:${o.A},id:${o.B}` }, 'its turn: its slides');
+        const rec = await r1Write(R, w, 11, b);
+        const render = await w.call('render_slides', { path: R.path, slides: `id:${o.A}` }, 'its turn: its slide');
+        turns.push({
+          burst: b, writer: w.i, status: rec.status, tries: rec.tries, reasons: rec.reasons,
+          read: cut(read), edit: cut(rec.calls[rec.calls.length - 1]), render: cut(render),
+          render_pictures: (render.text.match(/!\[slides? \d+/g) ?? []).length,
+          // What the answers say about the others' work.
+          others_line: /by other agents working on this deck/.test(read.text + rec.text + render.text),
+        });
+      }
+    }
+    r1Checks(R);
+    const stat = (l) => { const v = l.slice().sort((x, y) => x - y); return { median: v[Math.floor(v.length / 2)] ?? 0, max: v[v.length - 1] ?? 0 }; };
+    R.extra.turns = turns;
+    R.extra.turn_summary = {
+      turns: turns.length,
+      refused_first: turns.filter((t) => t.tries > 1).length,
+      not_written: turns.filter((t) => t.status !== 'written').length,
+      read_errors: turns.filter((t) => t.read.isError).length,
+      render_errors: turns.filter((t) => t.render.isError || !t.render_pictures).length,
+      render_again: turns.filter((t) => t.render.waits).length,
+      chars: { read: stat(turns.map((t) => t.read.chars)), edit: stat(turns.map((t) => t.edit.chars)), render: stat(turns.map((t) => t.render.chars)) },
+      changed_lines: { read: stat(turns.map((t) => t.read.changed_lines)), edit: stat(turns.map((t) => t.edit.changed_lines)), render: stat(turns.map((t) => t.render.changed_lines)) },
+      ms: { read: stat(turns.map((t) => t.read.ms)), edit: stat(turns.map((t) => t.edit.ms)), render: stat(turns.map((t) => t.render.ms)) },
+    };
+    kit.log(`rt turns: ${JSON.stringify(R.extra.turn_summary)}`);
+    await finish(R);
+  }
+
+  // ---- f: the fan-out by slide ids, and the end check ---------------------------
+  // The way the guide says to fan out: the leading session made every slide
+  // (newDeck: writer 0, alone) and each other session got the ids of its two.
+  // They fill them at once, by id; in the second burst each also adds one
+  // slide after its own and fills it in the same call. Then the leading
+  // session runs the end check the guide names: deck_read's overview against
+  // the plan, check_deck, and the contact sheet.
+  if (want('rf')) {
+    const R = await newDeck('rf');
+    const added = W.map(() => null);
+    const fillers = W.slice(1);
+    for (let b = 1; b <= BURSTS.rf; b++) {
+      await burst(R, b, async (w) => {
+        if (w.i === 0) return null;
+        if (b < BURSTS.rf) return r1Write(R, w, 12, b);
+        const i = w.i;
+        const { ops, m, t } = r1Ops(R, i, 12, b);
+        const s = mark(i, 12, b, 'S');
+        const sm = mark(i, 12, b, 'N');
+        const n = ops.length;
+        ops.push({ op: 'add_slide', layout: 'Title and Content', after: R.own[i].A, title: s });
+        ops.push({ op: 'set_text', shape: `@${n + 1}/3`, text: sm });
+        const rec = await write(R, w, ops, { burst: b, kind: 'fill + one more slide after its own', markers: [m, t, s, sm] });
+        if (account(R, rec, [m, s, sm])) {
+          const o = R.own[i];
+          o.paras += 1;
+          (o.order ??= []).push(m);
+          o.lastX = (5 + b) * 91440;
+          if (o.lastT) R.exp.text_any.push(o.lastT);
+          o.lastT = t;
+          added[i] = Number(/slide (\d+) added/.exec(rec.text)?.[1]) || null;
+          if (added[i]) R.exp.checks.push({ kind: 'slide_has', slide: added[i], marker: sm });
+        } else R.exp[rec.status === 'refused' ? 'text_absent' : 'text_any'].push(t);
+        return rec;
+      });
+    }
+    r1Checks(R, fillers.map((w) => w.i));
+    // The plan as the leading session knows it: the ids it handed out, in the
+    // talk's order, and the slide each filler reported adding after its first.
+    const plan = [R.title];
+    W.forEach((w, i) => { plan.push(R.own[i].A); if (added[i]) plan.push(added[i]); plan.push(R.own[i].B); });
+    kit.at('rf', 'end-check');
+    const lead = W[0];
+    const t0 = Date.now();
+    const read = await lead.call('deck_read', { path: R.path }, 'end check: the overview');
+    const check = await lead.call('check_deck', { path: R.path }, 'end check');
+    const sheet = await lead.call('render_slides', { path: R.path }, 'end check: the contact sheet');
+    const rows = [...read.text.matchAll(/^slide (\d+) · position (\d+) · "([^"]*)"/gm)].map((m) => ({ id: Number(m[1]), pos: Number(m[2]), title: m[3] }));
+    const titles = Object.fromEntries(rows.map((r) => [r.id, r.title]));
+    const untitled = fillers.filter((w) => titles[R.own[w.i].B] !== R.own[w.i].lastT).map((w) => w.i);
+    R.extra.end_check = {
+      ms: Date.now() - t0,
+      overview: { chars: read.chars, changed_lines: read.changed_lines, isError: read.isError, slides: rows.length },
+      planned: plan.length,
+      order_as_planned: JSON.stringify(rows.map((r) => r.id)) === JSON.stringify(plan),
+      titles_as_reported: untitled.length === 0,
+      others_line: /by other agents working on this deck/.test(read.text),
+      check_deck: { chars: check.chars, isError: check.isError, first: check.first, nothing_to_fix: /Nothing to fix/.test(check.text) },
+      contact_sheet: { chars: sheet.chars, isError: sheet.isError, waits: sheet.waits, ms: sheet.ms, first: sheet.first },
+    };
+    R.exp.checks.push({ kind: 'slides_in_order', slides: plan });
+    kit.log(`rf end check: ${JSON.stringify(R.extra.end_check)}`);
     await finish(R);
   }
 

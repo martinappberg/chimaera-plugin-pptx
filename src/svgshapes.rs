@@ -27,8 +27,16 @@ use crate::pptx::Rect;
 use crate::read::excerpt;
 use crate::timing::label;
 
-/// An SVG read whole into the component, at most.
-pub const SVG_MAX: u64 = 8 << 20;
+/// An SVG read whole into the component and converted to shapes, at most;
+/// a larger one asked for as shapes is refused in words. Converting takes
+/// ten to fifteen times the SVG (one of 4 MiB took 53 MiB, near the
+/// component's 64); a 2 MiB line plot placed on the 1 MiB slide of a long
+/// deck took 31 MiB for the whole call.
+pub const SVG_MAX: u64 = 2 << 20;
+
+fn mib(n: u64) -> String {
+    format!("{:.1} MiB", n as f64 / f64::from(1u32 << 20))
+}
 /// Pictures embedded in one SVG, held in memory for the write, at most.
 pub const MEDIA_MAX: usize = 8 << 20;
 /// One read through the host.
@@ -51,10 +59,10 @@ pub fn read_svg(files: &dyn edit::Files, file: &str) -> Result<String, Fail> {
     }
     if size > SVG_MAX {
         return Err(Fail::Bad(format!(
-            "{} is {} MiB: an SVG placed as shapes is at most {} MiB; place it as a picture (leave out `as`)",
+            "{} is {}, more than the {} an SVG placed as shapes may be: place it as a picture (leave out `as`), or simplify the SVG",
             label(file),
-            size >> 20,
-            SVG_MAX >> 20
+            mib(size),
+            mib(SVG_MAX)
         )));
     }
     let mut bytes: Vec<u8> = Vec::with_capacity(size as usize);
@@ -76,17 +84,9 @@ pub fn read_svg(files: &dyn edit::Files, file: &str) -> Result<String, Fail> {
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
-/// Why this SVG is not read as shapes at all (too large), when so: the
-/// caller places it as a picture and says this.
-pub fn too_large(files: &dyn edit::Files, file: &str) -> Option<String> {
-    let (size, _) = files.stat(file).ok()?;
-    (size > SVG_MAX).then(|| {
-        format!(
-            "the SVG is {} MiB, more than the {} MiB read as shapes",
-            size >> 20,
-            SVG_MAX >> 20
-        )
-    })
+/// The SVG is over `SVG_MAX`: `read_svg` refuses it as shapes, in words.
+pub fn too_large(files: &dyn edit::Files, file: &str) -> bool {
+    files.stat(file).is_ok_and(|(size, _)| size > SVG_MAX)
 }
 
 /// `color`: a theme colour by name (`tx1`, `accent2`, …) or `#RRGGBB`.
@@ -225,6 +225,16 @@ pub fn place(
         edit::ensure_default(cx.pkg, m.ext, m.content_type).map_err(Fail::Bad)?;
         let rid = picture::image_rel(cx.pkg, part, &name)?;
         group = group.replace(&m.token, &edit::esc_attr(&rid));
+    }
+    // A slide over the reader's limit is not read (its shapes would be
+    // gone from every answer): refused in words before it is written.
+    let size = xml.len() + group.len();
+    if size > crate::timing::PART_MAX {
+        return Err(Fail::Bad(format!(
+            "as shapes, the SVG would make the slide's XML {}, more than the {} a slide is read at: place it as a picture (leave out `as`), simplify the SVG, or put it on a slide of its own",
+            mib(size as u64),
+            mib(crate::timing::PART_MAX as u64)
+        )));
     }
     let end = picture::tree_end(part, &xml)?;
     let new_xml = edit::splice(&xml, vec![Splice::insert(end, group)]).map_err(Fail::Bad)?;

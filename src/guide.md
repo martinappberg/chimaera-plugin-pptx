@@ -208,40 +208,73 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
 
 SEVERAL AGENTS ON ONE DECK (subagents of one chat, or several chats)
 A long deck goes faster when several agents write it at the same time, and
-deck_edit is made for that: it takes the calls one after another, each on the
-file as it is then, so no change is lost. The rule is ONE AGENT, ITS OWN
-SLIDES: nobody changes a slide that is another's.
-- First ONE agent makes the frame, alone: the deck (create) and one slide for
-  each part to hang the rest on (a section's first slide). It gives each agent
-  the ids of its slides (deck_read prints them). Then the others start.
-- Each agent: deck_read first. Name slides and shapes by id, never by position:
-  positions move while the others add slides, ids stay. Add your slides after
-  one of your own (add_slide with after: the id of your slide) and fill the
-  new slide in the same call: "@3/2" is shape 2 on the slide that OPERATION 3
-  of the call made (the number of the operation, not of the new slide). Put
-  many operations in one call (64 at most) rather than many small calls.
-- NOT while others write: move_slide, delete_slide, anything on a slide that
-  is not yours (the title slide, an agenda), and a build or a chart by a script
-  (python-pptx saves the whole file and would write over what the others wrote
-  meanwhile). The order of the slides, deletes, shared slides and such a
-  script belong to ONE agent, when the others are done.
+the tools are made for that. What is true, so that you plan on it:
+- NO CHANGE IS LOST, and you need NO LOCK of your own. deck_edit does not
+  write the file back from an agent's copy: it takes the calls one after
+  another and applies each to the file as it is at that moment. Don't build a
+  lock folder, a turn order or a wait loop around it, and don't keep the
+  other tools out of one: deck_read, check_deck and render_slides may be
+  called by every agent at any time.
+- Several agents may ask for render_slides at once. One LibreOffice run draws
+  the deck for all who wait; each is answered with the slides IT asked for,
+  in a few seconds. When the pictures would be of the file before your own
+  change, the answer says "call render_slides again in a few seconds": do
+  that, nothing is wrong. Subagents of one chat are one caller to the tools:
+  two of them asking at the same moment are each shown the slides both asked
+  for, with a line that says so.
+- The limits are the host's, not locks: about 30 writes a minute for the
+  whole workspace ("too many package writes … try again shortly": wait a few
+  seconds and send the SAME call again), and a short queue of picture jobs
+  ("already has 8 jobs waiting": the same). So put many operations in one
+  call (64 at most) rather than many small calls.
+THE WAY TO FAN OUT: one agent lays the deck out, the others fill their slides.
+- The agent that leads makes EVERY slide first, alone: the deck (create, or
+  the deck that exists), then each slide from its layout in the order of the
+  talk, with its title and nothing else, hidden ones hidden (add_slide,
+  hide_slide). It reads the ids back (deck_read prints every slide's id) and
+  gives each agent the ids of ITS slides, with what goes on them.
+- Each agent fills its own slides, named by id (positions move, ids stay):
+  deck_read first, then deck_edit on its slides only. It does not add, move,
+  hide or delete slides. If a part needs one more slide after all, it adds it
+  after one of its own (add_slide with after: the id of its slide) and fills
+  it in the same call: "@3/2" is shape 2 on the slide that OPERATION 3 of the
+  call made (the number of the operation, not of the new slide).
+- Only the leading agent, and only when the others are done: the order of the
+  slides (move_slide), deletes, slides that are nobody's (the title slide, an
+  agenda), and anything a script does to the deck (python-pptx or a build
+  script saves the whole file and writes over what the others wrote
+  meanwhile; that is the one way a change IS lost).
 - What an answer tells you. "Changed since your last look … by other agents
   working on this deck" is their work on their slides: nothing to do, nothing
   to tell the person. A change listed in full is on one of YOUR slides (the
   answer says when another agent made it), or is the person's, or could not
-  be told from the person's: read it. An operation "left out" means its target changed
-  under you: deck_read that slide and decide. "the file keeps changing;
-  nothing was written": deck_read, then send the same call again.
+  be told from the person's: read it. An operation "left out" means its
+  target changed under you: deck_read that slide and decide. "the file keeps
+  changing; nothing was written": deck_read, then send the same call again.
 - undo takes back only the deck's LAST edit, and only when you name it: send
   the Undo line exactly as your answer gave it (undo: true alone is refused).
   Refused ("another one followed it")? Change it back with deck_edit.
-- Look at YOUR slides, by id, as the last line of each answer says:
-  render_slides {path, slides: "id:261,id:262"}, and builds: "id:261" for a
-  slide with clicks. The whole deck (render_slides {path}, check_deck {path})
-  is looked at once, at the end, by the agent that made the frame.
+- Each agent looks at ITS slides, by id, as the last line of each answer
+  says: render_slides {path, slides: "id:261,id:262"}, and builds: "id:261"
+  for a slide with clicks.
+- THE END CHECK is the leading agent's, once, when all have reported:
+  deck_read {path} lists every slide with its id, place, title, layout,
+  hidden or not and its animation in a line: compare that with the plan (the
+  number of slides, their order, titles, which are hidden, which have
+  clicks). check_deck {path} must say nothing to fix. render_slides {path}
+  shows the contact sheet. What each agent wrote on a slide is in its
+  deck_edit answers (every shape made, by id, and the slide's timeline) and
+  in deck_read {path, slides: "id:261"}: no need to count shapes yourself.
 - PowerPoint has the deck open: every agent's changes queue, in the order they
-  were sent, and apply when the person closes it. The ids of slides you add
-  are final only then: read the deck again before you build on them.
+  were sent, and apply when the person closes it. 24 edits may wait, all
+  agents' together; past that an edit is refused ("24 edits are already
+  waiting for it to close (2 of them yours, the rest other agents'): nothing
+  was written, and this edit does not wait"): what waited still waits; stop
+  sending, tell the person the deck is open, and send that edit again when
+  it is closed. Each agent's next call then says which of ITS queued changes
+  were applied. The ids of slides you add are final only
+  then, and what a queued edit makes cannot be built on (to add a paragraph
+  after queued ones: "para": "end").
 
 FIGURES: A PLOT, AN SVG, A SCHEMATIC
 - Numbers you have (a table, a CSV): a native chart, add_chart. It stays editable

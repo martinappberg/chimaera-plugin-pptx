@@ -23,8 +23,9 @@ use chimaera_plugin_api::{
 };
 
 use crate::checks::{self, Finding, Measured, Page, TextLine};
-use crate::snapshot;
-use crate::{builds, edit, edit_tool, frames, pptx, read, render, themes, timing, view, zip};
+use crate::edit_tool::Host;
+use crate::snapshot::Taken;
+use crate::{builds, edit, edit_tool, frames, pass, pptx, read, render, themes, timing, view, zip};
 
 pub struct Pptx;
 
@@ -164,193 +165,93 @@ fn ago(ms: u64) -> String {
 
 // ---- reading the deck ----
 
-/// The deck from a copy in the output folder, read in ranges.
-struct OutputSource<'a> {
-    cx: &'a Context,
-    path: String,
-    len: u64,
-}
+// A deck is read by range from the workspace file, a slide at a time
+// (`pass`): no copy of it, no job, whatever its size.
 
-impl zip::Source for OutputSource<'_> {
-    fn len(&self) -> u64 {
-        self.len
-    }
-    fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
-        let mut out = Vec::with_capacity(len);
-        while out.len() < len {
-            let want = (len - out.len()).min(READ_CHUNK as usize) as u32;
-            let got = platform::output_read(self.cx, &self.path, offset + out.len() as u64, want)?;
-            if got.is_empty() {
-                break;
-            }
-            out.extend_from_slice(&got);
-        }
-        Ok(out)
-    }
-}
+/// Jobs remembered at once. Several agents work in one workspace and each
+/// render starts a job (0.3.0 also copied a large deck before each read of
+/// it: a run of five agents started 205 jobs in an hour, 110 of them
+/// copies). An entry is about 80 bytes.
+const JOBS_MAX: usize = 128;
+/// Calls waiting for a job, and the bytes their arguments may take in the
+/// plugin's state (64 KiB for everything it keeps).
+const WAITS_MAX: usize = 48;
+const WAITS_BYTES: usize = 24 << 10;
+/// The bytes the remembered jobs may take (a deck's path has no fixed length).
+const JOBS_BYTES: usize = 12 << 10;
+/// No job runs this long (a render's wall time is 2 minutes by default).
+const JOB_LIVE_MS: u64 = 30 * 60_000;
+/// The host resumes a waiting call within 45 s or not at all: a call
+/// remembered longer ago than this is not waiting any more.
+const WAIT_LIVE_MS: u64 = 60_000;
 
-enum Read {
-    Deck(pptx::Deck),
-    /// Too large for one read: copying it into the output folder (a job).
-    Copying,
-}
-
-fn read_deck(cx: &Context, path: &str, by: &str) -> Result<Read, String> {
-    let st = host::stat(cx, path)?;
-    if st.size <= u64::from(READ_CHUNK) {
-        let bytes = host::read(cx, path, READ_CHUNK)?;
-        let z = zip::Zip::open(&bytes).map_err(|e| format!("{path}: {e}"))?;
-        return pptx::read(&z, &bytes)
-            .map(Read::Deck)
-            .map_err(|e| format!("{path}: {e}"));
-    }
-    let k = key(path);
-    let copy = format!("decks/{k}/deck.pptx");
-    let r = render_of(cx, path);
-    let stamp = format!("{}:{}", st.size, st.mtime_ms);
-    if r["copy_stamp"].as_str() == Some(stamp.as_str()) {
-        let src = OutputSource {
-            cx,
-            path: copy,
-            len: st.size,
-        };
-        let z = zip::Zip::open(&src).map_err(|e| format!("{path}: {e}"))?;
-        return pptx::read(&z, &src)
-            .map(Read::Deck)
-            .map_err(|e| format!("{path}: {e}"));
-    }
-    let roots = platform::roots(cx);
-    platform::output_write(cx, &format!("decks/{k}/.keep"), b"")?;
-    let job = platform::job_start(
-        cx,
-        &json!({
-            "program": "cp",
-            "args": [format!("{}/{path}", roots.workspace.trim_end_matches('/')),
-                     format!("{}/{copy}", roots.output.trim_end_matches('/'))],
-            "label": format!("Copying {path} to check it"),
-            "priority": by,
-            "wall_s": 60,
-        }),
-    )?;
-    remember_job(cx, &job, path, "copy");
-    set_render(cx, path, |o| {
-        o.insert("copy_job".into(), json!(job));
-        o.insert("copy_for".into(), json!(stamp));
-    });
-    Ok(Read::Copying)
+/// The jobs with one more: `job` is for `path`, of `kind`. The oldest goes
+/// when there are too many, never the one with the smallest id: the host's
+/// ids are random, and a new job dropped at once cannot be resumed. Jobs
+/// started longer ago than any job runs are forgotten.
+fn jobs_with(jobs: &mut Obj, job: &str, path: &str, kind: &str, now: u64) {
+    jobs.retain(|_, e| now.saturating_sub(e["v"]["t"].as_u64().unwrap_or(now)) <= JOB_LIVE_MS);
+    insert_bounded(
+        jobs,
+        job,
+        json!({"deck": path, "kind": kind, "t": now}),
+        JOBS_MAX,
+    );
+    trim_bytes(jobs, job, JOBS_BYTES);
 }
 
 pub(crate) fn remember_job(cx: &Context, job: &str, path: &str, kind: &str) {
     let mut jobs = get(cx, "jobs").as_object().cloned().unwrap_or_default();
-    jobs.insert(job.to_string(), json!({"deck": path, "kind": kind}));
-    while jobs.len() > 32 {
-        let first = jobs.keys().next().cloned();
-        if let Some(k) = first {
-            jobs.remove(&k);
-        }
-    }
+    jobs_with(&mut jobs, job, path, kind, host::now_ms());
     put(cx, "jobs", &Value::Object(jobs));
 }
 
-fn job_of(cx: &Context, job: &str) -> Option<(String, String)> {
-    let j = get(cx, "jobs")[job].clone();
+/// A remembered job's deck and kind. An entry kept by 0.3.0 (the deck and
+/// kind without the order around them) is read too: a render that was under
+/// way across an update is still ended, not left "rendering" for good.
+fn job_in(jobs: &Value, job: &str) -> Option<(String, String)> {
+    let e = &jobs[job];
+    let j = if e["v"].is_object() { &e["v"] } else { e };
     Some((
         j["deck"].as_str()?.to_string(),
         j["kind"].as_str()?.to_string(),
     ))
 }
 
+fn job_of(cx: &Context, job: &str) -> Option<(String, String)> {
+    job_in(&get(cx, "jobs"), job)
+}
+
 // ---- what changed since the last look ----
 
-/// The deck and the file's stamp taken before reading it; when the file
-/// changed while it was read, it is read once more.
-fn read_stamped(cx: &Context, path: &str, by: &str) -> Result<(Read, Option<String>), String> {
-    stamped(
-        || {
-            host::stat(cx, path)
-                .ok()
-                .map(|st| format!("{}:{}", st.size, st.mtime_ms))
-        },
-        || read_deck(cx, path, by),
-    )
+/// This agent session's look at the deck under `stamp`, with what the
+/// deck's pass took (`pass::look`): the change block, if any.
+fn look(
+    cx: &Context,
+    path: &str,
+    taken: Option<Taken>,
+    stamp: Option<&str>,
+    dir: &[(String, u64, u32)],
+) -> pass::Look {
+    pass::look(&edit_host(cx), path, taken, stamp, dir)
 }
 
-/// Stamp, read, stamp again; on a difference, read once more under the
-/// newer stamp.
-fn stamped<T>(
-    stamp: impl Fn() -> Option<String>,
-    mut read: impl FnMut() -> Result<T, String>,
-) -> Result<(T, Option<String>), String> {
-    let before = stamp();
-    let first = read()?;
-    let after = stamp();
-    if after == before {
-        return Ok((first, before));
-    }
-    Ok((read()?, after))
-}
-
-/// The output folder and kept state, as the snapshot bookkeeping sees them.
-struct HostStore<'a> {
-    cx: &'a Context,
-}
-
-impl snapshot::Store for HostStore<'_> {
-    fn read(&self, f: &str) -> Option<Vec<u8>> {
-        platform::output_read(self.cx, f, 0, snapshot::BYTES_MAX as u32 + 1).ok()
-    }
-    fn write(&mut self, f: &str, b: &[u8]) -> bool {
-        platform::output_write(self.cx, f, b).is_ok()
-    }
-    fn remove(&mut self, p: &str) {
-        let _ = platform::output_remove(self.cx, p);
-    }
-    fn list(&self, dir: &str) -> Vec<String> {
-        platform::output_list(self.cx, dir, 256)
-            .map(|v| v.into_iter().map(|e| e.name).collect())
-            .unwrap_or_default()
-    }
-    fn looks(&self) -> Value {
-        get(self.cx, "looks")
-    }
-    fn keep_looks(&mut self, v: &Value) -> bool {
-        match platform::state_keep(self.cx, "looks", v) {
-            Ok(()) => true,
-            Err(err) => {
-                host::log(Level::Warn, &format!("pptx: looks not kept: {err}"));
-                false
-            }
+/// The deck checked (`check`) and this session's look at it, the pass
+/// taken again when the file was saved between it and its sha256.
+fn checked_look(
+    cx: &Context,
+    path: &str,
+    lines: std::collections::BTreeSet<usize>,
+) -> Result<(Checked, pass::Look), String> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let mut c = check(cx, path, true, lines.clone())?;
+        let lk = look(cx, path, c.2.taken.take(), c.3.as_deref(), &c.2.dir);
+        if !lk.moved || tries >= pass::LOOK_TRIES {
+            return Ok((c, lk));
         }
     }
-    fn writers(&self) -> Value {
-        get(self.cx, edit_tool::WRITERS)
-    }
-}
-
-/// This agent session's look at the deck: the change block, if any.
-fn look(cx: &Context, path: &str, deck: &pptx::Deck, stamp: Option<&str>) -> String {
-    let Some(stamp) = stamp else {
-        return String::new();
-    };
-    // The file's sha256, kept only while the file is still the one read
-    // under `stamp`: deck_edit writes against it. A deck the host won't
-    // read as a package (macro-enabled, Strict, encrypted) has none.
-    let sha = || {
-        let v = platform::package_read(cx, path, &[], 0, 0).ok()?;
-        let st = host::stat(cx, path).ok()?;
-        (format!("{}:{}", st.size, st.mtime_ms) == stamp).then_some(v.sha256)
-    };
-    snapshot::look(
-        &mut HostStore { cx },
-        cx.session.as_deref(),
-        path,
-        &key(path),
-        deck,
-        stamp,
-        host::now_ms(),
-        &ago,
-        &sha,
-    )
 }
 
 fn edit_host(cx: &Context) -> edit_tool::CxHost<'_> {
@@ -388,10 +289,95 @@ fn edit_answer(cx: &Context, args: &Value, answer: edit_tool::Answer) -> ToolRes
     }
 }
 
-/// What a waiting tool call asked for, by its job.
+/// Distinct calls of one session remembered for one job.
+const WAIT_CALLS_MAX: usize = 4;
+
+/// A waiting call's place in the waits: its job and its session. Several
+/// agents wait for the same job (one render of a deck serves them all), each
+/// with arguments of its own: a call is resumed with what IT asked for.
+fn wait_key(session: Option<&str>, job: &str) -> String {
+    format!("{job}\u{1f}{}", session.unwrap_or(""))
+}
+
+/// A call's arguments without the change block a waiting call carries
+/// (`builds::carry`): the block differs from call to call, the call does not.
+fn bare(args: &Value) -> Value {
+    let mut v = args.clone();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("_block");
+    }
+    v
+}
+
+fn live(call: &Value, now: u64) -> bool {
+    now.saturating_sub(call["t"].as_u64().unwrap_or(0)) <= WAIT_LIVE_MS
+}
+
+/// The waits with one more waiting call: what it asked for (`args`), when
+/// (`now`), and the file it asked about (`stamp`). The same call sent again
+/// (a wait that outlasted the host's patience) is one call, with the change
+/// block of the first; calls no longer waiting are forgotten.
+fn waits_with(
+    waits: &mut Obj,
+    session: Option<&str>,
+    job: &str,
+    args: &Value,
+    stamp: Option<&str>,
+    owed: bool,
+    now: u64,
+) {
+    waits.retain(|_, e| {
+        e["v"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|c| live(c, now)))
+    });
+    let k = wait_key(session, job);
+    let mut calls: Vec<Value> = waits
+        .get(&k)
+        .and_then(|e| e["v"].as_array().cloned())
+        .unwrap_or_default();
+    calls.retain(|c| live(c, now));
+    let mut args = args.clone();
+    let mut stamp = stamp.map(str::to_string);
+    let mut owed = owed;
+    if let Some(old) = calls.iter().position(|c| bare(&c["a"]) == bare(&args)) {
+        let earlier = calls.remove(old);
+        if let (Some(a), Some(b)) = (earlier["a"]["_block"].as_str(), args["_block"].as_str()) {
+            args["_block"] = json!(format!("{a}{b}"));
+        }
+        // A call told "it is being drawn again; call again" is owed that
+        // drawing: it is answered from it also when the file changed once
+        // more in between, or agents that keep writing would starve it.
+        if earlier["o"] == true {
+            stamp = earlier["s"].as_str().map(str::to_string);
+            owed = true;
+        }
+    }
+    calls.push(json!({"a": args, "t": now, "s": stamp, "o": owed}));
+    let over = calls.len().saturating_sub(WAIT_CALLS_MAX);
+    calls.drain(..over);
+    insert_bounded(waits, &k, Value::Array(calls), WAITS_MAX);
+    trim_bytes(waits, &k, WAITS_BYTES);
+}
+
+/// What a waiting tool call asked for, by its job and session.
 fn remember_wait(cx: &Context, job: &str, args: &Value) {
+    // The file the call asked about: its answer is of that file or a newer one.
+    let asked = deck_path(args).ok().and_then(|p| stamp(cx, &p).ok());
+    remember_wait_at(cx, job, args, asked.as_deref(), false);
+}
+
+fn remember_wait_at(cx: &Context, job: &str, args: &Value, stamp: Option<&str>, owed: bool) {
     let mut waits = get(cx, "waits").as_object().cloned().unwrap_or_default();
-    insert_bounded(&mut waits, job, args.clone(), 16);
+    waits_with(
+        &mut waits,
+        cx.session.as_deref(),
+        job,
+        args,
+        stamp,
+        owed,
+        host::now_ms(),
+    );
     put(cx, "waits", &Value::Object(waits));
 }
 
@@ -419,9 +405,129 @@ fn insert_bounded(map: &mut Obj, key: &str, value: Value, max: usize) {
     }
 }
 
-fn waited(cx: &Context, job: &str) -> Value {
-    get(cx, "waits")[job]["v"].clone()
+/// The oldest entries dropped until the map takes at most `max` bytes as
+/// JSON; `keep` (the newest) stays whatever its size.
+fn trim_bytes(map: &mut Obj, keep: &str, max: usize) {
+    let size = |m: &Obj| -> usize {
+        m.iter()
+            .map(|(k, v)| k.len() + v.to_string().len() + 4)
+            .sum()
+    };
+    while size(map) > max {
+        let oldest = map
+            .iter()
+            .filter(|(k, _)| k.as_str() != keep)
+            .min_by_key(|(_, v)| v["seq"].as_u64().unwrap_or(0))
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                map.remove(&k);
+            }
+            None => break,
+        }
+    }
 }
+
+/// A key set in a map of at most `max` entries where no order is kept (a
+/// person's choice per deck): another entry goes, never the one just set.
+fn set_bounded(map: &mut Obj, key: &str, value: Value, max: usize) {
+    map.insert(key.to_string(), value);
+    while map.len() > max {
+        let other = map.keys().find(|k| k.as_str() != key).cloned();
+        match other {
+            Some(k) => {
+                map.remove(&k);
+            }
+            None => break,
+        }
+    }
+}
+
+/// What the calls of one session that wait for one job asked for.
+#[derive(Debug, PartialEq)]
+enum Waited {
+    /// Nothing was kept (or the call stopped waiting long ago).
+    None,
+    /// One call: its arguments, and the file's stamp when it asked.
+    One(Value, Option<String>),
+    /// Several calls that asked for different things. The host resumes each
+    /// without saying which it is.
+    Several(Vec<Value>),
+}
+
+fn waited_in(waits: &Value, session: Option<&str>, job: &str, now: u64) -> Waited {
+    let calls: Vec<&Value> = waits[wait_key(session, job)]["v"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| live(c, now))
+        .collect();
+    match calls.as_slice() {
+        // 0.3.0 kept one call per job, `{"seq", "v": args}`, with no stamp:
+        // a call that waited on its job (a copy of a large deck) resumes.
+        [] if waits[job]["v"].is_object() => Waited::One(waits[job]["v"].clone(), None),
+        [] => Waited::None,
+        [one] => Waited::One(one["a"].clone(), one["s"].as_str().map(str::to_string)),
+        many => Waited::Several(many.iter().map(|c| c["a"].clone()).collect()),
+    }
+}
+
+fn waited(cx: &Context, job: &str) -> Waited {
+    waited_in(
+        &get(cx, "waits"),
+        cx.session.as_deref(),
+        job,
+        host::now_ms(),
+    )
+}
+
+/// One call that shows what each of several `render_slides` calls asked
+/// for: their slides together, or the whole deck when one of them asked for
+/// that. None when one of them asked for builds (those answers do not add up).
+fn render_all(calls: &[Value]) -> Option<Value> {
+    if calls.iter().any(|c| {
+        builds::arg_text(&c["builds"]).is_some() || builds::arg_text(&c["clicks"]).is_some()
+    }) {
+        return None;
+    }
+    let mut all = bare(calls.last()?);
+    let o = all.as_object_mut()?;
+    let mut specs: Vec<String> = Vec::new();
+    for c in calls {
+        match c["slides"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) if !specs.iter().any(|x| x == s) => specs.push(s.to_string()),
+            Some(_) => {}
+            None => {
+                o.remove("slides");
+                return Some(all);
+            }
+        }
+    }
+    o.insert("slides".into(), json!(specs.join(",")));
+    Some(all)
+}
+
+/// Whether a finished render is of an older file than a call asked about:
+/// neither the file as it was when the call was made (`asked`), nor the file
+/// as it is now. A call with no stamp kept is held to the file now.
+fn older_than_asked(render: &Value, asked: Option<&str>, now: Option<&str>) -> bool {
+    let drawn = render["stamp"].as_str();
+    match (drawn, now) {
+        (Some(d), Some(n)) => d != n && asked.is_none_or(|a| a != d),
+        _ => false,
+    }
+}
+
+const NOT_KEPT: &str =
+    "that call could not be resumed (what it asked for was not kept); call the tool again";
+const SEVERAL: &str =
+    "several calls of this session waited for the same job with different arguments, and which one this is cannot be told: call the tool again with your own arguments (what it waited for is ready now)";
+const SHOWN_FOR_ALL: &str =
+    "(Several render_slides calls of this session waited for this render: the slides all of them asked for are shown.)\n";
 
 /// Decks a session's last render is remembered for.
 const VIEWED_MAX: usize = 16;
@@ -480,21 +586,32 @@ fn check_answer(
     path: &str,
     all: &[Finding],
     measured: bool,
-    deck: &pptx::Deck,
+    passed: &pass::Passed,
     stamp: Option<&str>,
+    lk: &pass::Look,
 ) -> ToolResult {
     let viewed =
         viewed_key(cx, path).and_then(|k| get(cx, "viewed")[k]["v"].as_str().map(str::to_string));
-    let clicks = deck.slides.iter().any(|s| s.timeline.clicks() > 0);
-    let stale = stale_line(path, viewed.as_deref(), stamp, clicks);
+    let stale = stale_line(path, viewed.as_deref(), stamp, passed.clicks);
+    let t = format!(
+        "{}{path}: {}{stale}",
+        lk.block,
+        findings_text(path, all, measured)
+    );
     ToolResult::text(read::bound_end(
-        &format!(
-            "{}{path}: {}{stale}",
-            look(cx, path, deck, stamp),
-            findings_text(path, all, measured)
-        ),
+        &pass::after_first_line(&t, &lk.note),
         read::ANSWER_MAX,
     ))
+}
+
+/// `check_deck`'s answer.
+fn check_deck(cx: &Context, path: &str) -> ToolResult {
+    match checked_look(cx, path, Default::default()) {
+        Ok(((all, measured, passed, stamp), lk)) => {
+            check_answer(cx, path, &all, measured, &passed, stamp.as_deref(), &lk)
+        }
+        Err(e) => ToolResult::error(e),
+    }
 }
 
 // ---- rendering ----
@@ -503,16 +620,42 @@ enum Start {
     /// This exact file is rendered already.
     Ready,
     Job(String),
+    /// LibreOffice has drawn this exact file and its pictures are partly
+    /// made: go on from there (a deck that takes more than one call to
+    /// draw was drawn by LibreOffice again at each call, from its start).
+    Resume,
 }
 
 fn start_render(cx: &Context, path: &str, by: &str, force: bool) -> Result<Start, String> {
+    drop_old_copy(cx, path);
     let stamp = stamp(cx, path)?;
-    let r = render_of(cx, path);
-    if let Some(job) = r["job"].as_str() {
-        return Ok(Start::Job(job.to_string()));
+    let mut r = render_of(cx, path);
+    if let Some(job) = r["job"].as_str().map(str::to_string) {
+        // Still running: every caller waits for it. Ended without this
+        // plugin hearing of it (its job was forgotten, or its end came while
+        // an update was under way): taken up now, or the deck would wait for
+        // a job that never ends again.
+        match platform::job_status(cx, &job)["state"].as_str() {
+            Some("queued") | Some("running") => return Ok(Start::Job(job)),
+            Some("done") => {
+                advance(cx, path, RESUME_BUDGET_MS);
+            }
+            _ => set_render(cx, path, |o| {
+                o.remove("job");
+                o.insert("state".into(), json!("failed"));
+                o.insert("error".into(), json!("its render job was lost"));
+            }),
+        }
+        r = render_of(cx, path);
+        if let Some(job) = r["job"].as_str() {
+            return Ok(Start::Job(job.to_string()));
+        }
     }
     if !force && r["state"] == "done" && r["stamp"].as_str() == Some(stamp.as_str()) {
         return Ok(Start::Ready);
+    }
+    if !force && r["state"] == "rendering" && r["stamp"].as_str() == Some(stamp.as_str()) {
+        return Ok(Start::Resume);
     }
     let k = key(path);
     let roots = platform::roots(cx);
@@ -543,6 +686,8 @@ fn start_render(cx: &Context, path: &str, by: &str, force: bool) -> Result<Start
                 o.insert("stamp".into(), json!(stamp));
                 o.insert("plain".into(), json!(plain));
                 o.insert("done_pages".into(), json!(0));
+                o.remove("undrawn");
+                o.remove("undrawn_why");
                 o.remove("error");
             });
             watch_decks(cx);
@@ -686,7 +831,25 @@ fn advance(cx: &Context, path: &str, budget_ms: u64) -> bool {
             Ok(png) => {
                 let _ = platform::output_write(cx, &format!("decks/{k}/slide-{n:03}.png"), &png);
             }
-            Err(e) => host::log(Level::Warn, &format!("pptx: slide {n} of {path}: {e}")),
+            Err(e) => {
+                host::log(Level::Warn, &format!("pptx: slide {n} of {path}: {e}"));
+                // The answer says which slides have no picture, and why
+                // (the first reason; the slides are at most 400 numbers).
+                set_render(cx, path, |o| {
+                    let mut list = o
+                        .get("undrawn")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !list.contains(&json!(n)) {
+                        list.push(json!(n));
+                    }
+                    o.insert("undrawn".into(), Value::Array(list));
+                    if !o.contains_key("undrawn_why") {
+                        o.insert("undrawn_why".into(), json!(checks::one_line(&e)));
+                    }
+                });
+            }
         }
         let page = doc.measure(done);
         let lines: Vec<Value> = page
@@ -725,12 +888,16 @@ fn advance(cx: &Context, path: &str, budget_ms: u64) -> bool {
         o.insert("at".into(), json!(host::now_ms()));
         o.insert("pdf".into(), json!(format!("output:{pdf_path}")));
     });
-    let _ = check(cx, path);
+    // The PDF and what drawing it cached go before the deck is read.
+    drop(doc);
+    let _ = check(cx, path, false, Default::default());
     platform::invalidate(cx, "slides");
     true
 }
 
-type Checked = (Vec<Finding>, bool, pptx::Deck, Option<String>);
+/// The findings sorted, whether a render measured them, what the pass took
+/// (the look's snapshot, timeline lines), and the file's stamp.
+type Checked = (Vec<Finding>, bool, pass::Passed, Option<String>);
 
 fn make_sheets(cx: &Context, k: &str, doc: &render::Doc, pages: usize) -> usize {
     let per = (render::SHEET_COLS * render::SHEET_ROWS) as usize;
@@ -812,20 +979,33 @@ fn measured(cx: &Context, path: &str) -> Option<Measured> {
     Some(m)
 }
 
-/// The deck checked: findings sorted, published as `diagnostics/1`.
-/// None while a large deck is still being copied to be read.
-fn check(cx: &Context, path: &str) -> Result<Option<Checked>, String> {
-    let (deck, stamp) = match read_stamped(cx, path, "user")? {
-        (Read::Deck(d), s) => (d, s),
-        (Read::Copying, _) => return Ok(None),
-    };
-    let mut all = checks::static_checks(&deck);
+/// The deck checked: findings sorted, published as `diagnostics/1`. With
+/// `snapshot`, the pass also takes what this session's look needs; `lines`:
+/// the positions whose timeline text an answer prints.
+fn check(
+    cx: &Context,
+    path: &str,
+    snapshot: bool,
+    lines: std::collections::BTreeSet<usize>,
+) -> Result<Checked, String> {
+    drop_old_copy(cx, path);
     let measured = measured(cx, path);
     let was_measured = measured.is_some();
-    if let Some(m) = measured {
-        all.extend(checks::measured_checks(&deck, &m));
-    }
-    let all = checks::sorted(all);
+    let h = edit_host(cx);
+    let (passed, stamp) = pass::by_range(&h, path, &mut |parts, stamp| {
+        let ids = pass::ids(parts).map_err(|e| format!("{path}: {e}"))?;
+        let want = pass::Want {
+            snapshot: snapshot && pass::needs_look(&h, path, stamp),
+            checks: true,
+            measured: measured.as_ref(),
+            lines: lines.clone(),
+            ..pass::Want::default()
+        };
+        let mut passed = pass::pass(parts, &want, ids.len()).map_err(|e| format!("{path}: {e}"))?;
+        passed.dir = parts.listing();
+        Ok(passed)
+    })?;
+    let all = checks::sorted(passed.findings());
     let items: Vec<Value> = all
         .iter()
         .take(200)
@@ -845,7 +1025,7 @@ fn check(cx: &Context, path: &str) -> Result<Option<Checked>, String> {
         })
         .collect();
     let _ = platform::publish(cx, "diagnostics/1", &key(path), &json!({"items": items}));
-    let per_slide: Vec<usize> = (1..=deck.slides.len())
+    let per_slide: Vec<usize> = (1..=passed.ids.len())
         .map(|n| {
             all.iter()
                 .filter(|f| f.slide == n && f.severity != "info")
@@ -862,9 +1042,9 @@ fn check(cx: &Context, path: &str) -> Result<Option<Checked>, String> {
             json!(all.iter().filter(|f| f.severity == "warning").count()),
         );
         o.insert("per_slide".into(), json!(per_slide));
-        o.insert("slides".into(), json!(deck.slides.len()));
+        o.insert("slides".into(), json!(passed.ids.len()));
     });
-    Ok(Some((all, was_measured, deck, stamp)))
+    Ok((all, was_measured, passed, stamp))
 }
 
 // ---- answers ----
@@ -933,14 +1113,10 @@ fn at(f: &Finding, path: &str) -> String {
 /// name a slide) as the positions the pictures are filed under. An id stays
 /// when another agent adds a slide before it; a position does not.
 fn slides_by_position(cx: &Context, path: &str, spec: &str) -> Result<String, String> {
-    let (deck, stamp) = match read_stamped(cx, path, "agent")? {
-        (Read::Deck(d), s) => (d, s),
-        (Read::Copying, _) => {
-            return Err(format!(
-                "{path} is large and is being copied to be read: call again in a moment"
-            ))
-        }
-    };
+    // The slides' ids alone, read by range: no slide is parsed.
+    let (ids, stamp) = pass::by_range(&edit_host(cx), path, &mut |parts, _| {
+        pass::ids(parts).map_err(|e| format!("{path}: {e}"))
+    })?;
     // The pictures are of the file the render was started for. When another
     // agent wrote meanwhile, a slide's place in the deck now need not be its
     // page there: not shown, rather than another slide under this one's id.
@@ -951,7 +1127,7 @@ fn slides_by_position(cx: &Context, path: &str, spec: &str) -> Result<String, St
             "{path} changed while it was being drawn (someone wrote to it): call render_slides again with the same slides"
         ));
     }
-    let at = read::pick(spec, &deck)?;
+    let at = read::pick_in(spec, &ids)?;
     Ok(at
         .iter()
         .map(usize::to_string)
@@ -1007,9 +1183,7 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
             .take(SHOW_MAX)
             .collect();
         for n in &shown {
-            t.push_str(&format!(
-                "Slide {n}:\n![slide {n}](output:decks/{k}/slide-{n:03}.png)\n"
-            ));
+            t.push_str(&picture_line(&r, &k, *n));
         }
         if list.len() > shown.len() {
             t.push_str(&format!(
@@ -1032,28 +1206,40 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
     } else {
         let shown: Vec<usize> = (1..=done).take(SHOW_MAX).collect();
         for n in &shown {
-            t.push_str(&format!(
-                "Slide {n}:\n![slide {n}](output:decks/{k}/slide-{n:03}.png)\n"
-            ));
+            t.push_str(&picture_line(&r, &k, *n));
         }
     }
+    if let Some(list) = r["undrawn"].as_array().filter(|l| !l.is_empty()) {
+        let ns: Vec<usize> = list
+            .iter()
+            .filter_map(|v| v.as_u64().map(|n| n as usize))
+            .collect();
+        t.push_str(&format!(
+            "(No picture of slide{} {}: {}. Its findings and timeline below still hold.)\n",
+            if ns.len() == 1 { "" } else { "s" },
+            read::ranges(&ns),
+            r["undrawn_why"].as_str().unwrap_or("it could not be drawn")
+        ));
+    }
     let mut block = String::new();
+    let mut note = String::new();
     let mut show = String::new();
     if r["state"] == "done" {
         if let Some(file) = r["stamp"].as_str().and_then(file_of) {
             note_viewed(cx, path, file);
         }
-        match check(cx, path) {
-            Ok(Some((all, measured, deck, stamp))) => {
-                block = look(cx, path, &deck, stamp.as_deref());
+        let shown = shown_slides(args, pages);
+        match checked_look(cx, path, shown.iter().copied().collect()) {
+            Ok(((all, measured, passed, _), lk)) => {
+                block = lk.block;
+                note = lk.note;
                 t.push('\n');
                 t.push_str(&findings_text(path, &all, measured));
-                t.push_str(&timelines_text(&deck, &shown_slides(args, pages)));
+                t.push_str(&timelines_text(&passed.lines, &shown));
                 if args["slides"].as_str().is_some() {
-                    show = show_slides(path, &deck, &shown_slides(args, pages));
+                    show = show_slides_of(path, &passed.ids, &shown);
                 }
             }
-            Ok(None) => t.push_str("\nThe deck is large: it is being copied to be checked; call check_deck in a moment.\n"),
             Err(e) => t.push_str(&format!("\nThe deck couldn't be checked: {e}\n")),
         }
     }
@@ -1062,25 +1248,37 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
         stem(path)
     ));
     let mut t = read::bound(
-        &format!("{block}{t}"),
+        &pass::after_first_line(&format!("{block}{t}"), &note),
         read::ANSWER_MAX.saturating_sub(show.len()),
     );
     t.push_str(&show);
     ToolResult::text(t)
 }
 
+/// The line of slide `n`'s picture in a render's answer (none for a slide
+/// that could not be drawn: the answer says so once).
+fn picture_line(r: &Value, k: &str, n: usize) -> String {
+    let undrawn = r["undrawn"]
+        .as_array()
+        .is_some_and(|l| l.contains(&json!(n)));
+    if undrawn {
+        return format!("Slide {n}: not drawn (see below).\n");
+    }
+    format!("Slide {n}:\n![slide {n}](output:decks/{k}/slide-{n:03}.png)\n")
+}
+
 /// The references that show the person the chosen slides, by their ids:
 /// `![slide 3](talk.pptx#slide=id:258)`.
 pub fn show_slides(path: &str, deck: &pptx::Deck, shown: &[usize]) -> String {
+    let ids: Vec<u32> = deck.slides.iter().map(|s| s.id).collect();
+    show_slides_of(path, &ids, shown)
+}
+
+/// `show_slides` from the slides' ids alone, by position.
+pub fn show_slides_of(path: &str, ids: &[u32], shown: &[usize]) -> String {
     let items: Vec<(String, u32, Option<usize>)> = shown
         .iter()
-        .filter_map(|n| {
-            Some((
-                format!("slide {n}"),
-                deck.slides.get(n.checked_sub(1)?)?.id,
-                None,
-            ))
-        })
+        .filter_map(|n| Some((format!("slide {n}"), *ids.get(n.checked_sub(1)?)?, None)))
         .collect();
     builds::show_block(path, &items)
 }
@@ -1103,19 +1301,21 @@ fn shown_slides(args: &Value, pages: usize) -> Vec<usize> {
 }
 
 /// Each shown slide's timeline, after the pictures and findings.
-pub fn timelines_text(deck: &pptx::Deck, shown: &[usize]) -> String {
+pub fn timelines_text(
+    lines: &std::collections::BTreeMap<usize, (u32, Vec<String>)>,
+    shown: &[usize],
+) -> String {
     let mut t = String::from("\nAnimation (timeline text, as deck_read prints it):\n");
     let mut still = Vec::new();
     for n in shown {
-        let Some(s) = deck.slides.get(n - 1) else {
+        let Some((id, lines)) = lines.get(n) else {
             continue;
         };
-        let lines = read::timeline_lines(s);
         if lines.is_empty() {
             still.push(*n);
             continue;
         }
-        t.push_str(&format!("slide {} (position {n}):\n", s.id));
+        t.push_str(&format!("slide {id} (position {n}):\n"));
         for l in lines {
             t.push_str(&format!("  {l}\n"));
         }
@@ -1179,50 +1379,31 @@ fn deck_icons(cx: &Context, args: &Value) -> ToolResult {
     ))
 }
 
-/// `deck_read`: the deck from its XML, ids and timelines, fast.
-fn deck_read(cx: &Context, path: &str, args: &Value) -> ToolResult {
-    let from = args["overview_from"].as_u64().map(|v| v as usize);
-    match read_stamped(cx, path, "agent") {
-        Ok((Read::Deck(deck), stamp)) => {
-            let block = format!(
-                "{}{}",
-                look(cx, path, &deck, stamp.as_deref()),
-                built_by_a_script(cx, path)
-            );
-            let budget = read::ANSWER_MAX.saturating_sub(block.len());
-            let open = args["group"].as_u64().and_then(|v| u32::try_from(v).ok());
-            match read::answer_of(path, &deck, args["slides"].as_str(), from, budget, open) {
-                Ok(text) => {
-                    ToolResult::text(read::bound(&format!("{block}{text}"), read::ANSWER_MAX))
-                }
-                Err(e) => ToolResult::error(e),
-            }
-        }
-        Ok((Read::Copying, _)) => {
-            let job = render_of(cx, path)["copy_job"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
-            remember_wait(cx, &job, args);
-            ToolResult::wait(
-                job,
-                format!("{path} is large and is being copied to be read; call deck_read again in a moment."),
-            )
-        }
-        Err(e) => ToolResult::error(e),
+/// 0.3.0 copied a deck over 8 MiB into the output folder to read it; that
+/// copy is removed when the deck is next read, checked or rendered.
+fn drop_old_copy(cx: &Context, path: &str) {
+    let r = render_of(cx, path);
+    if ["copy_stamp", "copy_job", "copy_for"]
+        .iter()
+        .all(|k| r.get(*k).is_none())
+    {
+        return;
     }
+    let _ = platform::output_remove(cx, &format!("decks/{}/deck.pptx", key(path)));
+    set_render(cx, path, |o| {
+        for k in ["copy_stamp", "copy_job", "copy_for"] {
+            o.remove(k);
+        }
+    });
 }
 
-/// A deck the science-presentation skill built has its build's hash beside it
-/// (`.<name>.pptx.buildhash`, written by that skill's `deckkit.py`): such a deck
-/// is its script's output, and the agent should know before it edits the file.
-fn built_by_a_script(cx: &Context, path: &str) -> &'static str {
-    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let sep = if dir.is_empty() { "" } else { "/" };
-    if host::stat(cx, &format!("{dir}{sep}.{name}.buildhash")).is_err() {
-        return "";
+/// `deck_read`: the deck from its XML, ids and timelines, fast.
+fn deck_read(cx: &Context, path: &str, args: &Value) -> ToolResult {
+    drop_old_copy(cx, path);
+    match pass::deck_read(&edit_host(cx), path, args) {
+        Ok(text) => ToolResult::text(text),
+        Err(e) => ToolResult::error(e),
     }
-    "This deck was built by a script (the science-presentation skill: a build.py beside it writes it, and its build hash is here). Change it through build.py and build again with that skill's kit. Change this file in place only if the person asks for that, or if the build refuses because the deck was edited by hand; then tell them the script no longer matches the deck.\n\n"
 }
 
 // ---- builds: each state of a slide's timeline as a picture ----
@@ -1234,70 +1415,70 @@ const THUMB_PX: u32 = 480;
 /// A frames PDF larger than this is not drawn (the component has 64 MiB).
 const FRAMES_PDF_MAX: u64 = 24 << 20;
 
-/// The package in ranges: the file itself when one read takes it, else the
-/// copy in the output folder.
-enum Src<'a> {
-    Bytes(Vec<u8>),
-    Copy(OutputSource<'a>),
-}
-
-impl zip::Source for Src<'_> {
-    fn len(&self) -> u64 {
-        match self {
-            Src::Bytes(b) => zip::Source::len(b),
-            Src::Copy(c) => c.len(),
-        }
-    }
-    fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
-        match self {
-            Src::Bytes(b) => zip::Source::read(b, offset, len),
-            Src::Copy(c) => c.read(offset, len),
-        }
-    }
-}
-
+/// The deck for a builds render: read by range, the slides asked for (and
+/// each one's slide shown before) whole in `deck`, the others as stubs.
 struct Pkg<'a> {
-    src: Src<'a>,
-    zip: zip::Zip,
+    parts: pass::FileParts<'a>,
     deck: pptx::Deck,
     stamp: String,
+    /// What the look needs (`pass::look`).
+    taken: Option<Taken>,
+    /// The slides `builds` picks, by position.
+    picks: Vec<usize>,
 }
 
-enum Opened<'a> {
-    Pkg(Box<Pkg<'a>>),
-    Copying(String),
-}
-
-fn open_pkg<'a>(cx: &'a Context, path: &str, by: &str) -> Result<Opened<'a>, String> {
-    let st = host::stat(cx, path)?;
-    let stamp = format!("{}:{}", st.size, st.mtime_ms);
-    let src = if st.size <= u64::from(READ_CHUNK) {
-        Src::Bytes(host::read(cx, path, READ_CHUNK)?)
-    } else if render_of(cx, path)["copy_stamp"].as_str() == Some(stamp.as_str()) {
-        Src::Copy(OutputSource {
+impl Pkg<'_> {
+    /// The look (no pass is taken again here: a file saved meanwhile
+    /// records no look, and the next read takes one).
+    fn look(&self, cx: &Context, path: &str) -> pass::Look {
+        look(
             cx,
-            path: format!("decks/{}/deck.pptx", key(path)),
-            len: st.size,
-        })
-    } else {
-        return match read_deck(cx, path, by)? {
-            Read::Copying => Ok(Opened::Copying(
-                render_of(cx, path)["copy_job"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string(),
-            )),
-            Read::Deck(_) => Err(format!("{path} changed while it was read; call again")),
+            path,
+            self.taken.clone(),
+            Some(&self.stamp),
+            &self.parts.listing(),
+        )
+    }
+}
+
+/// Why a deck for builds can't be opened.
+enum Open {
+    /// `builds` picks no slide: its words.
+    Pick(String),
+    Read(String),
+}
+
+fn open_pkg<'a>(h: &'a edit_tool::CxHost<'a>, path: &str, spec: &str) -> Result<Pkg<'a>, Open> {
+    for _ in 0..2 {
+        let st = h.stat(path).map_err(Open::Read)?;
+        let stamp = format!("{}:{}", st.0, st.1);
+        let file = path.to_string();
+        let src = zip::Ranged::new(st.0, Box::new(move |at, cap| h.read_at(&file, at, cap)));
+        let mut z = zip::Zip::open(&src).map_err(|e| Open::Read(format!("{path}: {e}")))?;
+        z.verify = true;
+        let parts = pass::FileParts::new(z, src);
+        let ids = pass::ids(&parts).map_err(|e| Open::Read(format!("{path}: {e}")))?;
+        let picks = read::pick_in(spec, &ids).map_err(Open::Pick)?;
+        let want = pass::Want {
+            snapshot: pass::needs_look(h, path, Some(&stamp)),
+            keep: Some(picks.iter().copied().take(builds::SLIDES_MAX).collect()),
+            ..pass::Want::default()
         };
-    };
-    let zip = zip::Zip::open(&src).map_err(|e| format!("{path}: {e}"))?;
-    let deck = pptx::read(&zip, &src).map_err(|e| format!("{path}: {e}"))?;
-    Ok(Opened::Pkg(Box::new(Pkg {
-        src,
-        zip,
-        deck,
-        stamp,
-    })))
+        let passed = pass::pass(&parts, &want, ids.len());
+        let now = h.stat(path).ok().map(|s| format!("{}:{}", s.0, s.1));
+        if now.as_deref() != Some(stamp.as_str()) || parts.broke() {
+            continue;
+        }
+        let passed = passed.map_err(|e| Open::Read(format!("{path}: {e}")))?;
+        return Ok(Pkg {
+            parts,
+            deck: passed.deck,
+            stamp,
+            taken: passed.taken,
+            picks,
+        });
+    }
+    Err(Open::Read(pass::changed(path)))
 }
 
 /// The chosen slides, the frames to draw, lines about `clicks`.
@@ -1407,8 +1588,8 @@ fn prepare(
                    notes: &mut Vec<String>,
                    capped: &mut Vec<usize>|
      -> Result<bool, String> {
-        let xml = pkg.zip.read_text(&pkg.src, &slide.part)?;
-        let reach = frames::reach(&pkg.zip, &pkg.src, &slide.part);
+        let xml = pkg.parts.zip.read_text(&pkg.parts.src, &slide.part)?;
+        let reach = frames::reach(&pkg.parts.zip, &pkg.parts.src, &slide.part);
         frames::each_frame(&xml, list, deck.w, deck.h, slide, |k, f| {
             let h = frames::hash(&[version.as_bytes(), f.xml.as_bytes(), &reach.stamp]);
             for m in f.notes {
@@ -1509,7 +1690,7 @@ fn start_frames(
             xml: &s.xml,
         })
         .collect();
-    let pack = match frames::build(&pkg.zip, &pkg.src, &ins) {
+    let pack = match frames::build(&pkg.parts.zip, &pkg.parts.src, &ins) {
         Ok(p) => p,
         Err(frames::BuildError::TooLarge(n)) => {
             return Ok(Err(format!(
@@ -1919,22 +2100,14 @@ fn render_builds(
     started: u64,
 ) -> ToolResult {
     let carried = builds::carried(args);
-    let pkg = match open_pkg(cx, path, "agent") {
-        Ok(Opened::Pkg(p)) => p,
-        Ok(Opened::Copying(job)) => {
-            remember_wait(cx, &job, &builds::carry(args, ""));
-            return ToolResult::wait(
-                job,
-                format!("{carried}{path} is large and is being copied to be read; call render_slides again in a moment."),
-            );
-        }
-        Err(e) => return ToolResult::error(format!("{carried}{e}")),
-    };
     let spec = builds::arg_text(&args["builds"]).unwrap_or_default();
-    let mut picks = match read::pick(&spec, &pkg.deck) {
+    let h = edit_host(cx);
+    let pkg = match open_pkg(&h, path, &spec) {
         Ok(p) => p,
-        Err(e) => return ToolResult::error(format!("{carried}builds: {e}")),
+        Err(Open::Pick(e)) => return ToolResult::error(format!("{carried}builds: {e}")),
+        Err(Open::Read(e)) => return ToolResult::error(format!("{carried}{e}")),
     };
+    let mut picks = pkg.picks.clone();
     let mut head = String::new();
     if picks.len() > builds::SLIDES_MAX {
         head.push_str(&format!(
@@ -2007,7 +2180,7 @@ fn render_builds(
         let r = render_of(cx, path);
         let busy = r["fjob"].as_str().map(str::to_string);
         if let (Some(job), false) = (&busy, resumed) {
-            let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
+            let block = pkg.look(cx, path).block;
             remember_wait(cx, job, &builds::carry(args, &block));
             return ToolResult::wait(
                 job.clone(),
@@ -2015,7 +2188,7 @@ fn render_builds(
             );
         }
         if busy.is_some() || r["fpack"] == true {
-            let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
+            let block = pkg.look(cx, path).block;
             let total = chosen
                 .iter()
                 .map(|c| c.hashes.iter().filter(|h| !h.is_empty()).count())
@@ -2027,7 +2200,7 @@ fn render_builds(
         }
         if resumed {
             if let Some(err) = r["ferror"].as_str() {
-                let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
+                let block = pkg.look(cx, path).block;
                 return ToolResult::error(format!(
                     "{carried}{block}LibreOffice couldn't draw the builds of {path}: {err}"
                 ));
@@ -2035,7 +2208,7 @@ fn render_builds(
         }
         return match start_frames(cx, path, &pkg, &missing) {
             Ok(Ok(job)) => {
-                let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
+                let block = pkg.look(cx, path).block;
                 remember_wait(cx, &job, &builds::carry(args, &block));
                 ToolResult::wait(
                     job,
@@ -2046,15 +2219,22 @@ fn render_builds(
                 )
             }
             Ok(Err(why)) => {
-                let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
-                let mut t = format!("{carried}{block}{head}{path}: {why} Their timelines:\n");
+                let lk = pkg.look(cx, path);
+                let mut t = format!(
+                    "{carried}{}{head}{path}: {why} Their timelines:\n",
+                    lk.block
+                );
                 timelines(&mut t);
-                ToolResult::text(read::bound(&t, read::ANSWER_MAX))
+                ToolResult::text(read::bound(
+                    &pass::after_first_line(&t, &lk.note),
+                    read::ANSWER_MAX,
+                ))
             }
             Err(e) => ToolResult::error(format!("{carried}{e}")),
         };
     }
-    let block = look(cx, path, &pkg.deck, Some(&pkg.stamp));
+    let lk = pkg.look(cx, path);
+    let block = &lk.block;
     let drawn = |h: &str| c.drawn.contains(h);
     note_seen(cx, path, &pkg.stamp, &chosen, &drawn);
     note_viewed(cx, path, &pkg.stamp);
@@ -2063,7 +2243,7 @@ fn render_builds(
         body.insert_str(0, &format!("({l}.)\n"));
     }
     let mut t = read::bound(
-        &format!("{carried}{block}{head}{body}"),
+        &pass::after_first_line(&format!("{carried}{block}{head}{body}"), &lk.note),
         read::ANSWER_MAX.saturating_sub(show.len()),
     );
     t.push_str(&show);
@@ -2414,19 +2594,7 @@ impl Plugin for Pptx {
                     Ok(p) => p,
                     Err(e) => return ToolResult::error(e),
                 };
-                match check(&cx, &path) {
-                    Ok(Some((all, measured, deck, stamp))) => {
-                        check_answer(&cx, &path, &all, measured, &deck, stamp.as_deref())
-                    }
-                    Ok(None) => {
-                        let job = render_of(&cx, &path)["copy_job"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_string();
-                        ToolResult::wait(job, format!("{path} is large and is being copied to be read; call check_deck again in a moment."))
-                    }
-                    Err(e) => ToolResult::error(e),
-                }
+                check_deck(&cx, &path)
             }
             "deck_read" => match deck_path(&args) {
                 Ok(path) => deck_read(&cx, &path, &args),
@@ -2449,6 +2617,10 @@ impl Plugin for Pptx {
                 }
                 match start_render(&cx, &path, "agent", false) {
                     Ok(Start::Ready) => answer(&cx, &path, &args),
+                    Ok(Start::Resume) => {
+                        advance(&cx, &path, RESUME_BUDGET_MS);
+                        answer(&cx, &path, &args)
+                    }
                     Ok(Start::Job(job)) => {
                         remember_wait(&cx, &job, &args);
                         ToolResult::wait(
@@ -2471,43 +2643,58 @@ impl Plugin for Pptx {
 
     fn tool_resume(cx: Context, name: &str, job: &str) -> ToolResult {
         let started = host::now_ms();
-        let Some((path, kind)) = job_of(&cx, job) else {
+        let waiting = waited(&cx, job);
+        // The job's deck and kind; when the job itself was forgotten, what
+        // the waiting call asked for still names the deck.
+        let asked = match &waiting {
+            Waited::One(a, _) => Some(a),
+            Waited::Several(l) => l.last(),
+            Waited::None => None,
+        };
+        let known = job_of(&cx, job).or_else(|| {
+            let a = asked?;
+            let kind = if builds::arg_text(&a["builds"]).is_some() {
+                "frames"
+            } else {
+                ""
+            };
+            Some((deck_path(a).ok()?, kind.to_string()))
+        });
+        let Some((path, kind)) = known else {
             return ToolResult::error("that job is no longer known; call the tool again");
         };
+        // The call's own arguments: without them it would be answered as
+        // another call (one agent's slides shown to another, a deck_read of
+        // two slides as the whole overview, another call's edit written).
+        // check_deck asks about the deck alone.
+        let mut lead = "";
+        let (args, asked_at) = match waiting {
+            Waited::One(a, s) => (a, s),
+            _ if name == "check_deck" => (json!({"path": path}), None),
+            Waited::None => return ToolResult::error(NOT_KEPT),
+            Waited::Several(calls) => {
+                match render_all(&calls).filter(|_| name == "render_slides") {
+                    Some(all) => {
+                        lead = SHOWN_FOR_ALL;
+                        (all, None)
+                    }
+                    None => return ToolResult::error(SEVERAL),
+                }
+            }
+        };
         if name == "deck_edit" {
-            let args = waited(&cx, job);
             let answer = edit_tool::deck_edit(&edit_host(&cx), &args, &edit::apply);
             return edit_answer(&cx, &args, answer);
         }
         let result = match (name, kind.as_str()) {
-            ("render_slides", "frames") => {
-                let args = waited(&cx, job);
+            ("render_slides", "frames") => render_builds(&cx, &path, &args, true, started),
+            // A call that waited for a copy of a large deck (0.3.0 copied a
+            // deck over 8 MiB before reading it) is answered from the file.
+            ("render_slides", "copy") if builds::arg_text(&args["builds"]).is_some() => {
                 render_builds(&cx, &path, &args, true, started)
             }
-            ("render_slides", "copy")
-                if builds::arg_text(&waited(&cx, job)["builds"]).is_some() =>
-            {
-                note_copy(&cx, &path, job);
-                let args = waited(&cx, job);
-                render_builds(&cx, &path, &args, true, started)
-            }
-            ("deck_read", _) => {
-                note_copy(&cx, &path, job);
-                let args = waited(&cx, job);
-                deck_read(&cx, &path, &args)
-            }
-            ("check_deck", _) => {
-                note_copy(&cx, &path, job);
-                match check(&cx, &path) {
-                    Ok(Some((all, measured, deck, stamp))) => {
-                        check_answer(&cx, &path, &all, measured, &deck, stamp.as_deref())
-                    }
-                    Ok(None) => {
-                        ToolResult::error("the copy isn't readable yet; call check_deck again")
-                    }
-                    Err(e) => ToolResult::error(e),
-                }
-            }
+            ("deck_read", _) => deck_read(&cx, &path, &args),
+            ("check_deck", _) => check_deck(&cx, &path),
             _ => {
                 let finished = advance(&cx, &path, RESUME_BUDGET_MS);
                 let r = render_of(&cx, &path);
@@ -2517,13 +2704,41 @@ impl Plugin for Pptx {
                         r["error"].as_str().unwrap_or("it stopped without saying why")
                     )),
                     Some("rendering") if r["job"].is_string() && !finished => ToolResult::text(format!(
-                        "{path}: LibreOffice is rendering it again with older options; call render_slides again in a few seconds."
+                        "{path}: LibreOffice is drawing it again; call render_slides again in a few seconds."
                     )),
-                    _ => {
-                        let args = waited(&cx, job);
-                        answer(&cx, &path, &args)
+                    // The job this call waited for drew the file as it was
+                    // when it started (another agent's render, or the Slides
+                    // tab's). When that is an OLDER file than the one the
+                    // call asked about, its pictures are not of what the
+                    // caller just wrote: drawn again. A file that changed
+                    // after the call is no reason: the answer is of what was
+                    // asked, and agents that keep writing starve no render.
+                    Some("done") if older_than_asked(&r, asked_at.as_deref(), stamp(&cx, &path).ok().as_deref()) => {
+                        match start_render(&cx, &path, "agent", false) {
+                            Ok(start) => {
+                                if let Start::Job(next) = &start {
+                                    let drawn = render_of(&cx, &path)["stamp"]
+                                        .as_str()
+                                        .map(str::to_string);
+                                    remember_wait_at(&cx, next, &args, drawn.as_deref(), true);
+                                }
+                                ToolResult::text(format!(
+                                    "{path} changed while LibreOffice drew it (someone wrote to it): it is being drawn again; call render_slides again in a few seconds."
+                                ))
+                            }
+                            Err(e) => ToolResult::error(e),
+                        }
                     }
+                    _ => answer(&cx, &path, &args),
                 }
+            }
+        };
+        let result = if lead.is_empty() || result.wait.is_some() {
+            result
+        } else {
+            ToolResult {
+                text: format!("{lead}{}", result.text),
+                ..result
             }
         };
         with_results(&cx, &path, result)
@@ -2567,7 +2782,7 @@ impl Plugin for Pptx {
                 put(&cx, "current", &json!(file));
                 let force = action == "render";
                 let _ = start_render(&cx, &file, "user", force);
-                let _ = check(&cx, &file);
+                let _ = check(&cx, &file, false, Default::default());
                 platform::invalidate(&cx, "slides");
                 if view.is_empty() {
                     Ok(Some(json!({"open": {"view": "slides"}})))
@@ -2584,13 +2799,7 @@ impl Plugin for Pptx {
                 let file = payload["file"].as_str().ok_or("which deck?")?.to_string();
                 let value = payload["value"].as_str().unwrap_or("all");
                 let mut picks = get(&cx, "pick").as_object().cloned().unwrap_or_default();
-                picks.insert(file.clone(), json!(value));
-                while picks.len() > DECKS_KEPT {
-                    let first = picks.keys().next().cloned();
-                    if let Some(k) = first {
-                        picks.remove(&k);
-                    }
-                }
+                set_bounded(&mut picks, &file, json!(value), DECKS_KEPT);
                 put(&cx, "pick", &Value::Object(picks));
                 let mut b = get(&cx, "bpick").as_object().cloned().unwrap_or_default();
                 b.remove(&file);
@@ -2601,13 +2810,7 @@ impl Plugin for Pptx {
                 let file = payload["file"].as_str().ok_or("which deck?")?.to_string();
                 let value = payload["value"].as_str().unwrap_or("all");
                 let mut b = get(&cx, "bpick").as_object().cloned().unwrap_or_default();
-                b.insert(file.clone(), json!(value));
-                while b.len() > DECKS_KEPT {
-                    let first = b.keys().next().cloned();
-                    if let Some(k) = first {
-                        b.remove(&k);
-                    }
-                }
+                set_bounded(&mut b, &file, json!(value), DECKS_KEPT);
                 put(&cx, "bpick", &Value::Object(b));
                 Ok(Some(slides_view(&cx, &file, false)))
             }
@@ -2627,7 +2830,7 @@ impl Plugin for Pptx {
                     .unwrap_or(true);
                 if on && tab_open && renders(&cx).contains_key(&path) {
                     let _ = start_render(&cx, &path, "background", false);
-                    let _ = check(&cx, &path);
+                    let _ = check(&cx, &path, false, Default::default());
                 }
             }
             Event::SettingsChanged(_) => platform::invalidate(&cx, "slides"),
@@ -2638,18 +2841,6 @@ impl Plugin for Pptx {
         }
         None
     }
-}
-
-fn note_copy(cx: &Context, path: &str, job: &str) {
-    let ok = platform::job_status(cx, job)["exit"].as_i64() == Some(0);
-    set_render(cx, path, |o| {
-        if ok {
-            if let Some(s) = o.get("copy_for").cloned() {
-                o.insert("copy_stamp".into(), s);
-            }
-        }
-        o.remove("copy_job");
-    });
 }
 
 fn finished(cx: &Context, end: &JobEnd) {
@@ -2667,10 +2858,8 @@ fn finished(cx: &Context, end: &JobEnd) {
         edit_tool::settle_one(&edit_host(cx), &path, &edit::apply, None);
         return;
     }
+    // 0.3.0's copy of a large deck: nothing reads the copy any more.
     if kind == "copy" {
-        note_copy(cx, &path, &end.id);
-        let _ = check(cx, &path);
-        platform::invalidate(cx, "slides");
         return;
     }
     advance(cx, &path, EVENT_BUDGET_MS);
@@ -2990,27 +3179,324 @@ mod tests {
         }
     }
 
+    /// The host's job ids are random: whatever a new job's id, it is kept,
+    /// and the oldest goes. (0.3.0 dropped the smallest id, so once 32 jobs
+    /// were known a new one was lost at once whenever its id sorted first.)
     #[test]
-    fn a_file_that_changes_while_read_is_read_again_under_its_new_stamp() {
-        use std::cell::Cell;
-        let stamps = ["a", "b", "b"];
-        let at = Cell::new(0);
-        let reads = Cell::new(0);
-        let (got, stamp) = stamped(
-            || {
-                let s = stamps[at.get()];
-                at.set(at.get() + 1);
-                Some(s.to_string())
-            },
-            || {
-                reads.set(reads.get() + 1);
-                Ok(reads.get())
-            },
-        )
-        .unwrap();
-        assert_eq!((got, stamp.as_deref(), reads.get()), (2, Some("b"), 2));
-        let (got, stamp) = stamped(|| Some("x".into()), || Ok(7)).unwrap();
-        assert_eq!((got, stamp.as_deref()), (7, Some("x")));
+    fn a_new_job_is_never_the_one_dropped() {
+        let mut jobs = Obj::new();
+        let mut ids: Vec<String> = Vec::new();
+        // A fixed scramble of ids, as the host's tokens come: no order in them.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..(JOBS_MAX * 6) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let id = format!("j-{:010x}", x & 0xff_ffff_ffff);
+            insert_bounded(
+                &mut jobs,
+                &id,
+                json!({"deck": "d.pptx", "kind": "copy"}),
+                JOBS_MAX,
+            );
+            ids.push(id);
+            let newest = ids.last().unwrap();
+            assert_eq!(
+                jobs[newest]["v"]["kind"], "copy",
+                "{newest} was dropped as it came"
+            );
+        }
+        assert_eq!(jobs.len(), JOBS_MAX);
+        // The last JOBS_MAX are the ones kept, in whatever order their ids sort.
+        assert!(ids[ids.len() - JOBS_MAX..]
+            .iter()
+            .all(|id| jobs.contains_key(id)));
+        assert!(!jobs.contains_key(&ids[0]));
+        // A choice per deck: the deck just chosen stays, also when its name sorts first.
+        let mut picks = Obj::new();
+        for name in ["z.pptx", "y.pptx", "m.pptx", "a.pptx"] {
+            set_bounded(&mut picks, name, json!("all"), 2);
+            assert_eq!(picks[name], "all");
+            assert!(picks.len() <= 2);
+        }
+        // Waiting calls: bounded in bytes too, the newest kept whatever its size.
+        let mut waits = Obj::new();
+        for i in 0..40 {
+            let key = format!("j-{i:02}");
+            insert_bounded(
+                &mut waits,
+                &key,
+                json!({"ops": "x".repeat(2000)}),
+                WAITS_MAX,
+            );
+            trim_bytes(&mut waits, &key, WAITS_BYTES);
+            assert!(waits.contains_key(&key));
+        }
+        let bytes: usize = waits
+            .iter()
+            .map(|(k, v)| k.len() + v.to_string().len() + 4)
+            .sum();
+        assert!(
+            bytes <= WAITS_BYTES && waits.len() >= 8,
+            "{bytes} bytes, {} kept",
+            waits.len()
+        );
+        insert_bounded(
+            &mut waits,
+            "big",
+            json!({"ops": "x".repeat(WAITS_BYTES * 2)}),
+            WAITS_MAX,
+        );
+        trim_bytes(&mut waits, "big", WAITS_BYTES);
+        assert!(waits.len() == 1 && waits.contains_key("big"));
+    }
+
+    /// Several agents wait for one render, each for slides of its own: a
+    /// call is resumed with what its own session asked for. (0.3.0 kept one
+    /// entry per job, so every waiting call was answered with the last
+    /// waiter's arguments: an agent asked for its slides and was shown
+    /// another agent's.)
+    /// A call that waited on a job under 0.3.0 (its entry keyed by the job
+    /// alone) is resumed with its arguments after an update.
+    #[test]
+    fn a_call_kept_by_0_3_0_is_resumed_with_its_arguments() {
+        let args = json!({"path": "big.pptx", "slides": "3"});
+        let w = json!({"j-9": {"seq": 4, "v": args}});
+        assert_eq!(
+            waited_in(&w, Some("A"), "j-9", 5000),
+            Waited::One(args, None)
+        );
+        assert_eq!(waited_in(&w, Some("A"), "j-8", 5000), Waited::None);
+    }
+
+    #[test]
+    fn a_waiting_call_is_resumed_with_its_own_arguments() {
+        let one = |w: &Obj, who: Option<&str>, job: &str, now: u64| {
+            waited_in(&Value::Object(w.clone()), who, job, now)
+        };
+        let mut w = Obj::new();
+        let a = json!({"path": "d.pptx", "slides": "id:257"});
+        let b = json!({"path": "d.pptx", "slides": "id:261"});
+        waits_with(&mut w, Some("A"), "j-1", &a, Some("10:1:v2"), false, 1000);
+        waits_with(&mut w, Some("B"), "j-1", &b, Some("10:1:v2"), false, 1001);
+        waits_with(
+            &mut w,
+            None,
+            "j-1",
+            &json!({"path": "d.pptx"}),
+            None,
+            false,
+            1002,
+        );
+        assert_eq!(
+            one(&w, Some("A"), "j-1", 2000),
+            Waited::One(a.clone(), Some("10:1:v2".into()))
+        );
+        assert_eq!(
+            one(&w, Some("B"), "j-1", 2000),
+            Waited::One(b.clone(), Some("10:1:v2".into()))
+        );
+        assert_eq!(
+            one(&w, None, "j-1", 2000),
+            Waited::One(json!({"path": "d.pptx"}), None)
+        );
+        assert_eq!(one(&w, Some("C"), "j-1", 2000), Waited::None);
+        assert_eq!(one(&w, Some("A"), "j-2", 2000), Waited::None);
+        // The same call sent again is one call, also when the change block
+        // it carries differs (the first call used it up): the blocks add up.
+        let mut w2 = Obj::new();
+        let first = builds::carry(
+            &json!({"path": "d.pptx", "builds": "5"}),
+            "Changed since…\n",
+        );
+        let again = builds::carry(&json!({"path": "d.pptx", "builds": "5"}), "");
+        waits_with(&mut w2, Some("A"), "j-9", &first, None, false, 1000);
+        waits_with(&mut w2, Some("A"), "j-9", &again, None, false, 40_000);
+        match one(&w2, Some("A"), "j-9", 41_000) {
+            Waited::One(args, _) => assert_eq!(args["_block"], "Changed since…\n"),
+            other => panic!("{other:?}"),
+        }
+        // Two calls of ONE session (its subagents, or two calls of one turn)
+        // that asked for different slides: neither can be told from the
+        // other, so each is shown what both asked for.
+        waits_with(
+            &mut w,
+            Some("A"),
+            "j-1",
+            &json!({"path": "d.pptx", "slides": "id:258"}),
+            None,
+            false,
+            1500,
+        );
+        match one(&w, Some("A"), "j-1", 2000) {
+            Waited::Several(calls) => {
+                assert_eq!(render_all(&calls).unwrap()["slides"], "id:257,id:258");
+                // One of them asked for the whole deck: the whole deck.
+                let mut with_all = calls.clone();
+                with_all.push(json!({"path": "d.pptx"}));
+                assert!(render_all(&with_all).unwrap().get("slides").is_none());
+                // Builds do not add up: both are told to call again.
+                let mut with_builds = calls.clone();
+                with_builds.push(json!({"path": "d.pptx", "builds": "2"}));
+                assert_eq!(render_all(&with_builds), None);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            one(&w, Some("B"), "j-1", 2000),
+            Waited::One(b, Some("10:1:v2".into()))
+        );
+        // A call the host stopped waiting for long ago is not counted: the
+        // same session's next call for the same job is the only one.
+        let late = json!({"path": "d.pptx", "slides": "id:259"});
+        waits_with(
+            &mut w,
+            Some("A"),
+            "j-1",
+            &late,
+            None,
+            false,
+            1000 + WAIT_LIVE_MS + 5000,
+        );
+        assert_eq!(
+            one(&w, Some("A"), "j-1", 1000 + WAIT_LIVE_MS + 6000),
+            Waited::One(late, None)
+        );
+        assert_eq!(
+            one(&w, Some("A"), "j-1", 1000 + 3 * WAIT_LIVE_MS),
+            Waited::None
+        );
+        // Slides AND clicks: two sessions wait for one job, each for the
+        // builds of a slide of its own at clicks of its own.
+        let mut w4 = Obj::new();
+        let asks = [
+            (Some("A"), "id:257", "0-2"),
+            (Some("B"), "id:261", "3"),
+            (None, "id:263", "1"),
+        ];
+        for (n, (who, slide, clicks)) in asks.iter().enumerate() {
+            let args = builds::carry(
+                &json!({"path": "d.pptx", "builds": slide, "clicks": clicks}),
+                "",
+            );
+            waits_with(&mut w4, *who, "j-7", &args, None, false, 1000 + n as u64);
+        }
+        for (who, slide, clicks) in asks {
+            match one(&w4, who, "j-7", 2000) {
+                Waited::One(args, _) => {
+                    assert_eq!(args["builds"], slide, "{who:?}");
+                    assert_eq!(args["clicks"], clicks, "{who:?}");
+                }
+                other => panic!("{who:?}: {other:?}"),
+            }
+        }
+        // A call told "it is being drawn again" is answered from that
+        // drawing, also when the file changed again before it came back.
+        let mut w3 = Obj::new();
+        let args = json!({"path": "d.pptx", "slides": "id:257"});
+        waits_with(&mut w3, Some("A"), "j-5", &args, Some("s3"), true, 1000);
+        waits_with(&mut w3, Some("A"), "j-5", &args, Some("s4"), false, 3000);
+        assert_eq!(
+            one(&w3, Some("A"), "j-5", 4000),
+            Waited::One(args.clone(), Some("s3".into()))
+        );
+        // Without that, the newer call's own stamp stands.
+        waits_with(&mut w3, Some("B"), "j-5", &args, Some("s3"), false, 1000);
+        waits_with(&mut w3, Some("B"), "j-5", &args, Some("s4"), false, 3000);
+        assert_eq!(
+            one(&w3, Some("B"), "j-5", 4000),
+            Waited::One(args, Some("s4".into()))
+        );
+        // Bounded per session and job.
+        for i in 0..10u64 {
+            waits_with(
+                &mut w,
+                Some("A"),
+                "j-3",
+                &json!({"n": i}),
+                None,
+                false,
+                500_000 + i,
+            );
+        }
+        assert_eq!(
+            w[&wait_key(Some("A"), "j-3")]["v"]
+                .as_array()
+                .unwrap()
+                .len(),
+            WAIT_CALLS_MAX
+        );
+    }
+
+    /// A finished render is drawn again only when it is of an older file
+    /// than the call asked about; a file that changed after the call is no
+    /// reason (agents that keep writing must not starve a render).
+    #[test]
+    fn a_render_older_than_the_call_is_drawn_again_and_no_other() {
+        let r = |s: &str| json!({"state": "done", "stamp": s});
+        // Asked about s2 while a render of s1 was under way: older.
+        assert!(older_than_asked(&r("s1"), Some("s2"), Some("s2")));
+        // The render is of the file the call asked about; it changed since.
+        assert!(!older_than_asked(&r("s2"), Some("s2"), Some("s3")));
+        // It is of the file as it is now.
+        assert!(!older_than_asked(&r("s3"), Some("s2"), Some("s3")));
+        // No stamp kept with the call: held to the file now.
+        assert!(older_than_asked(&r("s1"), None, Some("s2")));
+        assert!(!older_than_asked(&r("s2"), None, Some("s2")));
+        // The file is gone, or the render has no stamp: answered as it is.
+        assert!(!older_than_asked(&r("s1"), Some("s2"), None));
+        assert!(!older_than_asked(
+            &json!({"state": "done"}),
+            Some("s2"),
+            Some("s2")
+        ));
+    }
+
+    /// The jobs map as `remember_job` keeps it: FIFO, bounded in bytes, old
+    /// jobs forgotten; and an entry kept by 0.3.0 is still read.
+    #[test]
+    fn remembered_jobs_are_kept_oldest_out_and_read_in_both_shapes() {
+        let mut jobs = Obj::new();
+        // ids that sort DOWNWARDS as they come: 0.3.0 dropped each new one.
+        for i in 0..(JOBS_MAX as u64 + 40) {
+            let id = format!("j-{:010x}", u64::MAX / 2 - i * 7919);
+            jobs_with(&mut jobs, &id, "talks/d.pptx", "render", 1000 + i);
+            assert_eq!(
+                job_in(&Value::Object(jobs.clone()), &id),
+                Some(("talks/d.pptx".into(), "render".into())),
+                "{id} was dropped as it came"
+            );
+        }
+        assert_eq!(jobs.len(), JOBS_MAX);
+        // Long paths: within the bytes, the newest kept.
+        let long = "d/".repeat(400) + "deck.pptx";
+        for i in 0..40u64 {
+            jobs_with(&mut jobs, &format!("j-long{i}"), &long, "copy", 5000 + i);
+        }
+        let bytes: usize = jobs
+            .iter()
+            .map(|(k, v)| k.len() + v.to_string().len() + 4)
+            .sum();
+        assert!(
+            bytes <= JOBS_BYTES && jobs.contains_key("j-long39"),
+            "{bytes}"
+        );
+        // A job started long ago is forgotten when the next one comes.
+        jobs_with(
+            &mut jobs,
+            "j-new",
+            "d.pptx",
+            "render",
+            5000 + JOB_LIVE_MS + 100,
+        );
+        assert_eq!(jobs.len(), 1);
+        // 0.3.0's shape.
+        let old = json!({"j-old": {"deck": "d.pptx", "kind": "render"}});
+        assert_eq!(
+            job_in(&old, "j-old"),
+            Some(("d.pptx".into(), "render".into()))
+        );
+        assert_eq!(job_in(&old, "j-none"), None);
     }
 
     #[test]
@@ -3086,11 +3572,20 @@ mod tests {
         let slide_bytes = zip.entry("ppt/slides/slide1.xml").unwrap().size;
         assert!(slide_bytes > 500_000, "{slide_bytes}");
         assert_eq!(timing::states(&deck.slides[0].timeline).len(), 40);
+        let file = bytes.clone();
+        let src = zip::Ranged::new(
+            bytes.len() as u64,
+            Box::new(move |at, cap| {
+                let a = (at as usize).min(file.len());
+                Ok(file[a..(a + cap as usize).min(file.len())].to_vec())
+            }),
+        );
         let pkg = Pkg {
-            src: Src::Bytes(bytes.clone()),
-            zip: zip::Zip::open(&bytes).unwrap(),
+            parts: pass::FileParts::new(zip::Zip::open(&bytes).unwrap(), src),
             deck,
             stamp: "s".into(),
+            taken: None,
+            picks: vec![1, 2, 3],
         };
         let t = std::time::Instant::now();
         let (chosen, kept, _) = prepare(&pkg, &[1, 2, 3], None, &|_| false, "v").unwrap();
@@ -3117,7 +3612,7 @@ mod tests {
                 xml: &k.xml,
             })
             .collect();
-        let pack = frames::build(&pkg.zip, &pkg.src, &ins);
+        let pack = frames::build(&pkg.parts.zip, &pkg.parts.src, &ins);
         let packing = t.elapsed();
         eprintln!(
             "synthetic: slide {slide_bytes} B; prepare 3×40 states {} ms; {} frames held ({held} B), {capped} capped; pack {} ms, {} B",

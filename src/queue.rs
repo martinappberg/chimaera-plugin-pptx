@@ -12,8 +12,10 @@ use chimaera_plugin_api::serde_json::{json, Value};
 pub const ENTRIES_MAX: usize = 24;
 /// Decks with something waiting (or results to hand back).
 pub const DECKS_MAX: usize = 16;
-/// Results kept per deck until their session's next call.
-pub const RESULTS_MAX: usize = 8;
+/// Results kept per deck until their session's next call: one for each
+/// session that may have an edit waiting, so that with many agents none is
+/// left without "your queued changes were applied".
+pub const RESULTS_MAX: usize = ENTRIES_MAX;
 /// A result nobody collected is dropped after this long (ms).
 pub const RESULT_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
 /// Decks the index keeps for their results alone (nothing waiting): past
@@ -829,11 +831,11 @@ mod tests {
             tries: 2,
             behind: true,
         });
-        for i in 0..10 {
+        for i in 0..RESULTS_MAX + 2 {
             q.tell(
                 Some(if i % 2 == 0 { "A" } else { "B" }.into()),
                 &"y".repeat(9000),
-                7 + i,
+                7 + i as u64,
             );
         }
         assert_eq!(q.results.len(), RESULTS_MAX);
@@ -841,7 +843,7 @@ mod tests {
         let back = Queue::from_bytes(&q.to_bytes());
         assert_eq!(back, q);
         let mut back = back;
-        assert_eq!(back.take(Some("A")).len(), 4);
+        assert_eq!(back.take(Some("A")).len(), RESULTS_MAX / 2);
         assert_eq!(back.take(Some("A")).len(), 0);
         assert_eq!(back.sessions(), vec![Some("B".to_string())]);
         let idx = index_with(&json!({}), "d.pptx", &back, 20);

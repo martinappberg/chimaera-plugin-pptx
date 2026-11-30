@@ -121,7 +121,7 @@ fn with_sections(pkg: &mut Pkg) {
 }
 
 /// The package as if it were on disk as it is now: no change pending.
-fn settle(p: &Pkg) -> Pkg {
+fn settle(p: &Pkg) -> Pkg<'static> {
     let names: Vec<String> = p.names().cloned().collect();
     let listed = names
         .iter()
@@ -855,7 +855,7 @@ fn copy_xml(pkg: &Pkg, d: &Done) -> String {
 /// The `interactive` deck's slide with its `p:timing` replaced by the
 /// hand-written case's (R20), optionally without its main sequence: an
 /// on-shape-click sequence alone.
-fn with_case_timing(case: &str, main: bool) -> Pkg {
+fn with_case_timing(case: &str, main: bool) -> Pkg<'static> {
     let mut pkg = pkg_of(&corpus("interactive"));
     let part = "ppt/slides/slide1.xml";
     let xml = pkg.text(part).unwrap().to_string();
