@@ -2819,18 +2819,52 @@ fn set_transition(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
 /// `add_effect {slide, effect, at?}`.
 fn add_effect(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
     let effect = text_arg(a, "effect")?;
-    let at = a["at"].as_str();
+    let at = at_arg(a, false)?;
     timing_op(cx, a, "", |xml, shapes| {
-        crate::timing_write::add_effect(xml, shapes, at, effect)
+        crate::timing_write::add_effect(xml, shapes, at.as_deref(), effect)
     })
+}
+
+/// `at`: a click ("2", or the number 2) or click.effect, which is text
+/// only ("2.10"): a JSON number is a double, and 2.10 arrives as 2.1, click
+/// 2's effect 1. `remove`: remove_effect's `at`, which names one effect
+/// and can't be left out.
+fn at_arg(a: &Value, remove: bool) -> Result<Option<String>, Fail> {
+    let what = if remove {
+        "at: the effect to remove, as text, like \"2.1\" (click 2's first effect)"
+    } else {
+        "at: a click, as a number or text (2 or \"2\"), or a click's effect as text (\"2.1\"); leave it out to add at the end"
+    };
+    match &a["at"] {
+        Value::Null if remove => Err(Fail::Bad(format!("remove_effect needs {what}"))),
+        Value::Null => Ok(None),
+        Value::String(s) if s.len() <= 32 => Ok(Some(s.clone())),
+        Value::Number(n) => {
+            let whole = n.as_u64().or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.fract() == 0.0 && (0.0..=1e9).contains(f))
+                    .map(|f| f as u64)
+            });
+            match whole {
+                Some(k) => Ok(Some(k.to_string())),
+                None if n.as_f64().is_some_and(|f| f > 0.0 && f.fract() != 0.0) => {
+                    Err(Fail::Bad(
+                        "at: a click's effect is text, like \"2.10\" (as a number, 2.10 loses its last digit and names effect 1)".into(),
+                    ))
+                }
+                None => Err(Fail::Bad(what.into())),
+            }
+        }
+        _ => Err(Fail::Bad(what.into())),
+    }
 }
 
 /// `remove_effect {slide, at, from?}`.
 fn remove_effect(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
-    let at = text_arg(a, "at")?;
+    let at = at_arg(a, true)?.unwrap_or_default();
     let from = from_arg(a)?;
     timing_op(cx, a, "", |xml, shapes| {
-        crate::timing_write::remove_effect(xml, shapes, at, from)
+        crate::timing_write::remove_effect(xml, shapes, &at, from)
     })
 }
 
