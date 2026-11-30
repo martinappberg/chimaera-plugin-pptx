@@ -161,9 +161,10 @@ pub fn ranges(ks: &[usize]) -> String {
     parts.join(", ")
 }
 
-/// A state's picture label: `slide 257 · before click 1`.
+/// A state's picture label: `slide 31 · before click 1`, the slide by its
+/// place in the deck (the number a person sees), never its id.
 pub fn label(slide: &Slide, k: usize, states: usize) -> String {
-    format!("slide {} · {}", slide.id, frames::state_label(k, states))
+    format!("slide {} · {}", slide.n, frames::state_label(k, states))
 }
 
 /// The states of slide `i` an answer shows, at full size or on the sheet.
@@ -242,8 +243,10 @@ pub fn show_block(path: &str, items: &[(String, u32, Option<usize>)]) -> String 
 }
 
 /// The references for the states of one slide's builds an answer showed:
-/// `slide 262 before click 1` … with `click=k`; a slide of one state
-/// without a click.
+/// `slide 31 before click 1` … with `click=k`; a slide of one state
+/// without a click. The caption names the slide by its place (a person
+/// reads it as the slide's number), the link by its id (it survives a
+/// reorder).
 pub fn show_states(
     slide: &Slide,
     shown: &[usize],
@@ -254,7 +257,7 @@ pub fn show_states(
     ks.dedup();
     ks.into_iter()
         .map(|k| {
-            let caption = format!("slide {} {}", slide.id, frames::state_label(k, states));
+            let caption = format!("slide {} {}", slide.n, frames::state_label(k, states));
             (caption, slide.id, (states > 1).then_some(k))
         })
         .collect()
@@ -533,14 +536,15 @@ mod tests {
         let p = plan(&[w(n, None)], 0);
         let items = show_states(slide, &plan_states(&p, 0), n);
         let t = show_block("talks/paths deck.pptx", &items);
-        let id = slide.id;
+        let (id, n_at) = (slide.id, slide.n);
+        assert_ne!(id as usize, n_at);
         let mut want = String::from("\nShow the person, one per line with nothing else in that paragraph (the chat draws each live from the deck; no picture file or copy needed):\n");
         want.push_str(&format!(
-            "![slide {id} before click 1](<talks/paths deck.pptx#slide=id:{id}&click=0>)\n"
+            "![slide {n_at} before click 1](<talks/paths deck.pptx#slide=id:{id}&click=0>)\n"
         ));
         for k in 1..n {
             want.push_str(&format!(
-                "![slide {id} after click {k}](<talks/paths deck.pptx#slide=id:{id}&click={k}>)\n"
+                "![slide {n_at} after click {k}](<talks/paths deck.pptx#slide=id:{id}&click={k}>)\n"
             ));
         }
         assert_eq!(t, want);

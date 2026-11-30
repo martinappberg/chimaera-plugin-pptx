@@ -33,8 +33,12 @@ pub struct Pptx;
 type Obj = Map<String, Value>;
 
 const DECKS_KEPT: usize = 12;
-const PDF_MAX: u64 = 48 << 20;
-const READ_CHUNK: u32 = 8 << 20;
+/// A deck's PDF larger than this is not drawn as it is (it is exported
+/// again with smaller pictures, `LEAN_FILTER`): the component's 64 MiB
+/// hold its data and stack (5 MiB), the whole PDF (the rasterizer reads it
+/// whole), a page being drawn at 1600 px (14 to 16 MiB with its pictures)
+/// and room for the allocator.
+pub(crate) const PDF_MAX: u64 = 32 << 20;
 const SLIDE_PX: u32 = 1600;
 /// Rasterizing stops this long into a call and resumes in the next: a
 /// tool's resume has 5 s, `job-finished` 30 s.
@@ -47,6 +51,10 @@ const SHOW_MAX: usize = 6;
 const RENDER_V: u32 = 2;
 
 const JSON_FILTER: &str = r#"pdf:impress_pdf_Export:{"ExportHiddenSlides":{"type":"boolean","value":"true"},"ReduceImageResolution":{"type":"boolean","value":"true"},"MaxImageResolution":{"type":"long","value":"150"},"Quality":{"type":"long","value":"85"}}"#;
+/// A deck whose PDF came out over `PDF_MAX` is exported again with its
+/// pictures at 100 dpi (a 1600 px picture of a wide slide is 120): about
+/// a third of the size for a deck of photographs.
+const LEAN_FILTER: &str = r#"pdf:impress_pdf_Export:{"ExportHiddenSlides":{"type":"boolean","value":"true"},"ReduceImageResolution":{"type":"boolean","value":"true"},"MaxImageResolution":{"type":"long","value":"100"},"Quality":{"type":"long","value":"75"}}"#;
 
 fn get(cx: &Context, key: &str) -> Value {
     host::state_get(cx, key)
@@ -671,13 +679,21 @@ fn start_render(cx: &Context, path: &str, by: &str, force: bool) -> Result<Start
     let out = roots.output.trim_end_matches('/').to_string();
     platform::output_write(cx, &format!("decks/{k}/.keep"), b"")?;
     let plain = get(cx, "lo")["plain"].as_bool() == Some(true);
+    let lean = !plain && r["lean"] == true;
+    let filter = if plain {
+        "pdf"
+    } else if lean {
+        LEAN_FILTER
+    } else {
+        JSON_FILTER
+    };
     let profile = format!("file://{}/lo-profile", url_path(&out));
     let spec = json!({
         "program": "soffice",
         "args": [
             "--headless", "--norestore", "--nologo", "--nodefault", "--nolockcheck",
             format!("-env:UserInstallation={profile}"),
-            "--convert-to", if plain { "pdf" } else { JSON_FILTER },
+            "--convert-to", filter,
             "--outdir", format!("{out}/decks/{k}"),
             format!("{}/{path}", roots.workspace.trim_end_matches('/')),
         ],
@@ -694,6 +710,7 @@ fn start_render(cx: &Context, path: &str, by: &str, force: bool) -> Result<Start
                 o.insert("state".into(), json!("rendering"));
                 o.insert("stamp".into(), json!(stamp));
                 o.insert("plain".into(), json!(plain));
+                o.insert("lean_pdf".into(), json!(lean));
                 o.insert("done_pages".into(), json!(0));
                 o.remove("undrawn");
                 o.remove("undrawn_why");
@@ -741,19 +758,59 @@ fn watch_decks(cx: &Context) {
 }
 
 fn read_output(cx: &Context, path: &str, max: u64) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let got = platform::output_read(cx, path, out.len() as u64, READ_CHUNK)?;
-        let done = (got.len() as u32) < READ_CHUNK;
-        // Grown to fit, never doubled: a large PDF must not need twice its size.
-        out.reserve_exact(got.len());
-        out.extend_from_slice(&got);
-        if out.len() as u64 > max {
-            return Err(format!("the rendered PDF is over {} MiB", max >> 20));
+    read_whole(&mut |at, cap| platform::output_read(cx, path, at, cap), max)
+}
+
+/// What one read of an output file hands over: it is held beside the
+/// buffer it fills, so it is kept small.
+pub(crate) const READ_PIECE: u32 = 1 << 20;
+
+/// A file read whole into one buffer of its size, by `read(offset, cap)`.
+/// The size is found first, a byte at a time (the host gives no size for
+/// an output file), so a 30 MiB PDF never takes twice that while a growing
+/// buffer is copied: the component has 64 MiB. A file over `max` is
+/// refused before it is read.
+pub(crate) fn read_whole(
+    read: &mut dyn FnMut(u64, u32) -> Result<Vec<u8>, String>,
+    max: u64,
+) -> Result<Vec<u8>, String> {
+    let over = || format!("the rendered PDF is over {} MiB", max >> 20);
+    let mut has = |at: u64| read(at, 1).map(|b| !b.is_empty());
+    if !has(0)? {
+        return Ok(Vec::new());
+    }
+    // A byte at `lo`, none at `hi`.
+    let (mut lo, mut hi) = (0u64, u64::from(READ_PIECE));
+    while has(hi)? {
+        if hi > max {
+            return Err(over());
         }
-        if done {
+        lo = hi;
+        hi *= 2;
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if has(mid)? {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    if hi > max {
+        return Err(over());
+    }
+    let mut out = Vec::with_capacity(hi as usize);
+    loop {
+        let got = read(out.len() as u64, READ_PIECE)?;
+        if got.is_empty() {
             return Ok(out);
         }
+        if (out.len() + got.len()) as u64 > max {
+            return Err(over());
+        }
+        // Only a file that grew since its size was found takes more.
+        out.reserve_exact(got.len());
+        out.extend_from_slice(&got);
     }
 }
 
@@ -784,11 +841,28 @@ fn advance(cx: &Context, path: &str, budget_ms: u64) -> bool {
     let pdf_path = format!("decks/{k}/{}.pdf", stem(path));
     let bytes = match read_output(cx, &pdf_path, PDF_MAX) {
         Ok(b) if !b.is_empty() => b,
+        // Too large to draw here: once more with smaller pictures. Never
+        // with the plain filter, whose pictures are larger still (it used
+        // to be tried here, and it stayed on for every later render).
+        Err(e) if e.contains(" is over ") && r["lean"] != true && r["plain"] != true => {
+            set_render(cx, path, |o| {
+                o.insert("lean".into(), json!(true));
+                o.insert("state".into(), json!("failed"));
+            });
+            let _ = start_render(cx, path, "user", true);
+            return false;
+        }
         other => {
             let r = render_of(cx, path);
-            // An older LibreOffice refuses the JSON filter options: once
-            // more with the plain filter.
-            if r["plain"] != true && r["retried"] != true {
+            let over = matches!(&other, Err(e) if e.contains(" is over "));
+            let last = r["last_job"].as_str().unwrap_or("").to_string();
+            let timed_out = platform::job_status(cx, &last)["timed_out"] == true;
+            // An older LibreOffice refuses the JSON filter options (it
+            // writes no PDF): once more with the plain filter. Not when the
+            // PDF was too large or LibreOffice ran out of time: that says
+            // nothing of the options, and the plain filter stays on for
+            // every later render.
+            if !over && !timed_out && r["plain"] != true && r["retried"] != true {
                 let mut lo = get(cx, "lo");
                 lo["plain"] = json!(true);
                 put(cx, "lo", &lo);
@@ -800,8 +874,17 @@ fn advance(cx: &Context, path: &str, budget_ms: u64) -> bool {
                 return false;
             }
             let why = match other {
-                Err(e) if e.contains("over") => e,
-                _ => last_words(cx, r["last_job"].as_str().unwrap_or("")),
+                Err(e) if over && r["lean"] == true => {
+                    format!("{e} even with its pictures at 100 dpi, too large to draw here")
+                }
+                Err(e) if over => e,
+                _ if timed_out => format!(
+                    "it took longer than the time limit ({} s in settings)",
+                    platform::setting(cx, "timeout_s")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(120)
+                ),
+                _ => last_words(cx, &last),
             };
             set_render(cx, path, |o| {
                 o.insert("state".into(), json!("failed"));
@@ -811,6 +894,23 @@ fn advance(cx: &Context, path: &str, budget_ms: u64) -> bool {
             return true;
         }
     };
+    // The plain filter on for a LibreOffice that takes the options (an
+    // earlier build turned it on for a PDF too large or a render out of
+    // time): off again, so pictures are made smaller from the next render.
+    if get(cx, "lo")["plain"] == true
+        && render::producer(&bytes).is_some_and(|p| render::takes_json_options(&p))
+    {
+        let mut lo = get(cx, "lo");
+        lo["plain"] = json!(false);
+        put(cx, "lo", &lo);
+    }
+    // A lean PDF this small would fit with its pictures as usual: the
+    // deck's next render goes back to them.
+    if r["lean"] == true && (bytes.len() as u64) < PDF_MAX / 4 {
+        set_render(cx, path, |o| {
+            o.remove("lean");
+        });
+    }
     let fonts = render::Doc::fonts(&bytes);
     let doc = match render::Doc::open(bytes) {
         Ok(d) => d,
@@ -823,67 +923,49 @@ fn advance(cx: &Context, path: &str, budget_ms: u64) -> bool {
         }
     };
     let pages = doc.pages();
-    let mut done = render_of(cx, path)["done_pages"].as_u64().unwrap_or(0) as usize;
-    while done < pages {
-        if host::now_ms().saturating_sub(started) > budget_ms {
-            set_render(cx, path, |o| {
-                o.insert("done_pages".into(), json!(done));
-                o.insert("pages".into(), json!(pages));
-            });
-            return false;
-        }
-        let n = done + 1;
-        match doc
-            .rgba(done, SLIDE_PX)
-            .and_then(|(w, h, rgba)| render::png(w, h, &rgba))
-        {
-            Ok(png) => {
-                let _ = platform::output_write(cx, &format!("decks/{k}/slide-{n:03}.png"), &png);
+    let from = render_of(cx, path)["done_pages"].as_u64().unwrap_or(0) as usize;
+    let mut files = OutputFiles {
+        cx,
+        dir: format!("decks/{k}"),
+    };
+    let mut undrawn = Vec::new();
+    let done = render::draw_deck(
+        &doc,
+        from,
+        SLIDE_PX,
+        started + budget_ms,
+        &host::now_ms,
+        &mut files,
+        &mut |n, e| undrawn.push((n, e)),
+    );
+    for (n, e) in undrawn {
+        host::log(Level::Warn, &format!("pptx: slide {n} of {path}: {e}"));
+        // The answer says which slides have no picture, and why
+        // (the first reason; the slides are at most 400 numbers).
+        set_render(cx, path, |o| {
+            let mut list = o
+                .get("undrawn")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if !list.contains(&json!(n)) {
+                list.push(json!(n));
             }
-            Err(e) => {
-                host::log(Level::Warn, &format!("pptx: slide {n} of {path}: {e}"));
-                // The answer says which slides have no picture, and why
-                // (the first reason; the slides are at most 400 numbers).
-                set_render(cx, path, |o| {
-                    let mut list = o
-                        .get("undrawn")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    if !list.contains(&json!(n)) {
-                        list.push(json!(n));
-                    }
-                    o.insert("undrawn".into(), Value::Array(list));
-                    if !o.contains_key("undrawn_why") {
-                        o.insert("undrawn_why".into(), json!(checks::one_line(&e)));
-                    }
-                });
+            o.insert("undrawn".into(), Value::Array(list));
+            if !o.contains_key("undrawn_why") {
+                o.insert("undrawn_why".into(), json!(checks::one_line(&e)));
             }
-        }
-        let page = doc.measure(done);
-        let lines: Vec<Value> = page
-            .lines
-            .iter()
-            .map(|l| {
-                json!([
-                    l.x0.round(),
-                    l.y0.round(),
-                    l.x1.round(),
-                    l.y1.round(),
-                    l.text
-                ])
-            })
-            .collect();
-        let m = json!({"w": page.w, "h": page.h, "lines": lines});
-        let _ = platform::output_write(
-            cx,
-            &format!("decks/{k}/m-{n:03}.json"),
-            m.to_string().as_bytes(),
-        );
-        done = n;
+        });
     }
-    // Contact sheets: 12 slides each, from the slide pictures just made.
-    let sheets = make_sheets(cx, &k, &doc, pages);
+    if done < pages {
+        set_render(cx, path, |o| {
+            o.insert("done_pages".into(), json!(done));
+            o.insert("pages".into(), json!(pages));
+        });
+        return false;
+    }
+    // Contact sheets of 12 slides each: made as each one's last page was.
+    let sheets = pages.div_ceil((render::SHEET_COLS * render::SHEET_ROWS) as usize);
     let _ = platform::output_write(
         cx,
         &format!("decks/{k}/fonts.json"),
@@ -908,29 +990,22 @@ fn advance(cx: &Context, path: &str, budget_ms: u64) -> bool {
 /// (the look's snapshot, timeline lines), and the file's stamp.
 type Checked = (Vec<Finding>, bool, pass::Passed, Option<String>);
 
-fn make_sheets(cx: &Context, k: &str, doc: &render::Doc, pages: usize) -> usize {
-    let per = (render::SHEET_COLS * render::SHEET_ROWS) as usize;
-    let count = pages.div_ceil(per);
-    for s in 0..count {
-        let first = s * per;
-        let last = (first + per).min(pages);
-        let Ok((w, h, _)) = doc.rgba(first, 8) else {
-            continue;
-        };
-        let aspect = f64::from(w) / f64::from(h.max(1));
-        let mut sheet = render::Sheet::new(SLIDE_PX, aspect, (last - first) as u32);
-        for i in first..last {
-            let Ok((w, h, rgba)) = doc.rgba(i, sheet.cell_width() * 2) else {
-                continue;
-            };
-            let (tw, th, t) = render::shrink(w, h, &rgba, sheet.cell_width());
-            sheet.put((i - first) as u32, i + 1, tw, th, &t);
-        }
-        if let Ok(png) = render::png(sheet.w, sheet.h, &sheet.rgba) {
-            let _ = platform::output_write(cx, &format!("decks/{k}/sheet-{}.png", s + 1), &png);
-        }
+/// The output folder's `dir`, as a render's files.
+struct OutputFiles<'a> {
+    cx: &'a Context,
+    dir: String,
+}
+
+impl render::Files for OutputFiles<'_> {
+    fn write(&mut self, name: &str, bytes: &[u8]) {
+        let _ = platform::output_write(self.cx, &format!("{}/{name}", self.dir), bytes);
     }
-    count
+    fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+        read_output(self.cx, &format!("{}/{name}", self.dir), 8 << 20).ok()
+    }
+    fn remove(&mut self, name: &str) {
+        let _ = platform::output_remove(self.cx, &format!("{}/{name}", self.dir));
+    }
 }
 
 /// What the job printed last: why LibreOffice stopped.
@@ -1229,6 +1304,9 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
             read::ranges(&ns),
             r["undrawn_why"].as_str().unwrap_or("it could not be drawn")
         ));
+    }
+    if r["lean_pdf"] == true {
+        t.push_str("(This deck's PDF was too large with its pictures as they are: they are drawn here at 100 dpi, so a photograph may look softer than it is in the deck.)\n");
     }
     let mut block = String::new();
     let mut note = String::new();
@@ -1855,25 +1933,7 @@ fn advance_frames(cx: &Context, path: &str, deadline: u64) -> bool {
             }
             Err(e) => (Err(e.clone()), Err(e.clone())),
         };
-        let measure = || {
-            let page = doc.measure(i);
-            let lines: Vec<Value> = page
-                .lines
-                .iter()
-                .map(|l| {
-                    json!([
-                        l.x0.round(),
-                        l.y0.round(),
-                        l.x1.round(),
-                        l.y1.round(),
-                        l.text
-                    ])
-                })
-                .collect();
-            json!({"w": page.w, "h": page.h, "lines": lines})
-                .to_string()
-                .into_bytes()
-        };
+        let measure = || render::measure_json(&doc.measure(i));
         let mut write = |n: &str, b: &[u8]| platform::output_write(cx, &format!("{dir}/{n}"), b);
         // Drawn or failed, it is kept in the order: a failure is remembered
         // (and said), never drawn again and again.
@@ -2345,7 +2405,7 @@ fn builds_answer(
                 if let Some(f) = compose(cx, path, &[row], 2, false) {
                     t.push_str(&format!(
                         "![Morph: slide {} as it ends (left) · slide {} as it begins (right)](output:{f})\n",
-                        prev.id, s.id
+                        prev.n, s.n
                     ));
                 }
             }

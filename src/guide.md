@@ -25,13 +25,15 @@ WHICH TOOL FOR WHAT
   inside the link when it has spaces or parentheses. The same reference as a
   plain path in prose (talks/deck.pptx#slide=3&click=2) is a link whose hover
   shows that state. render_slides and deck_edit end their answers with these
-  references ready to copy. A build click by click: one embed per line, nothing
-  else in that paragraph (they draw as a strip, three across); for a slide
-  with three clicks:
-    ![slide 257 before click 1](talks/deck.pptx#slide=id:257&click=0)
-    ![slide 257 after click 1](talks/deck.pptx#slide=id:257&click=1)
-    ![slide 257 after click 2](talks/deck.pptx#slide=id:257&click=2)
-    ![slide 257 after click 3](talks/deck.pptx#slide=id:257&click=3)
+  references ready to copy. The caption names the slide by its place in the
+  deck, the number the person sees (slide 4), never by its id (an id reads
+  as a slide number). A build click by click: one embed per line, nothing
+  else in that paragraph (they draw as a strip, three across); for the
+  deck's 4th slide, id 257, with three clicks:
+    ![slide 4 before click 1](talks/deck.pptx#slide=id:257&click=0)
+    ![slide 4 after click 1](talks/deck.pptx#slide=id:257&click=1)
+    ![slide 4 after click 2](talks/deck.pptx#slide=id:257&click=2)
+    ![slide 4 after click 3](talks/deck.pptx#slide=id:257&click=3)
   A Chimaera older than 0.79 shows a link that opens the deck.
 - CHECK a deck: check_deck, or the list under render_slides' pictures. What is
   listed "to fix" is to fix. "Notes" are for you to know: change nothing for a

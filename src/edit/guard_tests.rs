@@ -105,11 +105,11 @@ fn a_target_the_agent_never_saw_is_left_out() {
         &seen,
     )
     .unwrap();
-    assert_eq!(left(&a, 0), format!("slide {theirs} {again}"));
+    assert_eq!(left(&a, 0), format!("slide id {theirs} {again}"));
     assert_eq!(left(&a, 1), format!("slide {first} #{box_id} {again}"));
-    assert_eq!(left(&a, 2), format!("slide {theirs} {again}"));
+    assert_eq!(left(&a, 2), format!("slide id {theirs} {again}"));
     assert_eq!(left(&a, 3), format!("slide {first} #{box_id} {again}"));
-    assert_eq!(left(&a, 4), format!("slide {theirs} {again}"));
+    assert_eq!(left(&a, 4), format!("slide id {theirs} {again}"));
     // What this call made, and slides the agent saw, are no question.
     for i in 5..10 {
         ran(&a, i);
@@ -121,7 +121,7 @@ fn a_target_the_agent_never_saw_is_left_out() {
     let mut pkg = pkg_of(&corpus("paragraphs"));
     let mut cx = Cx::new(&mut pkg, &NoFiles, 7);
     let r = apply(&mut cx, &[json!({"op": "hide_slide", "slide": 9999})], None);
-    assert!(r.unwrap_err().contains("slide 9999 is not in the deck"));
+    assert!(r.unwrap_err().contains("slide id 9999 is not in the deck"));
 }
 
 // ---- C2 ----

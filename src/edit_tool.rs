@@ -738,7 +738,7 @@ fn self_check(
         let End::Done(d) = end else { continue };
         match d.made {
             Some(Made::Slide(id)) if after.slide(id).is_none() => {
-                return Err(format!("slide {id} is not in it"));
+                return Err(format!("slide id {id} is not in it"));
             }
             Some(Made::Shape { slide, id }) if !after.has_shape(slide, id) => {
                 return Err(format!("slide {slide} #{id} is not in it"));
@@ -958,7 +958,8 @@ fn body(applied: &Applied, after: &View, queued: bool, path: &str, w: Words) -> 
             continue;
         };
         let when = if queued { "once applied" } else { "now" };
-        b.text.push_str(&format!("Slide {id}'s timeline {when}:\n"));
+        b.text
+            .push_str(&format!("Timeline of slide {} (id {id}) {when}:\n", s.n));
         let lines = s.lines.clone().unwrap_or_default();
         if lines.is_empty() {
             b.text.push_str("  (no animation)\n");
@@ -975,7 +976,7 @@ fn body(applied: &Applied, after: &View, queued: bool, path: &str, w: Words) -> 
                 "  Show the person each click: {} (click=0 to {clicks}, one per line)\n",
                 crate::builds::show_embed(
                     path,
-                    &format!("slide {id} after click {clicks}"),
+                    &format!("slide {} after click {clicks}", s.n),
                     *id,
                     Some(clicks)
                 )
@@ -3681,7 +3682,7 @@ mod tests {
             ),
             "{t}"
         );
-        assert!(t.contains("Slide 256's timeline now:"), "{t}");
+        assert!(t.contains("Timeline of slide 1 (id 256) now:"), "{t}");
         // The Undo line names the edit by the end of the sha256 it produced.
         let edit = f.sha(PATH)[56..].to_string();
         assert!(
@@ -3784,7 +3785,7 @@ mod tests {
         ));
         assert!(
             e.contains(
-                "Nothing was written (the result did not read back: slide 9999 is not in it)"
+                "Nothing was written (the result did not read back: slide id 9999 is not in it)"
             ),
             "{e}"
         );
@@ -4720,9 +4721,9 @@ mod tests {
     }
 
     fn timeline_in(t: &str, slide: u32) -> Vec<String> {
-        let head = format!("Slide {slide}'s timeline now:");
+        let head = format!("(id {slide}) now:");
         t.lines()
-            .skip_while(|l| *l != head)
+            .skip_while(|l| !(l.starts_with("Timeline of slide ") && l.ends_with(&head)))
             .skip(1)
             .take_while(|l| l.starts_with("  "))
             .map(|l| l.trim().to_string())
@@ -4782,7 +4783,7 @@ mod tests {
         assert_eq!(on(copy, "5"), 0);
         assert_eq!(timeline_in(&t, 258), read::timeline_lines(copy));
         assert!(
-            t.contains("  Show the person each click: ![slide 258 after click 5](talk.pptx#slide=id:258&click=5) (click=0 to 5, one per line)\n"),
+            t.contains("  Show the person each click: ![slide 2 after click 5](talk.pptx#slide=id:258&click=5) (click=0 to 5, one per line)\n"),
             "{t}"
         );
         // The picture's bytes, in place.
@@ -5461,7 +5462,7 @@ mod tests {
         read_deck(&f, PATH);
         let t = queued(&f, "256/3", "Q");
         assert!(
-            t.contains("Slide 256's timeline once applied:") && !t.contains("timeline now"),
+            t.contains("Timeline of slide 1 (id 256) once applied:") && !t.contains(") now:"),
             "{t}"
         );
         assert!(!t.contains("Ids of new"), "{t}");
@@ -5481,7 +5482,7 @@ mod tests {
             &f,
             json!({"path": PATH, "ops": [rename("256/2", "W")]}),
         ));
-        assert!(t.contains("Slide 256's timeline now:"), "{t}");
+        assert!(t.contains("Timeline of slide 1 (id 256) now:"), "{t}");
     }
 
     // ---- operations from files ----
