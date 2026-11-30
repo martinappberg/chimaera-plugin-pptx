@@ -5607,8 +5607,8 @@ mod tests {
         read_deck(&f, PATH);
         let t = err(from_files(&f, json!("plan/a.json")));
         assert!(
-            t.starts_with("Nothing was written: talk.pptx changed after plan/a.json was written (the deck was saved ")
-                && t.ends_with("), so it may be a plan of an older deck. Run the script again on the deck as it is, or have it state \"planned\": the sha256 of the deck file it read."),
+            t.starts_with("Nothing was written: talk.pptx was saved after plan/a.json was written")
+                && t.ends_with(", so the file may be a plan of an older deck. Run the script again on the deck as it is, or have it state \"planned\": the sha256 of the deck file it read."),
             "{t}"
         );
         assert_eq!(f.writes.get(), 0);

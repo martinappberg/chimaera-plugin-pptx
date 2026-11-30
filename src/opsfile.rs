@@ -469,12 +469,18 @@ pub fn basis(
             // deck's own time, and an honest plan would be refused.
             None if f.mtime >= deck_mtime => Basis::Now,
             None => {
+                // How long ago each was is said only when the two differ
+                // in words ("just now" for both says nothing).
+                let (deck_ago, file_ago) = (ago(deck_mtime), ago(f.mtime));
+                let when = if deck_ago == file_ago {
+                    String::new()
+                } else {
+                    format!(" (the deck {deck_ago}, the file {file_ago})")
+                };
                 return Err(format!(
-                    "Nothing was written: {deck} changed after {} was written (the deck was saved {}, the file {}), so it may be a plan of an older deck. Run the script again on the deck as it is, or have it state \"planned\": the sha256 of the deck file it read.",
-                    shown(&f.path),
-                    ago(deck_mtime),
-                    ago(f.mtime)
-                ))
+                    "Nothing was written: {deck} was saved after {} was written{when}, so the file may be a plan of an older deck. Run the script again on the deck as it is, or have it state \"planned\": the sha256 of the deck file it read.",
+                    shown(&f.path)
+                ));
             }
         };
         bases.push((b, f));
