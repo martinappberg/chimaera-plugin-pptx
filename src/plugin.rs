@@ -248,26 +248,49 @@ const JOBS_MAX: usize = 128;
 /// plugin's state (64 KiB for everything it keeps).
 const WAITS_MAX: usize = 48;
 const WAITS_BYTES: usize = 24 << 10;
+/// The bytes the remembered jobs may take (a deck's path has no fixed length).
+const JOBS_BYTES: usize = 12 << 10;
+/// No job runs this long (a render's wall time is 2 minutes by default).
+const JOB_LIVE_MS: u64 = 30 * 60_000;
+/// The host resumes a waiting call within 45 s or not at all: a call
+/// remembered longer ago than this is not waiting any more.
+const WAIT_LIVE_MS: u64 = 60_000;
+
+/// The jobs with one more: `job` is for `path`, of `kind`. The oldest goes
+/// when there are too many, never the one with the smallest id: the host's
+/// ids are random, and a new job dropped at once cannot be resumed. Jobs
+/// started longer ago than any job runs are forgotten.
+fn jobs_with(jobs: &mut Obj, job: &str, path: &str, kind: &str, now: u64) {
+    jobs.retain(|_, e| now.saturating_sub(e["v"]["t"].as_u64().unwrap_or(now)) <= JOB_LIVE_MS);
+    insert_bounded(
+        jobs,
+        job,
+        json!({"deck": path, "kind": kind, "t": now}),
+        JOBS_MAX,
+    );
+    trim_bytes(jobs, job, JOBS_BYTES);
+}
 
 pub(crate) fn remember_job(cx: &Context, job: &str, path: &str, kind: &str) {
     let mut jobs = get(cx, "jobs").as_object().cloned().unwrap_or_default();
-    // The oldest goes, never the one with the smallest id: the host's ids
-    // are random, and a new job dropped at once cannot be resumed.
-    insert_bounded(
-        &mut jobs,
-        job,
-        json!({"deck": path, "kind": kind}),
-        JOBS_MAX,
-    );
+    jobs_with(&mut jobs, job, path, kind, host::now_ms());
     put(cx, "jobs", &Value::Object(jobs));
 }
 
-fn job_of(cx: &Context, job: &str) -> Option<(String, String)> {
-    let j = get(cx, "jobs")[job]["v"].clone();
+/// A remembered job's deck and kind. An entry kept by 0.3.0 (the deck and
+/// kind without the order around them) is read too: a render that was under
+/// way across an update is still ended, not left "rendering" for good.
+fn job_in(jobs: &Value, job: &str) -> Option<(String, String)> {
+    let e = &jobs[job];
+    let j = if e["v"].is_object() { &e["v"] } else { e };
     Some((
         j["deck"].as_str()?.to_string(),
         j["kind"].as_str()?.to_string(),
     ))
+}
+
+fn job_of(cx: &Context, job: &str) -> Option<(String, String)> {
+    job_in(&get(cx, "jobs"), job)
 }
 
 // ---- what changed since the last look ----
@@ -405,17 +428,61 @@ fn wait_key(session: Option<&str>, job: &str) -> String {
     format!("{job}\u{1f}{}", session.unwrap_or(""))
 }
 
-/// The waits with one more waiting call: what it asked for, with the
-/// others' of the same session and job when they differ.
-fn waits_with(waits: &mut Obj, session: Option<&str>, job: &str, args: &Value) {
+/// A call's arguments without the change block a waiting call carries
+/// (`builds::carry`): the block differs from call to call, the call does not.
+fn bare(args: &Value) -> Value {
+    let mut v = args.clone();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("_block");
+    }
+    v
+}
+
+fn live(call: &Value, now: u64) -> bool {
+    now.saturating_sub(call["t"].as_u64().unwrap_or(0)) <= WAIT_LIVE_MS
+}
+
+/// The waits with one more waiting call: what it asked for (`args`), when
+/// (`now`), and the file it asked about (`stamp`). The same call sent again
+/// (a wait that outlasted the host's patience) is one call, with the change
+/// block of the first; calls no longer waiting are forgotten.
+fn waits_with(
+    waits: &mut Obj,
+    session: Option<&str>,
+    job: &str,
+    args: &Value,
+    stamp: Option<&str>,
+    owed: bool,
+    now: u64,
+) {
+    waits.retain(|_, e| {
+        e["v"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|c| live(c, now)))
+    });
     let k = wait_key(session, job);
     let mut calls: Vec<Value> = waits
         .get(&k)
         .and_then(|e| e["v"].as_array().cloned())
         .unwrap_or_default();
-    if !calls.contains(args) {
-        calls.push(args.clone());
+    calls.retain(|c| live(c, now));
+    let mut args = args.clone();
+    let mut stamp = stamp.map(str::to_string);
+    let mut owed = owed;
+    if let Some(old) = calls.iter().position(|c| bare(&c["a"]) == bare(&args)) {
+        let earlier = calls.remove(old);
+        if let (Some(a), Some(b)) = (earlier["a"]["_block"].as_str(), args["_block"].as_str()) {
+            args["_block"] = json!(format!("{a}{b}"));
+        }
+        // A call told "it is being drawn again; call again" is owed that
+        // drawing: it is answered from it also when the file changed once
+        // more in between, or agents that keep writing would starve it.
+        if earlier["o"] == true {
+            stamp = earlier["s"].as_str().map(str::to_string);
+            owed = true;
+        }
     }
+    calls.push(json!({"a": args, "t": now, "s": stamp, "o": owed}));
     let over = calls.len().saturating_sub(WAIT_CALLS_MAX);
     calls.drain(..over);
     insert_bounded(waits, &k, Value::Array(calls), WAITS_MAX);
@@ -424,8 +491,22 @@ fn waits_with(waits: &mut Obj, session: Option<&str>, job: &str, args: &Value) {
 
 /// What a waiting tool call asked for, by its job and session.
 fn remember_wait(cx: &Context, job: &str, args: &Value) {
+    // The file the call asked about: its answer is of that file or a newer one.
+    let asked = deck_path(args).ok().and_then(|p| stamp(cx, &p).ok());
+    remember_wait_at(cx, job, args, asked.as_deref(), false);
+}
+
+fn remember_wait_at(cx: &Context, job: &str, args: &Value, stamp: Option<&str>, owed: bool) {
     let mut waits = get(cx, "waits").as_object().cloned().unwrap_or_default();
-    waits_with(&mut waits, cx.session.as_deref(), job, args);
+    waits_with(
+        &mut waits,
+        cx.session.as_deref(),
+        job,
+        args,
+        stamp,
+        owed,
+        host::now_ms(),
+    );
     put(cx, "waits", &Value::Object(waits));
 }
 
@@ -491,28 +572,88 @@ fn set_bounded(map: &mut Obj, key: &str, value: Value, max: usize) {
     }
 }
 
-/// What the waiting call of `session` for `job` asked for. Err: why it
-/// cannot be said (nothing kept, or several calls of that session that
-/// asked for different things, which the host does not tell apart).
-fn waited_in(waits: &Value, session: Option<&str>, job: &str) -> Result<Value, &'static str> {
-    match waits[wait_key(session, job)]["v"]
+/// What the calls of one session that wait for one job asked for.
+#[derive(Debug, PartialEq)]
+enum Waited {
+    /// Nothing was kept (or the call stopped waiting long ago).
+    None,
+    /// One call: its arguments, and the file's stamp when it asked.
+    One(Value, Option<String>),
+    /// Several calls that asked for different things. The host resumes each
+    /// without saying which it is.
+    Several(Vec<Value>),
+}
+
+fn waited_in(waits: &Value, session: Option<&str>, job: &str, now: u64) -> Waited {
+    let calls: Vec<&Value> = waits[wait_key(session, job)]["v"]
         .as_array()
-        .map(Vec::as_slice)
-    {
-        Some([one]) => Ok(one.clone()),
-        Some([]) | None => Err(NOT_KEPT),
-        Some(_) => Err(SEVERAL),
+        .into_iter()
+        .flatten()
+        .filter(|c| live(c, now))
+        .collect();
+    match calls.as_slice() {
+        [] => Waited::None,
+        [one] => Waited::One(one["a"].clone(), one["s"].as_str().map(str::to_string)),
+        many => Waited::Several(many.iter().map(|c| c["a"].clone()).collect()),
     }
 }
 
-fn waited(cx: &Context, job: &str) -> Result<Value, &'static str> {
-    waited_in(&get(cx, "waits"), cx.session.as_deref(), job)
+fn waited(cx: &Context, job: &str) -> Waited {
+    waited_in(
+        &get(cx, "waits"),
+        cx.session.as_deref(),
+        job,
+        host::now_ms(),
+    )
+}
+
+/// One call that shows what each of several `render_slides` calls asked
+/// for: their slides together, or the whole deck when one of them asked for
+/// that. None when one of them asked for builds (those answers do not add up).
+fn render_all(calls: &[Value]) -> Option<Value> {
+    if calls.iter().any(|c| {
+        builds::arg_text(&c["builds"]).is_some() || builds::arg_text(&c["clicks"]).is_some()
+    }) {
+        return None;
+    }
+    let mut all = bare(calls.last()?);
+    let o = all.as_object_mut()?;
+    let mut specs: Vec<String> = Vec::new();
+    for c in calls {
+        match c["slides"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) if !specs.iter().any(|x| x == s) => specs.push(s.to_string()),
+            Some(_) => {}
+            None => {
+                o.remove("slides");
+                return Some(all);
+            }
+        }
+    }
+    o.insert("slides".into(), json!(specs.join(",")));
+    Some(all)
+}
+
+/// Whether a finished render is of an older file than a call asked about:
+/// neither the file as it was when the call was made (`asked`), nor the file
+/// as it is now. A call with no stamp kept is held to the file now.
+fn older_than_asked(render: &Value, asked: Option<&str>, now: Option<&str>) -> bool {
+    let drawn = render["stamp"].as_str();
+    match (drawn, now) {
+        (Some(d), Some(n)) => d != n && asked.is_none_or(|a| a != d),
+        _ => false,
+    }
 }
 
 const NOT_KEPT: &str =
-    "that call could not be resumed (too many calls were waiting at once); call the tool again";
+    "that call could not be resumed (what it asked for was not kept); call the tool again";
 const SEVERAL: &str =
     "several calls of this session waited for the same job with different arguments, and which one this is cannot be told: call the tool again with your own arguments (what it waited for is ready now)";
+const SHOWN_FOR_ALL: &str =
+    "(Several render_slides calls of this session waited for this render: the slides all of them asked for are shown.)\n";
 
 /// Decks a session's last render is remembered for.
 const VIEWED_MAX: usize = 16;
@@ -598,9 +739,27 @@ enum Start {
 
 fn start_render(cx: &Context, path: &str, by: &str, force: bool) -> Result<Start, String> {
     let stamp = stamp(cx, path)?;
-    let r = render_of(cx, path);
-    if let Some(job) = r["job"].as_str() {
-        return Ok(Start::Job(job.to_string()));
+    let mut r = render_of(cx, path);
+    if let Some(job) = r["job"].as_str().map(str::to_string) {
+        // Still running: every caller waits for it. Ended without this
+        // plugin hearing of it (its job was forgotten, or its end came while
+        // an update was under way): taken up now, or the deck would wait for
+        // a job that never ends again.
+        match platform::job_status(cx, &job)["state"].as_str() {
+            Some("queued") | Some("running") => return Ok(Start::Job(job)),
+            Some("done") => {
+                advance(cx, path, RESUME_BUDGET_MS);
+            }
+            _ => set_render(cx, path, |o| {
+                o.remove("job");
+                o.insert("state".into(), json!("failed"));
+                o.insert("error".into(), json!("its render job was lost"));
+            }),
+        }
+        r = render_of(cx, path);
+        if let Some(job) = r["job"].as_str() {
+            return Ok(Start::Job(job.to_string()));
+        }
     }
     if !force && r["state"] == "done" && r["stamp"].as_str() == Some(stamp.as_str()) {
         return Ok(Start::Ready);
@@ -2520,15 +2679,44 @@ impl Plugin for Pptx {
 
     fn tool_resume(cx: Context, name: &str, job: &str) -> ToolResult {
         let started = host::now_ms();
-        let Some((path, kind)) = job_of(&cx, job) else {
+        let waiting = waited(&cx, job);
+        // The job's deck and kind; when the job itself was forgotten, what
+        // the waiting call asked for still names the deck.
+        let asked = match &waiting {
+            Waited::One(a, _) => Some(a),
+            Waited::Several(l) => l.last(),
+            Waited::None => None,
+        };
+        let known = job_of(&cx, job).or_else(|| {
+            let a = asked?;
+            let kind = if builds::arg_text(&a["builds"]).is_some() {
+                "frames"
+            } else {
+                ""
+            };
+            Some((deck_path(a).ok()?, kind.to_string()))
+        });
+        let Some((path, kind)) = known else {
             return ToolResult::error("that job is no longer known; call the tool again");
         };
         // The call's own arguments: without them it would be answered as
         // another call (one agent's slides shown to another, a deck_read of
         // two slides as the whole overview, another call's edit written).
-        let args = match waited(&cx, job) {
-            Ok(a) => a,
-            Err(why) => return ToolResult::error(why),
+        // check_deck asks about the deck alone.
+        let mut lead = "";
+        let (args, asked_at) = match waiting {
+            Waited::One(a, s) => (a, s),
+            _ if name == "check_deck" => (json!({"path": path}), None),
+            Waited::None => return ToolResult::error(NOT_KEPT),
+            Waited::Several(calls) => {
+                match render_all(&calls).filter(|_| name == "render_slides") {
+                    Some(all) => {
+                        lead = SHOWN_FOR_ALL;
+                        (all, None)
+                    }
+                    None => return ToolResult::error(SEVERAL),
+                }
+            }
         };
         if name == "deck_edit" {
             let answer = edit_tool::deck_edit(&edit_host(&cx), &args, &edit::apply);
@@ -2565,25 +2753,41 @@ impl Plugin for Pptx {
                         r["error"].as_str().unwrap_or("it stopped without saying why")
                     )),
                     Some("rendering") if r["job"].is_string() && !finished => ToolResult::text(format!(
-                        "{path}: LibreOffice is rendering it again with older options; call render_slides again in a few seconds."
+                        "{path}: LibreOffice is drawing it again; call render_slides again in a few seconds."
                     )),
                     // The job this call waited for drew the file as it was
                     // when it started (another agent's render, or the Slides
-                    // tab's). When the file is another one now, its pictures
-                    // are not of what the caller just wrote: drawn again.
-                    Some("done")
-                        if stamp(&cx, &path)
-                            .is_ok_and(|now| r["stamp"].as_str() != Some(now.as_str())) =>
-                    {
+                    // tab's). When that is an OLDER file than the one the
+                    // call asked about, its pictures are not of what the
+                    // caller just wrote: drawn again. A file that changed
+                    // after the call is no reason: the answer is of what was
+                    // asked, and agents that keep writing starve no render.
+                    Some("done") if older_than_asked(&r, asked_at.as_deref(), stamp(&cx, &path).ok().as_deref()) => {
                         match start_render(&cx, &path, "agent", false) {
-                            Ok(_) => ToolResult::text(format!(
-                                "{path} changed while LibreOffice drew it (someone wrote to it): it is being drawn again; call render_slides again in a few seconds."
-                            )),
+                            Ok(start) => {
+                                if let Start::Job(next) = &start {
+                                    let drawn = render_of(&cx, &path)["stamp"]
+                                        .as_str()
+                                        .map(str::to_string);
+                                    remember_wait_at(&cx, next, &args, drawn.as_deref(), true);
+                                }
+                                ToolResult::text(format!(
+                                    "{path} changed while LibreOffice drew it (someone wrote to it): it is being drawn again; call render_slides again in a few seconds."
+                                ))
+                            }
                             Err(e) => ToolResult::error(e),
                         }
                     }
                     _ => answer(&cx, &path, &args),
                 }
+            }
+        };
+        let result = if lead.is_empty() || result.wait.is_some() {
+            result
+        } else {
+            ToolResult {
+                text: format!("{lead}{}", result.text),
+                ..result
             }
         };
         with_results(&cx, &path, result)
@@ -3140,61 +3344,208 @@ mod tests {
     /// another agent's.)
     #[test]
     fn a_waiting_call_is_resumed_with_its_own_arguments() {
+        let one = |w: &Obj, who: Option<&str>, job: &str, now: u64| {
+            waited_in(&Value::Object(w.clone()), who, job, now)
+        };
         let mut w = Obj::new();
+        let a = json!({"path": "d.pptx", "slides": "id:257"});
+        let b = json!({"path": "d.pptx", "slides": "id:261"});
+        waits_with(&mut w, Some("A"), "j-1", &a, Some("10:1:v2"), false, 1000);
+        waits_with(&mut w, Some("B"), "j-1", &b, Some("10:1:v2"), false, 1001);
         waits_with(
             &mut w,
-            Some("A"),
+            None,
             "j-1",
-            &json!({"path": "d.pptx", "slides": "id:257"}),
+            &json!({"path": "d.pptx"}),
+            None,
+            false,
+            1002,
         );
-        waits_with(
-            &mut w,
-            Some("B"),
-            "j-1",
-            &json!({"path": "d.pptx", "slides": "id:261"}),
+        assert_eq!(
+            one(&w, Some("A"), "j-1", 2000),
+            Waited::One(a.clone(), Some("10:1:v2".into()))
         );
-        waits_with(&mut w, None, "j-1", &json!({"path": "d.pptx"}));
-        let w = Value::Object(w);
-        assert_eq!(waited_in(&w, Some("A"), "j-1").unwrap()["slides"], "id:257");
-        assert_eq!(waited_in(&w, Some("B"), "j-1").unwrap()["slides"], "id:261");
-        assert!(waited_in(&w, None, "j-1").unwrap()["slides"].is_null());
-        assert_eq!(waited_in(&w, Some("C"), "j-1"), Err(NOT_KEPT));
-        assert_eq!(waited_in(&w, Some("A"), "j-2"), Err(NOT_KEPT));
-        // Two calls of ONE session (its subagents) with the same arguments
-        // are one; with different ones neither can be told from the other,
-        // and both are told to call again.
-        let mut w = w.as_object().cloned().unwrap();
-        waits_with(
-            &mut w,
-            Some("A"),
-            "j-1",
-            &json!({"path": "d.pptx", "slides": "id:257"}),
+        assert_eq!(
+            one(&w, Some("B"), "j-1", 2000),
+            Waited::One(b.clone(), Some("10:1:v2".into()))
         );
-        assert!(waited_in(&Value::Object(w.clone()), Some("A"), "j-1").is_ok());
+        assert_eq!(
+            one(&w, None, "j-1", 2000),
+            Waited::One(json!({"path": "d.pptx"}), None)
+        );
+        assert_eq!(one(&w, Some("C"), "j-1", 2000), Waited::None);
+        assert_eq!(one(&w, Some("A"), "j-2", 2000), Waited::None);
+        // The same call sent again is one call, also when the change block
+        // it carries differs (the first call used it up): the blocks add up.
+        let mut w2 = Obj::new();
+        let first = builds::carry(
+            &json!({"path": "d.pptx", "builds": "5"}),
+            "Changed since…\n",
+        );
+        let again = builds::carry(&json!({"path": "d.pptx", "builds": "5"}), "");
+        waits_with(&mut w2, Some("A"), "j-9", &first, None, false, 1000);
+        waits_with(&mut w2, Some("A"), "j-9", &again, None, false, 40_000);
+        match one(&w2, Some("A"), "j-9", 41_000) {
+            Waited::One(args, _) => assert_eq!(args["_block"], "Changed since…\n"),
+            other => panic!("{other:?}"),
+        }
+        // Two calls of ONE session (its subagents, or two calls of one turn)
+        // that asked for different slides: neither can be told from the
+        // other, so each is shown what both asked for.
         waits_with(
             &mut w,
             Some("A"),
             "j-1",
             &json!({"path": "d.pptx", "slides": "id:258"}),
+            None,
+            false,
+            1500,
         );
-        assert_eq!(
-            waited_in(&Value::Object(w.clone()), Some("A"), "j-1"),
-            Err(SEVERAL)
-        );
-        assert_eq!(
-            waited_in(&Value::Object(w.clone()), Some("B"), "j-1").unwrap()["slides"],
-            "id:261"
-        );
-        for i in 0..10 {
-            waits_with(&mut w, Some("A"), "j-1", &json!({"n": i}));
+        match one(&w, Some("A"), "j-1", 2000) {
+            Waited::Several(calls) => {
+                assert_eq!(render_all(&calls).unwrap()["slides"], "id:257,id:258");
+                // One of them asked for the whole deck: the whole deck.
+                let mut with_all = calls.clone();
+                with_all.push(json!({"path": "d.pptx"}));
+                assert!(render_all(&with_all).unwrap().get("slides").is_none());
+                // Builds do not add up: both are told to call again.
+                let mut with_builds = calls.clone();
+                with_builds.push(json!({"path": "d.pptx", "builds": "2"}));
+                assert_eq!(render_all(&with_builds), None);
+            }
+            other => panic!("{other:?}"),
         }
         assert_eq!(
-            w[&wait_key(Some("A"), "j-1")]["v"]
+            one(&w, Some("B"), "j-1", 2000),
+            Waited::One(b, Some("10:1:v2".into()))
+        );
+        // A call the host stopped waiting for long ago is not counted: the
+        // same session's next call for the same job is the only one.
+        let late = json!({"path": "d.pptx", "slides": "id:259"});
+        waits_with(
+            &mut w,
+            Some("A"),
+            "j-1",
+            &late,
+            None,
+            false,
+            1000 + WAIT_LIVE_MS + 5000,
+        );
+        assert_eq!(
+            one(&w, Some("A"), "j-1", 1000 + WAIT_LIVE_MS + 6000),
+            Waited::One(late, None)
+        );
+        assert_eq!(
+            one(&w, Some("A"), "j-1", 1000 + 3 * WAIT_LIVE_MS),
+            Waited::None
+        );
+        // A call told "it is being drawn again" is answered from that
+        // drawing, also when the file changed again before it came back.
+        let mut w3 = Obj::new();
+        let args = json!({"path": "d.pptx", "slides": "id:257"});
+        waits_with(&mut w3, Some("A"), "j-5", &args, Some("s3"), true, 1000);
+        waits_with(&mut w3, Some("A"), "j-5", &args, Some("s4"), false, 3000);
+        assert_eq!(
+            one(&w3, Some("A"), "j-5", 4000),
+            Waited::One(args.clone(), Some("s3".into()))
+        );
+        // Without that, the newer call's own stamp stands.
+        waits_with(&mut w3, Some("B"), "j-5", &args, Some("s3"), false, 1000);
+        waits_with(&mut w3, Some("B"), "j-5", &args, Some("s4"), false, 3000);
+        assert_eq!(
+            one(&w3, Some("B"), "j-5", 4000),
+            Waited::One(args, Some("s4".into()))
+        );
+        // Bounded per session and job.
+        for i in 0..10u64 {
+            waits_with(
+                &mut w,
+                Some("A"),
+                "j-3",
+                &json!({"n": i}),
+                None,
+                false,
+                500_000 + i,
+            );
+        }
+        assert_eq!(
+            w[&wait_key(Some("A"), "j-3")]["v"]
                 .as_array()
                 .unwrap()
                 .len(),
             WAIT_CALLS_MAX
         );
+    }
+
+    /// A finished render is drawn again only when it is of an older file
+    /// than the call asked about; a file that changed after the call is no
+    /// reason (agents that keep writing must not starve a render).
+    #[test]
+    fn a_render_older_than_the_call_is_drawn_again_and_no_other() {
+        let r = |s: &str| json!({"state": "done", "stamp": s});
+        // Asked about s2 while a render of s1 was under way: older.
+        assert!(older_than_asked(&r("s1"), Some("s2"), Some("s2")));
+        // The render is of the file the call asked about; it changed since.
+        assert!(!older_than_asked(&r("s2"), Some("s2"), Some("s3")));
+        // It is of the file as it is now.
+        assert!(!older_than_asked(&r("s3"), Some("s2"), Some("s3")));
+        // No stamp kept with the call: held to the file now.
+        assert!(older_than_asked(&r("s1"), None, Some("s2")));
+        assert!(!older_than_asked(&r("s2"), None, Some("s2")));
+        // The file is gone, or the render has no stamp: answered as it is.
+        assert!(!older_than_asked(&r("s1"), Some("s2"), None));
+        assert!(!older_than_asked(
+            &json!({"state": "done"}),
+            Some("s2"),
+            Some("s2")
+        ));
+    }
+
+    /// The jobs map as `remember_job` keeps it: FIFO, bounded in bytes, old
+    /// jobs forgotten; and an entry kept by 0.3.0 is still read.
+    #[test]
+    fn remembered_jobs_are_kept_oldest_out_and_read_in_both_shapes() {
+        let mut jobs = Obj::new();
+        // ids that sort DOWNWARDS as they come: 0.3.0 dropped each new one.
+        for i in 0..(JOBS_MAX as u64 + 40) {
+            let id = format!("j-{:010x}", u64::MAX / 2 - i * 7919);
+            jobs_with(&mut jobs, &id, "talks/d.pptx", "render", 1000 + i);
+            assert_eq!(
+                job_in(&Value::Object(jobs.clone()), &id),
+                Some(("talks/d.pptx".into(), "render".into())),
+                "{id} was dropped as it came"
+            );
+        }
+        assert_eq!(jobs.len(), JOBS_MAX);
+        // Long paths: within the bytes, the newest kept.
+        let long = "d/".repeat(400) + "deck.pptx";
+        for i in 0..40u64 {
+            jobs_with(&mut jobs, &format!("j-long{i}"), &long, "copy", 5000 + i);
+        }
+        let bytes: usize = jobs
+            .iter()
+            .map(|(k, v)| k.len() + v.to_string().len() + 4)
+            .sum();
+        assert!(
+            bytes <= JOBS_BYTES && jobs.contains_key("j-long39"),
+            "{bytes}"
+        );
+        // A job started long ago is forgotten when the next one comes.
+        jobs_with(
+            &mut jobs,
+            "j-new",
+            "d.pptx",
+            "render",
+            5000 + JOB_LIVE_MS + 100,
+        );
+        assert_eq!(jobs.len(), 1);
+        // 0.3.0's shape.
+        let old = json!({"j-old": {"deck": "d.pptx", "kind": "render"}});
+        assert_eq!(
+            job_in(&old, "j-old"),
+            Some(("d.pptx".into(), "render".into()))
+        );
+        assert_eq!(job_in(&old, "j-none"), None);
     }
 
     #[test]
