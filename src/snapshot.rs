@@ -1211,14 +1211,53 @@ pub fn needs_snapshot(store: &dyn Store, session: Option<&str>, path: &str, stam
     store.looks()[look_key(session, path)]["stamp"].as_str() != Some(stamp)
 }
 
+/// How a look's answer begins when it is `too_large_note`.
+pub const TOO_LARGE_LEAD: &str = "(deck_edit can't change this deck: ";
+
+fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "it has 22,808 shapes, more than deck_edit can keep track of (about
+/// 21,000)": the shapes a snapshot of this deck's kind holds within
+/// `BYTES_MAX`, from what this one would take.
+pub fn too_large_words(shapes: usize, bytes: usize) -> String {
+    let fits =
+        (shapes as f64 * BYTES_MAX as f64 / bytes.max(1) as f64 / 1000.0).floor() as usize * 1000;
+    format!(
+        "it has {} shapes, more than deck_edit can keep track of (about {})",
+        thousands(shapes),
+        thousands(fits.max(1000))
+    )
+}
+
 /// A deck whose snapshot is over `BYTES_MAX`, as a look answers it: read
 /// and checked, never changed by `deck_edit`.
 pub fn too_large_note(shapes: usize, bytes: usize) -> String {
     format!(
-        "(This deck has {shapes} shapes: deck_edit's record of what you read of it would take {:.1} MiB, more than the {} MiB it keeps, so deck_edit can't change this deck (it could not tell your changes from a person's). Reading, checking and rendering it work as usual.)\n\n",
-        bytes as f64 / f64::from(1u32 << 20),
-        BYTES_MAX >> 20
+        "{TOO_LARGE_LEAD}{}. Reading, checking and rendering work. To change it: split it into smaller decks, or ask the person to make the change in PowerPoint.)\n",
+        too_large_words(shapes, bytes)
     )
+}
+
+/// This session's look at `path` is to be taken again (its snapshot and
+/// sha256 may be of two versions): the next look takes a new snapshot.
+pub fn forget_look(store: &mut dyn Store, session: Option<&str>, path: &str) {
+    let lk = look_key(session, path);
+    let mut looks = store.looks().as_object().cloned().unwrap_or_default();
+    if let Some(o) = looks.get_mut(&lk).and_then(Value::as_object_mut) {
+        o.insert("stamp".into(), json!(""));
+        o.remove("sha");
+        let _ = store.keep_looks(&Value::Object(looks));
+    }
 }
 
 /// The look's entry for a deck too large to snapshot (`Taken::TooLarge`):

@@ -29,7 +29,13 @@ fn host(bytes: &[u8]) -> DiskHost {
     h.file("drawing.svg", &largedeck::svg(457, 64, 7));
     h.file("drawing.png", &largedeck::png(800, 600));
     h.file("photo.png", &largedeck::png(400, 300));
-    h.file("huge.svg", &largedeck::svg(1200, 8, 5));
+    h.file("huge.svg", &largedeck::svg(2400, 8, 5));
+    h.file("plot.svg", &largedeck::line_plot(12, 9_600, 3));
+    h.file("plot.png", &largedeck::png(800, 600));
+    let flat = String::from_utf8(largedeck::line_plot(12, 9_600, 3))
+        .unwrap()
+        .replace(r#" clip-path="url(#p1)""#, "");
+    h.file("flat.svg", flat.as_bytes());
     h.file("huge.png", &largedeck::png(800, 600));
     h
 }
@@ -165,16 +171,48 @@ fn every_tool_works_on_a_large_drawn_deck_within_its_ceiling() {
         edit(&h, json!({"path": PATH, "undo": true}))
     });
     assert!(t.starts_with("Undone"), "{t}");
-    // An SVG over 1 MiB is never converted: it is placed as a picture.
+    // An SVG over the cap asked for as shapes is refused in words.
     read(&h, json!({"path": PATH})).unwrap();
-    let t = under("add_picture of a 1.2 MiB SVG as shapes", 8.0, || {
+    let t = under("add_picture of a 2.3 MiB SVG as shapes", 8.0, || {
         edit(
             &h,
             json!({"path": PATH, "ops": [{"op": "add_picture", "slide": SMALL, "file": "huge.svg", "as": "shapes", "box": {"x": 1, "y": 1, "w": 8, "h": 6}}]}),
         )
     });
     assert!(
-        t.contains("kept as a picture, not shapes: the SVG is 1.2 MiB, more than the 1.0 MiB read as shapes"),
+        t.starts_with("Nothing was written.")
+            && t.contains("huge.svg")
+            && t.contains("is 2.3 MiB, more than the 2.0 MiB an SVG placed as shapes may be: place it as a picture (leave out `as`), or simplify the SVG"),
+        "{t}"
+    );
+    // A 2 MiB line plot (as matplotlib writes one: few long paths) on the
+    // 1 MiB slide: its conversion fits, kept a picture for its clip.
+    read(&h, json!({"path": PATH})).unwrap();
+    let t = under(
+        "add_picture of a 1.9 MiB line plot as shapes, the 1 MiB slide",
+        34.0,
+        || {
+            edit(
+                &h,
+                json!({"path": PATH, "dry_run": true, "ops": [{"op": "add_picture", "slide": BIG, "file": "plot.svg", "as": "shapes", "box": {"x": 1, "y": 1, "w": 8, "h": 6}}]}),
+            )
+        },
+    );
+    assert!(
+        t.starts_with("Would change (dry run, nothing written)"),
+        "{t}"
+    );
+    // Without its clip it would be shapes, and the slide's XML would be
+    // over what a slide is read at: refused in words.
+    let t = under("the same plot unclipped", 34.0, || {
+        edit(
+            &h,
+            json!({"path": PATH, "dry_run": true, "ops": [{"op": "add_picture", "slide": BIG, "file": "flat.svg", "as": "shapes", "box": {"x": 1, "y": 1, "w": 8, "h": 6}}]}),
+        )
+    });
+    assert!(
+        t.starts_with("Nothing was written.")
+            && t.contains("more than the 4.0 MiB a slide is read at: place it as a picture (leave out `as`), simplify the SVG, or put it on a slide of its own"),
         "{t}"
     );
 }
@@ -186,11 +224,18 @@ fn every_tool_works_on_a_large_drawn_deck_within_its_ceiling() {
 fn a_deck_of_many_shapes_is_read_and_checked_and_edits_are_refused_in_words() {
     let h = host(largedeck::deck(Kind::Boxes));
     let t = under("deck_read", 25.0, || read(&h, json!({"path": PATH}))).unwrap();
+    // The answer's first line, then the note, once.
+    let mut lines = t.lines();
     assert!(
-        t.starts_with("(This deck has 22808 shapes: deck_edit's record of what you read of it would take 2.1 MiB, more than the 2 MiB it keeps, so deck_edit can't change this deck"),
+        lines.next().unwrap().starts_with("talk.pptx: 62 slides"),
         "{t}"
     );
-    assert!(t.contains("talk.pptx: 62 slides"), "{t}");
+    assert!(
+        lines.next().unwrap().starts_with("(deck_edit can't change this deck: it has 22,808 shapes, more than deck_edit can keep track of (about "),
+        "{t}"
+    );
+    assert!(t.contains("Reading, checking and rendering work. To change it: split it into smaller decks, or ask the person to make the change in PowerPoint.)"), "{t}");
+    assert_eq!(t.matches("deck_edit can't change").count(), 1, "{t}");
     let t = under("deck_read slides=32", 25.0, || {
         read(&h, json!({"path": PATH, "slides": "32"}))
     })
@@ -205,7 +250,8 @@ fn a_deck_of_many_shapes_is_read_and_checked_and_edits_are_refused_in_words() {
         )
     });
     assert!(
-        t.starts_with("Nothing was written: talk.pptx has 22808 shapes, and deck_edit's record of what you read of it would take 2.1 MiB"),
+        t.starts_with("Nothing was written: deck_edit can't change talk.pptx: it has 22,808 shapes, more than deck_edit can keep track of (about ")
+            && t.ends_with("To change it: split it into smaller decks, or ask the person to make the change in PowerPoint."),
         "{t}"
     );
 }
@@ -332,4 +378,170 @@ fn a_file_that_changes_between_ranged_reads_is_read_again_not_mixed() {
             .unwrap()
     };
     assert_eq!(body(&t), body(&want));
+}
+
+/// A corpus deck as a stored zip; `change` may rewrite a part's bytes
+/// (keeping its length, so every offset holds).
+fn stored(name: &str, change: &dyn Fn(&str, &mut Vec<u8>)) -> Vec<u8> {
+    host_side(|| {
+        let src = edit::testkit::corpus(name);
+        let z = crate::zip::Zip::open(&src).unwrap();
+        let mut w = crate::zip::Writer::new();
+        for e in &z.entries {
+            let mut b = z.read(&src, &e.name).unwrap();
+            change(&e.name, &mut b);
+            w.stored(&e.name, &b).unwrap();
+        }
+        w.finish()
+    })
+}
+
+/// Where a part's local header is in a zip.
+fn local_of(zip: &[u8], name: &str) -> u64 {
+    let z = crate::zip::Zip::open(&zip.to_vec()).unwrap();
+    let i = z.entries.iter().position(|e| e.name == name).unwrap();
+    // The directory entry's offset field (46-byte records, as written).
+    let tail = &zip[zip.len() - 22..];
+    let cd = u32::from_le_bytes(tail[16..20].try_into().unwrap()) as usize;
+    let mut at = cd;
+    for _ in 0..i {
+        let n = u16::from_le_bytes(zip[at + 28..at + 30].try_into().unwrap()) as usize;
+        let x = u16::from_le_bytes(zip[at + 30..at + 32].try_into().unwrap()) as usize;
+        let c = u16::from_le_bytes(zip[at + 32..at + 34].try_into().unwrap()) as usize;
+        at += 46 + n + x + c;
+    }
+    u32::from_le_bytes(zip[at + 42..at + 46].try_into().unwrap()) as u64
+}
+
+/// A file saved again while an edit reads its result back, on both tries:
+/// the answer is that the file keeps changing, not the plugin's fault.
+#[test]
+fn a_file_saved_during_each_read_back_keeps_changing() {
+    let flip = |name: &str, b: &mut Vec<u8>| {
+        if name == "ppt/slides/slide5.xml" {
+            let i = b.windows(5).position(|w| w == b"<a:t>").unwrap() + 5;
+            b[i] = if b[i] == b'Q' { b'R' } else { b'Q' };
+        }
+    };
+    let a = stored("transitions", &|_, _| {});
+    let b = stored("transitions", &flip);
+    assert_eq!(a.len(), b.len());
+    let at = local_of(&a, "ppt/slides/slide5.xml");
+    let h = DiskHost::new();
+    h.put(PATH, a.clone());
+    read(&h, json!({"path": PATH})).unwrap();
+    // Each attempt reads slide 5 twice (before the operations and when the
+    // result is read back): the second read of each finds a new save.
+    let n = std::cell::Cell::new(0);
+    let (a2, b2) = (a.clone(), b.clone());
+    *h.on_read_at.borrow_mut() = Some(Box::new(move |h: &DiskHost, off| {
+        if off == at {
+            n.set(n.get() + 1);
+            if n.get() % 2 == 0 {
+                let next = if n.get() % 4 == 2 {
+                    b2.clone()
+                } else {
+                    a2.clone()
+                };
+                h.put(PATH, next);
+            }
+        }
+    }));
+    let t = edit(
+        &h,
+        json!({"path": PATH, "dry_run": true, "ops": [{"op": "hide_slide", "slide": 257}]}),
+    );
+    assert!(
+        t.contains("the file keeps changing; nothing was written"),
+        "{t}"
+    );
+    assert!(!t.contains("plugin's fault"), "{t}");
+}
+
+/// A part whose stored CRC-32 does not match its contents (some writers
+/// do this) is said to be damaged, never "the file keeps changing": the
+/// file did not change, and reading it again would not help.
+#[test]
+fn a_part_with_a_wrong_crc_is_said_to_be_damaged() {
+    let mut z = stored("transitions", &|_, _| {});
+    // The directory entry's CRC of slide 2 (and its local header's).
+    let name = "ppt/slides/slide2.xml";
+    let at = local_of(&z, name) as usize;
+    z[at + 14] ^= 0xff;
+    let tail = z.len() - 22;
+    let cd = u32::from_le_bytes(z[tail + 16..tail + 20].try_into().unwrap()) as usize;
+    let mut p = cd;
+    loop {
+        let n = u16::from_le_bytes(z[p + 28..p + 30].try_into().unwrap()) as usize;
+        let x = u16::from_le_bytes(z[p + 30..p + 32].try_into().unwrap()) as usize;
+        let c = u16::from_le_bytes(z[p + 32..p + 34].try_into().unwrap()) as usize;
+        if &z[p + 46..p + 46 + n] == name.as_bytes() {
+            z[p + 16] ^= 0xff;
+            break;
+        }
+        p += 46 + n + x + c;
+    }
+    let h = DiskHost::new();
+    h.put(PATH, z);
+    // Reading it works, as it always did.
+    let t = read(&h, json!({"path": PATH})).unwrap();
+    assert!(t.starts_with("talk.pptx: 9 slides"), "{t}");
+    let t = edit(
+        &h,
+        json!({"path": PATH, "ops": [{"op": "hide_slide", "slide": 257}]}),
+    );
+    assert!(
+        t.contains("ppt/slides/slide2.xml")
+            && t.contains("is damaged (its CRC-32 does not match its contents)"),
+        "{t}"
+    );
+    assert!(t.starts_with("Nothing was written"), "{t}");
+}
+
+/// A file replaced between the pass and the host's sha256, with the same
+/// size and mtime, is read again: the look pairs the snapshot with the
+/// sha256 of the version it was taken of, never another's.
+#[test]
+fn a_look_never_pairs_one_version_with_anothers_sha() {
+    let flip = |name: &str, b: &mut Vec<u8>| {
+        if name == "ppt/slides/slide5.xml" {
+            let i = b.windows(5).position(|w| w == b"<a:t>").unwrap() + 5;
+            b[i] = b'Q';
+        }
+    };
+    let a = stored("transitions", &|_, _| {});
+    let b = stored("transitions", &flip);
+    let count = DiskHost::new();
+    count.put(PATH, a.clone());
+    count.reset_calls();
+    read(&count, json!({"path": PATH})).unwrap();
+    let last = count.calls_of("read_at");
+    let h = DiskHost::new();
+    h.put(PATH, a);
+    let n = std::cell::Cell::new(0);
+    *h.on_read_at.borrow_mut() = Some(Box::new(move |h: &DiskHost, _| {
+        n.set(n.get() + 1);
+        if n.get() == last {
+            // The pass's last read: the file is replaced right after it,
+            // its size and mtime as they were.
+            host_side(|| {
+                let mut f = h.files.borrow_mut();
+                let e = f.get_mut(PATH).unwrap();
+                e.0 = b.clone();
+                e.1 = format!("{:064x}", 0xbeefu32);
+            });
+        }
+    }));
+    read(&h, json!({"path": PATH})).unwrap();
+    let seen = crate::snapshot::seen(&crate::edit_tool::Looks(&h), Some("A"), PATH).unwrap();
+    assert_eq!(
+        seen.sha.as_deref(),
+        Some(format!("{:064x}", 0xbeefu32).as_str())
+    );
+    let s5 = &seen.snap.slides[4];
+    assert!(
+        s5.shapes.iter().any(|sh| sh.text.starts_with('Q')),
+        "{:?}",
+        s5.shapes.iter().map(|s| &s.text).collect::<Vec<_>>()
+    );
 }

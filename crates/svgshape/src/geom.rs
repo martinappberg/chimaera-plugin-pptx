@@ -584,8 +584,7 @@ const GRID_ENTRIES_MAX: usize = 4_000_000;
 
 /// The rings' edges (each ring closed) cross each other more than
 /// `CROSSINGS_MAX` times, or too many pairs would be tested to know. Edges
-/// that meet at a ring's vertex do not count; a pair may count once in each
-/// grid cell both pass through (never fewer than it crosses).
+/// that meet at a ring's vertex do not count; each pair counts once.
 pub fn crosses_too_often(rings: &[Ring]) -> bool {
     let mut edges: Vec<(Pt, Pt, u32, u32, u32)> = Vec::new();
     let mut bbox = BBox::of(
@@ -599,9 +598,12 @@ pub fn crosses_too_often(rings: &[Ring]) -> bool {
         if k < 2 {
             continue;
         }
-        for i in 0..k {
+        // Two points are one edge: closing it would go back along it.
+        let m = if k == 2 { 1 } else { k };
+        for i in 0..m {
             let (a, b) = (ring[i], ring[(i + 1) % k]);
             bbox.add(a);
+            bbox.add(b);
             edges.push((a, b, r as u32, i as u32, k as u32));
         }
     }
@@ -615,6 +617,9 @@ pub fn crosses_too_often(rings: &[Ring]) -> bool {
         (((p - lo) / span * side as f64) as usize).min(side - 1)
     };
     let mut grid: Vec<Vec<u32>> = vec![Vec::new(); side * side];
+    // Each edge's first cell: a pair is tested only in the cell where the
+    // overlap of their cell ranges begins, so it counts once.
+    let mut first: Vec<(usize, usize)> = Vec::with_capacity(n);
     let mut entries = 0usize;
     for (e, (a, b, ..)) in edges.iter().enumerate() {
         let (cx0, cx1) = {
@@ -625,6 +630,7 @@ pub fn crosses_too_often(rings: &[Ring]) -> bool {
             let (u, v) = (cell(a[1], bbox.y0, h), cell(b[1], bbox.y0, h));
             (u.min(v), u.max(v))
         };
+        first.push((cx0, cy0));
         entries += (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
         if entries > GRID_ENTRIES_MAX {
             return true;
@@ -650,12 +656,17 @@ pub fn crosses_too_often(rings: &[Ring]) -> bool {
         d1 * d2 < 0.0 && d3 * d4 < 0.0
     };
     let (mut crossings, mut tests) = (0usize, 0usize);
-    for c in &grid {
+    for (ci, c) in grid.iter().enumerate() {
+        let here = (ci % side, ci / side);
         for (x, &a) in c.iter().enumerate() {
             for &b in &c[x + 1..] {
                 tests += 1;
                 if tests > PAIR_TESTS_MAX {
                     return true;
+                }
+                let (fa, fb) = (first[a as usize], first[b as usize]);
+                if (fa.0.max(fb.0), fa.1.max(fb.1)) != here {
+                    continue;
                 }
                 if meet(&edges[a as usize], &edges[b as usize]) {
                     crossings += 1;
@@ -719,6 +730,37 @@ mod tests {
         assert!(!crosses_too_often(&[circle]));
         let few: Ring = (0..60).map(|_| [next(800), next(600)]).collect();
         assert!(!crosses_too_often(&[few]));
+        // 300 long chords of a circle, as separate rings: some 15,000 pairs
+        // cross, each counted once (counted in every cell two chords share,
+        // they read as far more than 20,000).
+        let chords: Vec<Ring> = (0..300)
+            .map(|_| {
+                let (a, b) = (next(3600) / 10.0, next(3600) / 10.0);
+                let at = |d: f64| {
+                    let r = d.to_radians();
+                    [400.0 + 300.0 * r.cos(), 300.0 + 300.0 * r.sin()]
+                };
+                vec![at(a), at(b)]
+            })
+            .collect();
+        let real = {
+            let o =
+                |p: Pt, q: Pt, r: Pt| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+            let mut n = 0;
+            for i in 0..chords.len() {
+                for j in i + 1..chords.len() {
+                    let (a, b) = (&chords[i], &chords[j]);
+                    if o(a[0], a[1], b[0]) * o(a[0], a[1], b[1]) < 0.0
+                        && o(b[0], b[1], a[0]) * o(b[0], b[1], a[1]) < 0.0
+                    {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        assert!((5_000..CROSSINGS_MAX).contains(&real), "{real}");
+        assert!(!crosses_too_often(&chords));
     }
 
     #[test]

@@ -89,6 +89,24 @@ pub trait Load {
 /// started from.
 pub const CHANGED: &str = "the file changed while it was read";
 
+/// `CHANGED`, naming the part that did not match the version listed.
+pub fn changed_at(part: &str) -> String {
+    format!("{CHANGED} ({part})")
+}
+
+/// Whether a load's error is `CHANGED` (with or without its part).
+pub fn is_changed(e: &str) -> bool {
+    e.starts_with(CHANGED)
+}
+
+/// The part a `changed_at` error names.
+pub fn changed_part(e: &str) -> Option<&str> {
+    e.strip_prefix(CHANGED)?
+        .trim()
+        .strip_prefix('(')?
+        .strip_suffix(')')
+}
+
 /// Clean parts a package keeps loaded besides those it changed: they are
 /// read again when evicted (`Pkg::trim`).
 pub const CACHE_MAX: usize = 4 << 20;
@@ -1667,7 +1685,13 @@ impl<'a, 'h> Cx<'a, 'h> {
 
     /// The package put back as it was before an operation that failed.
     fn restore(&mut self, keep: Pkg<'h>) {
+        // A part that could not be read during the operation decides the
+        // call's answer: it outlives the rollback.
+        let failed = self.pkg.failed();
         *self.pkg = keep;
+        if let Some(f) = failed {
+            self.pkg.failed.borrow_mut().get_or_insert(f);
+        }
         self.restores += 1;
         self.model = None;
         self.morph_seen = None;
@@ -2816,6 +2840,37 @@ fn set_timeline(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
 }
 
 #[cfg(test)]
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    struct Broken;
+    impl Load for Broken {
+        fn load(&self, name: &str) -> Result<Vec<u8>, String> {
+            Err(changed_at(name))
+        }
+    }
+
+    /// An operation rolled back after a part could not be read leaves the
+    /// failure for the call's answer.
+    #[test]
+    fn a_failed_read_outlives_the_rollback() {
+        let listed: BTreeMap<String, Listed> = [(
+            "ppt/slides/slide1.xml".to_string(),
+            Listed { size: 10, crc: 1 },
+        )]
+        .into();
+        let mut pkg = Pkg::lazy(listed, std::rc::Rc::new(Broken));
+        let mut cx = Cx::new(&mut pkg, &NoFiles, 1);
+        let keep = cx.pkg.clone();
+        assert!(cx.pkg.bytes("ppt/slides/slide1.xml").is_none());
+        cx.restore(keep);
+        let f = cx.pkg.failed().unwrap();
+        assert!(is_changed(&f), "{f}");
+        assert_eq!(changed_part(&f), Some("ppt/slides/slide1.xml"));
+    }
+}
+
 pub mod testkit {
     //! A package from a deck file, and back to bytes, for the lanes' tests.
     use super::*;

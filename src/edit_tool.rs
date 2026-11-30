@@ -372,7 +372,7 @@ impl edit::Load for DeckParts<'_> {
         }
         self.zip.read(&self.src, name).map_err(|e| {
             if e.contains(zip::MISMATCH) {
-                edit::CHANGED.to_string()
+                edit::changed_at(name)
             } else {
                 e
             }
@@ -613,6 +613,10 @@ fn picture_ops(h: &dyn Host, ops: &[Value]) -> Vec<Value> {
             let Ok(tint) = crate::svgshapes::tint_arg(op) else {
                 return op.clone();
             };
+            // Refused in words by the operation: no fallback to make.
+            if crate::svgshapes::too_large(&WorkspaceFiles(h), &file) {
+                return Value::Null;
+            }
             match crate::svgshapes::read_svg(&WorkspaceFiles(h), &file) {
                 Ok(svg) if crate::svgshapes::surely_shapes(&svg, frame, tint.as_ref()) => {
                     Value::Null
@@ -646,12 +650,40 @@ fn timeline_ids(applied: &Applied) -> Vec<u32> {
 /// does not read (`lead` before it).
 fn view_before(pkg: &Pkg, stamp: &str, path: &str, lead: &str) -> Result<View, String> {
     outline::view(pkg, stamp, &[]).map_err(|e| {
-        if e == edit::CHANGED {
+        if edit::is_changed(&e) {
             e
         } else {
             format!("{lead}Nothing was written: {path} does not read as a deck ({e})")
         }
     })
+}
+
+/// A part of the version the edit started from did not match its listed
+/// size and CRC-32 on a second read too. When the host still lists that
+/// version, the file did not change: the part itself is damaged.
+fn damaged(h: &dyn Host, path: &str, sha: &str, e: &str) -> Option<String> {
+    let part = edit::changed_part(e)?;
+    let v = h.package_read(path, &[], 0, 0).ok()?;
+    (v.sha256 == sha).then(|| {
+        format!(
+            "Nothing was written: {} in {path} is damaged (its CRC-32 does not match its contents), so deck_edit can't read it. Opening the deck in PowerPoint and saving it repairs it; then read it again (deck_read) and send your changes again.",
+            edit::q(part)
+        )
+    })
+}
+
+/// The answer for a file that changed while it was read, twice.
+fn keeps_changing(h: &dyn Host, path: &str, sha: &str, e: &str) -> String {
+    damaged(h, path, sha, e).unwrap_or_else(|| {
+        format!("{path}: the file keeps changing; nothing was written. Read it again (deck_read) and send your changes again.")
+    })
+}
+
+fn later_or_damaged(h: &dyn Host, path: &str, sha: &str, e: &str) -> One {
+    match damaged(h, path, sha, e) {
+        Some(why) => One::Failed(why),
+        None => One::Later(WAIT_CHANGING),
+    }
 }
 
 /// The edited package reads back: the deck, or why not.
@@ -980,9 +1012,8 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         // again would not change that.
         if let Some((shapes, bytes)) = snapshot::too_large(&Looks(h), session.as_deref(), path) {
             return Answer::Error(format!(
-                "Nothing was written: {path} has {shapes} shapes, and deck_edit's record of what you read of it would take {:.1} MiB, more than the {} MiB it keeps, so it can't tell your changes from a person's. Split the deck into smaller decks (fewer shapes each), or ask the person to make this change in PowerPoint.",
-                bytes as f64 / f64::from(1u32 << 20),
-                snapshot::BYTES_MAX >> 20
+                "Nothing was written: deck_edit can't change {path}: {}. To change it: split it into smaller decks, or ask the person to make the change in PowerPoint.",
+                snapshot::too_large_words(shapes, bytes)
             ));
         }
         return Answer::Error(format!(
@@ -1037,9 +1068,12 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         let mut pkg = loaded.pkg;
         let before = match view_before(&pkg, &loaded.stamp, path, &block) {
             Ok(v) => v,
-            Err(e) if e == edit::CHANGED && attempt == 0 => continue,
-            Err(e) if e == edit::CHANGED => {
-                return Answer::Error(format!("{block}{path}: the file keeps changing; nothing was written. Read it again (deck_read) and send your changes again."))
+            Err(e) if edit::is_changed(&e) && attempt == 0 => continue,
+            Err(e) if edit::is_changed(&e) => {
+                return Answer::Error(format!(
+                    "{block}{}",
+                    keeps_changing(h, path, &loaded.sha, &e)
+                ))
             }
             Err(e) => return Answer::Error(e),
         };
@@ -1083,10 +1117,13 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         // A part that could not be read decides the answer, not what an
         // operation made of its absence.
         let applied = match pkg.failed() {
-            Some(e) if e == edit::CHANGED && attempt == 0 => continue,
-            Some(e) if e == edit::CHANGED => {
+            Some(e) if edit::is_changed(&e) && attempt == 0 => continue,
+            Some(e) if edit::is_changed(&e) => {
                 told(h);
-                return Answer::Error(format!("{block}{path}: the file keeps changing; nothing was written. Read it again (deck_read) and send your changes again."));
+                return Answer::Error(format!(
+                    "{block}{}",
+                    keeps_changing(h, path, &loaded.sha, &e)
+                ));
             }
             Some(e) => Err(e),
             None => applied,
@@ -1101,7 +1138,14 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         pkg.trim(0);
         let after = match self_check(&pkg, &loaded.stamp, &before, &applied) {
             Ok(d) => d,
-            Err(e) if e == edit::CHANGED && attempt == 0 => continue,
+            Err(e) if edit::is_changed(&e) && attempt == 0 => continue,
+            Err(e) if edit::is_changed(&e) => {
+                told(h);
+                return Answer::Error(format!(
+                    "{block}{}",
+                    keeps_changing(h, path, &loaded.sha, &e)
+                ));
+            }
             Err(e) => {
                 told(h);
                 return Answer::Error(format!(
@@ -1976,8 +2020,8 @@ fn replay_one(
         let mut pkg = loaded.pkg;
         let before = match outline::view(&pkg, &loaded.stamp, &[]) {
             Ok(v) => v,
-            Err(e) if e == edit::CHANGED && attempt == 0 => continue,
-            Err(e) if e == edit::CHANGED => return One::Later(WAIT_CHANGING),
+            Err(e) if edit::is_changed(&e) && attempt == 0 => continue,
+            Err(e) if edit::is_changed(&e) => return later_or_damaged(h, path, &loaded.sha, &e),
             Err(e) => return One::Failed(format!("{path} does not read as a deck ({e})")),
         };
         let View {
@@ -2003,8 +2047,8 @@ fn replay_one(
             apply(&mut cx, &entry.ops, Some((base, &now)))
         };
         let applied = match pkg.failed() {
-            Some(e) if e == edit::CHANGED && attempt == 0 => continue,
-            Some(e) if e == edit::CHANGED => return One::Later(WAIT_CHANGING),
+            Some(e) if edit::is_changed(&e) && attempt == 0 => continue,
+            Some(e) if edit::is_changed(&e) => return later_or_damaged(h, path, &loaded.sha, &e),
             Some(e) => Err(e),
             None => applied,
         };
@@ -2015,8 +2059,8 @@ fn replay_one(
         pkg.trim(0);
         let after = match self_check(&pkg, &loaded.stamp, &before, &applied) {
             Ok(d) => d,
-            Err(e) if e == edit::CHANGED && attempt == 0 => continue,
-            Err(e) if e == edit::CHANGED => return One::Later(WAIT_CHANGING),
+            Err(e) if edit::is_changed(&e) && attempt == 0 => continue,
+            Err(e) if edit::is_changed(&e) => return later_or_damaged(h, path, &loaded.sha, &e),
             Err(e) => return One::Failed(format!("the result did not read back: {e}")),
         };
         drop(before);

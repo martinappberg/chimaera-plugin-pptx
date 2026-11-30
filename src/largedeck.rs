@@ -604,3 +604,33 @@ pub fn png(w: u32, h: u32) -> Vec<u8> {
     let rgba = vec![200u8; (w * h * 4) as usize];
     crate::render::png(w, h, &rgba).unwrap()
 }
+
+/// A line plot as matplotlib writes one: `lines` random walks of `points`
+/// points each across the axes, stroked, unfilled.
+pub fn line_plot(lines: usize, points: usize, seed: u64) -> Vec<u8> {
+    let mut rng = Rng(seed | 1);
+    let mut s = String::from(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="460.8pt" height="345.6pt" viewBox="0 0 460.8 345.6"><g id="axes_1"><path d="M 57.6 307.584 L 414.72 307.584 L 414.72 41.472 L 57.6 41.472 z" style="fill: #ffffff"/>"#,
+    );
+    let colours = [
+        "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b",
+    ];
+    for l in 0..lines {
+        let mut y = 100.0 + l as f64 * 15.0;
+        let mut d = String::with_capacity(points * 16);
+        for k in 0..points {
+            let x = 57.6 + 357.12 * k as f64 / points as f64;
+            y = (y + (rng.below(200) as f64 - 100.0) / 50.0).clamp(41.5, 307.5);
+            d.push_str(&format!(
+                "{} {x:.3} {y:.3} ",
+                if k == 0 { "M" } else { "L" }
+            ));
+        }
+        s.push_str(&format!(
+            r#"<path d="{d}" clip-path="url(#p1)" style="fill: none; stroke: {}; stroke-width: 1.5; stroke-linecap: square"/>"#,
+            colours[l % colours.len()]
+        ));
+    }
+    s.push_str(r#"</g><defs><clipPath id="p1"><rect x="57.6" y="41.472" width="357.12" height="266.112"/></clipPath></defs></svg>"#);
+    s.into_bytes()
+}

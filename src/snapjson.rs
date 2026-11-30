@@ -7,7 +7,7 @@
 
 use crate::snapshot::{Now, ShapeSnap, SlideSnap, Snapshot, PARA_HASHES_MAX};
 
-/// serde_json's default limit on nesting.
+/// serde_json's default limit on nesting: 127 levels read, 128 refused.
 const DEPTH_MAX: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -228,7 +228,11 @@ impl<'a> P<'a> {
         }
         let text = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| ())?;
         Ok(if neg {
-            text.parse::<i64>().map(Num::I).unwrap_or(Num::F)
+            // serde_json reads "-0" as the float -0.0.
+            text.parse::<i64>()
+                .ok()
+                .filter(|n| *n != 0)
+                .map_or(Num::F, Num::I)
         } else {
             text.parse::<u64>().map(Num::U).unwrap_or(Num::F)
         })
@@ -256,7 +260,7 @@ impl<'a> P<'a> {
 
     fn nest(&mut self) -> R<()> {
         self.depth += 1;
-        if self.depth > DEPTH_MAX {
+        if self.depth >= DEPTH_MAX {
             return Err(());
         }
         Ok(())
@@ -585,6 +589,22 @@ mod tests {
         ];
         for o in odd {
             same(o.as_bytes());
+        }
+        for zero in [
+            r#"{"v":2,"slides":[{"id":-0,"pos":-0}]}"#,
+            r#"{"v":-0,"slides":[]}"#,
+        ] {
+            same(zero.as_bytes());
+        }
+        // The top object is a level: 127 in all read, 128 refused.
+        for (n, ok) in [(126usize, true), (127, false)] {
+            let t = format!(
+                "{{\"v\":2,\"slides\":[],\"x\":{}{}}}",
+                "[".repeat(n),
+                "]".repeat(n)
+            );
+            same(t.as_bytes());
+            assert_eq!(super::snapshot(t.as_bytes()).is_some(), ok, "{n}");
         }
         let deep = format!(
             "{{\"v\":2,\"slides\":[],\"x\":{}{}}}",

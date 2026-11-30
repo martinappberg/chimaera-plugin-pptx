@@ -53,11 +53,16 @@ impl Doc {
         }
         if drawn > DRAWN_DRAW_MAX {
             return Err(format!(
-                "too much drawing on the page to draw here (about {:.1} million pixels of lines at this size, at most {:.1} million)",
+                "too much drawing on the page to draw here (about {:.1} million of the drawing's tiles at this size, at most {:.1} million)",
                 drawn / 1e6,
                 DRAWN_DRAW_MAX / 1e6
             ));
         }
+        self.draw(i, width)
+    }
+
+    /// Page `i` drawn `width` pixels wide, unweighed.
+    fn draw(&self, i: usize, width: u32) -> Result<(u32, u32, Vec<u8>), String> {
         let pages = self.pdf.pages();
         let page = pages.get(i).ok_or("no such page")?;
         let (w, _) = page.render_dimensions();
@@ -88,7 +93,7 @@ impl Doc {
 
     /// The text lines LibreOffice drew on page `i`, in points (y down).
     pub fn measure(&self, i: usize) -> Page {
-        match self.collect(i) {
+        match self.collect(i, None) {
             Some((w, h, c)) => Page {
                 w,
                 h,
@@ -147,25 +152,48 @@ impl Doc {
         n + forms(&page.resources().x_objects, 0)
     }
 
-    /// What drawing page `i` takes: the letters it draws and the length
-    /// of its paths' edges in pixels at `width` (`Collector::drawn`).
+    /// What drawing page `i` takes: the letters it draws and the
+    /// rasterizer's tiles its paths take at `width` (`Collector::drawn`).
     pub fn weigh(&self, i: usize, width: u32) -> (usize, f64) {
-        let Some((w, _, c)) = self.collect(i) else {
+        let Some((_, _, c)) = self.collect(i, Some(width)) else {
             return (0, 0.0);
         };
-        let drawn = c.drawn * f64::from(width) / w.max(1.0);
+        let drawn = c.drawn + c.widest;
         let letters = c.lines().iter().map(|l| l.text.chars().count()).sum();
         (letters, drawn)
+    }
+
+    /// `weigh`'s tiles whatever the page stores (tests).
+    #[cfg(test)]
+    fn weigh_unstored(&self, i: usize, width: u32) -> f64 {
+        let pages = self.pdf.pages();
+        let page = &pages[i];
+        let (w, h) = page.render_dimensions();
+        let cache = hayro::hayro_interpret::InterpreterCache::new();
+        let mut ctx = Context::new(
+            page.initial_transform(true).to_kurbo(),
+            Rect::new(0.0, 0.0, f64::from(w), f64::from(h)),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        let mut c = Collector {
+            scale: f64::from(width) / f64::from(w).max(1.0),
+            ..Collector::default()
+        };
+        interpret_page(page, &mut ctx, &mut c);
+        c.drawn + c.widest
     }
 
     /// Page `i` interpreted onto a device that keeps where text went and
     /// how much it draws; its size in points.
     /// A page whose drawing is over `STORED_DRAW_MAX` as stored is not
     /// read: nothing is found on it.
-    fn collect(&self, i: usize) -> Option<(f64, f64, Collector)> {
+    fn collect(&self, i: usize, width: Option<u32>) -> Option<(f64, f64, Collector)> {
         let pages = self.pdf.pages();
         let page = pages.get(i)?;
         let (w, h) = page.render_dimensions();
+        let scale = width.map_or(1.0, |px| f64::from(px) / f64::from(w).max(1.0));
         if self.stored(i) > STORED_DRAW_MAX {
             return Some((f64::from(w), f64::from(h), Collector::default()));
         }
@@ -178,7 +206,10 @@ impl Doc {
             page.xref(),
             InterpreterSettings::default(),
         );
-        let mut collector = Collector::default();
+        let mut collector = Collector {
+            scale,
+            ..Collector::default()
+        };
         interpret_page(page, &mut ctx, &mut collector);
         Some((f64::from(w), f64::from(h), collector))
     }
@@ -510,20 +541,34 @@ struct GlyphBox {
 struct Collector {
     glyphs: Vec<GlyphBox>,
     runs: usize,
-    /// How long its paths' edges are on the page, in points, counted once
-    /// for a fill and twice for a stroke (its outline's two sides): what
-    /// the rasterizer's work and memory grow with (`DRAWN_DRAW_MAX`).
+    /// The rasterizer's tiles its paths take at `scale` pixels a point:
+    /// per path, the tiles its edges cross, at most those its box holds;
+    /// once for a fill and twice for a stroke (its outline's two sides).
+    /// What the rasterizer's memory grows with (`DRAWN_DRAW_MAX`).
     drawn: f64,
+    /// The most tiles one path crosses (held while it is drawn).
+    widest: f64,
+    scale: f64,
 }
 
 const GLYPHS_MAX: usize = 60_000;
-/// Edge length a page may draw, in pixels of the picture made, and still
-/// be rasterized in the component. The rasterizer's memory grows with it,
-/// the more when long lines cross one another: a page of scattered
-/// polylines took 26 MiB at 7.4 million and 434 MiB at 59 million, where a
-/// slide of 25 dense freeforms (1 MiB of points) draws 5.4 million in
-/// 11 MiB.
-pub const DRAWN_DRAW_MAX: f64 = 6.0e6;
+/// What drawing a page may take, in tiles' worth of the rasterizer's memory
+/// (about 20 bytes each; `Collector::drawn`), and still be drawn in the
+/// component: about 20 MiB above the picture's own 11, so about 32 MiB at
+/// 1600 pixels. Measured natively on synthetic pages (`weigh_pages`):
+/// drawn, a scatter of 30,000 markers (0.87 million, 15 MiB), a heat map of
+/// 45,000 cells (0.57 million, 22 MiB), a trace of 30,000 points of 33
+/// pixels' swing (0.98 million, 29 MiB), a slide of 25 dense freeforms
+/// (0.76 million, 11 MiB); refused, a scatter of 100,000 markers (2.9
+/// million, 36 MiB), a trace of 30,000 points of 200 pixels' swing (1.8
+/// million, 45 MiB), a heat map of 500,000 cells (4.9 million, 108 MiB),
+/// scattered polylines across a slide (2.9 million, 104 MiB).
+pub const DRAWN_DRAW_MAX: f64 = 1.0e6;
+/// A fill's and a stroke's edge, in tiles' worth of the rasterizer's memory.
+const FILL_PIECE: f64 = 2.0;
+const STROKE_PIECE: f64 = 25.0;
+/// The rasterizer's tile, in pixels a side.
+const TILE: f64 = 4.0;
 /// A page's drawing as stored, at most, to be read and drawn: it is
 /// inflated whole first (a page of three scattered drawings, 10 MiB
 /// stored, needed 32 MiB at once for it; a slide of 25 dense freeforms
@@ -588,8 +633,10 @@ impl<'a> Device<'a> for Collector {
         if sides > 0.0 {
             // The control polygon's length: never shorter than the curve.
             let mut len = 0.0;
+            let mut segs = 0.0;
             let mut at = hayro::kurbo::Point::ZERO;
             let mut start = at;
+            let mut bbox = Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN);
             for el in props.transform * path.clone() {
                 use hayro::kurbo::PathEl;
                 let pts: &[hayro::kurbo::Point] = match &el {
@@ -605,10 +652,33 @@ impl<'a> Device<'a> for Collector {
                 };
                 for p in pts {
                     len += at.distance(*p);
+                    segs += 1.0;
+                    bbox = bbox.union_pt(*p);
                     at = *p;
                 }
             }
-            self.drawn += len * sides;
+            // The rasterizer makes a tile for each 4×4 pixels an edge
+            // passes and keeps one per place for one path: it keeps as many
+            // as the edges cross, at most as many as the path's box holds,
+            // and holds all a path crosses while it draws that path.
+            let k = self.scale;
+            let crossed = len * k / TILE + segs;
+            let boxed = if bbox.x1 >= bbox.x0 {
+                (bbox.width() * k / TILE + 1.0) * (bbox.height() * k / TILE + 1.0)
+            } else {
+                0.0
+            };
+            // And what each piece costs drawn: a fill's edge, and a
+            // stroke's, which is outlined with its joins first (measured:
+            // a trace of 30,000 points took 18 MiB more than its tiles).
+            let pieces = match mode {
+                DrawMode::Fill(_) => FILL_PIECE,
+                DrawMode::Stroke(_) => STROKE_PIECE,
+                DrawMode::FillAndStroke(..) => FILL_PIECE + STROKE_PIECE,
+                DrawMode::Invisible => 0.0,
+            };
+            self.drawn += crossed.min(boxed) * sides + segs * pieces;
+            self.widest = self.widest.max(crossed * sides);
         }
     }
     fn push_clip_path(&mut self, _: &ClipPath) {}
@@ -662,29 +732,51 @@ mod tests {
 
     /// A PDF of one page per content stream, 960 × 540 points.
     fn pdf_of(pages: &[String]) -> Vec<u8> {
+        pdf_with(pages, false)
+    }
+
+    /// As `pdf_of`, the content streams deflated when `deflate`.
+    fn pdf_with(pages: &[String], deflate: bool) -> Vec<u8> {
         let n = pages.len();
-        let mut objs: Vec<String> = vec![
-            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        let mut objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             format!(
                 "<< /Type /Pages /Count {n} /Kids [{}] >>",
                 (0..n)
                     .map(|i| format!("{} 0 R", 3 + 2 * i))
                     .collect::<Vec<_>>()
                     .join(" ")
-            ),
+            )
+            .into_bytes(),
         ];
         for (i, c) in pages.iter().enumerate() {
-            objs.push(format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 960 540] /Contents {} 0 R >>",
-                4 + 2 * i
-            ));
-            objs.push(format!("<< /Length {} >>\nstream\n{c}\nendstream", c.len()));
+            objs.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 960 540] /Contents {} 0 R >>",
+                    4 + 2 * i
+                )
+                .into_bytes(),
+            );
+            let (body, filter) = if deflate {
+                (
+                    miniz_oxide::deflate::compress_to_vec_zlib(c.as_bytes(), 6),
+                    " /Filter /FlateDecode",
+                )
+            } else {
+                (c.as_bytes().to_vec(), "")
+            };
+            let mut o = format!("<< /Length {}{filter} >>\nstream\n", body.len()).into_bytes();
+            o.extend_from_slice(&body);
+            o.extend_from_slice(b"\nendstream");
+            objs.push(o);
         }
         let mut out = b"%PDF-1.4\n".to_vec();
         let mut at = Vec::new();
         for (i, o) in objs.iter().enumerate() {
             at.push(out.len());
-            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+            out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend_from_slice(o);
+            out.extend_from_slice(b"\nendobj\n");
         }
         let xref = out.len();
         out.extend_from_slice(
@@ -701,6 +793,178 @@ mod tests {
             .as_bytes(),
         );
         out
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn f(&mut self, n: f64) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % 1_000_000) as f64 / 1_000_000.0 * n
+        }
+    }
+
+    /// A vector scatter of `n` round markers (r 1.5 pt), filled.
+    fn scatter(n: usize) -> String {
+        let mut r = Rng(3);
+        let mut c = String::from("0.2 0.4 0.8 rg\n");
+        for _ in 0..n {
+            let (x, y) = (80.0 + r.f(800.0), 50.0 + r.f(440.0));
+            let k = 1.5 * 0.5523;
+            c.push_str(&format!(
+                "{:.2} {:.2} m {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c f\n",
+                x + 1.5, y,
+                x + 1.5, y + k, x + k, y + 1.5, x, y + 1.5,
+                x - k, y + 1.5, x - 1.5, y + k, x - 1.5, y,
+                x - 1.5, y - k, x - k, y - 1.5, x, y - 1.5,
+                x + k, y - 1.5, x + 1.5, y - k, x + 1.5, y
+            ));
+        }
+        c
+    }
+
+    /// A heat map of `cols` × `rows` cells, each its own quad and colour.
+    fn mesh(cols: usize, rows: usize) -> String {
+        let (w, h) = (800.0 / cols as f64, 440.0 / rows as f64);
+        let mut c = String::new();
+        for j in 0..rows {
+            for i in 0..cols {
+                let (x, y) = (80.0 + i as f64 * w, 50.0 + j as f64 * h);
+                let v = ((i * 7 + j * 13) % 100) as f64 / 100.0;
+                c.push_str(&format!(
+                    "{v:.2} 0.3 {:.2} rg {x:.2} {y:.2} m {:.2} {y:.2} l {:.2} {:.2} l {x:.2} {:.2} l h f\n",
+                    1.0 - v,
+                    x + w,
+                    x + w,
+                    y + h,
+                    y + h
+                ));
+            }
+        }
+        c
+    }
+
+    /// A noisy trace of `n` points across the plot, `swing` points high.
+    fn trace(n: usize, swing: f64) -> String {
+        let mut r = Rng(5);
+        let mut c = String::from("0.5 w 0 0 1 RG\n80 270 m");
+        for k in 0..n {
+            let x = 80.0 + 800.0 * k as f64 / n as f64;
+            c.push_str(&format!(
+                " {x:.2} {:.2} l",
+                270.0 - swing / 2.0 + r.f(swing)
+            ));
+        }
+        c.push_str(" S\n");
+        c
+    }
+
+    /// `paths` polylines of `segs` segments each between points scattered
+    /// over the plot, filled and stroked.
+    fn scattered(paths: usize, segs: usize) -> String {
+        let mut r = Rng(9);
+        let mut c = String::from("0.5 w 0.2 g\n");
+        for _ in 0..paths {
+            c.push_str(&format!(
+                "{:.1} {:.1} m",
+                80.0 + r.f(800.0),
+                50.0 + r.f(440.0)
+            ));
+            for _ in 0..segs {
+                c.push_str(&format!(
+                    " {:.1} {:.1} l",
+                    80.0 + r.f(800.0),
+                    50.0 + r.f(440.0)
+                ));
+            }
+            c.push_str(" h B\n");
+        }
+        c
+    }
+
+    /// Heavy but ordinary pages: each is drawn within 32 MiB, or refused
+    /// in words because drawing it takes more (`weigh_pages` measures them).
+    #[test]
+    fn heavy_pages_are_drawn_within_32_mib_or_refused() {
+        use crate::memtest::{mib, peak};
+        let refused = [scatter(100_000), mesh(1000, 500), trace(30_000, 120.0)];
+        let drawn = [scatter(30_000), mesh(300, 150), trace(30_000, 20.0)];
+        let all: Vec<String> = refused.iter().chain(&drawn).cloned().collect();
+        let doc = Doc::open(pdf_with(&all, true)).unwrap();
+        for i in 0..3 {
+            let e = doc.rgba(i, 1600).unwrap_err();
+            assert!(
+                e.starts_with("too much drawing on the page to draw here"),
+                "{i}: {e}"
+            );
+        }
+        for i in 3..6 {
+            let (r, p) = peak(|| doc.rgba(i, 1600).map(|r| r.2.len()));
+            assert!(r.is_ok(), "{i}: {r:?}");
+            assert!(p <= 32 << 20, "page {i}: {}", mib(p));
+        }
+    }
+
+    /// By hand: what drawing each kind of page takes (`cargo test
+    /// render::tests::weigh_pages -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn weigh_pages() {
+        use crate::memtest::{mib, peak};
+        let pages: Vec<(&str, String)> = vec![
+            ("scatter 100k", scatter(100_000)),
+            ("scatter 30k", scatter(30_000)),
+            ("scatter 10k", scatter(10_000)),
+            ("mesh 1000x500", mesh(1000, 500)),
+            ("mesh 300x150", mesh(300, 150)),
+            ("mesh 150x75", mesh(150, 75)),
+            ("trace 30k x 120pt", trace(30_000, 120.0)),
+            ("trace 10k x 120pt", trace(10_000, 120.0)),
+            ("trace 30k x 20pt", trace(30_000, 20.0)),
+            ("scattered 20x64", scattered(20, 64)),
+            ("scattered 100x64", scattered(100, 64)),
+        ];
+        let doc = Doc::open(pdf_with(
+            &pages.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
+            true,
+        ))
+        .unwrap();
+        for (i, (name, _)) in pages.iter().enumerate() {
+            let stored = doc.stored(i);
+            let tiles = doc.weigh_unstored(i, 1600);
+            let t0 = std::time::Instant::now();
+            let (r, p) = peak(|| doc.draw(i, 1600).map(|r| r.2.len()));
+            println!(
+                "{name}: stored {:.2} MiB, tiles {:.2} M, peak {} ({}), {} ms",
+                stored as f64 / 1048576.0,
+                tiles / 1e6,
+                mib(p),
+                r.is_ok(),
+                t0.elapsed().as_millis()
+            );
+        }
+        for f in ["drawn", "seq-drawn", "seq3-drawn"] {
+            let Ok(dir) = std::env::var("PDFS") else {
+                break;
+            };
+            let doc = Doc::open(std::fs::read(format!("{dir}/{f}.pdf")).unwrap()).unwrap();
+            let i = 31;
+            let stored = doc.stored(i);
+            let (_, tiles) = doc.weigh(i, 1600);
+            let (r, p) = if stored > STORED_DRAW_MAX {
+                (false, 0)
+            } else {
+                let (r, p) = peak(|| doc.draw(i, 1600).map(|r| r.2.len()));
+                (r.is_ok(), p)
+            };
+            println!(
+                "{f} page 32: stored {:.2} MiB, tiles {:.2} M, peak {} ({r})",
+                stored as f64 / 1048576.0,
+                tiles / 1e6,
+                mib(p)
+            );
+        }
     }
 
     /// A page of long lines across one another is refused before it is

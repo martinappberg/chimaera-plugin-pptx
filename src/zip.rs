@@ -116,7 +116,12 @@ impl Source for Ranged<'_> {
 }
 
 /// An XML part larger than this is not an XML part an agent wrote.
-pub const PART_MAX: u64 = 32 << 20;
+/// (A part is read whole and inflated, stored and inflated at once: 12 MiB
+/// of each, the most XML an edit loads in all, in a component of 64.)
+pub const PART_MAX: u64 = 12 << 20;
+/// A package's directory, at most: 20,000 entries of usual names take
+/// about 2 MiB.
+pub const DIRECTORY_MAX: u64 = 4 << 20;
 const ENTRIES_MAX: usize = 20_000;
 
 fn u16le(b: &[u8], at: usize) -> u16 {
@@ -152,7 +157,14 @@ impl Zip {
         if count == 0xffff || cd_off == 0xffff_ffff {
             return Err("a zip64 package (over 4 GiB or 65,535 parts) is not supported".into());
         }
-        if count > ENTRIES_MAX || cd_off + cd_size > len {
+        // A directory is read whole: never more than its entries can need
+        // (a record and three names of at most 65,535 bytes each) or than
+        // `DIRECTORY_MAX`, whatever the end record says.
+        if count > ENTRIES_MAX
+            || cd_off + cd_size > len
+            || cd_size > count as u64 * (46 + 3 * 65_535)
+            || cd_size > DIRECTORY_MAX
+        {
             return Err("the package's directory is damaged".into());
         }
         let cd = src.read(cd_off, cd_size as usize)?;
@@ -494,5 +506,42 @@ mod tests {
         assert_eq!(z.read(&p, "PPT/a.xml").unwrap(), b"a");
         assert_eq!(z.entry("ppt/A.xml").unwrap().name, "ppt/A.xml");
         assert!(z.entry("ppt/b.xml").is_none());
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    /// An end record that claims a directory as large as the file is
+    /// refused before the directory is read.
+    #[test]
+    fn a_directory_larger_than_its_entries_need_is_refused_unread() {
+        let mut w = Writer::new();
+        w.stored("a.xml", b"<a/>").unwrap();
+        let mut z = w.finish();
+        let len = z.len();
+        // Pad the file and point the directory at all of it.
+        let mut big = vec![0u8; 6 << 20];
+        big.extend_from_slice(&z[..len - 22]);
+        let mut tail = z.split_off(len - 22);
+        let total = (big.len() + 22) as u32;
+        tail[12..16].copy_from_slice(&(total - 22).to_le_bytes());
+        tail[16..20].copy_from_slice(&0u32.to_le_bytes());
+        big.extend_from_slice(&tail);
+        let reads = std::cell::Cell::new(0usize);
+        struct Counted<'a>(&'a [u8], &'a std::cell::Cell<usize>);
+        impl Source for Counted<'_> {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+                self.1.set(self.1.get().max(len));
+                Source::read(self.0, offset, len)
+            }
+        }
+        let e = Zip::open(&Counted(&big, &reads)).err().unwrap();
+        assert_eq!(e, "the package's directory is damaged");
+        assert!(reads.get() <= 65_557, "{}", reads.get());
     }
 }

@@ -33,6 +33,15 @@ impl<'a> FileParts<'a> {
         }
     }
 
+    /// The parts as the directory lists them: name, size, CRC-32.
+    pub fn listing(&self) -> Vec<(String, u64, u32)> {
+        self.zip
+            .entries
+            .iter()
+            .map(|e| (e.name.clone(), e.size, e.crc))
+            .collect()
+    }
+
     /// A part read so far did not match its directory entry.
     pub fn broke(&self) -> bool {
         self.broke.get()
@@ -149,6 +158,9 @@ pub struct Passed {
     pub measured: Vec<Finding>,
     pub lines: BTreeMap<usize, (u32, Vec<String>)>,
     pub blocks: Option<Blocks>,
+    /// The parts the pass read the deck by (`FileParts::listing`), set by
+    /// the caller.
+    pub dir: Vec<(String, u64, u32)>,
     /// Some slide has clicks.
     pub clicks: bool,
 }
@@ -290,18 +302,55 @@ fn ago(h: &dyn Host, ms: u64) -> String {
     }
 }
 
+/// What a look said: the change block that leads an answer, the note for a
+/// deck too large to edit (after the answer's first line), and whether the
+/// file was saved again between the pass and its sha256 (the pass is then
+/// taken again: nothing was recorded of it).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Look {
+    pub block: String,
+    pub note: String,
+    pub moved: bool,
+}
+
 /// This session's look at the deck under `stamp` with what the pass took:
-/// the change block, if any (`snapshot::look`).
-pub fn look(h: &dyn Host, path: &str, taken: Option<Taken>, stamp: Option<&str>) -> String {
+/// the change block, if any (`snapshot::look`). `dir`: the parts the pass
+/// read the deck by (name, size, CRC-32); the sha256 is kept only for a
+/// package the host lists with exactly those parts.
+pub fn look(
+    h: &dyn Host,
+    path: &str,
+    taken: Option<Taken>,
+    stamp: Option<&str>,
+    dir: &[(String, u64, u32)],
+) -> Look {
     let Some(stamp) = stamp else {
-        return String::new();
+        return Look::default();
     };
     // The file's sha256, kept only while the file is still the one read
-    // under `stamp`: deck_edit writes against it. A deck the host won't
-    // read as a package (macro-enabled, Strict, encrypted) has none.
+    // under `stamp` and the one the pass read: deck_edit writes against it.
+    // A deck the host won't read as a package (macro-enabled, Strict,
+    // encrypted) has none.
+    let moved = Cell::new(false);
     let sha = || {
         let v = h.package_read(path, &[], 0, 0).ok()?;
-        (stamp_of(h, path).as_deref() == Some(stamp)).then_some(v.sha256)
+        if stamp_of(h, path).as_deref() != Some(stamp) {
+            return None;
+        }
+        let mut listed: Vec<(&str, u64, u32)> = v
+            .parts
+            .iter()
+            .map(|p| (p.name.as_str(), p.size, p.crc32))
+            .collect();
+        let mut read: Vec<(&str, u64, u32)> =
+            dir.iter().map(|(n, s, c)| (n.as_str(), *s, *c)).collect();
+        listed.sort_unstable();
+        read.sort_unstable();
+        if listed != read {
+            moved.set(true);
+            return None;
+        }
+        Some(v.sha256)
     };
     let mut taken = taken;
     let mut take = || match taken.take() {
@@ -313,9 +362,10 @@ pub fn look(h: &dyn Host, path: &str, taken: Option<Taken>, stamp: Option<&str>)
         // The look moved after the pass chose not to snapshot: once more.
         None => snapshot_only(h, path, stamp),
     };
-    snapshot::look_taken(
+    let session = h.session();
+    let text = snapshot::look_taken(
         &mut crate::edit_tool::Looks(h),
-        h.session().as_deref(),
+        session.as_deref(),
         path,
         &crate::plugin::key(path),
         &mut take,
@@ -323,7 +373,37 @@ pub fn look(h: &dyn Host, path: &str, taken: Option<Taken>, stamp: Option<&str>)
         h.now_ms(),
         &|ms| ago(h, ms),
         &sha,
-    )
+    );
+    if moved.get() {
+        snapshot::forget_look(&mut crate::edit_tool::Looks(h), session.as_deref(), path);
+        return Look {
+            moved: true,
+            ..Look::default()
+        };
+    }
+    if text.starts_with(snapshot::TOO_LARGE_LEAD) {
+        Look {
+            note: text,
+            ..Look::default()
+        }
+    } else {
+        Look {
+            block: text,
+            ..Look::default()
+        }
+    }
+}
+
+/// `text` with `note` after its first line (a note never leads an answer:
+/// its first line is what an agent and the logs see first).
+pub fn after_first_line(text: &str, note: &str) -> String {
+    if note.is_empty() {
+        return text.to_string();
+    }
+    match text.find('\n') {
+        Some(i) => format!("{}{note}{}", &text[..=i], &text[i + 1..]),
+        None => format!("{text}\n{note}"),
+    }
 }
 
 fn snapshot_only(h: &dyn Host, path: &str, stamp: &str) -> Taken {
@@ -382,33 +462,39 @@ pub fn deck_read(
     let from = args["overview_from"].as_u64().map(|v| v as usize);
     let open = args["group"].as_u64().and_then(|v| u32::try_from(v).ok());
     let slides = args["slides"].as_str();
-    let (got, stamp) = by_range(h, path, &mut |parts, stamp| {
-        let ids = ids(parts).map_err(|e| format!("{path}: {e}"))?;
-        let plan = Plan::new(&ids, slides, from);
-        let want = Want {
-            snapshot: needs_look(h, path, stamp),
-            answer: plan.as_ref().ok().map(|p| (p.clone(), open)),
-            ..Want::default()
+    // A file saved again between the pass and its sha256 is read again.
+    for attempt in 0..LOOK_TRIES {
+        let (got, stamp) = by_range(h, path, &mut |parts, stamp| {
+            let ids = ids(parts).map_err(|e| format!("{path}: {e}"))?;
+            let plan = Plan::new(&ids, slides, from);
+            let want = Want {
+                snapshot: needs_look(h, path, stamp),
+                answer: plan.as_ref().ok().map(|p| (p.clone(), open)),
+                ..Want::default()
+            };
+            let mut passed = pass(parts, &want, ids.len()).map_err(|e| format!("{path}: {e}"))?;
+            passed.dir = parts.listing();
+            Ok((passed, plan.err()))
+        })?;
+        let (mut passed, plan_err) = got;
+        let lk = look(h, path, passed.taken.take(), stamp.as_deref(), &passed.dir);
+        if lk.moved && attempt + 1 < LOOK_TRIES {
+            continue;
+        }
+        let block = format!("{}{}", lk.block, built_by_a_script(h, path));
+        if let Some(e) = plan_err {
+            return Err(e);
+        }
+        let budget = crate::read::ANSWER_MAX.saturating_sub(block.len() + lk.note.len());
+        let text = match passed.blocks.take() {
+            Some(b) => b.answer(path, &passed.deck, budget),
+            None => String::new(),
         };
-        let passed = pass(parts, &want, ids.len()).map_err(|e| format!("{path}: {e}"))?;
-        Ok((passed, plan.err()))
-    })?;
-    let (mut passed, plan_err) = got;
-    let block = format!(
-        "{}{}",
-        look(h, path, passed.taken.take(), stamp.as_deref()),
-        built_by_a_script(h, path)
-    );
-    if let Some(e) = plan_err {
-        return Err(e);
+        let text = after_first_line(&format!("{block}{text}"), &lk.note);
+        return Ok(crate::read::bound(&text, crate::read::ANSWER_MAX));
     }
-    let budget = crate::read::ANSWER_MAX.saturating_sub(block.len());
-    let text = match passed.blocks.take() {
-        Some(b) => b.answer(path, &passed.deck, budget),
-        None => String::new(),
-    };
-    Ok(crate::read::bound(
-        &format!("{block}{text}"),
-        crate::read::ANSWER_MAX,
-    ))
+    Err(changed(path))
 }
+
+/// Passes a read takes to pair its snapshot with the file's sha256.
+pub const LOOK_TRIES: usize = 2;

@@ -226,8 +226,32 @@ fn job_of(cx: &Context, job: &str) -> Option<(String, String)> {
 
 /// This agent session's look at the deck under `stamp`, with what the
 /// deck's pass took (`pass::look`): the change block, if any.
-fn look(cx: &Context, path: &str, taken: Option<Taken>, stamp: Option<&str>) -> String {
-    pass::look(&edit_host(cx), path, taken, stamp)
+fn look(
+    cx: &Context,
+    path: &str,
+    taken: Option<Taken>,
+    stamp: Option<&str>,
+    dir: &[(String, u64, u32)],
+) -> pass::Look {
+    pass::look(&edit_host(cx), path, taken, stamp, dir)
+}
+
+/// The deck checked (`check`) and this session's look at it, the pass
+/// taken again when the file was saved between it and its sha256.
+fn checked_look(
+    cx: &Context,
+    path: &str,
+    lines: std::collections::BTreeSet<usize>,
+) -> Result<(Checked, pass::Look), String> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let mut c = check(cx, path, true, lines.clone())?;
+        let lk = look(cx, path, c.2.taken.take(), c.3.as_deref(), &c.2.dir);
+        if !lk.moved || tries >= pass::LOOK_TRIES {
+            return Ok((c, lk));
+        }
+    }
 }
 
 fn edit_host(cx: &Context) -> edit_tool::CxHost<'_> {
@@ -439,6 +463,9 @@ fn waited_in(waits: &Value, session: Option<&str>, job: &str, now: u64) -> Waite
         .filter(|c| live(c, now))
         .collect();
     match calls.as_slice() {
+        // 0.3.0 kept one call per job, `{"seq", "v": args}`, with no stamp:
+        // a call that waited on its job (a copy of a large deck) resumes.
+        [] if waits[job]["v"].is_object() => Waited::One(waits[job]["v"].clone(), None),
         [] => Waited::None,
         [one] => Waited::One(one["a"].clone(), one["s"].as_str().map(str::to_string)),
         many => Waited::Several(many.iter().map(|c| c["a"].clone()).collect()),
@@ -559,20 +586,32 @@ fn check_answer(
     path: &str,
     all: &[Finding],
     measured: bool,
-    passed: &mut pass::Passed,
+    passed: &pass::Passed,
     stamp: Option<&str>,
+    lk: &pass::Look,
 ) -> ToolResult {
     let viewed =
         viewed_key(cx, path).and_then(|k| get(cx, "viewed")[k]["v"].as_str().map(str::to_string));
     let stale = stale_line(path, viewed.as_deref(), stamp, passed.clicks);
+    let t = format!(
+        "{}{path}: {}{stale}",
+        lk.block,
+        findings_text(path, all, measured)
+    );
     ToolResult::text(read::bound_end(
-        &format!(
-            "{}{path}: {}{stale}",
-            look(cx, path, passed.taken.take(), stamp),
-            findings_text(path, all, measured)
-        ),
+        &pass::after_first_line(&t, &lk.note),
         read::ANSWER_MAX,
     ))
+}
+
+/// `check_deck`'s answer.
+fn check_deck(cx: &Context, path: &str) -> ToolResult {
+    match checked_look(cx, path, Default::default()) {
+        Ok(((all, measured, passed, stamp), lk)) => {
+            check_answer(cx, path, &all, measured, &passed, stamp.as_deref(), &lk)
+        }
+        Err(e) => ToolResult::error(e),
+    }
 }
 
 // ---- rendering ----
@@ -588,6 +627,7 @@ enum Start {
 }
 
 fn start_render(cx: &Context, path: &str, by: &str, force: bool) -> Result<Start, String> {
+    drop_old_copy(cx, path);
     let stamp = stamp(cx, path)?;
     let mut r = render_of(cx, path);
     if let Some(job) = r["job"].as_str().map(str::to_string) {
@@ -948,6 +988,7 @@ fn check(
     snapshot: bool,
     lines: std::collections::BTreeSet<usize>,
 ) -> Result<Checked, String> {
+    drop_old_copy(cx, path);
     let measured = measured(cx, path);
     let was_measured = measured.is_some();
     let h = edit_host(cx);
@@ -960,7 +1001,9 @@ fn check(
             lines: lines.clone(),
             ..pass::Want::default()
         };
-        pass::pass(parts, &want, ids.len()).map_err(|e| format!("{path}: {e}"))
+        let mut passed = pass::pass(parts, &want, ids.len()).map_err(|e| format!("{path}: {e}"))?;
+        passed.dir = parts.listing();
+        Ok(passed)
     })?;
     let all = checks::sorted(passed.findings());
     let items: Vec<Value> = all
@@ -1140,15 +1183,17 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
         ));
     }
     let mut block = String::new();
+    let mut note = String::new();
     let mut show = String::new();
     if r["state"] == "done" {
         if let Some(file) = r["stamp"].as_str().and_then(file_of) {
             note_viewed(cx, path, file);
         }
         let shown = shown_slides(args, pages);
-        match check(cx, path, true, shown.iter().copied().collect()) {
-            Ok((all, measured, mut passed, stamp)) => {
-                block = look(cx, path, passed.taken.take(), stamp.as_deref());
+        match checked_look(cx, path, shown.iter().copied().collect()) {
+            Ok(((all, measured, passed, _), lk)) => {
+                block = lk.block;
+                note = lk.note;
                 t.push('\n');
                 t.push_str(&findings_text(path, &all, measured));
                 t.push_str(&timelines_text(&passed.lines, &shown));
@@ -1164,7 +1209,7 @@ fn answer(cx: &Context, path: &str, args: &Value) -> ToolResult {
         stem(path)
     ));
     let mut t = read::bound(
-        &format!("{block}{t}"),
+        &pass::after_first_line(&format!("{block}{t}"), &note),
         read::ANSWER_MAX.saturating_sub(show.len()),
     );
     t.push_str(&show);
@@ -1295,8 +1340,27 @@ fn deck_icons(cx: &Context, args: &Value) -> ToolResult {
     ))
 }
 
+/// 0.3.0 copied a deck over 8 MiB into the output folder to read it; that
+/// copy is removed when the deck is next read, checked or rendered.
+fn drop_old_copy(cx: &Context, path: &str) {
+    let r = render_of(cx, path);
+    if ["copy_stamp", "copy_job", "copy_for"]
+        .iter()
+        .all(|k| r.get(*k).is_none())
+    {
+        return;
+    }
+    let _ = platform::output_remove(cx, &format!("decks/{}/deck.pptx", key(path)));
+    set_render(cx, path, |o| {
+        for k in ["copy_stamp", "copy_job", "copy_for"] {
+            o.remove(k);
+        }
+    });
+}
+
 /// `deck_read`: the deck from its XML, ids and timelines, fast.
 fn deck_read(cx: &Context, path: &str, args: &Value) -> ToolResult {
+    drop_old_copy(cx, path);
     match pass::deck_read(&edit_host(cx), path, args) {
         Ok(text) => ToolResult::text(text),
         Err(e) => ToolResult::error(e),
@@ -1325,8 +1389,16 @@ struct Pkg<'a> {
 }
 
 impl Pkg<'_> {
-    fn look(&self, cx: &Context, path: &str) -> String {
-        look(cx, path, self.taken.clone(), Some(&self.stamp))
+    /// The look (no pass is taken again here: a file saved meanwhile
+    /// records no look, and the next read takes one).
+    fn look(&self, cx: &Context, path: &str) -> pass::Look {
+        look(
+            cx,
+            path,
+            self.taken.clone(),
+            Some(&self.stamp),
+            &self.parts.listing(),
+        )
     }
 }
 
@@ -2069,7 +2141,7 @@ fn render_builds(
         let r = render_of(cx, path);
         let busy = r["fjob"].as_str().map(str::to_string);
         if let (Some(job), false) = (&busy, resumed) {
-            let block = pkg.look(cx, path);
+            let block = pkg.look(cx, path).block;
             remember_wait(cx, job, &builds::carry(args, &block));
             return ToolResult::wait(
                 job.clone(),
@@ -2077,7 +2149,7 @@ fn render_builds(
             );
         }
         if busy.is_some() || r["fpack"] == true {
-            let block = pkg.look(cx, path);
+            let block = pkg.look(cx, path).block;
             let total = chosen
                 .iter()
                 .map(|c| c.hashes.iter().filter(|h| !h.is_empty()).count())
@@ -2089,7 +2161,7 @@ fn render_builds(
         }
         if resumed {
             if let Some(err) = r["ferror"].as_str() {
-                let block = pkg.look(cx, path);
+                let block = pkg.look(cx, path).block;
                 return ToolResult::error(format!(
                     "{carried}{block}LibreOffice couldn't draw the builds of {path}: {err}"
                 ));
@@ -2097,7 +2169,7 @@ fn render_builds(
         }
         return match start_frames(cx, path, &pkg, &missing) {
             Ok(Ok(job)) => {
-                let block = pkg.look(cx, path);
+                let block = pkg.look(cx, path).block;
                 remember_wait(cx, &job, &builds::carry(args, &block));
                 ToolResult::wait(
                     job,
@@ -2108,15 +2180,22 @@ fn render_builds(
                 )
             }
             Ok(Err(why)) => {
-                let block = pkg.look(cx, path);
-                let mut t = format!("{carried}{block}{head}{path}: {why} Their timelines:\n");
+                let lk = pkg.look(cx, path);
+                let mut t = format!(
+                    "{carried}{}{head}{path}: {why} Their timelines:\n",
+                    lk.block
+                );
                 timelines(&mut t);
-                ToolResult::text(read::bound(&t, read::ANSWER_MAX))
+                ToolResult::text(read::bound(
+                    &pass::after_first_line(&t, &lk.note),
+                    read::ANSWER_MAX,
+                ))
             }
             Err(e) => ToolResult::error(format!("{carried}{e}")),
         };
     }
-    let block = pkg.look(cx, path);
+    let lk = pkg.look(cx, path);
+    let block = &lk.block;
     let drawn = |h: &str| c.drawn.contains(h);
     note_seen(cx, path, &pkg.stamp, &chosen, &drawn);
     note_viewed(cx, path, &pkg.stamp);
@@ -2125,7 +2204,7 @@ fn render_builds(
         body.insert_str(0, &format!("({l}.)\n"));
     }
     let mut t = read::bound(
-        &format!("{carried}{block}{head}{body}"),
+        &pass::after_first_line(&format!("{carried}{block}{head}{body}"), &lk.note),
         read::ANSWER_MAX.saturating_sub(show.len()),
     );
     t.push_str(&show);
@@ -2476,12 +2555,7 @@ impl Plugin for Pptx {
                     Ok(p) => p,
                     Err(e) => return ToolResult::error(e),
                 };
-                match check(&cx, &path, true, Default::default()) {
-                    Ok((all, measured, mut passed, stamp)) => {
-                        check_answer(&cx, &path, &all, measured, &mut passed, stamp.as_deref())
-                    }
-                    Err(e) => ToolResult::error(e),
-                }
+                check_deck(&cx, &path)
             }
             "deck_read" => match deck_path(&args) {
                 Ok(path) => deck_read(&cx, &path, &args),
@@ -2580,15 +2654,8 @@ impl Plugin for Pptx {
             ("render_slides", "copy") if builds::arg_text(&args["builds"]).is_some() => {
                 render_builds(&cx, &path, &args, true, started)
             }
-            ("deck_read", _) => {
-                deck_read(&cx, &path, &args)
-            }
-            ("check_deck", _) => match check(&cx, &path, true, Default::default()) {
-                Ok((all, measured, mut passed, stamp)) => {
-                    check_answer(&cx, &path, &all, measured, &mut passed, stamp.as_deref())
-                }
-                Err(e) => ToolResult::error(e),
-            },
+            ("deck_read", _) => deck_read(&cx, &path, &args),
+            ("check_deck", _) => check_deck(&cx, &path),
             _ => {
                 let finished = advance(&cx, &path, RESUME_BUDGET_MS);
                 let r = render_of(&cx, &path);
@@ -3150,6 +3217,19 @@ mod tests {
     /// entry per job, so every waiting call was answered with the last
     /// waiter's arguments: an agent asked for its slides and was shown
     /// another agent's.)
+    /// A call that waited on a job under 0.3.0 (its entry keyed by the job
+    /// alone) is resumed with its arguments after an update.
+    #[test]
+    fn a_call_kept_by_0_3_0_is_resumed_with_its_arguments() {
+        let args = json!({"path": "big.pptx", "slides": "3"});
+        let w = json!({"j-9": {"seq": 4, "v": args}});
+        assert_eq!(
+            waited_in(&w, Some("A"), "j-9", 5000),
+            Waited::One(args, None)
+        );
+        assert_eq!(waited_in(&w, Some("A"), "j-8", 5000), Waited::None);
+    }
+
     #[test]
     fn a_waiting_call_is_resumed_with_its_own_arguments() {
         let one = |w: &Obj, who: Option<&str>, job: &str, now: u64| {
