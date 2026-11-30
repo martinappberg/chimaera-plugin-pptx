@@ -14,7 +14,19 @@ use crate::read::{excerpt, inches};
 use crate::timing;
 
 pub const SLIDES_MAX: usize = 400;
-pub const BYTES_MAX: usize = 2 << 20;
+/// A look's record as stored, at most. The plugin's own bound (the host
+/// would take 8 MiB a read): a call that compares the deck with the look
+/// holds the record read back, the deck as it is and the deck after the
+/// edit, each a deck's worth of shapes. Measured natively with a counting
+/// allocator (`large_tests::measure_peaks`), an edit after someone else
+/// wrote, the call that holds the most: 20.6 MiB at 2 MiB of record (9,170
+/// text boxes), 32.6 MiB at 2.9 MiB (13,353 text boxes, one slide of 1 MiB),
+/// 18.4 MiB for 10,858 shapes of a drawing's mix (freeforms, connectors,
+/// groups: 2.3 MiB). So 3 MiB is as far as the whole-deck record goes in
+/// 64 MiB; past it the record must be kept a slide at a time. A shape takes
+/// 170 to 240 bytes in the smallest form (most of it hashes of empty
+/// values): 3 MiB is some 13,000 to 14,000 shapes.
+pub const BYTES_MAX: usize = 3 << 20;
 pub const LINES_MAX: usize = 40;
 /// Each line of the change block is cut at this many characters.
 pub const LINE_CHARS: usize = 300;
@@ -1226,23 +1238,81 @@ fn thousands(n: usize) -> String {
     out
 }
 
-/// "it has 22,808 shapes, a little more than deck_edit can keep track of":
-/// how far over a deck is, so an agent can plan a split, from what its
-/// snapshot would take against `BYTES_MAX`. No number of shapes that would
-/// fit: that depends on the deck's kind of shape.
+/// "it has 22,808 shapes, about 1.6 times as many as deck_edit can keep
+/// track of": how far over a deck is, so an agent can plan a split, from
+/// what its record would take against `BYTES_MAX`. No number of shapes
+/// that would fit: that depends on the deck's kinds of shape.
 pub fn too_large_words(shapes: usize, bytes: usize) -> String {
     let over = bytes as f64 / BYTES_MAX as f64;
-    let much = if over < 1.5 {
+    let much = if over < 1.15 {
         "a little more than".to_string()
-    } else if over < 2.5 {
-        "about twice as many as".to_string()
     } else {
-        format!("about {} times as many as", over.round() as usize)
+        format!("about {over:.1} times as many as")
     };
     format!(
         "it has {} shapes, {much} deck_edit can keep track of",
         thousands(shapes)
     )
+}
+
+/// By hand (`large_tests::measure_peaks`): a deck's record by stored form
+/// and by kind of shape.
+#[cfg(test)]
+pub fn measured(deck: &[u8]) -> Vec<String> {
+    use crate::largedeck::DiskHost;
+    let h = DiskHost::new();
+    h.put("d.pptx", deck.to_vec());
+    let (slides, _) = crate::pass::by_range(&h, "d.pptx", &mut |parts, _| {
+        let mut slides = Vec::new();
+        crate::pptx::read_each(parts, &mut |_, s| {
+            slides.push(SlideSnap::of(&s));
+            Ok(())
+        })?;
+        Ok(slides)
+    })
+    .unwrap();
+    let snap = Snapshot {
+        stamp: "123456:1764460000000:v12".into(),
+        texts: true,
+        notes_full: true,
+        slides,
+    };
+    let shapes: usize = snap.slides.iter().map(|s| s.shapes.len()).sum();
+    let mut out = vec![format!("{} slides, {shapes} shapes", snap.slides.len())];
+    for (name, t, p) in [
+        ("with text excerpts", true, true),
+        ("without them", false, true),
+        ("the smallest form", false, false),
+    ] {
+        let n = snap.write(t, p, usize::MAX).unwrap().len();
+        out.push(format!(
+            "record {name}: {:.2} MiB, {:.0} bytes a shape ({:.0} % of what is kept)",
+            n as f64 / 1048576.0,
+            n as f64 / shapes.max(1) as f64,
+            n as f64 * 100.0 / BYTES_MAX as f64
+        ));
+    }
+    let mut kinds: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+    for sh in snap.slides.iter().flat_map(|s| s.shapes.iter()) {
+        let with = SlideSnap {
+            shapes: vec![sh.clone()],
+            ..snap.slides[0].clone()
+        };
+        let without = SlideSnap {
+            shapes: Vec::new(),
+            ..snap.slides[0].clone()
+        };
+        let e = kinds.entry(sh.kind.clone()).or_default();
+        e.0 += 1;
+        e.1 += Snapshot::slide_bytes(&with) - Snapshot::slide_bytes(&without);
+    }
+    for (k, (n, b)) in kinds {
+        out.push(format!(
+            "{k}: {n}, {:.0} bytes each in the smallest form",
+            b as f64 / n as f64
+        ));
+    }
+    out
 }
 
 /// A deck whose snapshot is over `BYTES_MAX`, as a look answers it: read

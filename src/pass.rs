@@ -219,12 +219,14 @@ pub fn pass(parts: &dyn Parts, want: &Want, read: usize) -> Result<Passed, Strin
         out.hidden.push(s.hidden);
         out.clicks |= s.timeline.clicks() > 0;
         shapes += s.shapes.len();
-        if let Some(v) = snaps.as_mut() {
+        if want.snapshot {
+            // Counted to the end also once it is too large to keep: the
+            // answer says how far over the deck is.
             let ss = SlideSnap::of(&s);
             snap_bytes += Snapshot::slide_bytes(&ss);
             if snap_bytes > snapshot::BYTES_MAX {
                 snaps = None;
-            } else {
+            } else if let Some(v) = snaps.as_mut() {
                 v.push(ss);
             }
         }

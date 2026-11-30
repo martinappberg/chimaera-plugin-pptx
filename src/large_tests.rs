@@ -231,7 +231,7 @@ fn a_deck_of_many_shapes_is_read_and_checked_and_edits_are_refused_in_words() {
         "{t}"
     );
     assert!(
-        lines.next().unwrap().starts_with("(deck_edit can't change this deck: it has 22,808 shapes, a little more than deck_edit can keep track of. Reading, checking and rendering work."),
+        lines.next().unwrap().starts_with("(deck_edit can't change this deck: it has 22,808 shapes, about 1.6 times as many as deck_edit can keep track of. Reading, checking and rendering work."),
         "{t}"
     );
     assert!(t.contains("Reading, checking and rendering work. To change it: split it into smaller decks, or ask the person to make the change in PowerPoint.)"), "{t}");
@@ -250,7 +250,7 @@ fn a_deck_of_many_shapes_is_read_and_checked_and_edits_are_refused_in_words() {
         )
     });
     assert!(
-        t.starts_with("Nothing was written: deck_edit can't change talk.pptx: it has 22,808 shapes, a little more than deck_edit can keep track of. ")
+        t.starts_with("Nothing was written: deck_edit can't change talk.pptx: it has 22,808 shapes, about 1.6 times as many as deck_edit can keep track of. ")
             && t.ends_with("To change it: split it into smaller decks, or ask the person to make the change in PowerPoint."),
         "{t}"
     );
@@ -285,6 +285,40 @@ fn a_deck_of_as_many_shapes_as_a_look_keeps_is_edited_within_its_ceiling() {
         assert!(t.contains("talk.pptx"), "{what}: {t}");
         assert!(!t.starts_with("Nothing was written"), "{what}: {t}");
     }
+}
+
+/// The text-box kind at the look record's bound (13,300 shapes, 2.9 MiB of
+/// record, one slide of 1 MiB): read, edited, and edited after someone else
+/// wrote, which holds the look read back beside the deck before and after.
+#[test]
+fn a_deck_at_the_records_bound_is_edited_after_someone_else_wrote_within_its_ceiling() {
+    let mut p = largedeck::Profile::real(Kind::Boxes);
+    p.slide_kib = 66;
+    let bytes = host_side(|| largedeck::make(&p, 3));
+    let record = crate::snapshot::measured(&bytes);
+    assert!(record[3].contains("the smallest form: 2."), "{record:?}");
+    let h = host(&bytes);
+    let t = under("deck_read", 25.0, || read(&h, json!({"path": PATH}))).unwrap();
+    assert!(
+        t.starts_with("talk.pptx: 62 slides") && !t.contains("can't change"),
+        "{t}"
+    );
+    let t = under("an edit, the file as last seen", 29.0, || {
+        edit(
+            &h,
+            json!({"path": PATH, "ops": [{"op": "rename", "shape": "260/4", "to": "R"}]}),
+        )
+    });
+    assert!(t.starts_with("talk.pptx: 1 change written"), "{t}");
+    // Someone else writes: the same bytes put back are a new version.
+    h.put(PATH, host_side(|| h.bytes(PATH)));
+    let t = under("an edit after someone else wrote", 36.0, || {
+        edit(
+            &h,
+            json!({"path": PATH, "ops": [{"op": "rename", "shape": "261/4", "to": "R"}]}),
+        )
+    });
+    assert!(t.contains("talk.pptx: 1 change written"), "{t}");
 }
 
 /// A deck over 8 MiB (one host read) is read by range: no job, no copy in
@@ -544,4 +578,57 @@ fn a_look_never_pairs_one_version_with_anothers_sha() {
         "{:?}",
         s5.shapes.iter().map(|s| &s.text).collect::<Vec<_>>()
     );
+}
+
+/// By hand: what the look's record of decks on disk takes, by form and by
+/// kind of shape, and what each call takes on them
+/// (`MEASURE_DECKS=a.pptx,b.pptx cargo test measure_peaks -- --ignored --nocapture`;
+/// `tests/make_mix_deck.py` and `tests/make_large_deck.py` make decks).
+#[test]
+#[ignore]
+fn measure_peaks() {
+    let Ok(list) = std::env::var("MEASURE_DECKS") else {
+        return;
+    };
+    for f in list.split(',') {
+        let bytes = std::fs::read(f).unwrap();
+        println!("{f}");
+        for line in crate::snapshot::measured(&bytes) {
+            println!("  {line}");
+        }
+        let h = host(&bytes);
+        let first = |r: Result<String, String>| {
+            r.map(|t| t.lines().take(2).collect::<Vec<_>>().join(" | "))
+                .unwrap_or_else(|e| e)
+        };
+        let (r, p) = peak(|| read(&h, json!({"path": PATH})));
+        println!("  deck_read, the first look: {} ({:.90})", mib(p), first(r));
+        let (t, p) = peak(|| {
+            edit(
+                &h,
+                json!({"path": PATH, "ops": [{"op": "set_text", "shape": "256/2", "text": "One"}]}),
+            )
+        });
+        println!("  deck_edit, the file as last seen: {} ({:.60})", mib(p), t);
+        // Someone else writes: the same bytes put back are a new version.
+        h.put(PATH, host_side(|| h.bytes(PATH)));
+        let (t, p) = peak(|| {
+            edit(
+                &h,
+                json!({"path": PATH, "ops": [{"op": "set_text", "shape": "257/2", "text": "Two"}]}),
+            )
+        });
+        println!(
+            "  deck_edit after someone else wrote: {} ({:.60})",
+            mib(p),
+            t
+        );
+        h.put(PATH, host_side(|| h.bytes(PATH)));
+        let (r, p) = peak(|| read(&h, json!({"path": PATH, "slides": "3"})));
+        println!(
+            "  deck_read of a slide after someone else wrote: {} ({:.90})",
+            mib(p),
+            first(r)
+        );
+    }
 }
