@@ -1,5 +1,5 @@
 """A synthetic deck with a given mix of shape kinds (counts only, every text made up here):
-python3 make_mix.py OUT.pptx [--scale 1.0] [--slides 70]"""
+python3 tests/make_mix_deck.py OUT.pptx [--theme themes/out/academic.pptx] [--scale 1.0] [--slides 70]. Needs python-pptx, Pillow and Python 3.9."""
 import argparse, io, random, sys
 from pathlib import Path
 from PIL import Image

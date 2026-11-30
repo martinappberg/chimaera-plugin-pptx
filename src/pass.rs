@@ -204,7 +204,7 @@ pub fn ids(parts: &dyn Parts) -> Result<Vec<u32>, String> {
 pub fn pass(parts: &dyn Parts, want: &Want, read: usize) -> Result<Passed, String> {
     let mut out = Passed::default();
     let mut snaps: Option<Vec<SlideSnap>> = want.snapshot.then(Vec::new);
-    let (mut snap_bytes, mut shapes) = (256usize, 0usize);
+    let (mut weight, mut shapes) = (snapshot::Weight::default(), 0usize);
     let mut checker = want.checks.then(Checker::default);
     let mut measuring = want.measured.map(|m| Measuring::new(m, read));
     let mut blocks = want
@@ -223,8 +223,7 @@ pub fn pass(parts: &dyn Parts, want: &Want, read: usize) -> Result<Passed, Strin
             // Counted to the end also once it is too large to keep: the
             // answer says how far over the deck is.
             let ss = SlideSnap::of(&s);
-            snap_bytes += Snapshot::slide_bytes(&ss);
-            if snap_bytes > snapshot::BYTES_MAX {
+            if !weight.add(&ss) {
                 snaps = None;
             } else if let Some(v) = snaps.as_mut() {
                 v.push(ss);
@@ -275,7 +274,7 @@ pub fn pass(parts: &dyn Parts, want: &Want, read: usize) -> Result<Passed, Strin
         })),
         (true, None) => Some(Taken::TooLarge {
             shapes,
-            bytes: snap_bytes,
+            bytes: weight.0,
         }),
     };
     if let Some(c) = checker {
@@ -421,10 +420,13 @@ fn snapshot_only(h: &dyn Host, path: &str, stamp: &str) -> Taken {
                 Taken::Snap(s)
             }
             Some(t) => t,
-            None => Taken::TooLarge {
-                shapes: 0,
-                bytes: 0,
-            },
+            // `want.snapshot` is set: the pass always says what it took.
+            None => Taken::Snap(Snapshot {
+                stamp: stamp.to_string(),
+                texts: true,
+                notes_full: true,
+                slides: Vec::new(),
+            }),
         },
         Err(_) => Taken::Snap(Snapshot {
             stamp: stamp.to_string(),

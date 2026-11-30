@@ -652,6 +652,8 @@ fn view_before(pkg: &Pkg, stamp: &str, path: &str, lead: &str) -> Result<View, S
     outline::view(pkg, stamp, &[]).map_err(|e| {
         if edit::is_changed(&e) {
             e
+        } else if e == snapshot::OVER {
+            format!("{lead}Nothing was written: deck_edit can't change {path} as it is now: {e} (it grew since you read it). To change it: split it into smaller decks, or ask the person to make the change in PowerPoint.")
         } else {
             format!("{lead}Nothing was written: {path} does not read as a deck ({e})")
         }
@@ -1144,6 +1146,12 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                 return Answer::Error(format!(
                     "{block}{}",
                     keeps_changing(h, path, &loaded.sha, &e)
+                ));
+            }
+            Err(e) if e == snapshot::OVER => {
+                told(h);
+                return Answer::Error(format!(
+                    "{block}Nothing was written: with these changes {path} would have more shapes and text than deck_edit can keep track of, and it could not change the deck again. Put what is new in another deck, or split this one first."
                 ));
             }
             Err(e) => {
@@ -1916,6 +1924,8 @@ fn queue_held(h: &dyn Host, w: Held, block: &str, b: &Body) -> Answer {
     if h.output_write(&base_file(&key, n), &base).is_err() {
         return refuse("its changes could not be queued: nothing was written.".into());
     }
+    // The look below is written from the snapshot again: not both at once.
+    drop(base);
     q.next = n;
     q.entries.push(Entry {
         n,
@@ -2022,6 +2032,11 @@ fn replay_one(
             Ok(v) => v,
             Err(e) if edit::is_changed(&e) && attempt == 0 => continue,
             Err(e) if edit::is_changed(&e) => return later_or_damaged(h, path, &loaded.sha, &e),
+            Err(e) if e == snapshot::OVER => {
+                return One::Failed(format!(
+                    "{path} grew while it was open: {e} now, so the queued changes can't be applied"
+                ))
+            }
             Err(e) => return One::Failed(format!("{path} does not read as a deck ({e})")),
         };
         let View {
@@ -2061,6 +2076,11 @@ fn replay_one(
             Ok(d) => d,
             Err(e) if edit::is_changed(&e) && attempt == 0 => continue,
             Err(e) if edit::is_changed(&e) => return later_or_damaged(h, path, &loaded.sha, &e),
+            Err(e) if e == snapshot::OVER => {
+                return One::Failed(format!(
+                    "with these changes {path} would have more shapes and text than deck_edit can keep track of"
+                ))
+            }
             Err(e) => return One::Failed(format!("the result did not read back: {e}")),
         };
         drop(before);
@@ -2141,8 +2161,9 @@ fn no_longer(path: &str) -> String {
 /// write) taken in: slides and shapes that write changed, added or removed
 /// read as it left them, so a later entry does not take them for a
 /// person's change.
-fn carry(base: &Snapshot, before: &Snapshot, after: &Snapshot) -> Snapshot {
-    let mut out = base.clone();
+fn carry(base: Snapshot, before: &Snapshot, after: &Snapshot) -> Snapshot {
+    // Changed in place: a copy would be one more whole snapshot in hand.
+    let mut out = base;
     let find = |s: &Snapshot, id: u32| s.slides.iter().position(|x| x.id == id);
     for b in &before.slides {
         if find(after, b.id).is_none() {
@@ -2294,6 +2315,9 @@ fn replay_until(
             break;
         }
         let end = replay_one(h, path, &key, &mut q, &base, apply, over_hold);
+        // Let go before the later entries' bases are read: what is written
+        // comes back as two more whole snapshots (before and after).
+        drop(base);
         // Any end but a cut-off is orderly: the count starts again.
         if let Some(first) = q.entries.first_mut() {
             first.tries = 0;
@@ -2315,7 +2339,7 @@ fn replay_until(
                             .output_read(&f, 0, snapshot::BYTES_MAX as u32 + 1)
                             .ok()
                             .and_then(|b| Snapshot::from_bytes(&b))
-                            .map(|b| carry(&b, &before, &after))
+                            .map(|b| carry(b, &before, &after))
                             .and_then(|b| b.to_bytes());
                         if let Some(bytes) = patched {
                             let _ = h.output_write(&f, &bytes);

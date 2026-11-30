@@ -14,19 +14,45 @@ use crate::read::{excerpt, inches};
 use crate::timing;
 
 pub const SLIDES_MAX: usize = 400;
-/// A look's record as stored, at most. The plugin's own bound (the host
-/// would take 8 MiB a read): a call that compares the deck with the look
-/// holds the record read back, the deck as it is and the deck after the
-/// edit, each a deck's worth of shapes. Measured natively with a counting
-/// allocator (`large_tests::measure_peaks`), an edit after someone else
-/// wrote, the call that holds the most: 20.6 MiB at 2 MiB of record (9,170
-/// text boxes), 32.6 MiB at 2.9 MiB (13,353 text boxes, one slide of 1 MiB),
-/// 18.4 MiB for 10,858 shapes of a drawing's mix (freeforms, connectors,
-/// groups: 2.3 MiB). So 3 MiB is as far as the whole-deck record goes in
-/// 64 MiB; past it the record must be kept a slide at a time. A shape takes
-/// 170 to 240 bytes in the smallest form (most of it hashes of empty
-/// values): 3 MiB is some 13,000 to 14,000 shapes.
+/// What a deck's snapshot may weigh (`Weight`): its record in the smallest
+/// stored form and the text a snapshot keeps beside it in memory. The
+/// plugin's own bound (the host would take 8 MiB a read), and a bound on
+/// memory: a call that compares the deck with the look holds the record
+/// read back, the deck as it is and the deck after the edit, each a whole
+/// snapshot; a queued edit's replay holds one more. So it is held on every
+/// snapshot a call takes, not only on the look it stores (`outline::view`).
+/// Measured natively with a counting allocator
+/// (`large_tests::measure_peaks`), an edit after someone else wrote: 20.6
+/// MiB at 77 % of the bound (9,170 text boxes), 18.4 MiB at 85 % (10,858
+/// shapes of a drawing's mix: freeforms, connectors, groups), 34 MiB at the
+/// bound (11,767 text boxes, one slide of 1 MiB), and the same for a queued
+/// edit's replay (`large_tests` holds both to 36). 3 MiB is as far as
+/// whole-deck snapshots go in 64 MiB; past it the record must be kept a
+/// slide at a time. A shape weighs 170 to 290 bytes (most of it hashes of
+/// empty values) and its text besides: 3 MiB is some 11,000 to 18,000
+/// shapes, about 12,700 of a drawing's mix.
 pub const BYTES_MAX: usize = 3 << 20;
+
+/// A deck's snapshot weighed a slide at a time against `BYTES_MAX`.
+pub struct Weight(pub usize);
+
+impl Default for Weight {
+    fn default() -> Weight {
+        // The record's head.
+        Weight(256)
+    }
+}
+
+impl Weight {
+    /// One more slide; whether the deck is still within the bound.
+    pub fn add(&mut self, slide: &SlideSnap) -> bool {
+        self.0 = self.0.saturating_add(Snapshot::slide_weight(slide));
+        self.0 <= BYTES_MAX
+    }
+}
+
+/// A deck in hand weighs more than `BYTES_MAX` (`outline::view`).
+pub const OVER: &str = "it has more shapes and text than deck_edit can keep track of";
 pub const LINES_MAX: usize = 40;
 /// Each line of the change block is cut at this many characters.
 pub const LINE_CHARS: usize = 300;
@@ -201,7 +227,7 @@ pub struct SlideSnap {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Snapshot {
     pub stamp: String,
-    /// The shapes' text excerpts were kept (dropped to fit 2 MiB).
+    /// The shapes' text excerpts were kept (dropped to fit `BYTES_MAX`).
     pub texts: bool,
     /// Slides' `notes` hash the whole notes text (false: a snapshot stored
     /// before, hashing the capped text).
@@ -456,7 +482,7 @@ impl Snapshot {
         })
     }
 
-    /// The snapshot as stored: ≤ 2 MiB (text excerpts go first, then the
+    /// The snapshot as stored: within `BYTES_MAX` (text excerpts go first, then the
     /// per-paragraph hashes), or None.
     pub fn to_bytes(&self) -> Option<Vec<u8>> {
         self.to_bytes_within(BYTES_MAX)
@@ -519,6 +545,24 @@ impl Snapshot {
         let mut o = Vec::new();
         let _ = slide.write(&mut o, false, false, usize::MAX);
         o.len() + 1
+    }
+
+    /// What a slide's snapshot weighs against `BYTES_MAX`: its share of the
+    /// smallest stored form, and the text it keeps beside that in memory
+    /// (each shape's excerpt, its paragraphs' hashes and their texts for a
+    /// change report). A deck of long texts weighs what it takes: its
+    /// record alone would be 200 bytes a shape whatever the text.
+    pub fn slide_weight(slide: &SlideSnap) -> usize {
+        let kept: usize = slide
+            .shapes
+            .iter()
+            .map(|sh| {
+                sh.text.len()
+                    + sh.para_hashes.as_ref().map_or(0, |v| v.len() * 8)
+                    + sh.para_texts.0.iter().map(|t| 24 + t.len()).sum::<usize>()
+            })
+            .sum();
+        Self::slide_bytes(slide).saturating_add(kept)
     }
 
     /// The stored form read back, as `from_value` reads it, without the
@@ -1220,7 +1264,17 @@ pub enum Taken {
 /// Whether a look at `path` under `stamp` needs the deck's snapshot: the
 /// session's last look was at another version (or there is none).
 pub fn needs_snapshot(store: &dyn Store, session: Option<&str>, path: &str, stamp: &str) -> bool {
-    store.looks()[look_key(session, path)]["stamp"].as_str() != Some(stamp)
+    let seen = &store.looks()[look_key(session, path)];
+    seen["stamp"].as_str() != Some(stamp) || within_now(seen)
+}
+
+/// A look kept as too large by a build with a smaller bound (or one that
+/// stopped counting at its bound), of a deck that is within the bound now:
+/// no look at all, so the deck is read again and its snapshot kept.
+fn within_now(seen: &Value) -> bool {
+    seen["large"]["bytes"]
+        .as_u64()
+        .is_some_and(|b| b as usize <= BYTES_MAX)
 }
 
 /// How a look's answer begins when it is `too_large_note`.
@@ -1238,27 +1292,28 @@ fn thousands(n: usize) -> String {
     out
 }
 
-/// "it has 22,808 shapes, about 1.6 times as many as deck_edit can keep
-/// track of": how far over a deck is, so an agent can plan a split, from
-/// what its record would take against `BYTES_MAX`. No number of shapes
-/// that would fit: that depends on the deck's kinds of shape.
-pub fn too_large_words(shapes: usize, bytes: usize) -> String {
-    let over = bytes as f64 / BYTES_MAX as f64;
+/// "it has 22,808 shapes: about 1.6 times what deck_edit can keep track
+/// of": how far over a deck is, so an agent can plan a split, from what its
+/// snapshot weighs against `BYTES_MAX`. No number of shapes that would fit:
+/// that depends on the deck's kinds of shape and how much text they hold.
+pub fn too_large_words(shapes: usize, weight: usize) -> String {
+    let over = weight as f64 / BYTES_MAX as f64;
     let much = if over < 1.15 {
         "a little more than".to_string()
+    } else if over < 9.5 {
+        format!("about {over:.1} times what")
     } else {
-        format!("about {over:.1} times as many as")
+        format!("about {over:.0} times what")
     };
     format!(
-        "it has {} shapes, {much} deck_edit can keep track of",
+        "it has {} shapes: {much} deck_edit can keep track of",
         thousands(shapes)
     )
 }
 
-/// By hand (`large_tests::measure_peaks`): a deck's record by stored form
-/// and by kind of shape.
+/// Tests: a deck's slides as a snapshot takes them.
 #[cfg(test)]
-pub fn measured(deck: &[u8]) -> Vec<String> {
+fn slides_of(deck: &[u8]) -> Vec<SlideSnap> {
     use crate::largedeck::DiskHost;
     let h = DiskHost::new();
     h.put("d.pptx", deck.to_vec());
@@ -1271,46 +1326,73 @@ pub fn measured(deck: &[u8]) -> Vec<String> {
         Ok(slides)
     })
     .unwrap();
+    slides
+}
+
+/// Tests: what a deck's snapshot weighs against `BYTES_MAX`.
+#[cfg(test)]
+pub fn weight_of(deck: &[u8]) -> usize {
+    let mut w = Weight::default();
+    for s in &slides_of(deck) {
+        w.add(s);
+    }
+    w.0
+}
+
+/// By hand (`large_tests::measure_peaks`): a deck's snapshot by stored form
+/// and by kind of shape, and what it weighs.
+#[cfg(test)]
+pub fn measured(deck: &[u8]) -> Vec<String> {
     let snap = Snapshot {
         stamp: "123456:1764460000000:v12".into(),
         texts: true,
         notes_full: true,
-        slides,
+        slides: slides_of(deck),
     };
     let shapes: usize = snap.slides.iter().map(|s| s.shapes.len()).sum();
     let mut out = vec![format!("{} slides, {shapes} shapes", snap.slides.len())];
+    let mut w = Weight::default();
+    for s in &snap.slides {
+        w.add(s);
+    }
+    out.push(format!(
+        "weighs {:.2} MiB, {:.0} bytes a shape: {:.0} % of the bound",
+        w.0 as f64 / 1048576.0,
+        w.0 as f64 / shapes.max(1) as f64,
+        w.0 as f64 * 100.0 / BYTES_MAX as f64
+    ));
     for (name, t, p) in [
         ("with text excerpts", true, true),
         ("without them", false, true),
-        ("the smallest form", false, false),
+        ("in the smallest form", false, false),
     ] {
         let n = snap.write(t, p, usize::MAX).unwrap().len();
         out.push(format!(
-            "record {name}: {:.2} MiB, {:.0} bytes a shape ({:.0} % of what is kept)",
+            "stored {name}: {:.2} MiB, {:.0} bytes a shape",
             n as f64 / 1048576.0,
-            n as f64 / shapes.max(1) as f64,
-            n as f64 * 100.0 / BYTES_MAX as f64
+            n as f64 / shapes.max(1) as f64
         ));
     }
+    let Some(first) = snap.slides.first() else {
+        return out;
+    };
+    let empty = SlideSnap {
+        shapes: Vec::new(),
+        ..first.clone()
+    };
+    let base = Snapshot::slide_weight(&empty);
     let mut kinds: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
     for sh in snap.slides.iter().flat_map(|s| s.shapes.iter()) {
-        let with = SlideSnap {
+        let one = SlideSnap {
             shapes: vec![sh.clone()],
-            ..snap.slides[0].clone()
-        };
-        let without = SlideSnap {
-            shapes: Vec::new(),
-            ..snap.slides[0].clone()
+            ..empty.clone()
         };
         let e = kinds.entry(sh.kind.clone()).or_default();
         e.0 += 1;
-        e.1 += Snapshot::slide_bytes(&with) - Snapshot::slide_bytes(&without);
+        e.1 += Snapshot::slide_weight(&one) - base;
     }
     for (k, (n, b)) in kinds {
-        out.push(format!(
-            "{k}: {n}, {:.0} bytes each in the smallest form",
-            b as f64 / n as f64
-        ));
+        out.push(format!("{k}: {n}, {:.0} bytes each", b as f64 / n as f64));
     }
     out
 }
@@ -1339,7 +1421,11 @@ pub fn forget_look(store: &mut dyn Store, session: Option<&str>, path: &str) {
 /// The look's entry for a deck too large to snapshot (`Taken::TooLarge`):
 /// (shapes, bytes), when that is the session's last look.
 pub fn too_large(store: &dyn Store, session: Option<&str>, path: &str) -> Option<(usize, usize)> {
-    let v = &store.looks()[look_key(session, path)]["large"];
+    let seen = &store.looks()[look_key(session, path)];
+    if within_now(seen) {
+        return None;
+    }
+    let v = &seen["large"];
     Some((
         v["shapes"].as_u64()? as usize,
         v["bytes"].as_u64()? as usize,
@@ -1363,7 +1449,7 @@ pub fn look_taken(
     let lk = look_key(session, path);
     let mut looks = store.looks().as_object().cloned().unwrap_or_default();
     let seen = looks.get(&lk).cloned().unwrap_or(Value::Null);
-    if seen["stamp"].as_str() == Some(stamp) {
+    if seen["stamp"].as_str() == Some(stamp) && !within_now(&seen) {
         let missing = seen["sha"].as_str().is_none();
         if let Some(o) = looks.get_mut(&lk).and_then(Value::as_object_mut) {
             o.insert("at".into(), json!(now));
@@ -1884,6 +1970,106 @@ mod tests {
             self.looks = v.clone();
             true
         }
+    }
+
+    /// A look kept as too large by a build with a smaller bound is no look
+    /// once the deck is within the bound: the deck is read again, its
+    /// snapshot kept, and deck_edit is not refused for a deck it can change.
+    #[test]
+    fn a_too_large_look_of_a_deck_within_the_bound_now_is_taken_again() {
+        let mut m = Mem::default();
+        let ago = |_| "now".to_string();
+        let lk = look_key(Some("A"), "d.pptx");
+        // As the build with 2 MiB left it: counted to just over its bound.
+        m.looks = json!({lk.clone(): {"stamp": "s0", "at": 1, "dir": "snapshots/d-1/x",
+            "large": {"shapes": 10_858, "bytes": (2 << 20) + 300}}});
+        assert_eq!(too_large(&m, Some("A"), "d.pptx"), None);
+        assert!(needs_snapshot(&m, Some("A"), "d.pptx", "s0"));
+        let mut asked = 0;
+        let t = look_taken(
+            &mut m,
+            Some("A"),
+            "d.pptx",
+            "d-1",
+            &mut || {
+                asked += 1;
+                Taken::Snap(Snapshot::of(&edited(0), "s0"))
+            },
+            "s0",
+            2,
+            &ago,
+            &|| None,
+        );
+        assert_eq!((asked, t.as_str()), (1, ""));
+        assert!(m.looks[&lk]["large"].is_null() && m.looks[&lk]["file"].is_string());
+        // One that is over the bound as it is now stays what it is.
+        m.looks = json!({lk.clone(): {"stamp": "s0", "at": 1, "dir": "snapshots/d-1/x",
+            "large": {"shapes": 22_808, "bytes": BYTES_MAX * 2}}});
+        assert_eq!(
+            too_large(&m, Some("A"), "d.pptx"),
+            Some((22_808, BYTES_MAX * 2))
+        );
+        assert!(!needs_snapshot(&m, Some("A"), "d.pptx", "s0"));
+    }
+
+    /// The bound is on what a snapshot takes in a call, so the text it
+    /// keeps beside its record counts: a deck of long paragraphs is not
+    /// 200 bytes a shape.
+    #[test]
+    fn a_slide_weighs_its_record_and_the_text_kept_beside_it() {
+        let mut slide = SlideSnap::of(&edited(0).slides[0]);
+        let record = Snapshot::slide_bytes(&slide);
+        let plain = Snapshot::slide_weight(&slide);
+        assert!(plain >= record);
+        let sh = &mut slide.shapes[0];
+        sh.text = "t".repeat(60);
+        sh.para_hashes = Some(vec![7; PARA_HASHES_MAX]);
+        sh.para_texts = Now(vec!["p".repeat(PARA_TEXT_MAX); PARA_HASHES_MAX]);
+        let heavy = Snapshot::slide_weight(&slide);
+        assert!(
+            heavy >= plain + PARA_HASHES_MAX * (PARA_TEXT_MAX + 24 + 8),
+            "{plain} {heavy}"
+        );
+        // And the smallest stored form did not grow with it.
+        assert!(Snapshot::slide_bytes(&slide) <= record + 8, "{record}");
+        let mut w = Weight::default();
+        let mut slides = 0;
+        while w.add(&slide) {
+            slides += 1;
+        }
+        assert!(
+            slides < BYTES_MAX / heavy + 1 && w.0 > BYTES_MAX,
+            "{slides}"
+        );
+    }
+
+    #[test]
+    fn a_deck_over_the_bound_is_told_how_far() {
+        let w = |x: f64| too_large_words(22_808, (BYTES_MAX as f64 * x) as usize);
+        assert_eq!(
+            w(1.01),
+            "it has 22,808 shapes: a little more than deck_edit can keep track of"
+        );
+        assert_eq!(
+            w(1.149),
+            "it has 22,808 shapes: a little more than deck_edit can keep track of"
+        );
+        assert_eq!(
+            w(1.16),
+            "it has 22,808 shapes: about 1.2 times what deck_edit can keep track of"
+        );
+        assert_eq!(
+            w(1.64),
+            "it has 22,808 shapes: about 1.6 times what deck_edit can keep track of"
+        );
+        assert_eq!(
+            w(9.4),
+            "it has 22,808 shapes: about 9.4 times what deck_edit can keep track of"
+        );
+        assert_eq!(
+            w(512.3),
+            "it has 22,808 shapes: about 512 times what deck_edit can keep track of"
+        );
     }
 
     fn edited(n: usize) -> pptx::Deck {

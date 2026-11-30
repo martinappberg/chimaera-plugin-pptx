@@ -290,6 +290,8 @@ pub struct DiskHost {
     pub received: Cell<u64>,
     /// Runs before each ranged read of a deck: a test changes the file there.
     pub on_read_at: RefCell<Option<OnRead>>,
+    /// PowerPoint has every deck open: a write is refused as held.
+    pub hold: Cell<bool>,
 }
 
 impl Default for DiskHost {
@@ -309,6 +311,7 @@ impl DiskHost {
             calls: RefCell::default(),
             received: Cell::new(0),
             on_read_at: RefCell::new(None),
+            hold: Cell::new(false),
         })
     }
 
@@ -433,6 +436,9 @@ impl Host for DiskHost {
     ) -> Result<WriteOutcome, String> {
         self.count("package_write");
         assert!(source.is_none(), "a large deck is written in place");
+        if self.hold.get() {
+            return Ok(WriteOutcome::Held(HoldBy::Office));
+        }
         let out = host_side(|| -> Result<Result<Vec<u8>, WriteOutcome>, String> {
             let files = self.files.borrow();
             let (b, sha, _) = files.get(target).ok_or(format!("{target}: no such file"))?;
@@ -481,10 +487,14 @@ impl Host for DiskHost {
         }
     }
     fn held(&self, _: &str) -> Result<Option<HoldBy>, String> {
-        Ok(None)
+        Ok(self.hold.get().then_some(HoldBy::Office))
     }
     fn watch_hold(&self, path: &str) -> Result<(), String> {
-        Err(format!("{path} is not held"))
+        if self.hold.get() {
+            Ok(())
+        } else {
+            Err(format!("{path} is not held"))
+        }
     }
     fn status(&self, _: &str, _: &Value) -> Result<(), String> {
         Ok(())

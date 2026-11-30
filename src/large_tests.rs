@@ -5,11 +5,13 @@
 //! versions.
 //!
 //! A ceiling is a native peak over what the thread held when the call
-//! began (`memtest`), about 15 % over what the call takes now: a change that
+//! began (`memtest`), 10 to 15 % over what the call takes now: a change that
 //! makes a call hold more fails here. It is not the component's size: the
 //! WebAssembly instance has 64 MiB in all, of which its data and stack take
-//! about 5 MiB, and its allocator rounds and fragments. Every ceiling here
-//! is under 28 MiB, under half of what the instance has.
+//! about 5 MiB, and its allocator rounds and fragments. Most ceilings here
+//! are under 28 MiB, under half of what the instance has; the largest are
+//! for a 2 MiB drawing placed as shapes and for a deck at the look's bound
+//! edited after someone else wrote.
 
 use chimaera_plugin_api::serde_json::{json, Value};
 
@@ -53,6 +55,10 @@ fn edit(h: &DiskHost, args: Value) -> String {
 /// `f`'s answer, held to `ceiling` MiB.
 fn under<R>(what: &str, ceiling: f64, f: impl FnOnce() -> R) -> R {
     let (r, p) = peak(f);
+    // SHOW_PEAKS=1 cargo test large_tests -- --nocapture: what each takes.
+    if std::env::var_os("SHOW_PEAKS").is_some() {
+        println!("PEAK {what}: {} (ceiling {ceiling} MiB)", mib(p));
+    }
     let max = (ceiling * f64::from(1u32 << 20)) as usize;
     assert!(
         p <= max,
@@ -231,10 +237,13 @@ fn a_deck_of_many_shapes_is_read_and_checked_and_edits_are_refused_in_words() {
         "{t}"
     );
     assert!(
-        lines.next().unwrap().starts_with("(deck_edit can't change this deck: it has 22,808 shapes, about 1.6 times as many as deck_edit can keep track of. Reading, checking and rendering work."),
+        lines
+            .next()
+            .unwrap()
+            .starts_with("(deck_edit can't change this deck: it has 22,808 shapes: about 1."),
         "{t}"
     );
-    assert!(t.contains("Reading, checking and rendering work. To change it: split it into smaller decks, or ask the person to make the change in PowerPoint.)"), "{t}");
+    assert!(t.contains(" times what deck_edit can keep track of. Reading, checking and rendering work. To change it: split it into smaller decks, or ask the person to make the change in PowerPoint.)"), "{t}");
     assert_eq!(t.matches("deck_edit can't change").count(), 1, "{t}");
     let t = under("deck_read slides=32", 25.0, || {
         read(&h, json!({"path": PATH, "slides": "32"}))
@@ -250,7 +259,7 @@ fn a_deck_of_many_shapes_is_read_and_checked_and_edits_are_refused_in_words() {
         )
     });
     assert!(
-        t.starts_with("Nothing was written: deck_edit can't change talk.pptx: it has 22,808 shapes, about 1.6 times as many as deck_edit can keep track of. ")
+        t.starts_with("Nothing was written: deck_edit can't change talk.pptx: it has 22,808 shapes: about 1.")
             && t.ends_with("To change it: split it into smaller decks, or ask the person to make the change in PowerPoint."),
         "{t}"
     );
@@ -287,16 +296,22 @@ fn a_deck_of_as_many_shapes_as_a_look_keeps_is_edited_within_its_ceiling() {
     }
 }
 
-/// The text-box kind at the look record's bound (13,300 shapes, 2.9 MiB of
-/// record, one slide of 1 MiB): read, edited, and edited after someone else
+/// The text-box kind just under the look's bound (one slide of 1 MiB).
+fn at_the_bound() -> Vec<u8> {
+    let mut p = largedeck::Profile::real(Kind::Boxes);
+    p.slide_kib = 56;
+    let bytes = host_side(|| largedeck::make(&p, 3));
+    let w = host_side(|| crate::snapshot::weight_of(&bytes));
+    let share = w as f64 / crate::snapshot::BYTES_MAX as f64;
+    assert!((0.9..=1.0).contains(&share), "{share}");
+    bytes
+}
+
+/// A deck at the look's bound: read, edited, and edited after someone else
 /// wrote, which holds the look read back beside the deck before and after.
 #[test]
-fn a_deck_at_the_records_bound_is_edited_after_someone_else_wrote_within_its_ceiling() {
-    let mut p = largedeck::Profile::real(Kind::Boxes);
-    p.slide_kib = 66;
-    let bytes = host_side(|| largedeck::make(&p, 3));
-    let record = crate::snapshot::measured(&bytes);
-    assert!(record[3].contains("the smallest form: 2."), "{record:?}");
+fn a_deck_at_the_bound_is_edited_after_someone_else_wrote_within_its_ceiling() {
+    let bytes = at_the_bound();
     let h = host(&bytes);
     let t = under("deck_read", 25.0, || read(&h, json!({"path": PATH}))).unwrap();
     assert!(
@@ -319,6 +334,64 @@ fn a_deck_at_the_records_bound_is_edited_after_someone_else_wrote_within_its_cei
         )
     });
     assert!(t.contains("talk.pptx: 1 change written"), "{t}");
+}
+
+/// The same deck open in PowerPoint with three edits queued: when it closes,
+/// the next call applies them one after another, each with its base read
+/// back, the deck before and after, and the later entries' bases taken
+/// through what it wrote. Held to the ceiling of an edit after someone else
+/// wrote: the replay holds no more whole snapshots than that.
+#[test]
+fn queued_edits_of_a_deck_at_the_bound_are_applied_within_the_ceiling() {
+    let bytes = at_the_bound();
+    let h = host(&bytes);
+    read(&h, json!({"path": PATH})).unwrap();
+    h.hold.set(true);
+    for (n, shape) in ["260/4", "261/4", "262/4"].iter().enumerate() {
+        let t = under("an edit queued behind PowerPoint", 36.0, || {
+            edit(
+                &h,
+                json!({"path": PATH, "ops": [{"op": "rename", "shape": shape, "to": format!("Q{n}")}]}),
+            )
+        });
+        assert!(
+            t.contains("PowerPoint has talk.pptx open") && !t.contains("nothing was written"),
+            "{t}"
+        );
+    }
+    // The person saves and closes: a new version, nothing of it changed.
+    h.put(PATH, host_side(|| h.bytes(PATH)));
+    h.hold.set(false);
+    // What every tool call starts with: the queue is applied.
+    under("the call that applies the queue", 36.0, || {
+        edit_tool::settle(&h, &edit::apply, Some(PATH))
+    });
+    let t = read(&h, json!({"path": PATH, "slides": "4-6"})).unwrap();
+    for n in 0..3 {
+        assert!(t.contains(&format!("\"Q{n}\"")), "Q{n}: {t}");
+    }
+}
+
+/// A deck that grew past the bound since the agent read it is not
+/// snapshotted whole for the edit: refused in words, within the ceiling.
+#[test]
+fn a_deck_that_grew_past_the_bound_since_the_look_is_refused_in_words() {
+    let small = at_the_bound();
+    let h = host(&small);
+    read(&h, json!({"path": PATH})).unwrap();
+    let mut p = largedeck::Profile::real(Kind::Boxes);
+    p.slide_kib = 110;
+    h.put(PATH, host_side(|| largedeck::make(&p, 3)));
+    let t = under("an edit of the grown deck", 34.0, || {
+        edit(
+            &h,
+            json!({"path": PATH, "ops": [{"op": "rename", "shape": "260/4", "to": "R"}]}),
+        )
+    });
+    assert!(
+        t.contains("Nothing was written: deck_edit can't change talk.pptx as it is now: it has more shapes and text than deck_edit can keep track of (it grew since you read it)."),
+        "{t}"
+    );
 }
 
 /// A deck over 8 MiB (one host read) is read by range: no job, no copy in
