@@ -2853,11 +2853,17 @@ pub fn apply(
                 let held = cx.pkg.changed_bytes();
                 if let Some(max) = cx.budget.filter(|m| held > *m) {
                     let name = &out.ends[i].0;
+                    // The budget alone is said: the total so far can round
+                    // to the same figure.
                     return Err(format!(
-                        "operation {} ({name}): with it these changes rewrite {} of the deck, more than one call may change ({}): send them in two or more calls (the {i} before it fit in one)",
+                        "operation {} ({name}): with it these changes rewrite more of the deck than one call may ({} at once in a deck this large): send them in two or more calls{}",
                         i + 1,
-                        mib(held),
-                        mib(max)
+                        mib(max),
+                        match i {
+                            0 => String::new(),
+                            1 => " (the one before it fits in a call)".to_string(),
+                            n => format!(" (the {n} before it fit in one)"),
+                        }
                     ));
                 }
             }

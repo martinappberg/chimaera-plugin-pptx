@@ -223,15 +223,15 @@ AN EXISTING DECK (one the person has, or one you made earlier): deck_edit
       render_slides as its answer's last line says, and look
 
   Up to 8 files in one call are one edit, in the order given (256 operations
-  in all). With planned, an operation whose target a person changed since the
-  script read the deck is left out and named, and the rest land; a version the
-  plugin no longer knows is refused whole. Without planned, a file not older
-  than the deck is judged as typed operations are (against what you last
-  read), and an older one is refused. A file already applied to the deck is
-  refused: the same changes again go in ops; the script run again writes a new
-  plan (a new planned), which is applied. One call may change only so much of
-  a deck (less of a very large one): past that it is refused, saying how many
-  operations fit, and the rest go in the next call.
+  in all). What keeps a plan safe: state planned, from the same bytes the
+  script read. An operation whose target someone changed since then is left
+  out and named, and the rest land; a plan from a version that is no longer
+  known is refused whole (run the script again). A file with no planned is
+  taken only when it is not older than the deck, and is then judged like typed
+  operations, against what you last read. A file is applied to a deck once:
+  sent again it is refused (run the script again for a new plan). On a very
+  large deck one call may rewrite only so much: past that it is refused and
+  says how many operations fit; send the rest in the next call.
 - A native chart on a deck that exists is the one job for python-pptx in place:
   open the file itself (Presentation(path)), add the chart with the helper
   (PYTHON-PPTX RECIPE below; slide_by_id(prs, 258) finds deck_read's slide 258),

@@ -813,7 +813,7 @@ fn the_change_budget_holds_a_call_on_a_deck_at_the_bound() {
     let said = |t: &str| {
         t.starts_with("Nothing was written. ")
             && t.contains("with it these changes rewrite ")
-            && t.contains(" of the deck, more than one call may change (")
+            && t.contains("with it these changes rewrite more of the deck than one call may (")
             && t.contains("): send them in two or more calls (the ")
             && t.ends_with(" before it fit in one)")
     };
