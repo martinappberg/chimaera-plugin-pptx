@@ -231,7 +231,7 @@ fn a_deck_of_many_shapes_is_read_and_checked_and_edits_are_refused_in_words() {
         "{t}"
     );
     assert!(
-        lines.next().unwrap().starts_with("(deck_edit can't change this deck: it has 22,808 shapes, more than deck_edit can keep track of (about "),
+        lines.next().unwrap().starts_with("(deck_edit can't change this deck: it has 22,808 shapes, a little more than deck_edit can keep track of. Reading, checking and rendering work."),
         "{t}"
     );
     assert!(t.contains("Reading, checking and rendering work. To change it: split it into smaller decks, or ask the person to make the change in PowerPoint.)"), "{t}");
@@ -250,7 +250,7 @@ fn a_deck_of_many_shapes_is_read_and_checked_and_edits_are_refused_in_words() {
         )
     });
     assert!(
-        t.starts_with("Nothing was written: deck_edit can't change talk.pptx: it has 22,808 shapes, more than deck_edit can keep track of (about ")
+        t.starts_with("Nothing was written: deck_edit can't change talk.pptx: it has 22,808 shapes, a little more than deck_edit can keep track of. ")
             && t.ends_with("To change it: split it into smaller decks, or ask the person to make the change in PowerPoint."),
         "{t}"
     );

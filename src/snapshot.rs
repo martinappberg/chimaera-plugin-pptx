@@ -1226,16 +1226,22 @@ fn thousands(n: usize) -> String {
     out
 }
 
-/// "it has 22,808 shapes, more than deck_edit can keep track of (about
-/// 21,000)": the shapes a snapshot of this deck's kind holds within
-/// `BYTES_MAX`, from what this one would take.
+/// "it has 22,808 shapes, a little more than deck_edit can keep track of":
+/// how far over a deck is, so an agent can plan a split, from what its
+/// snapshot would take against `BYTES_MAX`. No number of shapes that would
+/// fit: that depends on the deck's kind of shape.
 pub fn too_large_words(shapes: usize, bytes: usize) -> String {
-    let fits =
-        (shapes as f64 * BYTES_MAX as f64 / bytes.max(1) as f64 / 1000.0).floor() as usize * 1000;
+    let over = bytes as f64 / BYTES_MAX as f64;
+    let much = if over < 1.5 {
+        "a little more than".to_string()
+    } else if over < 2.5 {
+        "about twice as many as".to_string()
+    } else {
+        format!("about {} times as many as", over.round() as usize)
+    };
     format!(
-        "it has {} shapes, more than deck_edit can keep track of (about {})",
-        thousands(shapes),
-        thousands(fits.max(1000))
+        "it has {} shapes, {much} deck_edit can keep track of",
+        thousands(shapes)
     )
 }
 

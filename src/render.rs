@@ -40,7 +40,7 @@ impl Doc {
         let stored = self.stored(i);
         if stored > STORED_DRAW_MAX {
             return Err(format!(
-                "too much drawing on the page to draw here (its drawing is {:.1} MiB as stored, at most {} MiB)",
+                "{TOO_MUCH_DRAWING} (its drawing is {:.1} MiB as stored, at most {} MiB are drawn)",
                 stored as f64 / f64::from(1u32 << 20),
                 STORED_DRAW_MAX >> 20
             ));
@@ -53,9 +53,8 @@ impl Doc {
         }
         if drawn > DRAWN_DRAW_MAX {
             return Err(format!(
-                "too much drawing on the page to draw here (about {:.1} million of the drawing's tiles at this size, at most {:.1} million)",
-                drawn / 1e6,
-                DRAWN_DRAW_MAX / 1e6
+                "{TOO_MUCH_DRAWING} (about {:.1} times what is drawn)",
+                drawn / DRAWN_DRAW_MAX
             ));
         }
         self.draw(i, width)
@@ -552,6 +551,9 @@ struct Collector {
 }
 
 const GLYPHS_MAX: usize = 60_000;
+/// A page that is not drawn for its vector drawing: what that means for the
+/// slide (nothing) and what would be drawn instead.
+const TOO_MUCH_DRAWING: &str = "too much drawing on the page to draw here: a vector figure of very many points or lines. The slide itself is unaffected and shows in PowerPoint; a PNG of the figure, or one with fewer points, is drawn here";
 /// What drawing a page may take, in tiles' worth of the rasterizer's memory
 /// (about 20 bytes each; `Collector::drawn`), and still be drawn in the
 /// component: about 20 MiB above the picture's own 11, so about 32 MiB at
@@ -1005,7 +1007,7 @@ mod tests {
         let doc = Doc::open(pdf_of(&[big, "0 0 m 10 10 l S".into()])).unwrap();
         assert!(doc.stored(0) > STORED_DRAW_MAX && doc.stored(1) < 100);
         let e = doc.rgba(0, 1600).unwrap_err();
-        assert!(e.contains("as stored, at most 2 MiB"), "{e}");
+        assert!(e.contains("as stored, at most 2 MiB are drawn"), "{e}");
         assert!(doc.measure(0).lines.is_empty());
         assert!(doc.rgba(1, 400).is_ok());
     }
