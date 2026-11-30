@@ -20,7 +20,7 @@ use crate::outline::{self, View};
 pub use crate::picture::host::Prep;
 use crate::queue::{self, Entry, Kept, Queue, Undo};
 use crate::snapshot::{self, Snapshot};
-use crate::{read, themes, zip};
+use crate::{opsfile, read, themes, zip};
 
 /// Bytes asked of one `package_read` (the host clamps to 8 MiB).
 const READ_CAP: u32 = 8 << 20;
@@ -276,7 +276,13 @@ pub type ApplyFn<'f> = &'f dyn Fn(
 pub enum Answer {
     Text(String),
     Error(String),
-    Wait { job: String, text: String },
+    /// `keep`: what the remembered call carries beside its own arguments
+    /// (an object of `_` keys; null for none).
+    Wait {
+        job: String,
+        text: String,
+        keep: Value,
+    },
 }
 
 impl Answer {
@@ -632,7 +638,7 @@ impl edit::Files for WorkspaceFiles<'_> {
 /// (the write's media budget may refuse them), one too large to read.
 fn picture_ops(h: &dyn Host, ops: &[Value]) -> Vec<Value> {
     ops.iter()
-        .take(edit::OPS_MAX)
+        .take(edit::OPS_FROM_FILES_MAX)
         .map(|op| {
             let shapes = op["op"] == "add_picture" && op["as"] == "shapes";
             let file = op["file"].as_str().and_then(crate::picture::clean_path);
@@ -876,29 +882,52 @@ fn visible(applied: &Applied) -> bool {
         .any(|(name, end)| matches!(end, End::Done(_)) && name != "set_notes")
 }
 
+/// How an answer names the operations: `num(i)` numbers operation `i`
+/// (0-based), `planned`: they were checked against the version a file was
+/// planned from.
+#[derive(Clone, Copy)]
+struct Words<'a> {
+    num: &'a dyn Fn(usize) -> String,
+    planned: bool,
+}
+
+fn by_number(i: usize) -> String {
+    (i + 1).to_string()
+}
+
+/// Typed operations' words: numbered in the call, checked against the look.
+const TYPED: Words<'static> = Words {
+    num: &by_number,
+    planned: false,
+};
+
 /// What an answer says of the operations.
 struct Body {
     text: String,
     /// `1 rename: …` per operation that ran.
     done: Vec<String>,
+    /// `rename: …` per operation that ran (a queued entry's lines).
+    bare: Vec<String>,
     /// `2 set_text: …` per operation left out.
     left: Vec<String>,
 }
 
 /// `queued`: the edit is not written yet; timelines are as it will leave
 /// them once applied.
-fn body(applied: &Applied, after: &View, queued: bool, path: &str) -> Body {
+fn body(applied: &Applied, after: &View, queued: bool, path: &str, w: Words) -> Body {
     let mut b = Body {
         text: String::new(),
         done: Vec::new(),
+        bare: Vec::new(),
         left: Vec::new(),
     };
     let mut timelines: Vec<u32> = Vec::new();
     for (i, (name, end)) in applied.ends.iter().enumerate() {
         match end {
             End::Done(d) => {
-                let line = queue::cut(&format!("{} {name}: {}", i + 1, d.line));
+                let line = queue::cut(&format!("{} {name}: {}", (w.num)(i), d.line));
                 b.text.push_str(&format!("  {line}\n"));
+                b.bare.push(queue::cut(&format!("{name}: {}", d.line)));
                 for n in d.notes.iter().take(8) {
                     b.text.push_str(&format!("    note: {}\n", queue::cut(n)));
                 }
@@ -909,13 +938,17 @@ fn body(applied: &Applied, after: &View, queued: bool, path: &str) -> Body {
                     }
                 }
             }
-            End::Left(why) => b.left.push(queue::cut(&format!("{} {name}: {why}", i + 1))),
+            End::Left(why) => b
+                .left
+                .push(queue::cut(&format!("{} {name}: {why}", (w.num)(i)))),
         }
     }
     if !b.left.is_empty() {
-        b.text.push_str(
-            "Not applied (the file changed since your last look; what a person changed stands):\n",
-        );
+        b.text.push_str(if w.planned {
+            "Not applied (the deck changed since the plan was made; what a person changed stands):\n"
+        } else {
+            "Not applied (the file changed since your last look; what a person changed stands):\n"
+        });
         for l in &b.left {
             b.text.push_str(&format!("  {l}\n"));
         }
@@ -1043,7 +1076,18 @@ pub fn deck_edit(h: &dyn Host, args: &Value, apply: ApplyFn) -> Answer {
         Err(e) => return Answer::Error(e),
     };
     settle(h, apply, Some(&path));
-    let answer = if args["undo"].as_bool() == Some(true) {
+    let from_files = !args["ops_file"].is_null();
+    let typed = !args["ops"].is_null() && args["ops"].as_array().is_none_or(|l| !l.is_empty());
+    let answer = if from_files && args["undo"].as_bool() == Some(true) {
+        Answer::Error(
+            "undo takes no ops_file: send the Undo line alone, {path, undo: true, edit}".into(),
+        )
+    } else if from_files && typed {
+        Answer::Error(
+            "give ops or ops_file, not both: a file of operations is many deck_edit changes in one call, so send typed ones in a call of their own"
+                .into(),
+        )
+    } else if args["undo"].as_bool() == Some(true) {
         if args["ops"].as_array().is_some_and(|l| !l.is_empty()) {
             Answer::Error(
                 "undo takes no ops: send the Undo line alone, {path, undo: true, edit}".into(),
@@ -1069,19 +1113,85 @@ pub fn deck_edit(h: &dyn Host, args: &Value, apply: ApplyFn) -> Answer {
 }
 
 fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
-    let ops = match edit::check_ops(&args["ops"]) {
-        Ok(l) => l.clone(),
+    if args["ops_file"].is_null() {
+        let ops = match edit::check_ops(&args["ops"]) {
+            Ok(l) => l.clone(),
+            Err(e) => return Answer::Error(e),
+        };
+        let dry = args["dry_run"].as_bool() == Some(true);
+        if ops[0]["op"] == "create" {
+            return create(h, path, &ops, dry, apply);
+        }
+        return edit_ops(h, path, args, &ops, None, apply);
+    }
+    let mut plan = match opsfile::read(h, args) {
+        Ok(p) => p,
         Err(e) => return Answer::Error(e),
     };
-    let dry = args["dry_run"].as_bool() == Some(true);
-    if ops[0]["op"] == "create" {
-        return create(h, path, &ops, dry, apply);
+    // A call resumed after a picture was made reads its files again: the
+    // operations it applies are the ones it was sent with, or none.
+    if let Some(was) = args["_ops"].as_str() {
+        if was != plan.id {
+            return Answer::Error(format!(
+                "Nothing was written: {} changed while a picture for this call was being made, so this is not the plan it was sent with. Send the call again (it reads the files as they are then).",
+                plan.files
+                    .iter()
+                    .map(|f| opsfile::shown(&f.path))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            ));
+        }
     }
+    let now = h.now_ms();
+    if let Some(t) = opsfile::already(&h.state_get(opsfile::APPLIED), &plan, path, &|ms| {
+        ago(now, ms)
+    }) {
+        return Answer::Error(t);
+    }
+    let ops = std::mem::take(&mut plan.ops);
+    match edit_ops(h, path, args, &ops, Some(&plan), apply) {
+        Answer::Text(t) => Answer::Text(format!("{}{t}", plan.head())),
+        other => other,
+    }
+}
+
+/// The kept marks of files applied, as `f` leaves them.
+fn mark_applied(h: &dyn Host, f: impl FnOnce(&Value) -> Value) {
+    let v = f(&h.state_get(opsfile::APPLIED));
+    if let Err(e) = h.state_keep(opsfile::APPLIED, &v) {
+        h.log(&format!("pptx: the files applied were not kept: {e}"));
+    }
+}
+
+/// The deck's mtime in a `size:mtime` stamp.
+fn stamp_mtime(stamp: &str) -> u64 {
+    stamp
+        .split(':')
+        .nth(1)
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(0)
+}
+
+/// `ops` (checked) applied to the deck at `path`; `plan`: they came from
+/// these files.
+fn edit_ops(
+    h: &dyn Host,
+    path: &str,
+    args: &Value,
+    ops: &[Value],
+    plan: Option<&opsfile::Plan>,
+    apply: ApplyFn,
+) -> Answer {
+    let dry = args["dry_run"].as_bool() == Some(true);
+    let plain = |i: usize| (i + 1).to_string();
+    let by_file = |i: usize| plan.map_or_else(|| plain(i), |p| p.num(i));
+    let num: &dyn Fn(usize) -> String = &by_file;
+    let relabel = |e: String| plan.map_or_else(|| e.clone(), |p| p.relabel(&e));
     let session = h.session();
     let seen = snapshot::seen(&Looks(h), session.as_deref(), path);
     // The slides this session has changed before, and the ones this call
     // addresses: changes to those are told in full, the rest in a line.
-    let addressed = ops_slides(&ops);
+    let addressed = ops_slides(ops);
     let Some((seen, seen_sha)) = seen.and_then(|s| {
         let sha = s.sha.clone()?;
         Some((s, sha))
@@ -1100,9 +1210,17 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
     };
     // An SVG's PNG fallback being made: this call waits for that job and
     // runs again when it ends (`tool_resume`), one SVG per job.
-    let prepared = match h.prepare_pictures(&picture_ops(h, &ops)) {
+    let prepared = match h.prepare_pictures(&picture_ops(h, ops)) {
         Ok(Prep::Ready(m)) => m,
-        Ok(Prep::Wait { job, text }) => return Answer::Wait { job, text },
+        // The files are read again when the call resumes: what they held
+        // now is kept to compare.
+        Ok(Prep::Wait { job, text }) => {
+            return Answer::Wait {
+                job,
+                text,
+                keep: plan.map_or(Value::Null, |p| json!({"_ops": p.id})),
+            }
+        }
         Err(e) => return Answer::Error(format!("Nothing was written. {e}")),
     };
     // What `settle` left queued for this deck (a replay that waits for a
@@ -1123,6 +1241,9 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
     let seen_mine = seen.mine.clone();
     let mut seen_snap = Some(seen.snap);
     let mut block = String::new();
+    // The version a file of operations was planned from, when it is
+    // neither the deck now nor this session's look (read once).
+    let mut planned: Option<(String, Snapshot)> = None;
     for attempt in 0..2 {
         let loaded = match load(h, path) {
             Ok(l) => l,
@@ -1189,6 +1310,79 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
             record_look(h, path, &now, Some(&loaded.sha));
             return Answer::Error(format!("{block}Nothing was written: {}.", no_longer(path)));
         }
+        // A plan is checked against the version it was planned from. When
+        // that is the deck now, or the session's look, the look does it, as
+        // for typed operations.
+        if let Some(p) = plan {
+            let now_ms = h.now_ms();
+            let at = |ms: u64| ago(now_ms, ms);
+            match opsfile::basis(p, path, &loaded.sha, stamp_mtime(&loaded.stamp), &at) {
+                Err(e) => {
+                    told(h);
+                    return Answer::Error(format!("{block}{e}"));
+                }
+                Ok(opsfile::Basis::Old(sha)) if sha != seen_sha => {
+                    // The look is let go before the planned version is read:
+                    // never three whole snapshots in hand.
+                    seen_snap = None;
+                    if planned.as_ref().is_none_or(|(s, _)| *s != sha) {
+                        let kept = snapshot::kept_at_sha(&Looks(h), session.as_deref(), path, &sha);
+                        // Another session's look is a version this session
+                        // may never have read: taken only when it is older
+                        // than this session's look (a change between it and
+                        // the look is then judged too). A newer one would let
+                        // a person's earlier change through unjudged.
+                        let older = |k: &snapshot::Kept| k.own || k.at < seen_at;
+                        let newer = kept.iter().any(|k| !older(k));
+                        planned = kept
+                            .iter()
+                            .filter(|k| older(k))
+                            .find_map(|k| {
+                                h.output_read(&k.file, 0, snapshot::BYTES_MAX as u32 + 1)
+                                    .ok()
+                                    .and_then(|b| Snapshot::from_bytes(&b))
+                            })
+                            .map(|snap| (sha.clone(), snap));
+                        if planned.is_none() && newer {
+                            told(h);
+                            return Answer::Error(format!(
+                                "{block}Nothing was written: {} was made from a version of {path} newer than the one you last read: read it (deck_read {{\"path\": {}}}), then send the file again.",
+                                opsfile::shown(
+                                    &p.files
+                                        .iter()
+                                        .find(|f| f.planned.as_deref() == Some(sha.as_str()))
+                                        .unwrap_or(&p.files[0])
+                                        .path
+                                ),
+                                json!(path)
+                            ));
+                        }
+                    }
+                    let Some((_, snap)) = &planned else {
+                        told(h);
+                        return Answer::Error(format!("{block}{}", opsfile::unknown(p, path)));
+                    };
+                    if replaced(snap, &now) {
+                        told(h);
+                        return Answer::Error(format!(
+                            "{block}Nothing was written: {path} is no longer the deck the plan was made from (most of its slides were replaced). Run the script again on the deck as it is."
+                        ));
+                    }
+                }
+                Ok(_) => planned = None,
+            }
+        }
+        // Judged against the version planned from, a plan needs no other
+        // basis: what changed since the session's look changed since that
+        // version too (unless put back as planned), and a version the script
+        // read after the look is the one to judge by. The look is let go: a
+        // third whole snapshot in hand would be too many on a large deck.
+        let seen_now = if planned.is_some() {
+            seen_snap = None;
+            None
+        } else {
+            seen_snap.as_ref()
+        };
         let files = HostFiles {
             h,
             prepared: &prepared,
@@ -1202,7 +1396,9 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
             let late = || h.now_ms().saturating_sub(from) > APPLY_BUDGET_MS;
             let mut cx = edit::Cx::new(&mut pkg, &files, from);
             cx.late = Some(&late);
-            apply(&mut cx, &ops, seen_now.map(|seen| (seen, &now)))
+            cx.budget = Some(change_budget(&now));
+            cx.planned = planned.as_ref().map(|(_, p)| (p, &now));
+            apply(&mut cx, ops, seen_now.map(|seen| (seen, &now))).map_err(relabel)
         };
         // A part that could not be read decides the answer, not what an
         // operation made of its absence.
@@ -1262,7 +1458,11 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
             }
         };
         drop(before);
-        let b = body(&applied, &after, false, path);
+        let words = Words {
+            num,
+            planned: planned.is_some(),
+        };
+        let b = body(&applied, &after, false, path, words);
         let n = b.done.len();
         if dry {
             told(h);
@@ -1281,7 +1481,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                 b.text
             ));
         }
-        let changes = pkg.changes();
+        let changes = pkg.take_changes();
         if changes.is_empty() {
             record_look(h, path, &now, Some(&loaded.sha));
             return Answer::Text(format!(
@@ -1304,14 +1504,15 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                 h,
                 Held {
                     path,
-                    ops: &ops,
+                    ops,
                     applied: &applied,
                     base: &now,
                     sha: &loaded.sha,
                     why,
+                    plan,
                 },
                 &block,
-                &body(&applied, &after, true, path),
+                &body(&applied, &after, true, path, words),
             );
         }
         let key = crate::plugin::key(path);
@@ -1326,12 +1527,18 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
             .iter()
             .map(|s| s.id)
             .collect();
-        let own: Vec<u32> = wrote.iter().copied().chain(ops_targets(&ops)).collect();
+        let own: Vec<u32> = wrote.iter().copied().chain(ops_targets(ops)).collect();
         let moved = ops.iter().any(|o| o["op"] == "move_slide");
         let edit = package_edit(changes, &note_of(&applied, "deck_edit: "));
         drop(pkg);
         match h.package_write(path, None, Some(&loaded.sha), &edit) {
             Ok(WriteOutcome::Written(new)) => {
+                // First, before anything else the call still does: a call
+                // stopped after the write must not leave its files unmarked.
+                if let Some(p) = plan {
+                    let at = h.now_ms();
+                    mark_applied(h, |v| opsfile::marked(v, p, path, n, Some(&new), None, at));
+                }
                 let undo_line = match kept {
                     Ok(k) => finish_undo(h, path, &key, k, &new, loaded.list),
                     Err(why) => {
@@ -1371,22 +1578,23 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                             h,
                             Held {
                                 path,
-                                ops: &ops,
+                                ops,
                                 applied: &applied,
                                 base: &now,
                                 sha: &loaded.sha,
                                 why: Why::Held(by),
+                                plan,
                             },
                             &block,
-                            &body(&applied, &after, true, path),
+                            &body(&applied, &after, true, path, words),
                         );
                     }
                     Err(e) => {
                         told(h);
                         return Answer::Error(format!(
                             "{block}Nothing was written. {e}{}{}",
-                            copy_hint(&ops),
-                            mail_hint(&ops, &e.to_string())
+                            copy_hint(ops),
+                            mail_hint(ops, &e.to_string())
                         ));
                     }
                     Ok(WriteOutcome::Written(_)) => unreachable!("handled above"),
@@ -1523,7 +1731,13 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
     };
     let prepared = match h.prepare_pictures(&picture_ops(h, ops)) {
         Ok(Prep::Ready(m)) => m,
-        Ok(Prep::Wait { job, text }) => return Answer::Wait { job, text },
+        Ok(Prep::Wait { job, text }) => {
+            return Answer::Wait {
+                job,
+                text,
+                keep: Value::Null,
+            }
+        }
         Err(e) => return Answer::Error(format!("Nothing was written. {e}")),
     };
     let files = HostFiles {
@@ -1536,6 +1750,7 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
         let late = || h.now_ms().saturating_sub(from) > APPLY_BUDGET_MS;
         let mut cx = edit::Cx::new(&mut pkg, &files, from);
         cx.late = Some(&late);
+        cx.budget = Some(change_budget(&before.snap));
         apply(&mut cx, ops, None)
     };
     let applied = match pkg.failed() {
@@ -1554,7 +1769,7 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
             ))
         }
     };
-    let b = body(&applied, &after, false, path);
+    let b = body(&applied, &after, false, path, TYPED);
     // What is listed is what is counted (`create` is one of the lines).
     let n = b.done.len();
     if dry {
@@ -1570,7 +1785,7 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
     // Every slide of a new deck is unseen, the template's own too.
     let look = look_line(path, &[], None);
     let edit = package_edit(
-        pkg.changes(),
+        pkg.take_changes(),
         &note_of(&applied, &format!("deck_edit: a new deck from {label}; ")),
     );
     match h.package_write(path, Some(&from), None, &edit) {
@@ -1867,6 +2082,8 @@ fn undo(h: &dyn Host, path: &str, edit: Option<&str>) -> Answer {
     match h.package_write(path, None, Some(&u.sha), &edit) {
         Ok(WriteOutcome::Written(new)) => {
             clear_undo(h, &key, path);
+            // A file of operations that edit applied may be applied again.
+            mark_applied(h, |v| opsfile::unmarked(v, path, Some(&u.sha), None));
             let mut t = match h.package_read(path, &[], 0, 0) {
                 Ok(v) => {
                     let now: Vec<(String, u64, u32)> = v
@@ -2020,6 +2237,8 @@ struct Held<'a> {
     base: &'a Snapshot,
     sha: &'a str,
     why: Why,
+    /// The files the operations came from: applied once queued.
+    plan: Option<&'a opsfile::Plan>,
 }
 
 /// The line a queued answer adds when it made slides or shapes.
@@ -2047,11 +2266,23 @@ fn queue_held(h: &dyn Host, w: Held, block: &str, b: &Body) -> Answer {
         .iter()
         .map(|(_, e)| matches!(e, End::Done(_)))
         .collect();
-    let ops = queue::renumber(w.ops, &keep);
+    // What ran, not what was sent: an append moved after the last paragraph
+    // now is kept as moved, so a replay onto a save with a paragraph more
+    // does not land on that paragraph.
+    let mut ran: Vec<Value> = w.ops.to_vec();
+    for (i, op) in &w.applied.ran {
+        if let Some(slot) = ran.get_mut(*i) {
+            *slot = op.clone();
+        }
+    }
+    let ops = queue::renumber(&ran, &keep);
+    drop(ran);
     let refuse = |why: String| {
         record_look(h, path, w.base, Some(w.sha));
         Answer::Error(format!("{block}{lead}, and {why}"))
     };
+    // Never more than a call may send: what is queued is the operations
+    // themselves, so a file changed later does not change them.
     if Value::Array(ops.clone()).to_string().len() > edit::OPS_BYTES_MAX {
         return refuse("these changes are too large to queue: nothing was written.".into());
     }
@@ -2102,11 +2333,7 @@ fn queue_held(h: &dyn Host, w: Held, block: &str, b: &Body) -> Answer {
         session: h.session(),
         at: h.now_ms(),
         ops,
-        lines: b
-            .done
-            .iter()
-            .map(|l| l.split_once(' ').map_or(l.as_str(), |(_, r)| r).to_string())
-            .collect(),
+        lines: b.bare.clone(),
         applying: None,
         tries: 0,
         behind: matches!(w.why, Why::Behind { .. }),
@@ -2114,11 +2341,32 @@ fn queue_held(h: &dyn Host, w: Held, block: &str, b: &Body) -> Answer {
     if matches!(w.why, Why::Held(_)) {
         q.wait = None;
     }
+    // The queue file is read back whole (`QUEUE_FILE_MAX`): an entry that
+    // would take it past that is not queued, rather than lose the others.
+    if q.to_bytes().len() > QUEUE_FILE_MAX as usize {
+        q.entries.pop();
+        let _ = h.output_remove(&base_file(&key, n));
+        return refuse(format!(
+            "the changes already waiting and these are more than its queue holds: nothing was written, and this edit does not wait. Send it again once PowerPoint has closed the deck{}.",
+            if w.plan.is_some() {
+                " (the same file then), or send fewer operations in one call"
+            } else {
+                ", or send fewer operations in one call"
+            }
+        ));
+    }
     if !store_queue(h, path, &key, &q) {
         q.entries.pop();
         let _ = h.output_remove(&base_file(&key, n));
         store_queue(h, path, &key, &q);
         return refuse("its changes could not be queued: nothing was written.".into());
+    }
+    // It will be applied: its files are not to be applied again (the mark
+    // goes if the entry is dropped or discarded).
+    if let Some(p) = w.plan {
+        let done = b.done.len();
+        let at = h.now_ms();
+        mark_applied(h, |v| opsfile::marked(v, p, path, done, None, Some(n), at));
     }
     if matches!(w.why, Why::Held(_)) {
         if let Err(e) = h.watch_hold(path) {
@@ -2229,6 +2477,7 @@ fn replay_one(
             let late = || h.now_ms().saturating_sub(from) > APPLY_BUDGET_MS;
             let mut cx = edit::Cx::new(&mut pkg, &files, from);
             cx.late = Some(&late);
+            cx.budget = Some(change_budget(&now));
             apply(&mut cx, &entry.ops, Some((base, &now)))
         };
         let applied = match pkg.failed() {
@@ -2254,8 +2503,8 @@ fn replay_one(
             Err(e) => return One::Failed(format!("the result did not read back: {e}")),
         };
         drop(before);
-        let b = body(&applied, &after, false, path);
-        let changes = pkg.changes();
+        let b = body(&applied, &after, false, path, TYPED);
+        let changes = pkg.take_changes();
         let wrote: Vec<u32> = changed_slides(&changed_parts(&changes), &after)
             .iter()
             .map(|s| s.id)
@@ -2442,7 +2691,9 @@ fn replay_until(
         "when it closed"
     };
     let mut unfit: Vec<String> = Vec::new();
-    let drop_first = |q: &mut Queue, why: &str, unfit: &mut Vec<String>| {
+    // `written`: the entry may have been written (a replay cut off in its
+    // write): its files stay marked as applied.
+    let drop_first = |q: &mut Queue, why: &str, unfit: &mut Vec<String>, written: bool| {
         let e = q.entries.remove(0);
         let now = h.now_ms();
         q.tell(
@@ -2453,6 +2704,9 @@ fn replay_until(
         unfit.extend(e.lines.iter().cloned());
         let _ = h.output_remove(&base_file(&key, e.n));
         store_queue(h, path, &key, q);
+        if !written {
+            mark_applied(h, |v| opsfile::unmarked(v, path, None, Some(e.n)));
+        }
     };
     let mut first = true;
     while let Some(e) = q.entries.first().cloned() {
@@ -2468,6 +2722,7 @@ fn replay_until(
                     &mut q,
                     "may or may not have been applied (the plugin was interrupted while writing): read the deck and check",
                     &mut unfit,
+                    true,
                 );
                 r.unfit += e.ops.len();
                 continue;
@@ -2482,6 +2737,7 @@ fn replay_until(
                 &mut q,
                 "could not be applied: their record is gone",
                 &mut unfit,
+                false,
             );
             r.unfit += e.ops.len();
             continue;
@@ -2493,6 +2749,7 @@ fn replay_until(
                 &mut q,
                 "could not be applied (replaying them ran out of time three times): send them again in smaller pieces",
                 &mut unfit,
+                false,
             );
             r.unfit += e.ops.len();
             continue;
@@ -2541,6 +2798,10 @@ fn replay_until(
                     &queue::result_text(path, when, &done, &left, gone.behind),
                     h.now_ms(),
                 );
+                // Nothing of it applied: its files were not applied after all.
+                if done.is_empty() {
+                    mark_applied(h, |v| opsfile::unmarked(v, path, None, Some(gone.n)));
+                }
                 r.applied += done.len();
                 r.unfit += left.len();
                 unfit.extend(left);
@@ -2564,6 +2825,7 @@ fn replay_until(
                     &mut q,
                     &format!("could not be applied: {}", queue::cut(&why)),
                     &mut unfit,
+                    false,
                 );
                 r.unfit += e.ops.len();
             }
@@ -2690,6 +2952,7 @@ pub fn status_action(
                     h.now_ms(),
                 );
                 let _ = h.output_remove(&base_file(&key, e.n));
+                mark_applied(h, |v| opsfile::unmarked(v, path, None, Some(e.n)));
             }
             q.unfit.clear();
             q.wait = None;
@@ -2743,6 +3006,28 @@ set_timeline {slide, timeline, from?}: the slide's whole timeline in deck_read's
 pub const DESCRIPTION_MAX: usize = 2 << 10;
 /// A tool's input schema over this refuses the plugin (`TOOL_SCHEMA_MAX`).
 pub const SCHEMA_MAX: usize = 16 << 10;
+
+/// What one call's changes may hold (`Pkg::changed_bytes`: each changed
+/// part's old and new bytes) on a deck with no snapshot to speak of, and on
+/// one at the look's bound.
+pub const CHANGE_BUDGET_LIGHT: u64 = 24 << 20;
+pub const CHANGE_BUDGET_AT_BOUND: u64 = 8 << 20;
+
+/// The bytes one call's changes may hold on the deck whose snapshot is
+/// `snap`. A call holds what the deck's snapshots take (two whole ones and
+/// the deck after, when someone else wrote) and about as much again as it
+/// changes: measured natively, a deck of text boxes at 99 % of the bound
+/// holds 33.5 MiB with one slide changed, 41.2 MiB with all 8.9 MiB of its
+/// slides; a deck of drawings at 99 % 20.3 and 40.3 MiB with 20.8 MiB
+/// changed; a light deck 3.9 MiB with one slide, 21 MiB with 16.8 MiB.
+/// So the budget shrinks with the snapshot's weight, from 24 MiB to 8 MiB
+/// at the bound: the worst call stays near 40 MiB of the instance's 64.
+pub fn change_budget(snap: &Snapshot) -> u64 {
+    let w: usize = snap.slides.iter().map(Snapshot::slide_weight).sum();
+    let share = w.min(snapshot::BYTES_MAX) as u64;
+    let span = CHANGE_BUDGET_LIGHT - CHANGE_BUDGET_AT_BOUND;
+    CHANGE_BUDGET_LIGHT - span * share / snapshot::BYTES_MAX as u64
+}
 
 /// Guest time one call may spend applying operations, by the host clock:
 /// past it `apply` refuses the call in words (the component is stopped at
@@ -2812,16 +3097,20 @@ fn mail_hint(ops: &[Value], refusal: &str) -> String {
 /// description, which the host does not cut.
 pub fn description() -> String {
     format!(
-        "CHANGE an existing .pptx IN PLACE: use this for a deck that exists, not python-pptx (which cannot write animation or SVG pictures, and can write over a deck open in PowerPoint). Call deck_read on the deck first: deck_edit refuses a deck you have not read. A slide is its id as deck_read prints it (257), a shape \"<slide id>/<shape id>\" (\"257/5\"; name and cid beside it are checks), and what an earlier operation of the same call made \"@2\" (\"@2/3\": shape 3 on the slide operation 2 made). Boxes are {{x, y, w, h}} in inches. Each operation is a small change; the rest of the file stays byte for byte, and the person can keep working on it in PowerPoint. The answer names every new id and prints the timeline of each slide whose animation changed. After your last deck_edit: render_slides and look. When the file changed since your last look, the answer starts with what changed: the person's changes stay, an operation whose target they changed is left out and says so, the others apply. While PowerPoint has the deck open, the changes queue and apply when it closes, on top of what was saved then (the answer says so: do not send them again). dry_run: true says what would change and writes nothing. undo: true with edit (the Undo line of an edit's answer, no ops) takes that edit back while it is the deck's last and the file is as it left it. A first operation {{\"op\": \"create\", \"theme\": \"<id>\"}} or {{\"op\": \"create\", \"template\": \"<workspace .pptx or .potx>\"}} makes a new deck at path (the workspace's template or theme when neither is given; themes: {}); the operations after it fill it. Operations: {}. Each one's arguments are in the description of ops.",
+        "CHANGE an existing .pptx IN PLACE: use this for a deck that exists, not python-pptx (which cannot write animation or SVG pictures, and can write over a deck open in PowerPoint). Call deck_read on the deck first: deck_edit refuses a deck you have not read. A slide is its id as deck_read prints it (257), a shape \"<slide id>/<shape id>\" (\"257/5\"; name and cid beside it are checks), and what an earlier operation of the same call made \"@2\" (\"@2/3\": shape 3 on the slide operation 2 made). Boxes are {{x, y, w, h}} in inches. Each operation is a small change; the rest of the file stays byte for byte, and the person can keep working on it in PowerPoint. The answer names every new id and prints the timeline of each slide whose animation changed. After your last deck_edit: render_slides and look. When the file changed since your last look, the answer starts with what changed: the person's changes stay, an operation whose target they changed is left out and says so, the others apply. While PowerPoint has the deck open, the changes queue and apply when it closes, on top of what was saved then (the answer says so: do not send them again). dry_run: true says what would change and writes nothing. undo: true with edit (the Undo line of an edit's answer, no ops) takes that edit back while it is the deck's last and the file is as it left it. A first operation {{\"op\": \"create\", \"theme\": \"<id>\"}} or {{\"op\": \"create\", \"template\": \"<workspace .pptx or .potx>\"}} makes a new deck at path (the workspace's template or theme when neither is given; themes: {}); the operations after it fill it. Operations: {}. Each one's arguments are in the description of ops. Many changes a script worked out: ops_file.",
         theme_ids(),
         edit::OPS.join(", ")
     )
 }
 
+/// The `ops_file` parameter: when to use it, the loop, the two safety rules.
+const OPS_FILE_SAID: &str = "Many deck_edit changes sent as one call, written by a script instead of typed: use it when a script has already worked out the changes (new titles from a table, the same fix on 40 slides), not for a few (type those in ops). Give a workspace .json file, or up to 8 that are applied as one edit in the order given; 256 operations in all. A file holds what ops holds, without create: a list of operations, or {\"planned\": \"<sha256 of the deck file the script read>\", \"ops\": [...]}; \"@2\" in a file is what operation 2 of that file made. The loop: the script reads the deck and writes the file; send it with dry_run: true when the plan is new, then without; then render_slides and look. What keeps it safe: state planned, computed from the same bytes the script read. An operation whose target someone changed since then is left out and named, and the rest land; a plan from a version that is no longer known is refused, and so is a file older than the deck that states no planned. A file is applied to a deck once: sent again it is refused (run the script again for a new plan, or type the changes in ops). A call that would rewrite too much of a large deck at once is refused and says how many operations fit: send the rest in the next call.";
+
 pub fn schema() -> Value {
     json!({"type": "object", "properties": {
         "path": {"type": "string", "description": "The .pptx file, workspace-relative"},
         "ops": {"type": "array", "items": {"type": "object"}, "description": format!("The operations, in order (64 at most), each {{\"op\": \"<name>\", …}}, like {{\"op\": \"set_text\", \"shape\": \"257/5\", \"text\": \"…\"}}:\n{OP_LINES}")},
+        "ops_file": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": OPS_FILE_SAID},
         "dry_run": {"type": "boolean", "description": "Say what would change; write nothing"},
         "undo": {"type": "boolean", "description": "Take back this deck's last deck_edit (no ops), named by edit"},
         "edit": {"type": "string", "description": "With undo: which edit, as its answer's Undo line names it (required); refused once another edit followed"},
@@ -2876,6 +3165,11 @@ mod tests {
         remembered: RefCell<Vec<(String, String)>>,
         /// Host time one package write takes (ms on the clock).
         write_ms: Cell<u64>,
+        /// Workspace folders.
+        dirs: RefCell<BTreeSet<String>>,
+        /// A state key whose keeping stops the call (a panic): the call was
+        /// cut off there.
+        stop_at: RefCell<Option<String>>,
     }
 
     /// A deck's file as a zip of its parts, stored.
@@ -2972,6 +3266,9 @@ mod tests {
         }
         fn log(&self, _: &str) {}
         fn stat(&self, path: &str) -> Result<(u64, u64, bool), String> {
+            if self.dirs.borrow().contains(path) {
+                return Ok((0, 1, true));
+            }
             if let Some((b, mtime)) = self.ws.borrow().get(path) {
                 return Ok((b.len() as u64, *mtime, false));
             }
@@ -3176,6 +3473,9 @@ mod tests {
         }
         fn state_keep(&self, key: &str, value: &Value) -> Result<(), String> {
             assert!(value.to_string().len() < 64 << 10);
+            if self.stop_at.borrow().as_deref() == Some(key) {
+                panic!("the call is cut off at {key}");
+            }
             self.state.borrow_mut().insert(key.into(), value.clone());
             Ok(())
         }
@@ -3670,11 +3970,13 @@ mod tests {
                 .iter()
                 .map(|n| (n.to_string(), End::Done(edit::Done::line("x"))))
                 .collect(),
+            ..Applied::default()
         };
         assert!(!visible(&ran(&["set_notes", "set_notes"])));
         assert!(visible(&ran(&["set_notes", "set_text"])));
         assert!(!visible(&Applied {
-            ends: vec![("set_text".into(), End::Left("changed".into()))]
+            ends: vec![("set_text".into(), End::Left("changed".into()))],
+            ..Applied::default()
         }));
         // More changed slides than one answer shows at full size: the deck.
         let wide = edit::testkit::pkg_of(&edit::testkit::corpus("transitions"))
@@ -5166,5 +5468,862 @@ mod tests {
             json!({"path": PATH, "ops": [rename("256/2", "W")]}),
         ));
         assert!(t.contains("Slide 256's timeline now:"), "{t}");
+    }
+
+    // ---- operations from files ----
+
+    const SLIDE2: &str = "ppt/slides/slide2.xml";
+
+    /// A file of operations the script wrote now: `ops` alone, or with the
+    /// deck's sha256 it planned from.
+    fn plan(f: &Fake, name: &str, planned: Option<&str>, ops: Value) {
+        let v = match planned {
+            Some(p) => json!({"planned": p, "ops": ops}),
+            None => ops,
+        };
+        f.file(name, v.to_string().as_bytes());
+    }
+
+    fn from_files(f: &Fake, files: Value) -> Answer {
+        real(f, &json!({"path": PATH, "ops_file": files}))
+    }
+
+    fn set_text(shape: &str, text: &str) -> Value {
+        json!({"op": "set_text", "shape": shape, "text": text})
+    }
+
+    /// The three operations a script planned from the deck as read: slide
+    /// 256's title and body, and slide 257's body.
+    fn three() -> Value {
+        json!([
+            set_text("256/2", "Planned title"),
+            set_text("256/3", "Planned body"),
+            set_text("257/2", "Planned 257"),
+        ])
+    }
+
+    /// The deck read, a plan made from it (with `planned`), then a person's
+    /// change to `part`, and the agent's look again since: its look is
+    /// fresh, the plan is not.
+    fn stale_plan(f: &Fake, part: &str, from: &str, to: &str) -> String {
+        f.deck();
+        read_deck(f, PATH);
+        plan(f, "plan/a.json", Some(&f.sha(PATH)), three());
+        f.person(part, from, to);
+        read_deck(f, PATH);
+        ok(from_files(f, json!("plan/a.json")))
+    }
+
+    #[test]
+    fn a_plan_made_before_a_persons_edit_to_the_same_shape_leaves_that_operation_out() {
+        let f = Fake::new();
+        let t = stale_plan(&f, SLIDE, "Builds by paragraph", "The person's title");
+        assert!(t.starts_with("3 operations from plan/a.json.\n"), "{t}");
+        assert!(t.contains("talk.pptx: 2 changes written.\n"), "{t}");
+        assert!(
+            t.contains("Not applied (the deck changed since the plan was made; what a person changed stands):\n  1 set_text: slide 256 #2: its text changed since the plan was made (now \"The person's title\")"),
+            "{t}"
+        );
+        let xml = f.part(SLIDE);
+        assert!(
+            xml.contains("The person's title") && !xml.contains("Planned title"),
+            "{xml}"
+        );
+        assert!(xml.contains("Planned body"), "{xml}");
+        assert!(f.part(SLIDE2).contains("Planned 257"));
+    }
+
+    #[test]
+    fn a_plan_made_before_a_persons_edit_to_another_shape_of_the_slide_lands() {
+        let f = Fake::new();
+        // The person changed slide 256's body's last paragraph; the plan
+        // sets its title (and the body, which is left out).
+        let t = stale_plan(&f, SLIDE, "Third point", "Third, the person's");
+        assert!(t.contains("talk.pptx: 2 changes written."), "{t}");
+        assert!(
+            t.contains("2 set_text: slide 256 #3: its text changed since the plan was made"),
+            "{t}"
+        );
+        assert!(f.part(SLIDE).contains("Planned title"));
+        assert!(f.part(SLIDE).contains("Third, the person's"));
+    }
+
+    #[test]
+    fn a_plan_made_before_a_persons_edit_to_another_slide_lands_whole() {
+        let f = Fake::new();
+        let t = stale_plan(&f, "ppt/slides/slide3.xml", "Top one", "The person's top");
+        assert!(t.contains("talk.pptx: 3 changes written."), "{t}");
+        assert!(!t.contains("Not applied"), "{t}");
+        assert!(f.part(SLIDE).contains("Planned title"));
+        assert!(f.part("ppt/slides/slide3.xml").contains("The person's top"));
+    }
+
+    #[test]
+    fn a_plan_made_before_a_persons_edit_the_agent_has_not_seen_is_judged_by_the_look() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        plan(&f, "plan/a.json", Some(&f.sha(PATH)), three());
+        f.person(SLIDE, "Builds by paragraph", "The person's title");
+        // No look since: the session's look is the version planned from.
+        let t = ok(from_files(&f, json!("plan/a.json")));
+        assert!(t.contains("2 changes written"), "{t}");
+        assert!(
+            t.contains("1 set_text: slide 256 #2: its text changed since your last look"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn a_plan_from_a_version_the_plugin_does_not_know_is_refused_whole() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        plan(&f, "plan/a.json", Some(&"ab".repeat(32)), three());
+        let t = err(from_files(&f, json!("plan/a.json")));
+        assert_eq!(
+            t,
+            "Nothing was written: plan/a.json was planned from another version of talk.pptx than it is now (its \"planned\" is not the sha256 of the deck now), and the plugin no longer keeps that version to check the plan against: the deck changed since the plan was made. Run the script again on the deck as it is."
+        );
+        assert_eq!(f.writes.get(), 0);
+        // Uppercase hex is the same sha256: the deck as it is now.
+        plan(
+            &f,
+            "plan/b.json",
+            Some(&f.sha(PATH).to_ascii_uppercase()),
+            three(),
+        );
+        let t = ok(from_files(&f, json!("plan/b.json")));
+        assert!(t.contains("3 changes written"), "{t}");
+    }
+
+    #[test]
+    fn a_plan_without_planned_lands_only_when_it_is_newer_than_the_deck() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        plan(&f, "plan/a.json", None, three());
+        f.person(SLIDE, "Builds by paragraph", "The person's title");
+        read_deck(&f, PATH);
+        let t = err(from_files(&f, json!("plan/a.json")));
+        assert!(
+            t.starts_with("Nothing was written: talk.pptx was saved after plan/a.json was written")
+                && t.ends_with(", so the file may be a plan of an older deck. Run the script again on the deck as it is, or have it state \"planned\": the sha256 of the deck file it read."),
+            "{t}"
+        );
+        assert_eq!(f.writes.get(), 0);
+        // The script runs again: the plan is newer than the deck.
+        plan(
+            &f,
+            "plan/a.json",
+            None,
+            json!([set_text("256/3", "Planned body")]),
+        );
+        let t = ok(from_files(&f, json!("plan/a.json")));
+        assert!(t.starts_with("1 operation from plan/a.json.\n"), "{t}");
+        assert!(t.contains("talk.pptx: 1 change written."), "{t}");
+    }
+
+    #[test]
+    fn the_same_file_is_not_applied_twice_until_undone() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let ops = json!([set_text("256/3", "Planned body")]);
+        plan(&f, "plan/a.json", None, ops.clone());
+        // A dry run marks nothing.
+        let t = ok(real(
+            &f,
+            &json!({"path": PATH, "ops_file": "plan/a.json", "dry_run": true}),
+        ));
+        assert!(t.starts_with("1 operation from plan/a.json.\nWould change (dry run, nothing written): talk.pptx, 1 change."), "{t}");
+        assert!(ok(from_files(&f, json!("plan/a.json"))).contains("1 change written"));
+        let t = err(from_files(&f, json!("plan/a.json")));
+        assert_eq!(
+            t,
+            "Nothing was written: plan/a.json was already applied to talk.pptx just now (1 change written). To apply the same changes again on purpose, send them in ops, or have the script write a new plan."
+        );
+        // The same content under another name is the same plan.
+        plan(&f, "plan/b.json", None, ops.clone());
+        assert!(
+            err(from_files(&f, json!("plan/b.json"))).contains("plan/b.json was already applied")
+        );
+        // Undone: the plan may be applied again (the script wrote it again,
+        // after the deck's last change).
+        let u = ok(real(&f, &undo_args(&f)));
+        assert!(u.starts_with("Undone"), "{u}");
+        plan(&f, "plan/a.json", None, ops);
+        let t = ok(from_files(&f, json!("plan/a.json")));
+        assert!(t.contains("1 change written"), "{t}");
+    }
+
+    #[test]
+    fn two_files_are_one_edit_and_each_numbers_its_own_operations() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        plan(
+            &f,
+            "plan/a.json",
+            None,
+            json!([
+                {"op": "duplicate_slide", "slide": 257},
+                {"op": "rename", "shape": "@1/2", "to": "Copy A"}
+            ]),
+        );
+        plan(
+            &f,
+            "plan/b.json",
+            None,
+            json!([
+                {"op": "duplicate_slide", "slide": 258},
+                {"op": "rename", "shape": "@1/2", "to": "Copy B"}
+            ]),
+        );
+        let t = ok(from_files(&f, json!(["plan/a.json", "plan/b.json"])));
+        assert!(
+            t.starts_with("4 operations from 2 files, as one edit: 2 operations from plan/a.json, 2 operations from plan/b.json.\ntalk.pptx: 4 changes written.\n"),
+            "{t}"
+        );
+        assert!(t.contains("  plan/b.json 2 rename: "), "{t}");
+        assert_eq!(f.writes.get(), 1);
+        let d = file_deck(&f);
+        let names: Vec<String> = d
+            .slides
+            .iter()
+            .flat_map(|s| s.shapes.iter().map(|x| x.name.clone()))
+            .collect();
+        assert!(
+            names.contains(&"Copy A".to_string()) && names.contains(&"Copy B".to_string()),
+            "{names:?}"
+        );
+        // The originals keep their names: each @1 was its own file's.
+        assert!(f.part(SLIDE2).contains("name=\"Body\""));
+        assert!(f.part("ppt/slides/slide3.xml").contains("name=\"Body\""));
+        // One undo takes back both.
+        let u = ok(real(&f, &undo_args(&f)));
+        assert!(u.starts_with("Undone"), "{u}");
+        assert_eq!(file_deck(&f).slides.len(), 4);
+    }
+
+    #[test]
+    fn every_refusal_of_a_file_names_it_and_says_what_to_do() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        f.dirs.borrow_mut().insert("plan/dir.json".into());
+        f.file("plan/big.json", &vec![b' '; (256 << 10) + 1]);
+        f.file(
+            "plan/latin1.json",
+            b"[{\"op\": \"set_text\", \"shape\": \"256/2\", \"text\": \"caf\xe9\"}]",
+        );
+        f.file(
+            "plan/broken.json",
+            b"[\n  {\"op\": \"set_text\"\n  \"shape\": \"256/2\"}\n]",
+        );
+        f.file("plan/string.json", b"\"set the titles\"");
+        f.file(
+            "plan/extra.json",
+            br#"{"planned": null, "ops": [], "deck": "talk.pptx"}"#,
+        );
+        f.file("plan/noops.json", br#"{"planned": null}"#);
+        f.file("plan/empty.json", b"[]");
+        f.file(
+            "plan/badsha.json",
+            br#"{"planned": "abc", "ops": [{"op": "hide_slide", "slide": 256}]}"#,
+        );
+        plan(
+            &f,
+            "plan/badop.json",
+            None,
+            json!([set_text("256/2", "x"), {"op": "set_txt", "shape": "256/2"}]),
+        );
+        plan(
+            &f,
+            "plan/badkey.json",
+            None,
+            json!([{"op": "rename", "shape": "256/2", "to": "x", "colour": "red"}]),
+        );
+        plan(
+            &f,
+            "plan/create.json",
+            None,
+            json!([{"op": "create", "theme": "minimal"}]),
+        );
+        plan(
+            &f,
+            "plan/across.json",
+            None,
+            json!([{"op": "rename", "shape": "@2/2", "to": "x"}]),
+        );
+        plan(
+            &f,
+            "plan/gone.json",
+            None,
+            json!([set_text("256/3", "y"), set_text("256/99", "x")]),
+        );
+        plan(&f, "plan/ok.json", None, json!([set_text("256/3", "fine")]));
+        let many: Vec<Value> = (0..200)
+            .map(|i| set_text("256/3", &format!("v{i}")))
+            .collect();
+        plan(&f, "plan/200.json", None, Value::Array(many.clone()));
+        plan(
+            &f,
+            "plan/200b.json",
+            None,
+            Value::Array(many[..57].to_vec()),
+        );
+        let cases: Vec<(Value, &str)> = vec![
+            (json!("plan/missing.json"), "Nothing was written. plan/missing.json can't be read (plan/missing.json: no such file): check its path from the workspace's root, and that the script wrote it"),
+            (json!("plan/dir.json"), "Nothing was written. plan/dir.json is a folder: name the .json file of operations in it"),
+            (json!("plan/big.json"), "Nothing was written. plan/big.json is over the 256 KiB a file of operations may be: split it into smaller files (up to 8 in one call) or over two calls"),
+            (json!("plan/latin1.json"), "Nothing was written. plan/latin1.json is not UTF-8 text: have the script write it as UTF-8 JSON"),
+            (json!("plan/broken.json"), "Nothing was written. plan/broken.json is not JSON (line 3, column 3: expected `,` or `}`): have the script write it with a JSON library (json.dump), as a JSON list of operations, or {\"planned\": \"<sha256 of the deck the script read>\", \"ops\": [...]}"),
+            (json!("plan/string.json"), "Nothing was written. plan/string.json holds a string, not operations: it holds a JSON list of operations, or {\"planned\": \"<sha256 of the deck the script read>\", \"ops\": [...]}"),
+            (json!("plan/extra.json"), "Nothing was written. plan/extra.json has a key \"deck\" a file of operations does not take: it holds a JSON list of operations, or {\"planned\": \"<sha256 of the deck the script read>\", \"ops\": [...]}"),
+            (json!("plan/noops.json"), "Nothing was written. plan/noops.json has no \"ops\" list: it holds a JSON list of operations, or {\"planned\": \"<sha256 of the deck the script read>\", \"ops\": [...]}"),
+            (json!("plan/empty.json"), "Nothing was written. plan/empty.json holds no operations: have the script write the changes it worked out into it"),
+            (json!("plan/badsha.json"), "Nothing was written. plan/badsha.json: planned must be the sha256 of the deck file the script read, 64 hex digits (in Python: hashlib.sha256(open(deck, \"rb\").read()).hexdigest())"),
+            (json!("plan/badop.json"), "Nothing was written. plan/badop.json operation 2: \"set_txt\" is not an operation."),
+            (json!("plan/badkey.json"), "Nothing was written. plan/badkey.json operation 1: "),
+            (json!("plan/create.json"), "Nothing was written. plan/create.json operation 1: create is not taken from a file: make the deck with create in ops, then send the file"),
+            (json!(["plan/ok.json", "plan/across.json"]), "Nothing was written. plan/across.json operation 1 (\"rename\"): shape \"@2/2\" names operation 2, which is not an earlier operation of this file: @n names what operation n of the same file made, and the files of one call are not numbered together"),
+            (json!(["plan/ok.json", "plan/gone.json"]), "Nothing was written. plan/gone.json operation 2 (set_text): "),
+            (json!(["plan/200.json", "plan/200b.json"]), "Nothing was written. the files hold 257 operations or more: at most 256 in one call from files (send the rest in the next call)"),
+            (json!([]), "Nothing was written. ops_file is an empty list: name a .json file of operations"),
+            (json!(["a.json", "b.json", "c.json", "d.json", "e.json", "f.json", "g.json", "h.json", "i.json"]), "Nothing was written. ops_file names 9 files: at most 8 in one call (send the rest in the next call)"),
+            (json!(["plan/ok.json", "./plan/ok.json"]), "Nothing was written. ops_file names plan/ok.json twice: name each file once (they are applied in the order named)"),
+            (json!("../secret.json"), "Nothing was written. ops_file: \"../secret.json\" is not a .json file inside this workspace: give its path from the workspace's root, without .."),
+            (json!("plan/a.txt"), "Nothing was written. ops_file: \"plan/a.txt\" is not a .json file inside this workspace"),
+            (json!(7), "Nothing was written. ops_file: give the path of a .json file of operations"),
+        ];
+        for (files, starts) in cases {
+            let t = err(from_files(&f, files.clone()));
+            assert!(t.starts_with(starts), "{files}:\n{t}\nnot:\n{starts}");
+        }
+        // 256 operations from two files are taken.
+        plan(
+            &f,
+            "plan/200b.json",
+            None,
+            Value::Array(many[..56].to_vec()),
+        );
+        let t = ok(real(
+            &f,
+            &json!({"path": PATH, "ops_file": ["plan/200.json", "plan/200b.json"], "dry_run": true}),
+        ));
+        assert!(
+            t.starts_with("256 operations from 2 files, as one edit"),
+            "{t}"
+        );
+        // Typed operations stay at 64.
+        let t = err(real(&f, &json!({"path": PATH, "ops": many[..65].to_vec()})));
+        assert!(
+            t.starts_with("65 operations: at most 64 in one call"),
+            "{t}"
+        );
+        // Over 256 KiB of operations in all.
+        let long = "w".repeat(60 << 10);
+        for n in 0..5 {
+            plan(
+                &f,
+                &format!("plan/long{n}.json"),
+                None,
+                json!([set_text("256/3", &format!("{n}{long}"))]),
+            );
+        }
+        let t = err(from_files(
+            &f,
+            json!([
+                "plan/long0.json",
+                "plan/long1.json",
+                "plan/long2.json",
+                "plan/long3.json",
+                "plan/long4.json"
+            ]),
+        ));
+        assert_eq!(t, "Nothing was written. the operations in these files come to over 256 KiB, more than one call takes: send them over two calls");
+        // ops and ops_file together, and undo with ops_file.
+        let t = err(real(
+            &f,
+            &json!({"path": PATH, "ops_file": "plan/ok.json", "ops": [set_text("256/3", "x")]}),
+        ));
+        assert!(t.starts_with("give ops or ops_file, not both"), "{t}");
+        let t = err(real(
+            &f,
+            &json!({"path": PATH, "ops_file": "plan/ok.json", "undo": true}),
+        ));
+        assert!(t.starts_with("undo takes no ops_file"), "{t}");
+        assert_eq!(f.writes.get(), 0);
+        // Files planned from different versions are one edit of neither.
+        plan(
+            &f,
+            "plan/now.json",
+            Some(&f.sha(PATH)),
+            json!([set_text("256/3", "a")]),
+        );
+        plan(
+            &f,
+            "plan/old.json",
+            Some(&"cd".repeat(32)),
+            json!([set_text("257/2", "b")]),
+        );
+        let t = err(from_files(&f, json!(["plan/now.json", "plan/old.json"])));
+        assert_eq!(t, "Nothing was written: plan/now.json and plan/old.json were planned from different versions of talk.pptx, and the files of one call are one edit, planned from one version. Run the script again on the deck as it is.");
+        assert_eq!(f.writes.get(), 0);
+    }
+
+    #[test]
+    fn a_queued_file_call_keeps_its_operations_when_the_file_changes() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        f.held.borrow_mut().insert(PATH.into());
+        plan(
+            &f,
+            "plan/a.json",
+            None,
+            json!([set_text("256/3", "As planned")]),
+        );
+        let t = ok(from_files(&f, json!("plan/a.json")));
+        assert!(
+            t.starts_with(
+                "1 operation from plan/a.json.\nPowerPoint has talk.pptx open: 1 change is queued"
+            ),
+            "{t}"
+        );
+        // Queued: it will be applied, so the file is marked.
+        let t = err(from_files(&f, json!("plan/a.json")));
+        assert!(
+            t.contains("was already applied to talk.pptx just now (1 change queued)"),
+            "{t}"
+        );
+        // The script writes the file again; the queued edit stands as sent.
+        plan(
+            &f,
+            "plan/a.json",
+            None,
+            json!([set_text("256/3", "Rewritten")]),
+        );
+        f.held.borrow_mut().clear();
+        let r = replay(&f, PATH, &edit::apply, false);
+        assert_eq!((r.applied, r.unfit, r.waiting), (1, 0, 0));
+        let xml = f.part(SLIDE);
+        assert!(
+            xml.contains("As planned") && !xml.contains("Rewritten"),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn a_discarded_queued_file_call_may_be_sent_again() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        f.held.borrow_mut().insert(PATH.into());
+        plan(
+            &f,
+            "plan/a.json",
+            None,
+            json!([set_text("256/3", "As planned")]),
+        );
+        ok(from_files(&f, json!("plan/a.json")));
+        status_action(&f, PATH, "discard", &edit::apply).unwrap();
+        f.held.borrow_mut().clear();
+        read_deck(&f, PATH);
+        plan(
+            &f,
+            "plan/a.json",
+            None,
+            json!([set_text("256/3", "As planned")]),
+        );
+        let t = ok(from_files(&f, json!("plan/a.json")));
+        assert!(t.contains("1 change written"), "{t}");
+    }
+
+    #[test]
+    fn a_waiting_file_call_whose_file_changed_is_refused_when_it_resumes() {
+        let f = Fake::new();
+        f.deck();
+        f.file("figs/plot.svg", SVG.as_bytes());
+        read_deck(&f, PATH);
+        plan(
+            &f,
+            "plan/a.json",
+            None,
+            json!([add_svg("figs/plot.svg", 1.0)]),
+        );
+        let args = json!({"path": PATH, "ops_file": "plan/a.json"});
+        let (job, keep) = match real(&f, &args) {
+            Answer::Wait { job, keep, .. } => (job, keep),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(job, "job-1");
+        // The host resumes the call with what it carried.
+        let mut resumed = args.clone();
+        resumed["_ops"] = keep["_ops"].clone();
+        assert!(resumed["_ops"].is_string());
+        // Meanwhile the script wrote the file again.
+        plan(
+            &f,
+            "plan/a.json",
+            None,
+            json!([add_svg("figs/plot.svg", 2.0)]),
+        );
+        let t = err(real(&f, &resumed));
+        assert_eq!(t, "Nothing was written: plan/a.json changed while a picture for this call was being made, so this is not the plan it was sent with. Send the call again (it reads the files as they are then).");
+        assert_eq!(f.writes.get(), 0);
+        // Unchanged, it resumes and lands.
+        let mut again = args.clone();
+        again["_ops"] = json!(opsfile::read(&f, &args).unwrap().id);
+        let t = ok(real(&f, &again));
+        assert!(
+            t.starts_with("1 operation from plan/a.json.\ntalk.pptx: 1 change written."),
+            "{t}"
+        );
+    }
+
+    // ---- operations from files: after review ----
+
+    fn as_session(f: &Fake, s: &str) {
+        *f.session.borrow_mut() = Some(s.into());
+    }
+
+    /// A paragraph after slide 256's body's last one, as a person types it.
+    fn person_adds(f: &Fake, after: &str, text: &str) {
+        f.person(
+            SLIDE,
+            &format!("<a:t>{after}</a:t></a:r></a:p>"),
+            &format!("<a:t>{after}</a:t></a:r></a:p><a:p><a:r><a:rPr sz=\"2800\"/><a:t>{text}</a:t></a:r></a:p>"),
+        );
+    }
+
+    fn body_paras(f: &Fake) -> Vec<String> {
+        let d = file_deck(f);
+        let s = d.slides.iter().find(|s| s.id == 256).unwrap();
+        let b = s.shapes.iter().find(|x| x.id == 3).unwrap();
+        b.paras
+            .iter()
+            .map(|p| p.runs.iter().map(|r| r.text.as_str()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn one_plan_applied_to_two_decks_is_still_refused_on_the_first() {
+        let f = Fake::new();
+        f.deck();
+        f.put("b.pptx", unzip(&corpus("paragraphs")));
+        read_deck(&f, PATH);
+        read_deck(&f, "b.pptx");
+        plan(
+            &f,
+            "plan/a.json",
+            None,
+            json!([set_text("256/3", "Planned body")]),
+        );
+        ok(from_files(&f, json!("plan/a.json")));
+        let t = ok(real(
+            &f,
+            &json!({"path": "b.pptx", "ops_file": "plan/a.json"}),
+        ));
+        assert!(t.contains("1 change written"), "{t}");
+        let t = err(from_files(&f, json!("plan/a.json")));
+        assert!(t.contains("was already applied to talk.pptx"), "{t}");
+        let t = err(real(
+            &f,
+            &json!({"path": "b.pptx", "ops_file": "plan/a.json"}),
+        ));
+        assert!(t.contains("was already applied to b.pptx"), "{t}");
+    }
+
+    #[test]
+    fn an_svg_as_operation_70_of_a_file_gets_its_fallback() {
+        let f = Fake::new();
+        f.deck();
+        f.file("figs/plot.svg", SVG.as_bytes());
+        read_deck(&f, PATH);
+        let mut ops: Vec<Value> = (0..69)
+            .map(|i| set_text("256/3", &format!("v{i}")))
+            .collect();
+        ops.push(add_svg("figs/plot.svg", 1.0));
+        plan(&f, "plan/a.json", None, Value::Array(ops));
+        let args = json!({"path": PATH, "ops_file": "plan/a.json"});
+        let Answer::Wait { keep, .. } = real(&f, &args) else {
+            panic!("no wait for the SVG's PNG")
+        };
+        let mut resumed = args.clone();
+        resumed["_ops"] = keep["_ops"].clone();
+        let t = ok(real(&f, &resumed));
+        assert!(t.contains("talk.pptx: 70 changes written."), "{t:.300}");
+        assert_eq!(f.part(SLIDE).matches("<asvg:svgBlip ").count(), 1);
+    }
+
+    /// An append the call moved after a paragraph a person added is queued
+    /// as moved: replayed onto a save with yet another paragraph, it lands
+    /// after both, never on the person's.
+    #[test]
+    fn a_queued_append_keeps_its_place_after_a_persons_paragraphs() {
+        for from_file in [false, true] {
+            let f = Fake::new();
+            f.deck();
+            read_deck(&f, PATH);
+            person_adds(&f, "Third point", "The person's fourth");
+            f.held.borrow_mut().insert(PATH.into());
+            let op =
+                json!({"op": "set_text", "shape": "256/3", "para": 4, "text": "The agent's line"});
+            let t = if from_file {
+                plan(&f, "plan/a.json", None, json!([op]));
+                ok(from_files(&f, json!("plan/a.json")))
+            } else {
+                ok(real(&f, &json!({"path": PATH, "ops": [op]})))
+            };
+            assert!(t.contains("1 change is queued"), "{t}");
+            // While it waits the person adds one more, saves and closes.
+            person_adds(&f, "The person's fourth", "The person's fifth");
+            f.held.borrow_mut().clear();
+            let r = replay(&f, PATH, &edit::apply, false);
+            assert_eq!((r.applied, r.unfit), (1, 0), "from a file: {from_file}");
+            assert_eq!(
+                body_paras(&f),
+                [
+                    "First point",
+                    "Second point",
+                    "Third point",
+                    "The person's fourth",
+                    "The person's fifth",
+                    "The agent's line"
+                ],
+                "from a file: {from_file}"
+            );
+        }
+    }
+
+    /// A plan taken from another session's look of a version newer than this
+    /// session's look is refused (the person's change before it would pass
+    /// unjudged); after a read it is older than the look, and judged.
+    #[test]
+    fn a_plan_from_a_version_newer_than_the_look_is_refused_until_read() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        f.person(SLIDE, "Builds by paragraph", "The person's title");
+        as_session(&f, "B");
+        read_deck(&f, PATH);
+        let s1 = f.sha(PATH);
+        as_session(&f, "A");
+        plan(
+            &f,
+            "plan/a.json",
+            Some(&s1),
+            json!([
+                set_text("256/2", "Planned title"),
+                set_text("257/2", "Planned 257")
+            ]),
+        );
+        f.person("ppt/slides/slide3.xml", "Top one", "The person's top");
+        let t = err(from_files(&f, json!("plan/a.json")));
+        assert!(
+            t.ends_with("\n\nNothing was written: plan/a.json was made from a version of talk.pptx newer than the one you last read: read it (deck_read {\"path\": \"talk.pptx\"}), then send the file again."),
+            "{t}"
+        );
+        assert_eq!(f.writes.get(), 0);
+        read_deck(&f, PATH);
+        let t = ok(from_files(&f, json!("plan/a.json")));
+        assert!(t.contains("2 changes written"), "{t}");
+        assert!(f.part(SLIDE).contains("Planned title"));
+    }
+
+    /// The other order: another session's look of the version planned from
+    /// is older than this session's look, and the plan is judged against it.
+    #[test]
+    fn a_plan_from_another_sessions_older_look_is_judged_against_it() {
+        let f = Fake::new();
+        f.deck();
+        as_session(&f, "B");
+        read_deck(&f, PATH);
+        let s0 = f.sha(PATH);
+        as_session(&f, "A");
+        f.person(SLIDE, "Builds by paragraph", "The person's title");
+        read_deck(&f, PATH);
+        plan(&f, "plan/a.json", Some(&s0), three());
+        f.person("ppt/slides/slide2.xml", "Top one", "The person's top");
+        let t = ok(from_files(&f, json!("plan/a.json")));
+        assert!(t.contains("talk.pptx: 1 change written."), "{t}");
+        assert!(
+            t.contains("1 set_text: slide 256 #2: its text changed since the plan was made"),
+            "{t}"
+        );
+        assert!(
+            t.contains("3 set_text: slide 257 #2: its text changed since the plan was made"),
+            "{t}"
+        );
+        assert!(
+            f.part(SLIDE).contains("Planned body") && f.part(SLIDE).contains("The person's title")
+        );
+    }
+
+    #[test]
+    fn a_plan_whose_version_was_swept_is_refused_whole() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let s0 = f.sha(PATH);
+        f.person(SLIDE, "Builds by paragraph", "Once");
+        read_deck(&f, PATH);
+        f.person(SLIDE, "Once", "Twice");
+        read_deck(&f, PATH);
+        plan(&f, "plan/a.json", Some(&s0), three());
+        let t = err(from_files(&f, json!("plan/a.json")));
+        assert!(t.contains("the plugin no longer keeps that version"), "{t}");
+    }
+
+    #[test]
+    fn a_plan_of_a_deck_replaced_under_its_path_is_refused() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let s0 = f.sha(PATH);
+        plan(
+            &f,
+            "plan/a.json",
+            Some(&s0),
+            json!([set_text("256/3", "x")]),
+        );
+        f.put(PATH, unzip(&corpus("objects")));
+        read_deck(&f, PATH);
+        let t = err(from_files(&f, json!("plan/a.json")));
+        assert!(
+            t.contains("is no longer the deck the plan was made from"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_replay_keeps_its_files_marked_and_a_replay_that_did_nothing_clears_them() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        f.held.borrow_mut().insert(PATH.into());
+        plan(
+            &f,
+            "plan/a.json",
+            None,
+            json!([set_text("256/3", "As planned")]),
+        );
+        ok(from_files(&f, json!("plan/a.json")));
+        // Cut off in its write: the file moved on from what it was about to write over.
+        let key = crate::plugin::key(PATH);
+        let mut q = load_queue(&f, &key, PATH);
+        q.entries[0].applying = Some(f.sha(PATH));
+        assert!(store_queue(&f, PATH, &key, &q));
+        f.bump(PATH);
+        f.held.borrow_mut().clear();
+        replay(&f, PATH, &edit::apply, false);
+        assert!(err(from_files(&f, json!("plan/a.json"))).contains("was already applied"));
+        // Every operation left out: nothing of it applied, not marked.
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        f.held.borrow_mut().insert(PATH.into());
+        plan(
+            &f,
+            "plan/a.json",
+            None,
+            json!([set_text("256/3", "As planned")]),
+        );
+        ok(from_files(&f, json!("plan/a.json")));
+        f.person(SLIDE, "Second point", "The person's second");
+        f.held.borrow_mut().clear();
+        let r = replay(&f, PATH, &edit::apply, false);
+        assert_eq!((r.applied, r.unfit), (0, 1));
+        read_deck(&f, PATH);
+        plan(
+            &f,
+            "plan/a.json",
+            None,
+            json!([set_text("256/3", "As planned")]),
+        );
+        let t = ok(from_files(&f, json!("plan/a.json")));
+        assert!(t.contains("1 change written"), "{t}");
+    }
+
+    #[test]
+    fn a_call_cut_off_after_its_write_has_marked_its_files() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        plan(
+            &f,
+            "plan/a.json",
+            None,
+            json!([set_text("256/3", "Planned body")]),
+        );
+        *f.stop_at.borrow_mut() = Some(WRITERS.into());
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            from_files(&f, json!("plan/a.json"))
+        }));
+        assert!(cut.is_err());
+        assert_eq!(f.writes.get(), 1);
+        *f.stop_at.borrow_mut() = None;
+        assert!(err(from_files(&f, json!("plan/a.json"))).contains("was already applied"));
+    }
+
+    #[test]
+    fn one_file_named_twice_by_two_spellings_is_refused_and_a_bom_is_taken() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let ops = json!([set_text("256/3", "x")]).to_string();
+        f.file("plan/a.json", ops.as_bytes());
+        f.file("plan/A.json", ops.as_bytes());
+        let t = err(from_files(&f, json!(["plan/a.json", "plan/A.json"])));
+        assert_eq!(t, "Nothing was written. plan/a.json and plan/A.json hold the same operations: name the file once");
+        f.file("plan/bom.json", format!("\u{feff}{ops}").as_bytes());
+        let t = ok(from_files(&f, json!("plan/bom.json")));
+        assert!(t.contains("1 change written"), "{t}");
+    }
+
+    /// Two stale files of one call: what is left out is named by file and
+    /// number; one undo of the call clears both files' marks.
+    #[test]
+    fn two_files_of_a_stale_plan_name_what_is_left_out_and_one_undo_clears_both() {
+        let f = Fake::new();
+        f.deck();
+        read_deck(&f, PATH);
+        let s0 = f.sha(PATH);
+        plan(
+            &f,
+            "plan/a.json",
+            Some(&s0),
+            json!([set_text("257/2", "A's"), set_text("256/2", "A's title")]),
+        );
+        plan(
+            &f,
+            "plan/b.json",
+            Some(&s0),
+            json!([set_text("256/3", "B's body")]),
+        );
+        f.person(SLIDE, "Builds by paragraph", "The person's title");
+        read_deck(&f, PATH);
+        let t = ok(from_files(&f, json!(["plan/a.json", "plan/b.json"])));
+        assert!(t.contains("talk.pptx: 2 changes written."), "{t}");
+        assert!(
+            t.contains(
+                "  plan/a.json 2 set_text: slide 256 #2: its text changed since the plan was made"
+            ),
+            "{t}"
+        );
+        let t = err(from_files(&f, json!("plan/b.json")));
+        assert!(t.contains("plan/b.json was already applied to talk.pptx just now (as part of an edit of 2 changes written)"), "{t}");
+        ok(real(&f, &undo_args(&f)));
+        // Undone: neither file is marked any more (the deck has moved on
+        // twice since the version they name, so they are refused for that).
+        let t = err(from_files(&f, json!(["plan/a.json", "plan/b.json"])));
+        assert!(
+            !t.contains("already applied") && t.contains("no longer keeps that version"),
+            "{t}"
+        );
+        let t = err(from_files(&f, json!("plan/b.json")));
+        assert!(!t.contains("already applied"), "{t}");
     }
 }

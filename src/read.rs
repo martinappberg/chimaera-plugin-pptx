@@ -110,24 +110,43 @@ pub const RENDER_LINES: [&str; 2] = [
     "The file changed since you last rendered it: ",
 ];
 
-/// `bound`, but an answer whose last line asks for a render keeps that line:
-/// it is the one an agent must not lose to a long answer.
+/// The start of the Undo line a `deck_edit` answer ends with (before its
+/// render line): kept by `bound_end` too.
+pub const UNDO_LINE: &str = "Undo: deck_edit ";
+
+/// `bound`, but an answer whose last lines ask for a render, or give the
+/// Undo line, keeps them: they are what an agent must not lose to a long
+/// answer.
 pub fn bound_end(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }
-    if let Some((rest, last)) = text.trim_end_matches('\n').rsplit_once('\n') {
-        if RENDER_LINES.iter().any(|m| last.starts_with(m)) {
-            let mut t = bound(rest, max.saturating_sub(last.len() + 2));
-            if !t.ends_with('\n') {
-                t.push('\n');
+    let kept_last =
+        |l: &str| RENDER_LINES.iter().any(|m| l.starts_with(m)) || l.starts_with(UNDO_LINE);
+    let mut rest = text.trim_end_matches('\n');
+    let mut tail: Vec<&str> = Vec::new();
+    while tail.len() < 2 {
+        match rest.rsplit_once('\n') {
+            Some((r, last)) if kept_last(last) => {
+                tail.insert(0, last);
+                rest = r;
             }
-            t.push_str(last);
-            t.push('\n');
-            return t;
+            _ => break,
         }
     }
-    bound(text, max)
+    if tail.is_empty() {
+        return bound(text, max);
+    }
+    let room: usize = tail.iter().map(|l| l.len() + 2).sum();
+    let mut t = bound(rest, max.saturating_sub(room));
+    if !t.ends_with('\n') {
+        t.push('\n');
+    }
+    for l in tail {
+        t.push_str(l);
+        t.push('\n');
+    }
+    t
 }
 
 pub fn bound(text: &str, max: usize) -> String {
@@ -1765,6 +1784,13 @@ mod tests {
             assert_eq!(super::bound_end(&t, t.len()), t);
         }
         assert_eq!(super::bound_end(&body, 1000), super::bound(&body, 1000));
+        // A deck_edit answer's Undo line, before its render line, stays too.
+        let undo = "Undo: deck_edit {\"path\": \"d.pptx\", \"undo\": true, \"edit\": \"0123abcd\"}, while the file stays as it is now.";
+        let render = "Not rendered since this change: render_slides {\"path\": \"d.pptx\"} and look before you answer.";
+        let t = format!("{body}{undo}\n{render}\n");
+        let cut = super::bound_end(&t, 1000);
+        assert!(cut.len() <= 1000 && cut.contains("… cut here: "), "{cut}");
+        assert!(cut.ends_with(&format!("{undo}\n{render}\n")), "{cut}");
     }
 
     use super::*;

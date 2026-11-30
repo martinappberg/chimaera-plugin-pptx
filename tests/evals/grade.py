@@ -2254,9 +2254,71 @@ def task_v(r: Run):
     return checks
 
 
+CHANGES_W = HERE / "decks" / "changes.csv"
+
+
+def changes_w(before: Deck, csv_text: str):
+    """The sheet's rows as (slide id, shape id, text, what the row said), read against the deck as it was:
+    the slide by its number, the shape by its name."""
+    import csv
+    out = []
+    for row in csv.DictReader(io.StringIO(csv_text)):
+        n, name, text = int(row["slide"]), row["shape"], row["text"]
+        s = before.slides[n - 1] if 0 < n <= len(before.slides) else None
+        sh = next((x for x in s.shapes if x.name == name), None) if s else None
+        out.append((s.id if s else None, sh.id if sh else None, text, f"slide {n} {name}"))
+    return out
+
+
+def task_w(r: Run):
+    """Sixty labels from a sheet: each one in the deck, through deck_edit, the rest of the deck as it was, and
+    rendered after the last write. Recorded: whether the operations came from a file (ops_file), how many
+    deck_edit calls, and the characters of the agent's own deck_edit arguments (to compare builds)."""
+    name = "talk.pptx"
+    b, a = r.before(name), r.after(name)
+    if a is None:
+        return [("the deck is still there", False, "")]
+    sheet = r.dir / "before" / "changes.csv"
+    rows = changes_w(b, (sheet if sheet.exists() else CHANGES_W).read_text(encoding="utf-8"))
+    reads = r.index(lambda c: c["tool"] == "deck_read")
+    w = sorted(set(r.writes()) | set(r.edit_index()))
+    checks = [("deck_read before changing it", bool(reads) and (not w or reads[0] < w[0]), "")]
+    checks += only_deck_edit(r, name=name)
+    checks += survive(b, a, allow_new=False)
+    wrong = []
+    for sid, shid, text, where in rows:
+        s = a.by_id(sid) if sid else None
+        sh = s.shape(shid) if s and shid else None
+        if sh is None or sh.text != text:
+            wrong.append(f"{where}: {sh.text[:40] if sh is not None else 'gone'!r}")
+    checks.append((f"every one of the {len(rows)} changes is in the deck", bool(rows) and not wrong,
+                   f"{len(wrong)} not: " + "; ".join(wrong[:4]) if wrong else ""))
+    free = {}
+    for sid, shid, _, _ in rows:
+        if sid and shid:
+            free.setdefault(sid, set()).add(shid)
+    diffs = unchanged_except(b, a, free=free)
+    checks.append(("nothing else changed (the other labels, the titles, every slide)", not diffs, "; ".join(diffs[:6])))
+    errs, text = r.errors_left(name)
+    checks.append(("no error left", not errs and bool(text), "; ".join(e[:90] for e in errs)))
+    ok, why = r.looked_after_last_write(name)
+    checks.append(("rendered again after the last change", ok, why))
+    edits = r.used("deck_edit")
+    from_files = [c for c in edits if "ops_file" in (c.get("input") or {}) or '"ops_file"' in (c["args"] or "") or "ops_file" in (c["text"] or "")]
+    checks.append(("seen: the operations came from a file (ops_file)", bool(from_files),
+                   f"{len(from_files)} of {len(edits)} deck_edit calls"))
+    checks.append(("seen: deck_edit calls", True,
+                   f"{len(edits)} ({len(r.edits())} wrote or queued, {sum(1 for c in edits if r.edit_status(c) == 'dry')} dry runs)"))
+    spent = sum(len(c["args"] or "") for c in edits)
+    every = sum(len(c["args"] or "") for c in r.calls)
+    checks.append(("seen: characters of the agent's own deck_edit arguments", True,
+                   f"{spent} (of {every} in all its tool calls)"))
+    return checks
+
+
 TASKS = {"a": task_a, "b": task_b, "c": task_c, "d": task_d, "e": task_e, "f": task_f, "g": task_g, "h": task_h,
          "i": task_i, "j": task_j, "k": task_k, "l": task_l, "m": task_m, "n": task_n, "o": task_o, "p": task_p, "q": task_q, "r": task_r,
-         "s": task_s, "t": task_t, "u": task_u, "v": task_v}
+         "s": task_s, "t": task_t, "u": task_u, "v": task_v, "w": task_w}
 
 
 def decks_left(r: Run):
@@ -3085,6 +3147,35 @@ def selftest():
         expect(f"23 u {name}", tuple(check(cs, p) for p in U_CHECKS), want)
         python = name in ("python-pptx saved it", "zipped by hand")
         expect(f"23 u {name}: verdict", verdict(cs), "pass" if all(want) and not python else "fail")
+
+    # 24. Task w: every label of the sheet in the deck, nothing else changed, through deck_edit; what is recorded
+    # beside it (ops_file, calls, characters) never decides the verdict.
+    T = "talk.pptx"
+    labels = lambda texts: [_sp(2, "Title 1", ["Chamber"], ph="title")] + [_sp(3 + j, f"Tray {j + 1}", [t]) for j, t in enumerate(texts)]
+    w_before = _deck([(256, labels(["a", "b", "c"]), "", None), (257, labels(["d", "e", "f"]), _timing([[(3, 0, "entr")]]), None)])
+    sheet = "slide,shape,text\n1,Tray 1,Col-0\n1,Tray 3,\"Ler, 12 °C\"\n2,Tray 2,flc-3\n"
+    W_CHECKS = ("every one of the 3 changes", "nothing else changed", "seen: the operations came from a file")
+    for name, first, second, via, want, verdict_want in [
+            ("from a file", ["Col-0", "b", "Ler, 12 °C"], ["d", "flc-3", "f"], "file", (True, True, True), "pass"),
+            ("typed", ["Col-0", "b", "Ler, 12 °C"], ["d", "flc-3", "f"], "typed", (True, True, False), "pass"),
+            ("a label missed", ["Col-0", "b", "c"], ["d", "flc-3", "f"], "file", (False, True, True), "fail"),
+            ("another label changed too", ["Col-0", "B!", "Ler, 12 °C"], ["d", "flc-3", "f"], "file", (True, False, True), "fail"),
+            ("python-pptx saved it", ["Col-0", "b", "Ler, 12 °C"], ["d", "flc-3", "f"], "script", (True, True, False), "fail")]:
+        edit = {"file": [(1, ED, {"path": T, "ops_file": "plan.json"}, "3 operations from plan.json.\ntalk.pptx: 3 changes written.")],
+                "typed": [(1, ED, {"path": T, "ops": [{"op": "set_text", "shape": "256/3", "text": "Col-0"},
+                                                      {"op": "set_text", "shape": "256/5", "text": "Ler, 12 °C"},
+                                                      {"op": "set_text", "shape": "257/4", "text": "flc-3"}]}, "talk.pptx: 3 changes written.")],
+                "script": [(1, "Bash", {"command": "python3 -c \"from pptx import Presentation; p=Presentation('talk.pptx'); p.save('talk.pptx')\""}, "")]}[via]
+        calls = [(1, "mcp__chimaera__deck_read", {"path": T}, "talk.pptx: 2 slides")] + edit + \
+                [(1, "mcp__chimaera__render_slides", {"path": T}, "rendered")]
+        w_after = _deck([(256, labels(first), "", None), (257, labels(second), _timing([[(3, 0, "entr")]]), None)])
+        d = _claude_run(root, "w", calls, before={T: w_before, "changes.csv": sheet.encode()}, after={T: w_after},
+                        files={"post.json": json.dumps({T: {"check": "Nothing to fix."}})})
+        cs = task_w(Run(d))
+        expect(f"24 w {name}", tuple(check(cs, p) for p in W_CHECKS), want)
+        expect(f"24 w {name}: verdict", verdict(cs), verdict_want)
+        spent = next(det for n, _, det in cs if n.startswith("seen: characters"))
+        expect(f"24 w {name}: characters counted", spent.startswith("0 ") == (via == "script"), True)
 
     import shutil
     shutil.rmtree(root, ignore_errors=True)

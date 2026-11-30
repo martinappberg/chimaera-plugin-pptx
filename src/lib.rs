@@ -13,6 +13,7 @@ pub mod edit;
 pub mod edit_tool;
 pub mod frames;
 pub mod icons;
+pub mod opsfile;
 pub mod outline;
 pub mod pass;
 pub mod picture;

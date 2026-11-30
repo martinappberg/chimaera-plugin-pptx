@@ -26,8 +26,9 @@ pub const RESULT_DECKS_MAX: usize = 32;
 pub const TRIES_MAX: u32 = 3;
 /// One result's text.
 pub const RESULT_BYTES: usize = 4 << 10;
-/// Lines kept per entry (one per operation that ran).
-pub const LINES_MAX: usize = crate::edit::OPS_MAX;
+/// Lines kept per entry (one per operation that ran; a call from files
+/// has the most).
+pub const LINES_MAX: usize = crate::edit::OPS_FROM_FILES_MAX;
 /// One answer or chip line, in characters.
 pub const LINE_CHARS: usize = 300;
 /// The chip's `text`, `detail` and a status action's message (characters).
@@ -49,7 +50,7 @@ pub fn dir(deck_key: &str) -> String {
 }
 
 /// A direction or other control character the host refuses in a chip.
-fn refused(c: char) -> bool {
+pub(crate) fn refused(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
@@ -260,7 +261,7 @@ impl Queue {
                         .cloned()
                         .unwrap_or_default()
                         .into_iter()
-                        .take(crate::edit::OPS_MAX)
+                        .take(crate::edit::OPS_FROM_FILES_MAX)
                         .collect(),
                     lines: strs(&e["lines"], LINES_MAX),
                     applying: e["applying"].as_str().map(str::to_string),

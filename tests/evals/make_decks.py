@@ -17,6 +17,10 @@ ids (`cool-night`, `flc`, `flowering`), as a person or a drawing tool names them
 `pathway-2.svg` (task s) is a later version of the same drawing: the same parts in the same order, the
 "flowering" box larger, lower and red. `flowering-dark.pptx` (task t) is `flowering.pptx` on the Dark theme,
 without the flaws, so a white page left under a figure shows on the slide.
+`trays.pptx` and `changes.csv` (task w): twelve slides of six labelled trays each
+(text boxes named "Tray 1" to "Tray 6"), the first tray of every third slide fading in
+on click 1 as PowerPoint saved it; the CSV gives 60 of the 72 labels a new text, by
+slide number and tray name, as a person's sheet would.
 `findings.pptx` (task o) has a text box on slide 2 with three plain paragraphs
 and no bullet marks. `blank-only.pptx` (tasks p, q and r) has one layout, Blank:
 slide 1 is a text box whose three paragraphs fade in one per click, with a fade
@@ -172,6 +176,36 @@ def blank_only() -> Presentation:
     return prs
 
 
+def trays() -> Presentation:
+    """Task w: twelve chambers, six trays each, as text boxes named "Tray 1" to "Tray 6"."""
+    prs = open_theme("academic")
+    for k in range(1, 13):
+        s = add(prs, "Title Only", title=f"Chamber {k}: what grows where")
+        for j in range(6):
+            box = text_box(s, (0.8 + (j % 3) * 4.0, 2.0 + (j // 3) * 2.2, 3.6, 1.6), [f"Tray {k}.{j + 1}: empty"],
+                           f"Tray {j + 1}", size=20)
+            if j == 0 and k % 3 == 0:
+                graft(s, 4, box)  # the first tray fades in on click 1
+    return prs
+
+
+GENOTYPES = ("Col-0", "flc-3", "Ler", "fri-2", "ft-10", "soc1")
+
+
+def changes_csv() -> str:
+    """60 rows: slide (its number in the deck), tray (the box's name), the new label. On each slide one tray
+    keeps its label (a different one from slide to slide)."""
+    rows = ["slide,shape,text"]
+    for k in range(1, 13):
+        for j in range(6):
+            if j == (k - 1) % 6:
+                continue
+            g = GENOTYPES[(k + j) % len(GENOTYPES)]
+            night = (12, 16, 22)[(k * 7 + j) % 3]
+            rows.append(f'{k},Tray {j + 1},"{g}, {night} °C nights, sown {1 + (k * 6 + j) % 28} Oct"')
+    return "\n".join(rows) + "\n"
+
+
 PATHWAY = '''<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="200" viewBox="0 0 720 200">
  <title>Cool nights delay flowering</title>
@@ -299,6 +333,8 @@ if __name__ == "__main__":
         "pathway.svg": lambda p: p.write_text(PATHWAY, encoding="utf-8"),
         "pathway-2.svg": lambda p: p.write_text(PATHWAY_2, encoding="utf-8"),
         "flowering-dark.pptx": lambda p: talk(False, "dark").save(p),
+        "trays.pptx": lambda p: trays().save(p),
+        "changes.csv": lambda p: p.write_text(changes_csv(), encoding="utf-8"),
     }
     for name, make in made.items():
         if not only or name in only:

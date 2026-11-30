@@ -1,3 +1,21 @@
+# Operations from a file: task w, 2026-11-29
+
+What this run establishes: asked to apply 60 label changes from a CSV to a deck, one Claude session on Sonnet used `ops_file` unprompted once the build had it, and wrote 152 characters into `deck_edit` where the same session on a build without it wrote 10,412. What it does not establish: a rate (one run each way), anything about Codex (not run; that round is the 0.3.2 gate's), or `planned` in practice (the agent wrote a plain list, right after reading the deck, which is taken because the file is not older than the deck).
+
+By the rule in README.md only this task ran, once with the feature and once on #23's build without it (the same harness, deck and prompt; `--skill bundled`, so each run had the skill of its own build).
+
+| | Without `ops_file` | With it |
+|---|---|---|
+| result | pass, $0.30 | pass, $0.19 |
+| what the agent did | a script printed the 60 operations as JSON; the agent typed them into `ops` | a script wrote them to `ops.json`; the agent sent `{"path", "ops_file"}` |
+| first attempt | refused: "operation 12 (set_text): slide 258 has no shape #5" (its script had the wrong shape ids on every third slide) | refused: "ops.json operation 12 (set_text): slide 258 has no shape #5" (the same mistake) |
+| then | read slide 258, fixed the script, typed the 60 operations again: written | read slide 258, fixed the script, a dry run, then for real: written |
+| characters in `deck_edit` arguments | 10,412 | 152 |
+| characters in all tool calls | 11,468 | 1,541 |
+| `deck_edit` calls | 2 | 3 |
+
+Both decks: all 60 labels right, nothing else changed, ids and the animation kept, rendered after the last write, and opened by PowerPoint with no prompt.
+
 # Several agents on one deck: the fan-out task v, 2026-11-29
 
 What this run establishes: one Claude session on Sonnet, asked to have three subagents write three parts of one new deck at the same time, did it the way the guide now describes, and the deck is whole: ten slides, every fact of the three notes on them, the parts in the order asked, nothing written twice, and PowerPoint opens it with no prompt. What it does not establish: a rate (three passing sessions, the last of them on the texts as merged), anything about Codex (not run), or agents in separate chats (the writers test in `tests/writers/` covers separate sessions, without agents).

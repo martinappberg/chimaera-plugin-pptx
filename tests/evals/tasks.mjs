@@ -194,4 +194,14 @@ export const TASKS = {
     ],
     minutes: 20,
   },
+  w: {
+    // Many changes a script can work out: 60 labels from a sheet. Graded on
+    // every label being in the deck, through deck_edit, nothing else changed;
+    // recorded beside it: whether ops_file was used, how many deck_edit calls,
+    // and how many characters the agent wrote into deck_edit's arguments.
+    title: 'Sixty labels from a sheet',
+    files: { 'talk.pptx': 'decks/trays.pptx', 'changes.csv': 'decks/changes.csv' },
+    turns: ['Apply the changes in changes.csv to talk.pptx.'],
+    minutes: 12,
+  },
 };

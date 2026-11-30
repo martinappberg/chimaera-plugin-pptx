@@ -26,8 +26,12 @@ use crate::snapshot::{self, ShapeSnap, SlideSnap, Snapshot};
 use crate::timing;
 use crate::zip;
 
-/// Operations in one call.
+/// Operations in one call, typed.
 pub const OPS_MAX: usize = 64;
+/// Operations in one call from files (`ops_file`): a script worked them out,
+/// so the agent does not type them. Every count kept per call (a queued
+/// entry's operations and lines, the SVGs prepared) follows this one.
+pub const OPS_FROM_FILES_MAX: usize = 256;
 /// One call's operations as JSON.
 pub const OPS_BYTES_MAX: usize = 256 << 10;
 /// Text given to one operation (a shape's text, notes, a timeline).
@@ -141,6 +145,9 @@ pub struct Pkg<'h> {
     removed: BTreeSet<String>,
     /// Counts changes: a model built at one count is stale at another.
     pub gen: u64,
+    /// Bytes the edit's changes hold in memory: each changed part's old
+    /// and new bytes, and each part added in memory (`changed_bytes`).
+    held: u64,
 }
 
 /// Clean parts read, with when each was last asked for.
@@ -156,6 +163,19 @@ impl std::fmt::Debug for Src<'_> {
         } else {
             "Src(none)"
         })
+    }
+}
+
+/// Bytes as MiB, one decimal.
+pub fn mib(n: u64) -> String {
+    format!("{:.1} MiB", n as f64 / f64::from(1u32 << 20))
+}
+
+/// The bytes a part's new content holds in memory (a streamed file none).
+fn mem_len(b: &Bytes) -> u64 {
+    match b {
+        Bytes::Mem(v) => v.len() as u64,
+        _ => 0,
     }
 }
 
@@ -315,6 +335,7 @@ impl<'h> Pkg<'h> {
     pub fn set(&mut self, name: &str, bytes: Vec<u8>) -> Result<(), String> {
         self.gen += 1;
         if let Some(a) = self.added.get_mut(name) {
+            self.held = self.held.saturating_sub(mem_len(a)) + bytes.len() as u64;
             *a = Bytes::Mem(bytes);
             return Ok(());
         }
@@ -331,6 +352,14 @@ impl<'h> Pkg<'h> {
         let Some(old) = old else {
             return Err(format!("{} was not loaded", q(name)));
         };
+        // Changed before: its earlier new bytes give way to these; first
+        // changed now: its old bytes are held too, for the undo.
+        if self.before.contains_key(name) {
+            self.held = self.held.saturating_sub(old.len() as u64);
+        } else {
+            self.held += old.len() as u64;
+        }
+        self.held += bytes.len() as u64;
         self.parts.insert(name.to_string(), Rc::from(bytes));
         self.before.entry(name.to_string()).or_insert(old);
         self.trim(CACHE_MAX);
@@ -341,14 +370,26 @@ impl<'h> Pkg<'h> {
     pub fn swap(&mut self, name: &str, with: Bytes) -> Result<(), String> {
         self.gen += 1;
         if let Some(a) = self.added.get_mut(name) {
+            self.held = self.held.saturating_sub(mem_len(a)) + mem_len(&with);
             *a = with;
             return Ok(());
         }
         if !self.has(name) {
             return Err(format!("{} is not in the deck", q(name)));
         }
-        self.swapped.insert(name.to_string(), with);
+        self.held += mem_len(&with);
+        if let Some(was) = self.swapped.insert(name.to_string(), with) {
+            self.held = self.held.saturating_sub(mem_len(&was));
+        }
         Ok(())
+    }
+
+    /// What the edit's changes hold in memory so far, in bytes: every
+    /// changed part's bytes as on disk and as they are now, and the parts
+    /// added in memory. It is what a call's memory grows with (`apply`
+    /// holds it to a budget).
+    pub fn changed_bytes(&self) -> u64 {
+        self.held
     }
 
     /// Add a part the package lacks. A name that was on disk (even removed
@@ -364,6 +405,7 @@ impl<'h> Pkg<'h> {
             ensure_rels_type(self, name)?;
         }
         self.gen += 1;
+        self.held += mem_len(&bytes);
         self.added.insert(name.to_string(), bytes);
         Ok(())
     }
@@ -377,9 +419,14 @@ impl<'h> Pkg<'h> {
             drop_override(self, name)?;
         }
         self.gen += 1;
-        if self.added.remove(name).is_none() {
-            self.removed.insert(name.to_string());
-            self.swapped.remove(name);
+        match self.added.remove(name) {
+            Some(b) => self.held = self.held.saturating_sub(mem_len(&b)),
+            None => {
+                self.removed.insert(name.to_string());
+                if let Some(b) = self.swapped.remove(name) {
+                    self.held = self.held.saturating_sub(mem_len(&b));
+                }
+            }
         }
         Ok(())
     }
@@ -466,6 +513,43 @@ impl<'h> Pkg<'h> {
             .map(|(n, b)| (n.clone(), b.clone()))
             .collect();
         c.removed = self.removed.iter().cloned().collect();
+        c
+    }
+
+    /// What the edit changes, moved out of the package: each changed part's
+    /// new bytes leave it as they go into the answer (`changes` copies
+    /// them, and for that moment holds them twice). What it changed from
+    /// stays (`before`, for the undo); nothing else may be asked of the
+    /// package's changed parts afterwards.
+    pub fn take_changes(&mut self) -> Changes {
+        let mut c = Changes::default();
+        let names: Vec<String> = self
+            .before
+            .keys()
+            .filter(|n| !self.removed.contains(*n))
+            .cloned()
+            .collect();
+        for name in names {
+            let same = match (self.parts.get(&name), self.before.get(&name)) {
+                (Some(new), Some(old)) => new == old,
+                _ => true,
+            };
+            if same {
+                continue;
+            }
+            // One part at a time: its Rc goes as its Vec is made.
+            if let Some(new) = self.parts.remove(&name) {
+                let v = new.to_vec();
+                drop(new);
+                c.replaced.push((name, Bytes::Mem(v)));
+            }
+        }
+        for (name, with) in std::mem::take(&mut self.swapped) {
+            c.replaced.push((name, with));
+        }
+        c.added = std::mem::take(&mut self.added).into_iter().collect();
+        c.removed = self.removed.iter().cloned().collect();
+        self.held = 0;
         c
     }
 
@@ -1625,6 +1709,14 @@ pub struct Cx<'a, 'h> {
     /// component is stopped at 5 s): `apply` then refuses the call in
     /// words instead of being cut off. None: no limit (tests).
     pub late: Option<&'a dyn Fn() -> bool>,
+    /// The deck a file of operations was planned against, when that is not
+    /// the version this session last looked at, and the deck now: an
+    /// operation whose target changed between them is left out, as one
+    /// whose target changed since the session's look is (`apply`).
+    pub planned: Option<(&'a Snapshot, &'a Snapshot)>,
+    /// The bytes the call's changes may hold (`Pkg::changed_bytes`); past
+    /// them `apply` refuses the call in words. None: no limit (tests).
+    pub budget: Option<u64>,
     /// One slide's model, its id and the (`restores`, `pkg.gen`) it was
     /// built at.
     model: Option<((u64, u64), u32, Option<Slide>)>,
@@ -1648,6 +1740,8 @@ impl<'a, 'h> Cx<'a, 'h> {
             seed,
             made: Vec::new(),
             late: None,
+            planned: None,
+            budget: None,
             model: None,
             morph_seen: None,
             #[cfg(test)]
@@ -2582,6 +2676,9 @@ pub enum End {
 pub struct Applied {
     /// One per operation, in order: its name and its end.
     pub ends: Vec<(String, End)>,
+    /// The operation that ran in place of the one sent, by its index (an
+    /// append moved after the last paragraph now): what a queued edit keeps.
+    pub ran: Vec<(usize, Value)>,
 }
 
 impl Applied {
@@ -2615,6 +2712,13 @@ pub fn check_ops(ops: &Value) -> Result<&Vec<Value>, String> {
             OPS_BYTES_MAX >> 10
         ));
     }
+    check_each(list)?;
+    Ok(list)
+}
+
+/// Each operation of a list names a known `op` with known keys (`create`
+/// only first); the refusal names the operation by its place in `list`.
+pub fn check_each(list: &[Value]) -> Result<(), String> {
     for (i, op) in list.iter().enumerate() {
         let name = op["op"].as_str().unwrap_or("");
         if name != "create" && op_fn(name).is_none() {
@@ -2630,7 +2734,49 @@ pub fn check_ops(ops: &Value) -> Result<&Vec<Value>, String> {
         }
         check_keys(op).map_err(|f| format!("operation {}: {}", i + 1, f.text()))?;
     }
-    Ok(list)
+    Ok(())
+}
+
+/// A reason to leave an operation out, found against the version a file of
+/// operations was planned from, in the words of a plan: what changed since
+/// the plan was made, not since the agent's look.
+pub fn as_planned(why: &str) -> String {
+    why.replace("since your last look", "since the plan was made")
+        .replace(
+            "is not in what you last read: deck_read, then send it again",
+            "is not in the deck the plan was made from: run the script again on the deck as it is",
+        )
+}
+
+/// Why `op` is left out, judged against `seen` (what was read or planned
+/// from) and `now`; `op_now`: a `set_text` to run instead (an append
+/// moved after the last paragraph now).
+fn left_out(
+    cx: &Cx,
+    name: &str,
+    op: &Value,
+    seen: &Snapshot,
+    now: &Snapshot,
+    op_now: &mut Option<Value>,
+) -> Option<String> {
+    let why = unseen(cx, op, seen).or_else(|| {
+        touches(cx, name, op, seen)
+            .iter()
+            .find_map(|t| conflict(seen, now, t))
+    });
+    match (why, name) {
+        (Some(why), _) => Some(why),
+        (None, "set_text") => match set_text_now(cx, op, seen) {
+            Ok(v) => {
+                if v.is_some() {
+                    *op_now = v;
+                }
+                None
+            }
+            Err(why) => Some(why),
+        },
+        _ => None,
+    }
 }
 
 /// Apply `ops` (after `check_ops`; a leading `create` is the tool's and is
@@ -2667,40 +2813,61 @@ pub fn apply(
             ));
         }
         let mut now_op = None;
-        if let Some((seen, now)) = changed {
-            let why = unseen(cx, op, seen).or_else(|| {
-                touches(cx, &name, op, seen)
-                    .iter()
-                    .find_map(|t| conflict(seen, now, t))
+        // Judged against the version a file was planned from (its paragraph
+        // numbers are that version's), or the session's own look, as every
+        // typed operation is (the tool gives one of them: both, for a test).
+        let planned = cx.planned;
+        let why = planned
+            .and_then(|(p, now)| left_out(cx, &name, op, p, now, &mut now_op))
+            .map(|w| as_planned(&w))
+            .or_else(|| {
+                let (seen, now) = changed?;
+                // An append already moved for the plan is not moved again.
+                let mut again = None;
+                let w = left_out(cx, &name, op, seen, now, &mut again);
+                if now_op.is_none() {
+                    now_op = again;
+                }
+                w
             });
-            let why = match (why, name.as_str()) {
-                (Some(why), _) => Some(why),
-                (None, "set_text") => match set_text_now(cx, op, seen) {
-                    Ok(v) => {
-                        now_op = v;
-                        None
-                    }
-                    Err(why) => Some(why),
-                },
-                _ => None,
-            };
-            if let Some(why) = why {
-                cx.made.push(None);
-                out.ends.push((name, End::Left(why)));
-                continue;
-            }
+        if let Some(why) = why {
+            cx.made.push(None);
+            out.ends.push((name, End::Left(why)));
+            continue;
         }
         let op = now_op.as_ref().unwrap_or(op);
+        let lenient = changed.is_some() || planned.is_some();
         // An operation that fails leaves the package as it was: kept only
         // when the call goes on after a failure (otherwise any failure
         // refuses the whole call, and nothing of it is written).
-        let keep = changed.is_some().then(|| cx.pkg.clone());
+        let keep = lenient.then(|| cx.pkg.clone());
         match run(cx, op) {
             Ok(done) => {
                 cx.made.push(done.made);
                 out.ends.push((name, End::Done(done)));
+                if let Some(v) = &now_op {
+                    out.ran.push((i, v.clone()));
+                }
+                // What a call holds grows with the parts it changes: past the
+                // budget it is refused before it holds more.
+                let held = cx.pkg.changed_bytes();
+                if let Some(max) = cx.budget.filter(|m| held > *m) {
+                    let name = &out.ends[i].0;
+                    // The budget alone is said: the total so far can round
+                    // to the same figure.
+                    return Err(format!(
+                        "operation {} ({name}): with it these changes rewrite more of the deck than one call may ({} at once in a deck this large): send them in two or more calls{}",
+                        i + 1,
+                        mib(max),
+                        match i {
+                            0 => String::new(),
+                            1 => " (the one before it fits in a call)".to_string(),
+                            n => format!(" (the {n} before it fit in one)"),
+                        }
+                    ));
+                }
             }
-            Err(Fail::Gone(why)) if changed.is_some() => {
+            Err(Fail::Gone(why)) if lenient => {
                 if let Some(keep) = keep {
                     cx.restore(keep);
                 }
