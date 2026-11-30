@@ -49,10 +49,79 @@ pub struct Zip {
     pub entries: Vec<Entry>,
     /// Lowercased name → index: part names compare without case (OPC).
     index: std::collections::HashMap<String, usize>,
+    /// Each part read is held to the directory's size and CRC-32: set for a
+    /// file read by range while others may write it (`Ranged`), so a part
+    /// of a newer version is never taken for one of the version listed.
+    pub verify: bool,
+}
+
+/// What a part that does not match its directory entry says (with
+/// `verify`): the file changed while it was read, or it is damaged.
+pub const MISMATCH: &str =
+    "does not match the package's directory (the file changed while it was read, or it is damaged)";
+
+/// What a local header's extra field takes, as most zips write it.
+const LOCAL_EXTRA_GUESS: u64 = 64;
+/// What one host read returns at most.
+pub const HOST_READ_MAX: usize = 8 << 20;
+
+/// A file read by range through `read(offset, cap)` (the host's ranged
+/// read of a workspace file): never held whole, only what is asked for.
+pub struct Ranged<'a> {
+    pub len: u64,
+    read: Box<dyn Fn(u64, u32) -> Result<Vec<u8>, String> + 'a>,
+    /// Host reads made.
+    pub calls: std::cell::Cell<usize>,
+}
+
+impl<'a> Ranged<'a> {
+    pub fn new(
+        len: u64,
+        read: Box<dyn Fn(u64, u32) -> Result<Vec<u8>, String> + 'a>,
+    ) -> Ranged<'a> {
+        Ranged {
+            len,
+            read,
+            calls: Default::default(),
+        }
+    }
+
+    fn fetch(&self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+        let mut out: Vec<u8> = Vec::new();
+        while out.len() < len {
+            let want = (len - out.len()).min(HOST_READ_MAX) as u32;
+            self.calls.set(self.calls.get() + 1);
+            let got = (self.read)(offset + out.len() as u64, want)?;
+            if got.is_empty() {
+                break;
+            }
+            if out.is_empty() && got.len() >= len {
+                return Ok(got);
+            }
+            out.reserve_exact(got.len());
+            out.extend_from_slice(&got);
+        }
+        Ok(out)
+    }
+}
+
+impl Source for Ranged<'_> {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+        let end = offset.saturating_add(len as u64).min(self.len);
+        self.fetch(offset, end.saturating_sub(offset) as usize)
+    }
 }
 
 /// An XML part larger than this is not an XML part an agent wrote.
-pub const PART_MAX: u64 = 32 << 20;
+/// (A part is read whole and inflated, stored and inflated at once: 12 MiB
+/// of each, the most XML an edit loads in all, in a component of 64.)
+pub const PART_MAX: u64 = 12 << 20;
+/// A package's directory, at most: 20,000 entries of usual names take
+/// about 2 MiB.
+pub const DIRECTORY_MAX: u64 = 4 << 20;
 const ENTRIES_MAX: usize = 20_000;
 
 fn u16le(b: &[u8], at: usize) -> u16 {
@@ -88,7 +157,14 @@ impl Zip {
         if count == 0xffff || cd_off == 0xffff_ffff {
             return Err("a zip64 package (over 4 GiB or 65,535 parts) is not supported".into());
         }
-        if count > ENTRIES_MAX || cd_off + cd_size > len {
+        // A directory is read whole: never more than its entries can need
+        // (a record and three names of at most 65,535 bytes each) or than
+        // `DIRECTORY_MAX`, whatever the end record says.
+        if count > ENTRIES_MAX
+            || cd_off + cd_size > len
+            || cd_size > count as u64 * (46 + 3 * 65_535)
+            || cd_size > DIRECTORY_MAX
+        {
             return Err("the package's directory is damaged".into());
         }
         let cd = src.read(cd_off, cd_size as usize)?;
@@ -129,7 +205,11 @@ impl Zip {
         for (i, e) in entries.iter().enumerate() {
             index.entry(e.name.to_lowercase()).or_insert(i);
         }
-        Ok(Zip { entries, index })
+        Ok(Zip {
+            entries,
+            index,
+            verify: false,
+        })
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -168,14 +248,25 @@ impl Zip {
         })
     }
 
+    /// The entry's stored bytes. Its local header and data come in one read
+    /// when the header's name and extra field are as long as is usual (a
+    /// file read by range costs one host call a part, never two).
     fn stored(&self, src: &dyn Source, e: &Entry) -> Result<Vec<u8>, String> {
         let name = &e.name;
-        let head = src.read(e.local, 30)?;
-        if head.len() < 30 || head[..4] != [0x50, 0x4b, 0x03, 0x04] {
+        let guess = 30 + e.name.len() as u64 + LOCAL_EXTRA_GUESS;
+        let want = (guess + e.compressed).min(src.len().saturating_sub(e.local));
+        let mut got = src.read(e.local, want as usize)?;
+        if got.len() < 30 || got[..4] != [0x50, 0x4b, 0x03, 0x04] {
             return Err(format!("{name}: damaged local header"));
         }
-        let data_at = e.local + 30 + u16le(&head, 26) as u64 + u16le(&head, 28) as u64;
-        let raw = src.read(data_at, e.compressed as usize)?;
+        let skip = 30 + u16le(&got, 26) as u64 + u16le(&got, 28) as u64;
+        if skip + e.compressed <= got.len() as u64 {
+            got.truncate((skip + e.compressed) as usize);
+            got.drain(..skip as usize);
+            return Ok(got);
+        }
+        drop(got);
+        let raw = src.read(e.local + skip, e.compressed as usize)?;
         if raw.len() as u64 != e.compressed {
             return Err(format!("{name}: cut short"));
         }
@@ -190,13 +281,28 @@ impl Zip {
         if e.size > PART_MAX || e.compressed > PART_MAX {
             return Err(format!("{name} is over {} MiB", PART_MAX >> 20));
         }
-        let raw = self.stored(src, e)?;
-        match e.method {
-            0 => Ok(raw),
-            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(&raw, e.size as usize + 1)
-                .map_err(|err| format!("{name}: can't inflate ({err:?})")),
-            m => Err(format!("{name}: compression method {m} is not supported")),
+        let raw = self.stored(src, e);
+        if self.verify && raw.is_err() {
+            return Err(format!("{name} {MISMATCH}"));
         }
+        let raw = raw?;
+        let out = match e.method {
+            0 => Ok(raw),
+            8 => {
+                let out =
+                    miniz_oxide::inflate::decompress_to_vec_with_limit(&raw, e.size as usize + 1);
+                drop(raw);
+                match out {
+                    Err(_) if self.verify => return Err(format!("{name} {MISMATCH}")),
+                    o => o.map_err(|err| format!("{name}: can't inflate ({err:?})")),
+                }
+            }
+            m => Err(format!("{name}: compression method {m} is not supported")),
+        }?;
+        if self.verify && (out.len() as u64 != e.size || crc32(&out) != e.crc) {
+            return Err(format!("{name} {MISMATCH}"));
+        }
+        Ok(out)
     }
 
     pub fn read_text(&self, src: &dyn Source, name: &str) -> Result<String, String> {
@@ -400,5 +506,42 @@ mod tests {
         assert_eq!(z.read(&p, "PPT/a.xml").unwrap(), b"a");
         assert_eq!(z.entry("ppt/A.xml").unwrap().name, "ppt/A.xml");
         assert!(z.entry("ppt/b.xml").is_none());
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    /// An end record that claims a directory as large as the file is
+    /// refused before the directory is read.
+    #[test]
+    fn a_directory_larger_than_its_entries_need_is_refused_unread() {
+        let mut w = Writer::new();
+        w.stored("a.xml", b"<a/>").unwrap();
+        let mut z = w.finish();
+        let len = z.len();
+        // Pad the file and point the directory at all of it.
+        let mut big = vec![0u8; 6 << 20];
+        big.extend_from_slice(&z[..len - 22]);
+        let mut tail = z.split_off(len - 22);
+        let total = (big.len() + 22) as u32;
+        tail[12..16].copy_from_slice(&(total - 22).to_le_bytes());
+        tail[16..20].copy_from_slice(&0u32.to_le_bytes());
+        big.extend_from_slice(&tail);
+        let reads = std::cell::Cell::new(0usize);
+        struct Counted<'a>(&'a [u8], &'a std::cell::Cell<usize>);
+        impl Source for Counted<'_> {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+                self.1.set(self.1.get().max(len));
+                Source::read(self.0, offset, len)
+            }
+        }
+        let e = Zip::open(&Counted(&big, &reads)).err().unwrap();
+        assert_eq!(e, "the package's directory is damaged");
+        assert!(reads.get() <= 65_557, "{}", reads.get());
     }
 }

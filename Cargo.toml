@@ -42,3 +42,10 @@ lto = true
 strip = true
 codegen-units = 1
 opt-level = "s"
+
+# Tests read decks of a real long talk's size (src/large_tests.rs): the XML
+# parser and the inflater optimised keep them to seconds in a debug build.
+[profile.dev.package.roxmltree]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3

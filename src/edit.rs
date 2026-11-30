@@ -13,8 +13,10 @@ pub mod link;
 pub mod shapes;
 pub mod slides;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use chimaera_plugin_api::serde_json::Value;
 use roxmltree::{Document, Node};
@@ -75,16 +77,63 @@ impl Changes {
     }
 }
 
+/// Where a package's parts are read from while it is edited: the file on
+/// disk, at the version the edit started from.
+pub trait Load {
+    /// A part's bytes, whole; Err in words (the file changed meanwhile:
+    /// `CHANGED`).
+    fn load(&self, name: &str) -> Result<Vec<u8>, String>;
+}
+
+/// What a part load says when the file is no longer the version the edit
+/// started from.
+pub const CHANGED: &str = "the file changed while it was read";
+
+/// `CHANGED`, naming the part that did not match the version listed.
+pub fn changed_at(part: &str) -> String {
+    format!("{CHANGED} ({part})")
+}
+
+/// Whether a load's error is `CHANGED` (with or without its part).
+pub fn is_changed(e: &str) -> bool {
+    e.starts_with(CHANGED)
+}
+
+/// The part a `changed_at` error names.
+pub fn changed_part(e: &str) -> Option<&str> {
+    e.strip_prefix(CHANGED)?
+        .trim()
+        .strip_prefix('(')?
+        .strip_suffix(')')
+}
+
+/// Clean parts a package keeps loaded besides those it changed: they are
+/// read again when evicted (`Pkg::trim`).
+pub const CACHE_MAX: usize = 4 << 20;
+
 /// A package being edited: every part's name as on disk, the XML parts
-/// loaded, and what the edit changes so far.
+/// read so far, and what the edit changes so far. A package made with
+/// `new` holds every XML part; one made with `lazy` reads a part from its
+/// `Load` when an operation or the reader first asks for it, so an edit
+/// holds the parts it touches, not the deck.
 #[derive(Debug, Clone, Default)]
-pub struct Pkg {
+pub struct Pkg<'h> {
     /// Every part of the package on disk.
     pub listed: BTreeMap<String, Listed>,
-    /// The loaded parts as they are now (XML, relationships, content types).
-    parts: BTreeMap<String, Vec<u8>>,
+    /// Loaded parts as they are now: all of them (`new`), or those this
+    /// edit changed (`lazy`).
+    parts: BTreeMap<String, Rc<[u8]>>,
+    /// Clean parts read from `src` (`lazy`), with when each was last asked
+    /// for. Entries are dropped only through `&mut self` (`trim`, a change):
+    /// `bytes` hands out slices of them for as long as `self` is borrowed.
+    cache: RefCell<Cache>,
+    tick: std::cell::Cell<u64>,
+    src: Src<'h>,
+    /// The first load that failed: the edit's answer says it, not an
+    /// operation's "is not in the deck".
+    failed: RefCell<Option<String>>,
     /// A changed loaded part as it was on disk.
-    before: BTreeMap<String, Vec<u8>>,
+    before: BTreeMap<String, Rc<[u8]>>,
     /// Parts the package on disk lacks.
     added: BTreeMap<String, Bytes>,
     /// Parts on disk replaced by a streamed file (a picture).
@@ -92,6 +141,22 @@ pub struct Pkg {
     removed: BTreeSet<String>,
     /// Counts changes: a model built at one count is stale at another.
     pub gen: u64,
+}
+
+/// Clean parts read, with when each was last asked for.
+type Cache = BTreeMap<String, (Rc<[u8]>, u64)>;
+
+#[derive(Clone, Default)]
+struct Src<'h>(Option<Rc<dyn Load + 'h>>);
+
+impl std::fmt::Debug for Src<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Src(lazy)"
+        } else {
+            "Src(none)"
+        })
+    }
 }
 
 /// A part the edit loads: XML, relationships, the content types.
@@ -114,14 +179,28 @@ fn lower(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-impl Pkg {
+impl<'h> Pkg<'h> {
     /// A package from its part list and the parts that were loaded.
-    pub fn new(listed: BTreeMap<String, Listed>, parts: BTreeMap<String, Vec<u8>>) -> Pkg {
+    pub fn new(listed: BTreeMap<String, Listed>, parts: BTreeMap<String, Vec<u8>>) -> Pkg<'h> {
         Pkg {
             listed,
-            parts,
+            parts: parts.into_iter().map(|(n, b)| (n, Rc::from(b))).collect(),
             ..Pkg::default()
         }
+    }
+
+    /// A package whose XML parts are read from `src` as they are asked for.
+    pub fn lazy(listed: BTreeMap<String, Listed>, src: Rc<dyn Load + 'h>) -> Pkg<'h> {
+        Pkg {
+            listed,
+            src: Src(Some(src)),
+            ..Pkg::default()
+        }
+    }
+
+    /// The first part that could not be read, and why.
+    pub fn failed(&self) -> Option<String> {
+        self.failed.borrow().clone()
     }
 
     /// The part exists now.
@@ -130,16 +209,78 @@ impl Pkg {
             || self.added.contains_key(name)
     }
 
-    /// A loaded (or added in memory) part's bytes as they are now.
-    pub fn bytes(&self, name: &str) -> Option<&[u8]> {
+    /// A clean part from the cache, or read now and kept there.
+    fn cached(&self, name: &str) -> Option<&[u8]> {
+        let src = self.src.0.as_ref()?;
+        if !loaded_kind(name) || !self.listed.contains_key(name) || self.removed.contains(name) {
+            return None;
+        }
+        let t = self.tick.get() + 1;
+        self.tick.set(t);
+        let mut cache = self.cache.borrow_mut();
+        if !cache.contains_key(name) {
+            match src.load(name) {
+                Ok(b) => {
+                    cache.insert(name.to_string(), (Rc::from(b), t));
+                }
+                Err(e) => {
+                    self.failed.borrow_mut().get_or_insert(e);
+                    return None;
+                }
+            }
+        }
+        let e = cache.get_mut(name)?;
+        e.1 = t;
+        let p: *const [u8] = &*e.0;
+        // SAFETY: the bytes live in the `Rc`'s allocation, which does not
+        // move when the map does. An entry leaves the cache (and its
+        // allocation may be freed) only in methods taking `&mut self`, so
+        // no slice handed out here outlives it.
+        Some(unsafe { &*p })
+    }
+
+    /// A clean part read for the reader alone: from what is loaded, else
+    /// from `src` without keeping it (a whole-deck read holds one slide's
+    /// XML at a time).
+    fn passing(&self, name: &str) -> Option<std::borrow::Cow<'_, [u8]>> {
+        if let Some(b) = self.bytes_loaded(name) {
+            return Some(std::borrow::Cow::Borrowed(b));
+        }
+        let src = self.src.0.as_ref()?;
+        if !loaded_kind(name) || !self.has(name) || self.added.contains_key(name) {
+            return None;
+        }
+        match src.load(name) {
+            Ok(b) => Some(std::borrow::Cow::Owned(b)),
+            Err(e) => {
+                self.failed.borrow_mut().get_or_insert(e);
+                None
+            }
+        }
+    }
+
+    /// What is in memory now, without reading.
+    fn bytes_loaded(&self, name: &str) -> Option<&[u8]> {
         if self.removed.contains(name) {
             return None;
         }
         match self.added.get(name) {
-            Some(Bytes::Mem(b)) => Some(b),
-            Some(_) => None,
-            None => self.parts.get(name).map(Vec::as_slice),
+            Some(Bytes::Mem(b)) => return Some(b),
+            Some(_) => return None,
+            None => {}
         }
+        if let Some(b) = self.parts.get(name) {
+            return Some(b);
+        }
+        let cache = self.cache.borrow();
+        let p: *const [u8] = &*cache.get(name)?.0;
+        // SAFETY: as in `cached`.
+        Some(unsafe { &*p })
+    }
+
+    /// A loaded (or added in memory) part's bytes as they are now.
+    pub fn bytes(&self, name: &str) -> Option<&[u8]> {
+        self.bytes_loaded(name).or_else(|| self.cached(name))
     }
 
     /// A loaded part as text.
@@ -148,6 +289,26 @@ impl Pkg {
             .bytes(name)
             .ok_or_else(|| format!("{} is not in the deck", q(name)))?;
         std::str::from_utf8(b).map_err(|_| format!("{} is not UTF-8", q(name)))
+    }
+
+    /// Clean parts dropped from memory, least recently asked for first,
+    /// until at most `max` bytes of them stay. They are read again when
+    /// asked for.
+    pub fn trim(&mut self, max: usize) {
+        let cache = self.cache.get_mut();
+        let mut held: usize = cache.values().map(|(b, _)| b.len()).sum();
+        while held > max {
+            let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(n, _)| n.clone())
+            else {
+                break;
+            };
+            if let Some((b, _)) = cache.remove(&oldest) {
+                held -= b.len();
+            }
+        }
     }
 
     /// Replace a part's content (a loaded part, or one added in this edit).
@@ -160,13 +321,20 @@ impl Pkg {
         if !self.has(name) {
             return Err(format!("{} is not in the deck", q(name)));
         }
-        if let Some(old) = self.parts.insert(name.to_string(), bytes) {
-            self.before.entry(name.to_string()).or_insert(old);
-            Ok(())
-        } else {
-            self.parts.remove(name);
-            Err(format!("{} was not loaded", q(name)))
-        }
+        let old = match self.parts.remove(name) {
+            Some(old) => Some(old),
+            None => {
+                let _ = self.cached(name);
+                self.cache.get_mut().remove(name).map(|(b, _)| b)
+            }
+        };
+        let Some(old) = old else {
+            return Err(format!("{} was not loaded", q(name)));
+        };
+        self.parts.insert(name.to_string(), Rc::from(bytes));
+        self.before.entry(name.to_string()).or_insert(old);
+        self.trim(CACHE_MAX);
+        Ok(())
     }
 
     /// Replace a part on disk by a streamed file (a picture's bytes).
@@ -254,7 +422,7 @@ impl Pkg {
 
     /// A changed part as it was on disk (None: unchanged or new).
     pub fn before(&self, name: &str) -> Option<&[u8]> {
-        self.before.get(name).map(Vec::as_slice)
+        self.before.get(name).map(|b| &**b)
     }
 
     /// How many parts this edit streams from files (added, or replacing
@@ -284,7 +452,7 @@ impl Pkg {
             }
             match self.parts.get(name) {
                 Some(new) if new != old => {
-                    c.replaced.push((name.clone(), Bytes::Mem(new.clone())));
+                    c.replaced.push((name.clone(), Bytes::Mem(new.to_vec())));
                 }
                 _ => {}
             }
@@ -302,21 +470,14 @@ impl Pkg {
     }
 
     /// The deck as the reader sees it now (loaded parts only: the reader
-    /// needs no media).
+    /// needs no media). A lazy package reads each clean part it lacks and
+    /// lets it go (`Passing`).
     pub fn deck(&self) -> Result<Deck, String> {
-        let mut w = zip::Writer::new();
-        for name in self.names() {
-            // An added binary part (a copied workbook) is no reader's business.
-            if !loaded_kind(name) {
-                continue;
-            }
-            if let Some(b) = self.bytes(name) {
-                w.stored(name, b)?;
-            }
+        let mut deck = pptx::read_parts(&Passing(self));
+        if let Some(e) = self.failed() {
+            deck = Err(e);
         }
-        let bytes = w.finish();
-        let z = zip::Zip::open(&bytes)?;
-        let mut deck = pptx::read(&z, &bytes)?;
+        let mut deck = deck?;
         // A picture's image is not loaded: its stamp is the part list's, as
         // the file on disk has it (none for one this edit replaced or added).
         for sh in deck.slides.iter_mut().flat_map(|s| s.shapes.iter_mut()) {
@@ -325,6 +486,26 @@ impl Pkg {
             }
         }
         Ok(deck)
+    }
+
+    /// The deck a slide at a time, as `deck` gives each (`pptx::read_each`),
+    /// its pictures stamped; a lazy package holds one clean slide at a time.
+    pub fn each_slide(
+        &self,
+        each: &mut dyn FnMut(&Deck, Slide) -> Result<(), String>,
+    ) -> Result<Deck, String> {
+        let shell = pptx::read_each(&Passing(self), &mut |d, mut s| {
+            for sh in s.shapes.iter_mut() {
+                if let Some(name) = &sh.guard.image {
+                    sh.guard.image_stamp = self.stamp_of(name);
+                }
+            }
+            each(d, s)
+        });
+        match self.failed() {
+            Some(e) => Err(e),
+            None => shell,
+        }
     }
 
     /// One slide as `deck` gives it, read with its layout, master and
@@ -356,10 +537,10 @@ impl Pkg {
     }
 }
 
-/// The package's loaded parts as `deck` hands them to the reader through
-/// a zip: a name looked up exactly, then without case; over
-/// `zip::PART_MAX` refused; media not there (`Pkg::slide` stamps them).
-impl pptx::Parts for Pkg {
+/// The package's loaded parts as the reader takes them (`pptx::Parts`):
+/// a name looked up exactly, then without case; over `zip::PART_MAX`
+/// refused; media not there (`Pkg::slide` stamps them).
+impl pptx::Parts for Pkg<'_> {
     fn text(&self, name: &str) -> Result<std::borrow::Cow<'_, str>, String> {
         let b = self
             .loaded(name)
@@ -373,25 +554,102 @@ impl pptx::Parts for Pkg {
     }
 
     fn stamp(&self, name: &str) -> Option<(u64, u32)> {
-        self.loaded(name).map(|b| (b.len() as u64, zip::crc32(b)))
+        self.part_stamp(name)
     }
 
     fn size(&self, name: &str) -> Option<u64> {
-        self.loaded(name).map(|b| b.len() as u64)
+        let n = self.loaded_name(name)?;
+        match self.bytes_loaded(&n) {
+            Some(b) => Some(b.len() as u64),
+            None => self.listed.get(&n).map(|l| l.size),
+        }
     }
 }
 
-impl Pkg {
-    /// A loaded part's bytes as `deck`'s zip finds them: by its exact
-    /// name, else by its name without case.
+/// A package's parts for a whole-deck read: as `Pkg`'s, but a clean part
+/// not in memory is read and let go, never kept.
+pub struct Passing<'p, 'h>(pub &'p Pkg<'h>);
+
+impl pptx::Parts for Passing<'_, '_> {
+    fn text(&self, name: &str) -> Result<std::borrow::Cow<'_, str>, String> {
+        let p = self.0;
+        let n = p
+            .loaded_name(name)
+            .ok_or_else(|| format!("the package has no {name}"))?;
+        if p.listed.get(&n).is_some_and(|l| l.size > zip::PART_MAX) && p.bytes_loaded(&n).is_none()
+        {
+            return Err(format!("{name} is over {} MiB", zip::PART_MAX >> 20));
+        }
+        let b = p
+            .passing(&n)
+            .ok_or_else(|| format!("the package has no {name}"))?;
+        if b.len() as u64 > zip::PART_MAX {
+            return Err(format!("{name} is over {} MiB", zip::PART_MAX >> 20));
+        }
+        match b {
+            std::borrow::Cow::Borrowed(b) => std::str::from_utf8(b)
+                .map(std::borrow::Cow::Borrowed)
+                .map_err(|_| format!("{name} is not UTF-8 text")),
+            std::borrow::Cow::Owned(v) => String::from_utf8(v)
+                .map(std::borrow::Cow::Owned)
+                .map_err(|_| format!("{name} is not UTF-8 text")),
+        }
+    }
+
+    fn stamp(&self, name: &str) -> Option<(u64, u32)> {
+        self.0.part_stamp(name)
+    }
+
+    fn size(&self, name: &str) -> Option<u64> {
+        pptx::Parts::size(self.0, name)
+    }
+}
+
+impl Pkg<'_> {
+    /// The name a loaded-kind part has in the package now, looked up as
+    /// the reader looks it up: exactly, else without case.
+    fn loaded_name(&self, name: &str) -> Option<String> {
+        let exists = |n: &str| loaded_kind(n) && self.has(n) && self.present(n);
+        if exists(name) {
+            return Some(name.to_string());
+        }
+        let want = lower(name);
+        self.names()
+            .find(|n| lower(n) == want && exists(n))
+            .cloned()
+    }
+
+    /// The part has bytes the reader can get: in memory, or on disk to
+    /// read (an added part streamed from a file has none).
+    fn present(&self, name: &str) -> bool {
+        match self.added.get(name) {
+            Some(Bytes::Mem(_)) => true,
+            Some(_) => false,
+            None => {
+                self.parts.contains_key(name)
+                    || self.cache.borrow().contains_key(name)
+                    || (self.src.0.is_some() && self.listed.contains_key(name))
+            }
+        }
+    }
+
+    /// A loaded part's bytes as the reader finds them: by its exact name,
+    /// else by its name without case.
     fn loaded(&self, name: &str) -> Option<&[u8]> {
-        let get = |n: &str| self.bytes(n).filter(|_| loaded_kind(n));
-        get(name).or_else(|| {
-            let want = lower(name);
-            self.names()
-                .find(|n| lower(n) == want && loaded_kind(n) && self.bytes(n).is_some())
-                .and_then(|n| get(n))
-        })
+        let n = self.loaded_name(name)?;
+        self.bytes(&n)
+    }
+
+    /// A loaded-kind part's size and CRC-32 now: the part list's while
+    /// the edit has not changed it (what its bytes would give), else its
+    /// bytes'.
+    fn part_stamp(&self, name: &str) -> Option<(u64, u32)> {
+        let n = self.loaded_name(name)?;
+        let untouched = !self.before.contains_key(&n) && !self.added.contains_key(&n);
+        match (untouched, self.listed.get(&n)) {
+            (true, Some(l)) if self.src.0.is_some() => Some((l.size, l.crc)),
+            _ => self.bytes(&n).map(|b| (b.len() as u64, zip::crc32(b))),
+        }
     }
 }
 
@@ -1356,8 +1614,8 @@ impl Done {
 
 /// What operations work in: the package, files, and what earlier
 /// operations of the call made.
-pub struct Cx<'a> {
-    pub pkg: &'a mut Pkg,
+pub struct Cx<'a, 'h> {
+    pub pkg: &'a mut Pkg<'h>,
     pub files: &'a dyn Files,
     /// Randomness for new creation ids (from the clock; not a secret).
     pub seed: u64,
@@ -1382,8 +1640,8 @@ pub struct Cx<'a> {
     restores: u64,
 }
 
-impl<'a> Cx<'a> {
-    pub fn new(pkg: &'a mut Pkg, files: &'a dyn Files, seed: u64) -> Cx<'a> {
+impl<'a, 'h> Cx<'a, 'h> {
+    pub fn new(pkg: &'a mut Pkg<'h>, files: &'a dyn Files, seed: u64) -> Cx<'a, 'h> {
         Cx {
             pkg,
             files,
@@ -1426,8 +1684,14 @@ impl<'a> Cx<'a> {
     }
 
     /// The package put back as it was before an operation that failed.
-    fn restore(&mut self, keep: Pkg) {
+    fn restore(&mut self, keep: Pkg<'h>) {
+        // A part that could not be read during the operation decides the
+        // call's answer: it outlives the rollback.
+        let failed = self.pkg.failed();
         *self.pkg = keep;
+        if let Some(f) = failed {
+            self.pkg.failed.borrow_mut().get_or_insert(f);
+        }
         self.restores += 1;
         self.model = None;
         self.morph_seen = None;
@@ -2576,6 +2840,37 @@ fn set_timeline(cx: &mut Cx, a: &Value) -> Result<Done, Fail> {
 }
 
 #[cfg(test)]
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    struct Broken;
+    impl Load for Broken {
+        fn load(&self, name: &str) -> Result<Vec<u8>, String> {
+            Err(changed_at(name))
+        }
+    }
+
+    /// An operation rolled back after a part could not be read leaves the
+    /// failure for the call's answer.
+    #[test]
+    fn a_failed_read_outlives_the_rollback() {
+        let listed: BTreeMap<String, Listed> = [(
+            "ppt/slides/slide1.xml".to_string(),
+            Listed { size: 10, crc: 1 },
+        )]
+        .into();
+        let mut pkg = Pkg::lazy(listed, std::rc::Rc::new(Broken));
+        let mut cx = Cx::new(&mut pkg, &NoFiles, 1);
+        let keep = cx.pkg.clone();
+        assert!(cx.pkg.bytes("ppt/slides/slide1.xml").is_none());
+        cx.restore(keep);
+        let f = cx.pkg.failed().unwrap();
+        assert!(is_changed(&f), "{f}");
+        assert_eq!(changed_part(&f), Some("ppt/slides/slide1.xml"));
+    }
+}
+
 pub mod testkit {
     //! A package from a deck file, and back to bytes, for the lanes' tests.
     use super::*;
@@ -2587,7 +2882,7 @@ pub mod testkit {
     }
 
     /// A deck file's bytes as a package.
-    pub fn pkg_of(bytes: &[u8]) -> Pkg {
+    pub fn pkg_of(bytes: &[u8]) -> Pkg<'static> {
         let bytes = &bytes.to_vec();
         let z = zip::Zip::open(bytes).unwrap();
         let mut listed = BTreeMap::new();

@@ -16,8 +16,8 @@ use chimaera_plugin_api::{
 };
 
 use crate::edit::{self, Applied, Bytes, Changes, End, Listed, Made, Pkg};
+use crate::outline::{self, View};
 pub use crate::picture::host::Prep;
-use crate::pptx::Deck;
 use crate::queue::{self, Entry, Kept, Queue, Undo};
 use crate::snapshot::{self, Snapshot};
 use crate::{read, themes, zip};
@@ -25,6 +25,7 @@ use crate::{read, themes, zip};
 /// Bytes asked of one `package_read` (the host clamps to 8 MiB).
 const READ_CAP: u32 = 8 << 20;
 /// Names asked of one `package_read`.
+#[cfg(test)]
 const NAMES_MAX: usize = 64;
 /// Slides whose timeline one answer prints.
 const TIMELINES_MAX: usize = 8;
@@ -199,7 +200,7 @@ impl Host for CxHost<'_> {
 }
 
 /// The looks, as the snapshot bookkeeping sees them, through `Host`.
-struct Looks<'a>(&'a dyn Host);
+pub(crate) struct Looks<'a>(pub &'a dyn Host);
 
 impl snapshot::Store for Looks<'_> {
     fn read(&self, f: &str) -> Option<Vec<u8>> {
@@ -233,7 +234,7 @@ impl snapshot::Store for Looks<'_> {
 /// How the call's operations are applied: `edit::apply` in the plugin, a
 /// stand-in in tests.
 pub type ApplyFn<'f> = &'f dyn Fn(
-    &mut edit::Cx<'_>,
+    &mut edit::Cx<'_, '_>,
     &[Value],
     Option<(&Snapshot, &Snapshot)>,
 ) -> Result<Applied, String>;
@@ -292,9 +293,10 @@ pub fn tool_path(args: &Value) -> Result<String, String> {
 
 // ---- reading the package ----
 
-/// A package read whole (its XML), at one sha256 and stamp.
-pub struct Loaded {
-    pub pkg: Pkg,
+/// A package at one sha256 and stamp: its part list, and its XML parts
+/// read as they are asked for (`Pkg::lazy`).
+pub struct Loaded<'h> {
+    pub pkg: Pkg<'h>,
     pub sha: String,
     /// `size:mtime`, as the other tools stamp a deck.
     pub stamp: String,
@@ -350,13 +352,41 @@ fn read_part(
     }
 }
 
-/// The package's XML at one version; None when the file changed while it
-/// was read.
+/// The deck's parts read by range from the workspace file (the host's
+/// ranged read, a window at a time), each held to the part list the host
+/// gave with the file's sha256: a part of any other version is refused
+/// (`edit::CHANGED`), so an edit never mixes two versions.
+struct DeckParts<'h> {
+    src: zip::Ranged<'h>,
+    zip: zip::Zip,
+}
+
+impl edit::Load for DeckParts<'_> {
+    fn load(&self, name: &str) -> Result<Vec<u8>, String> {
+        let e = self
+            .zip
+            .entry(name)
+            .ok_or_else(|| format!("{} is not in the deck", edit::q(name)))?;
+        if e.size > edit::XML_MAX {
+            return Err(format!("{name} is over {}", mib(edit::XML_MAX)));
+        }
+        self.zip.read(&self.src, name).map_err(|e| {
+            if e.contains(zip::MISMATCH) {
+                edit::changed_at(name)
+            } else {
+                e
+            }
+        })
+    }
+}
+
+/// The package at one version, its XML read as it is asked for; None when
+/// the file changed while its list was read.
 #[allow(clippy::type_complexity)]
-fn read_package(
-    h: &dyn Host,
+fn read_package<'h>(
+    h: &'h dyn Host,
     path: &str,
-) -> Result<Option<(Pkg, String, Vec<(String, u64, u32)>)>, String> {
+) -> Result<Option<(Pkg<'h>, String, Vec<(String, u64, u32)>)>, String> {
     let view = h.package_read(path, &[], 0, 0)?;
     let sha = view.sha256.clone();
     let list: Vec<(String, u64, u32)> = view
@@ -364,12 +394,12 @@ fn read_package(
         .iter()
         .map(|p| (p.name.clone(), p.size, p.crc32))
         .collect();
-    let wanted: Vec<(&str, u64)> = list
+    drop(view);
+    let total: u64 = list
         .iter()
         .filter(|(n, _, _)| loads(n))
-        .map(|(n, s, _)| (n.as_str(), *s))
-        .collect();
-    let total: u64 = wanted.iter().map(|(_, s)| *s).sum();
+        .map(|(_, s, _)| *s)
+        .sum();
     if total > edit::XML_MAX {
         return Err(format!(
             "{path} has {} of XML: too large to edit here (at most {})",
@@ -377,49 +407,7 @@ fn read_package(
             mib(edit::XML_MAX)
         ));
     }
-    let mut parts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut batches: Vec<Vec<&str>> = Vec::new();
-    let (mut cur, mut size): (Vec<&str>, u64) = (Vec::new(), 0);
-    for (name, s) in &wanted {
-        if !cur.is_empty() && (cur.len() >= NAMES_MAX || size + s > u64::from(READ_CAP)) {
-            batches.push(std::mem::take(&mut cur));
-            size = 0;
-        }
-        cur.push(name);
-        size += s;
-    }
-    if !cur.is_empty() {
-        batches.push(cur);
-    }
-    let mut read_total: u64 = 0;
-    for names in batches {
-        let v = h.package_read(path, &names, 0, READ_CAP)?;
-        if v.sha256 != sha {
-            return Ok(None);
-        }
-        for (i, name) in names.iter().enumerate() {
-            let Some(d) = v.data.get(i).filter(|d| d.name == *name) else {
-                return Err(format!("{name} could not be read"));
-            };
-            let bytes = if d.truncated {
-                match read_part(h, path, name, &sha, d.bytes.clone(), edit::XML_MAX)? {
-                    Some(b) => b,
-                    None => return Ok(None),
-                }
-            } else {
-                d.bytes.clone()
-            };
-            read_total += bytes.len() as u64;
-            if read_total > edit::XML_MAX {
-                return Err(format!(
-                    "{path} has over {} of XML: too large to edit here",
-                    mib(edit::XML_MAX)
-                ));
-            }
-            parts.insert(name.to_string(), bytes);
-        }
-    }
-    let listed = list
+    let listed: BTreeMap<String, Listed> = list
         .iter()
         .map(|(n, size, crc)| {
             (
@@ -431,11 +419,43 @@ fn read_package(
             )
         })
         .collect();
-    Ok(Some((Pkg::new(listed, parts), sha, list)))
+    let Some((len, _, _)) = h.stat(path).ok() else {
+        return Ok(None);
+    };
+    let file = path.to_string();
+    let src = zip::Ranged::new(len, Box::new(move |at, cap| h.read_at(&file, at, cap)));
+    let mut z = match zip::Zip::open(&src) {
+        Ok(z) => z,
+        // A file the host reads as a package reads as a zip by range,
+        // unless it changed meanwhile.
+        Err(e) => {
+            return match h.package_read(path, &[], 0, 0) {
+                Ok(v) if v.sha256 == sha => Err(format!("{path}: {e}")),
+                _ => Ok(None),
+            }
+        }
+    };
+    z.verify = true;
+    // The directory read by range is the one listed with the sha256.
+    let same = z.entries.len() == listed.len()
+        && z.entries.iter().all(|e| {
+            listed
+                .get(&e.name)
+                .is_some_and(|l| l.size == e.size && l.crc == e.crc)
+        });
+    if !same {
+        return Ok(None);
+    }
+    let parts = DeckParts { src, zip: z };
+    Ok(Some((
+        Pkg::lazy(listed, std::rc::Rc::new(parts)),
+        sha,
+        list,
+    )))
 }
 
 /// The package at one version (read again once when it changed meanwhile).
-pub fn load(h: &dyn Host, path: &str) -> Result<Loaded, String> {
+pub fn load<'h>(h: &'h dyn Host, path: &str) -> Result<Loaded<'h>, String> {
     for _ in 0..2 {
         let before = stamp_of(h, path);
         let Some((pkg, sha, list)) = read_package(h, path)? else {
@@ -457,7 +477,7 @@ pub fn load(h: &dyn Host, path: &str) -> Result<Loaded, String> {
 }
 
 /// A package from a deck file's bytes (a curated theme).
-pub fn pkg_of_zip(bytes: &[u8]) -> Result<Pkg, String> {
+pub fn pkg_of_zip(bytes: &[u8]) -> Result<Pkg<'static>, String> {
     let src = bytes.to_vec();
     let z = zip::Zip::open(&src)?;
     let mut listed = BTreeMap::new();
@@ -593,6 +613,10 @@ fn picture_ops(h: &dyn Host, ops: &[Value]) -> Vec<Value> {
             let Ok(tint) = crate::svgshapes::tint_arg(op) else {
                 return op.clone();
             };
+            // Refused in words by the operation: no fallback to make.
+            if crate::svgshapes::too_large(&WorkspaceFiles(h), &file) {
+                return Value::Null;
+            }
             match crate::svgshapes::read_svg(&WorkspaceFiles(h), &file) {
                 Ok(svg) if crate::svgshapes::surely_shapes(&svg, frame, tint.as_ref()) => {
                     Value::Null
@@ -605,31 +629,85 @@ fn picture_ops(h: &dyn Host, ops: &[Value]) -> Vec<Value> {
 
 // ---- after the operations ----
 
+/// The slides whose timeline an answer prints (`body`): those the
+/// operations changed, the first `TIMELINES_MAX`.
+fn timeline_ids(applied: &Applied) -> Vec<u32> {
+    let mut ids: Vec<u32> = Vec::new();
+    for (_, end) in &applied.ends {
+        if let End::Done(d) = end {
+            for id in &d.timelines {
+                if !ids.contains(id) {
+                    ids.push(*id);
+                }
+            }
+        }
+    }
+    ids.truncate(TIMELINES_MAX);
+    ids
+}
+
+/// The deck before the operations, read slide by slide; the answer when it
+/// does not read (`lead` before it).
+fn view_before(pkg: &Pkg, stamp: &str, path: &str, lead: &str) -> Result<View, String> {
+    outline::view(pkg, stamp, &[]).map_err(|e| {
+        if edit::is_changed(&e) {
+            e
+        } else {
+            format!("{lead}Nothing was written: {path} does not read as a deck ({e})")
+        }
+    })
+}
+
+/// A part of the version the edit started from did not match its listed
+/// size and CRC-32 on a second read too. When the host still lists that
+/// version, the file did not change: the part itself is damaged.
+fn damaged(h: &dyn Host, path: &str, sha: &str, e: &str) -> Option<String> {
+    let part = edit::changed_part(e)?;
+    let v = h.package_read(path, &[], 0, 0).ok()?;
+    (v.sha256 == sha).then(|| {
+        format!(
+            "Nothing was written: {} in {path} is damaged (its CRC-32 does not match its contents), so deck_edit can't read it. Opening the deck in PowerPoint and saving it repairs it; then read it again (deck_read) and send your changes again.",
+            edit::q(part)
+        )
+    })
+}
+
+/// The answer for a file that changed while it was read, twice.
+fn keeps_changing(h: &dyn Host, path: &str, sha: &str, e: &str) -> String {
+    damaged(h, path, sha, e).unwrap_or_else(|| {
+        format!("{path}: the file keeps changing; nothing was written. Read it again (deck_read) and send your changes again.")
+    })
+}
+
+fn later_or_damaged(h: &dyn Host, path: &str, sha: &str, e: &str) -> One {
+    match damaged(h, path, sha, e) {
+        Some(why) => One::Failed(why),
+        None => One::Later(WAIT_CHANGING),
+    }
+}
+
 /// The edited package reads back: the deck, or why not.
-fn self_check(pkg: &Pkg, before: &Deck, applied: &Applied) -> Result<Deck, String> {
-    let after = pkg.deck()?;
+fn self_check(
+    pkg: &Pkg,
+    stamp: &str,
+    before: &[outline::Outline],
+    applied: &Applied,
+) -> Result<View, String> {
+    let after = outline::view(pkg, stamp, &timeline_ids(applied))?;
     for (_, end) in &applied.ends {
         let End::Done(d) = end else { continue };
         match d.made {
-            Some(Made::Slide(id)) if !after.slides.iter().any(|s| s.id == id) => {
+            Some(Made::Slide(id)) if after.slide(id).is_none() => {
                 return Err(format!("slide {id} is not in it"));
             }
-            Some(Made::Shape { slide, id })
-                if !after
-                    .slides
-                    .iter()
-                    .any(|s| s.id == slide && s.shapes.iter().any(|sh| sh.id == id)) =>
-            {
+            Some(Made::Shape { slide, id }) if !after.has_shape(slide, id) => {
                 return Err(format!("slide {slide} #{id} is not in it"));
             }
             _ => {}
         }
     }
     for s in &after.slides {
-        let was_read = before
-            .slides
-            .iter()
-            .any(|b| b.id == s.id && b.unread.is_none());
+        let was_read = before.iter().any(|b| b.id == s.id && b.unread.is_none());
         if let (Some(why), true) = (&s.unread, was_read) {
             return Err(format!("slide {} no longer reads: {why}", s.id));
         }
@@ -657,12 +735,12 @@ fn changed_parts(c: &Changes) -> Vec<String> {
 /// those of them that have clicks by id with `builds` (click by click), when
 /// they are few enough for one answer each; else the whole deck. An edit
 /// of speaker notes alone changes no picture and gets no line (`visible`).
-fn look_line(path: &str, parts: &[String], after: Option<&Deck>) -> String {
+fn look_line(path: &str, parts: &[String], after: Option<&View>) -> String {
     let rels = |part: &str| match part.rsplit_once('/') {
         Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
         None => format!("_rels/{part}.rels"),
     };
-    let changed: Vec<&crate::pptx::Slide> = after
+    let changed: Vec<&outline::Outline> = after
         .map(|d| {
             d.slides
                 .iter()
@@ -684,12 +762,12 @@ fn look_line(path: &str, parts: &[String], after: Option<&Deck>) -> String {
     } else {
         let built: Vec<String> = changed
             .iter()
-            .filter(|s| s.timeline.clicks() > 0)
+            .filter(|s| s.clicks > 0)
             .map(|s| format!("id:{}", s.id))
             .collect();
         let plain: Vec<String> = changed
             .iter()
-            .filter(|s| s.timeline.clicks() == 0)
+            .filter(|s| s.clicks == 0)
             .map(|s| s.n.to_string())
             .collect();
         if built.is_empty() || built.len() > crate::builds::SLIDES_MAX {
@@ -736,7 +814,7 @@ struct Body {
 
 /// `queued`: the edit is not written yet; timelines are as it will leave
 /// them once applied.
-fn body(applied: &Applied, after: &Deck, queued: bool, path: &str) -> Body {
+fn body(applied: &Applied, after: &View, queued: bool, path: &str) -> Body {
     let mut b = Body {
         text: String::new(),
         done: Vec::new(),
@@ -770,19 +848,19 @@ fn body(applied: &Applied, after: &Deck, queued: bool, path: &str) -> Body {
         }
     }
     for id in timelines.iter().take(TIMELINES_MAX) {
-        let Some(s) = after.slides.iter().find(|s| s.id == *id) else {
+        let Some(s) = after.slide(*id) else {
             continue;
         };
         let when = if queued { "once applied" } else { "now" };
         b.text.push_str(&format!("Slide {id}'s timeline {when}:\n"));
-        let lines = read::timeline_lines(s);
+        let lines = s.lines.clone().unwrap_or_default();
         if lines.is_empty() {
             b.text.push_str("  (no animation)\n");
         }
         for l in lines {
             b.text.push_str(&format!("  {l}\n"));
         }
-        let clicks = s.timeline.clicks();
+        let clicks = s.clicks;
         if clicks > 0 {
             // The last click's reference: the slide fully built; the others
             // differ only in the number. The call that renders the clicks is
@@ -869,13 +947,15 @@ fn record_look(h: &dyn Host, path: &str, snap: &Snapshot, sha: Option<&str>) -> 
 
 /// The look after this session's own write: kept only when the file is
 /// still the one written.
-fn record_written(h: &dyn Host, path: &str, after: &Deck, new: &str) {
+fn record_written(h: &dyn Host, path: &str, after: View, new: &str) {
     let Some(stamp) = stamp_of(h, path) else {
         return;
     };
     match h.package_read(path, &[], 0, 0) {
         Ok(v) if v.sha256 == new => {
-            record_look(h, path, &Snapshot::of(after, &stamp), Some(new));
+            let mut snap = after.snap;
+            snap.stamp = stamp;
+            record_look(h, path, &snap, Some(new));
         }
         _ => {}
     }
@@ -928,6 +1008,14 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         let sha = s.sha.clone()?;
         Some((s, sha))
     }) else {
+        // The last look found too many shapes to keep track of: reading
+        // again would not change that.
+        if let Some((shapes, bytes)) = snapshot::too_large(&Looks(h), session.as_deref(), path) {
+            return Answer::Error(format!(
+                "Nothing was written: deck_edit can't change {path}: {}. To change it: split it into smaller decks, or ask the person to make the change in PowerPoint.",
+                snapshot::too_large_words(shapes, bytes)
+            ));
+        }
         return Answer::Error(format!(
             "deck_edit changes a deck you have read: call deck_read {{\"path\": \"{path}\"}} first"
         ));
@@ -953,27 +1041,51 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
     } else {
         (0, String::new())
     };
+    let seen_at = seen.at;
+    let mut seen_snap = Some(seen.snap);
     let mut block = String::new();
     for attempt in 0..2 {
         let loaded = match load(h, path) {
             Ok(l) => l,
             Err(e) => return Answer::Error(format!("{block}Nothing was written. {e}")),
         };
-        let mut pkg = loaded.pkg;
-        let before = match pkg.deck() {
-            Ok(d) => d,
-            Err(e) => {
+        let changed = seen_sha != loaded.sha;
+        // What the agent saw is compared only with a file that changed
+        // since: otherwise it is let go before the deck is read.
+        if !changed {
+            seen_snap = None;
+        } else if seen_snap.is_none() {
+            seen_snap = snapshot::seen(&Looks(h), session.as_deref(), path).map(|s| s.snap);
+        }
+        let seen_now = match (changed, seen_snap.as_ref()) {
+            (true, None) => {
                 return Answer::Error(format!(
-                    "{block}Nothing was written: {path} does not read as a deck ({e})"
+                    "{block}deck_edit changes a deck you have read: call deck_read {{\"path\": \"{path}\"}} first"
                 ))
             }
+            (_, s) => s,
         };
-        let now = Snapshot::of(&before, &loaded.stamp);
-        let changed = seen_sha != loaded.sha;
-        block = if changed {
-            snapshot::block(&seen.snap, &now, &ago(h.now_ms(), seen.at)).unwrap_or_default()
-        } else {
-            String::new()
+        let mut pkg = loaded.pkg;
+        let before = match view_before(&pkg, &loaded.stamp, path, &block) {
+            Ok(v) => v,
+            Err(e) if edit::is_changed(&e) && attempt == 0 => continue,
+            Err(e) if edit::is_changed(&e) => {
+                return Answer::Error(format!(
+                    "{block}{}",
+                    keeps_changing(h, path, &loaded.sha, &e)
+                ))
+            }
+            Err(e) => return Answer::Error(e),
+        };
+        let View {
+            snap: now,
+            slides: before,
+        } = before;
+        block = match seen_now {
+            Some(seen) => {
+                snapshot::block(seen, &now, &ago(h.now_ms(), seen_at)).unwrap_or_default()
+            }
+            None => String::new(),
         };
         // The agent has been told what changed: that is its look now.
         let told = |h: &dyn Host| {
@@ -983,7 +1095,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
         };
         // Another deck under the same path: nothing the agent read of it
         // addresses what is there now.
-        if changed && replaced(&seen.snap, &now) {
+        if seen_now.is_some_and(|seen| replaced(seen, &now)) {
             record_look(h, path, &now, Some(&loaded.sha));
             return Answer::Error(format!("{block}Nothing was written: {}.", no_longer(path)));
         }
@@ -1000,7 +1112,21 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
             let late = || h.now_ms().saturating_sub(from) > APPLY_BUDGET_MS;
             let mut cx = edit::Cx::new(&mut pkg, &files, from);
             cx.late = Some(&late);
-            apply(&mut cx, &ops, changed.then_some((&seen.snap, &now)))
+            apply(&mut cx, &ops, seen_now.map(|seen| (seen, &now)))
+        };
+        // A part that could not be read decides the answer, not what an
+        // operation made of its absence.
+        let applied = match pkg.failed() {
+            Some(e) if edit::is_changed(&e) && attempt == 0 => continue,
+            Some(e) if edit::is_changed(&e) => {
+                told(h);
+                return Answer::Error(format!(
+                    "{block}{}",
+                    keeps_changing(h, path, &loaded.sha, &e)
+                ));
+            }
+            Some(e) => Err(e),
+            None => applied,
         };
         let applied = match applied {
             Ok(a) => a,
@@ -1009,8 +1135,17 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                 return Answer::Error(format!("{block}Nothing was written. {e}"));
             }
         };
-        let after = match self_check(&pkg, &before, &applied) {
+        pkg.trim(0);
+        let after = match self_check(&pkg, &loaded.stamp, &before, &applied) {
             Ok(d) => d,
+            Err(e) if edit::is_changed(&e) && attempt == 0 => continue,
+            Err(e) if edit::is_changed(&e) => {
+                told(h);
+                return Answer::Error(format!(
+                    "{block}{}",
+                    keeps_changing(h, path, &loaded.sha, &e)
+                ));
+            }
             Err(e) => {
                 told(h);
                 return Answer::Error(format!(
@@ -1018,6 +1153,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                 ));
             }
         };
+        drop(before);
         let b = body(&applied, &after, false, path);
         let n = b.done.len();
         if dry {
@@ -1088,7 +1224,7 @@ fn edit_call(h: &dyn Host, path: &str, args: &Value, apply: ApplyFn) -> Answer {
                         format!("(No undo for this edit: {why}.)\n")
                     }
                 };
-                record_written(h, path, &after, &new);
+                record_written(h, path, after, &new);
                 return Answer::Text(format!(
                     "{block}{path}: {} written.\n{}{undo_line}{look}",
                     queue::changes(n),
@@ -1256,7 +1392,7 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
             }
         }
     }
-    let before = match pkg.deck() {
+    let before = match outline::view(&pkg, "", &[]) {
         Ok(d) => d,
         Err(e) => {
             return Answer::Error(format!("Nothing was written: {label} does not read ({e})"))
@@ -1279,11 +1415,15 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
         cx.late = Some(&late);
         apply(&mut cx, ops, None)
     };
+    let applied = match pkg.failed() {
+        Some(e) => Err(e),
+        None => applied,
+    };
     let applied = match applied {
         Ok(a) => a,
         Err(e) => return Answer::Error(format!("Nothing was written. {e}")),
     };
-    let after = match self_check(&pkg, &before, &applied) {
+    let after = match self_check(&pkg, "", &before.slides, &applied) {
         Ok(d) => d,
         Err(e) => {
             return Answer::Error(format!(
@@ -1312,7 +1452,7 @@ fn create(h: &dyn Host, path: &str, ops: &[Value], dry: bool, apply: ApplyFn) ->
     );
     match h.package_write(path, Some(&from), None, &edit) {
         Ok(WriteOutcome::Written(new)) => {
-            record_written(h, path, &after, &new);
+            record_written(h, path, after, &new);
             Answer::Text(format!(
                 "{path}: a new deck from {label}, {} written.\n{}{look}",
                 queue::changes(n),
@@ -1593,8 +1733,8 @@ fn undo(h: &dyn Host, path: &str) -> Answer {
             };
             match load(h, path) {
                 Ok(l) if l.sha == new => {
-                    if let Ok(d) = l.pkg.deck() {
-                        record_look(h, path, &Snapshot::of(&d, &l.stamp), Some(&new));
+                    if let Ok(v) = outline::view(&l.pkg, &l.stamp, &[]) {
+                        record_look(h, path, &v.snap, Some(&new));
                     }
                 }
                 _ => t.push_str("(The file changed right after; read it again.)\n"),
@@ -1878,11 +2018,16 @@ fn replay_one(
             Err(e) => return One::Failed(e),
         };
         let mut pkg = loaded.pkg;
-        let before = match pkg.deck() {
-            Ok(d) => d,
+        let before = match outline::view(&pkg, &loaded.stamp, &[]) {
+            Ok(v) => v,
+            Err(e) if edit::is_changed(&e) && attempt == 0 => continue,
+            Err(e) if edit::is_changed(&e) => return later_or_damaged(h, path, &loaded.sha, &e),
             Err(e) => return One::Failed(format!("{path} does not read as a deck ({e})")),
         };
-        let now = Snapshot::of(&before, &loaded.stamp);
+        let View {
+            snap: now,
+            slides: before,
+        } = before;
         if replaced(base, &now) {
             return One::Failed(no_longer(path));
         }
@@ -1901,17 +2046,27 @@ fn replay_one(
             cx.late = Some(&late);
             apply(&mut cx, &entry.ops, Some((base, &now)))
         };
+        let applied = match pkg.failed() {
+            Some(e) if edit::is_changed(&e) && attempt == 0 => continue,
+            Some(e) if edit::is_changed(&e) => return later_or_damaged(h, path, &loaded.sha, &e),
+            Some(e) => Err(e),
+            None => applied,
+        };
         let applied = match applied {
             Ok(a) => a,
             Err(e) => return One::Failed(e),
         };
-        let after = match self_check(&pkg, &before, &applied) {
+        pkg.trim(0);
+        let after = match self_check(&pkg, &loaded.stamp, &before, &applied) {
             Ok(d) => d,
+            Err(e) if edit::is_changed(&e) && attempt == 0 => continue,
+            Err(e) if edit::is_changed(&e) => return later_or_damaged(h, path, &loaded.sha, &e),
             Err(e) => return One::Failed(format!("the result did not read back: {e}")),
         };
+        drop(before);
         let b = body(&applied, &after, false, path);
         let changes = pkg.changes();
-        let after_snap = Box::new(Snapshot::of(&after, &loaded.stamp));
+        let after_snap = Box::new(after.snap);
         if changes.is_empty() {
             return One::Written {
                 done: b.done,
@@ -2508,6 +2663,15 @@ mod tests {
         write_ms: Cell<u64>,
     }
 
+    /// A deck's file as a zip of its parts, stored.
+    fn zip_of(f: &File) -> Vec<u8> {
+        let mut w = zip::Writer::new();
+        for (n, b) in &f.parts {
+            w.stored(n, b).unwrap();
+        }
+        w.finish()
+    }
+
     fn unzip(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
         let src = bytes.to_vec();
         let z = zip::Zip::open(&src).unwrap();
@@ -2598,10 +2762,15 @@ mod tests {
             }
             let files = self.files.borrow();
             let f = files.get(path).ok_or(format!("{path}: no such file"))?;
-            let size = f.parts.iter().map(|(_, b)| b.len() as u64).sum();
-            Ok((size, f.mtime, false))
+            Ok((zip_of(f).len() as u64, f.mtime, false))
         }
         fn read_at(&self, path: &str, offset: u64, cap: u32) -> Result<Vec<u8>, String> {
+            // A deck is read by range as the zip it is on disk.
+            if let Some(f) = self.files.borrow().get(path) {
+                let b = zip_of(f);
+                let from = (offset as usize).min(b.len());
+                return Ok(b[from..(from + cap as usize).min(b.len())].to_vec());
+            }
             let ws = self.ws.borrow();
             let (b, _) = ws.get(path).ok_or(format!("{path}: no such file"))?;
             let from = (offset as usize).min(b.len());
@@ -2860,7 +3029,7 @@ mod tests {
     /// `hide_slide` changes nothing, `duplicate_slide` claims a slide that
     /// is not there, `z_order` fails.
     fn fake_apply(
-        cx: &mut edit::Cx<'_>,
+        cx: &mut edit::Cx<'_, '_>,
         ops: &[Value],
         changed: Option<(&Snapshot, &Snapshot)>,
     ) -> Result<Applied, String> {
@@ -3214,7 +3383,7 @@ mod tests {
         let four: Vec<String> = deck.slides.iter().map(|s| s.part.clone()).collect();
         assert!(four.len() > crate::builds::SLIDES_MAX);
         assert_eq!(
-            look_line("d.pptx", &four, Some(&deck)),
+            look_line("d.pptx", &four, Some(&View::of_deck(&deck))),
             format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\", \"slides\": \"1,2,3,4\"}}{END}")
         );
         // Slide 1 without clicks, slides 2 to 4 with.
@@ -3226,16 +3395,16 @@ mod tests {
         let id = |n: usize| deck.slides[n].id;
         // A plain slide, found by its relationships part: by position.
         assert_eq!(
-            look_line("a \"b\".pptx", &[rels(0)], Some(&deck)),
+            look_line("a \"b\".pptx", &[rels(0)], Some(&View::of_deck(&deck))),
             format!("Not rendered since this change: render_slides {{\"path\": \"a \\\"b\\\".pptx\", \"slides\": \"1\"}}{END}")
         );
         // A slide with clicks: click by click, by id.
         assert_eq!(
-            look_line("d.pptx", &[part(1)], Some(&deck)),
+            look_line("d.pptx", &[part(1)], Some(&View::of_deck(&deck))),
             format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\", \"builds\": \"id:{}\"}} (click by click){END}", id(1))
         );
         // Both kinds: both calls, one line.
-        let both = look_line("d.pptx", &[part(0), part(2)], Some(&deck));
+        let both = look_line("d.pptx", &[part(0), part(2)], Some(&View::of_deck(&deck)));
         assert_eq!(
             both,
             format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\", \"slides\": \"1\"}}, render_slides {{\"path\": \"d.pptx\", \"builds\": \"id:{}\"}} (click by click){END}", id(2))
@@ -3243,7 +3412,11 @@ mod tests {
         assert_eq!(both.lines().count(), 1);
         // No slide's own part (an order change), or no deck (an undo): the deck.
         for t in [
-            look_line("d.pptx", &["ppt/presentation.xml".into()], Some(&deck)),
+            look_line(
+                "d.pptx",
+                &["ppt/presentation.xml".into()],
+                Some(&View::of_deck(&deck)),
+            ),
             look_line("d.pptx", &[], None),
         ] {
             assert_eq!(
@@ -3259,10 +3432,12 @@ mod tests {
         let (p1, p2) = (part(0), part(2));
         deck.slides[1].hidden = true;
         assert_eq!(
-            look_line("d.pptx", &[p2], Some(&deck)),
+            look_line("d.pptx", &[p2], Some(&View::of_deck(&deck))),
             format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\"}}{END}")
         );
-        assert!(look_line("d.pptx", &[p1], Some(&deck)).contains("\"slides\": \"1\""));
+        assert!(
+            look_line("d.pptx", &[p1], Some(&View::of_deck(&deck))).contains("\"slides\": \"1\"")
+        );
         // Speaker notes change no picture; anything else does.
         let ran = |names: &[&str]| Applied {
             ends: names
@@ -3282,7 +3457,7 @@ mod tests {
         let every: Vec<String> = wide.slides.iter().map(|s| s.part.clone()).collect();
         assert!(every.len() > LOOK_MAX);
         assert_eq!(
-            look_line("d.pptx", &every, Some(&wide)),
+            look_line("d.pptx", &every, Some(&View::of_deck(&wide))),
             format!("Not rendered since this change: render_slides {{\"path\": \"d.pptx\"}}{END}")
         );
     }
@@ -3897,7 +4072,7 @@ mod tests {
             .collect()
     }
 
-    fn file_deck(f: &Fake) -> Deck {
+    fn file_deck(f: &Fake) -> crate::pptx::Deck {
         load(f, PATH).unwrap().pkg.deck().unwrap()
     }
 
@@ -4224,7 +4399,7 @@ mod tests {
     }
 
     fn cut_off(
-        _: &mut edit::Cx<'_>,
+        _: &mut edit::Cx<'_, '_>,
         _: &[Value],
         _: Option<(&Snapshot, &Snapshot)>,
     ) -> Result<Applied, String> {
