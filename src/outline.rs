@@ -70,9 +70,18 @@ impl View {
 pub fn view(pkg: &Pkg, stamp: &str, timelines: &[u32]) -> Result<View, String> {
     let mut snaps = Vec::new();
     let mut slides = Vec::new();
+    // The look's bound, held on the deck in hand too: a deck that grew
+    // since the agent read it, or that this edit makes larger, is not
+    // snapshotted whole (the call holds this snapshot beside the look's
+    // and the one after the edit). Err(`snapshot::OVER`).
+    let mut weight = crate::snapshot::Weight::default();
     pkg.each_slide(&mut |_, s| {
         if snaps.len() < crate::snapshot::SLIDES_MAX {
-            snaps.push(SlideSnap::of(&s));
+            let ss = SlideSnap::of(&s);
+            if !weight.add(&ss) {
+                return Err(crate::snapshot::OVER.to_string());
+            }
+            snaps.push(ss);
         }
         slides.push(Outline {
             id: s.id,
