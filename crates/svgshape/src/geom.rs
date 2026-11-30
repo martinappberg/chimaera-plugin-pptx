@@ -573,6 +573,102 @@ impl Region {
     }
 }
 
+/// Crossings between a figure's edges a boolean of them may meet: each is a
+/// vertex of its result (and some hundred bytes while it is made).
+pub const CROSSINGS_MAX: usize = 20_000;
+/// Pairs of edges tested to count them, at most: past this the rings are
+/// taken to cross too often.
+const PAIR_TESTS_MAX: usize = 30_000_000;
+/// Places in the grid the edges are sorted into, at most.
+const GRID_ENTRIES_MAX: usize = 4_000_000;
+
+/// The rings' edges (each ring closed) cross each other more than
+/// `CROSSINGS_MAX` times, or too many pairs would be tested to know. Edges
+/// that meet at a ring's vertex do not count; a pair may count once in each
+/// grid cell both pass through (never fewer than it crosses).
+pub fn crosses_too_often(rings: &[Ring]) -> bool {
+    let mut edges: Vec<(Pt, Pt, u32, u32, u32)> = Vec::new();
+    let mut bbox = BBox::of(
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for (r, ring) in rings.iter().enumerate() {
+        let k = ring.len();
+        if k < 2 {
+            continue;
+        }
+        for i in 0..k {
+            let (a, b) = (ring[i], ring[(i + 1) % k]);
+            bbox.add(a);
+            edges.push((a, b, r as u32, i as u32, k as u32));
+        }
+    }
+    let n = edges.len();
+    if n < 4 || bbox.is_empty() {
+        return false;
+    }
+    let side = ((n as f64).sqrt() / 2.0).clamp(1.0, 128.0) as usize;
+    let (w, h) = (bbox.w().max(1e-9), bbox.h().max(1e-9));
+    let cell = |p: f64, lo: f64, span: f64| -> usize {
+        (((p - lo) / span * side as f64) as usize).min(side - 1)
+    };
+    let mut grid: Vec<Vec<u32>> = vec![Vec::new(); side * side];
+    let mut entries = 0usize;
+    for (e, (a, b, ..)) in edges.iter().enumerate() {
+        let (cx0, cx1) = {
+            let (u, v) = (cell(a[0], bbox.x0, w), cell(b[0], bbox.x0, w));
+            (u.min(v), u.max(v))
+        };
+        let (cy0, cy1) = {
+            let (u, v) = (cell(a[1], bbox.y0, h), cell(b[1], bbox.y0, h));
+            (u.min(v), u.max(v))
+        };
+        entries += (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
+        if entries > GRID_ENTRIES_MAX {
+            return true;
+        }
+        for y in cy0..=cy1 {
+            for x in cx0..=cx1 {
+                grid[y * side + x].push(e as u32);
+            }
+        }
+    }
+    let orient =
+        |p: Pt, q: Pt, r: Pt| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+    let meet = |e: &(Pt, Pt, u32, u32, u32), f: &(Pt, Pt, u32, u32, u32)| -> bool {
+        // Neighbours on one ring share a vertex.
+        if e.2 == f.2 {
+            let (i, j, k) = (e.3, f.3, e.4);
+            if (i + 1) % k == j || (j + 1) % k == i {
+                return false;
+            }
+        }
+        let (d1, d2) = (orient(e.0, e.1, f.0), orient(e.0, e.1, f.1));
+        let (d3, d4) = (orient(f.0, f.1, e.0), orient(f.0, f.1, e.1));
+        d1 * d2 < 0.0 && d3 * d4 < 0.0
+    };
+    let (mut crossings, mut tests) = (0usize, 0usize);
+    for c in &grid {
+        for (x, &a) in c.iter().enumerate() {
+            for &b in &c[x + 1..] {
+                tests += 1;
+                if tests > PAIR_TESTS_MAX {
+                    return true;
+                }
+                if meet(&edges[a as usize], &edges[b as usize]) {
+                    crossings += 1;
+                    if crossings > CROSSINGS_MAX {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Whether two areas are the same to the precision geometry is cut with.
 pub fn same_area(a: f64, b: f64, bbox: &BBox, tol: f64) -> bool {
     // A sliver one tolerance wide along the box's perimeter is no difference.
@@ -600,6 +696,30 @@ pub fn stroke_outline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ring that zigzags across itself is too much to cut; a ring of as
+    /// many points that does not cross itself is not.
+    #[test]
+    fn a_path_crossing_itself_everywhere_is_too_much_to_cut() {
+        let mut x = 7u64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as f64
+        };
+        let zigzag: Ring = (0..1_200).map(|_| [next(800), next(600)]).collect();
+        assert!(crosses_too_often(&[zigzag]));
+        let circle: Ring = (0..40_000)
+            .map(|i| {
+                let a = i as f64 / 40_000.0 * std::f64::consts::TAU;
+                [400.0 + 300.0 * a.cos(), 300.0 + 200.0 * a.sin()]
+            })
+            .collect();
+        assert!(!crosses_too_often(&[circle]));
+        let few: Ring = (0..60).map(|_| [next(800), next(600)]).collect();
+        assert!(!crosses_too_often(&[few]));
+    }
 
     #[test]
     fn matrices_compose_and_invert() {

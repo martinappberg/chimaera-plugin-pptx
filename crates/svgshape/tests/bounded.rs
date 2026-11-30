@@ -147,3 +147,42 @@ fn a_stroke_outline_of_too_many_dashes_is_not_made() {
     );
     assert!(peak < 48 * MIB, "{} MiB", peak / MIB);
 }
+
+/// A path of `n` straight segments between scattered points: nearly every
+/// pair of its segments crosses.
+fn zigzag(n: usize) -> String {
+    let mut x = 12_345u64;
+    let mut next = |m: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % m
+    };
+    let mut d = String::from("M10 10");
+    for _ in 0..n {
+        d.push_str(&format!(" L{} {}", next(100), next(100)));
+    }
+    d.push('Z');
+    d
+}
+
+#[test]
+fn a_path_that_crosses_itself_everywhere_is_not_cut() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // 9 KB of source: its fill rule, and its stroke drawn as an outline,
+    // each took over 60 MiB before crossings were counted (the stroke 130).
+    let d = zigzag(1_200);
+    assert!(d.len() < 12_000);
+    for body in [
+        format!(r#"<path d="{d}" fill="red"/>"#),
+        format!(r#"<path d="{d}" fill="none" stroke="black" transform="scale(1 0.5)"/>"#),
+        format!(
+            r#"<clipPath id="c"><circle cx="50" cy="50" r="30"/></clipPath><path clip-path="url(#c)" d="{d}" fill="red" stroke="black"/>"#
+        ),
+    ] {
+        let (peak, c) = peak_of(&svg(&body));
+        let said: Vec<&String> = c.report.approx.keys().chain(c.report.warn.keys()).collect();
+        assert!(said.iter().any(|k| k.contains("too large")), "{said:?}");
+        assert!(peak < 8 * MIB, "{} MiB", peak / MIB);
+    }
+}

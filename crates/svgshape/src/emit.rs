@@ -919,14 +919,19 @@ pub(crate) fn wrap(cx: &mut Ctx, kids: Vec<Item>, name: &str, auto: bool) -> Ite
 
 // ---- clips and masks ----
 
-/// The subpaths as rings; None past `budget` points, before more are made.
+/// The subpaths as rings; None past `budget` points, before more are made,
+/// and None for rings whose edges cross each other more than
+/// `geom::CROSSINGS_MAX` times: every boolean of them (a fill rule, a clip,
+/// a stroke's outline) makes a vertex at each crossing, and a path that
+/// zigzags across itself has a crossing for nearly every pair of its
+/// edges (one of 1,200 points took 130 MiB). Each caller says such a path
+/// is too large to cut, as it says of one with too many points.
 fn rings_of(segs: &[Seg], tol: f64, budget: usize) -> Option<Vec<Ring>> {
-    Some(
-        flatten(segs, tol, budget)?
-            .into_iter()
-            .map(|p| p.pts)
-            .collect(),
-    )
+    let rings: Vec<Ring> = flatten(segs, tol, budget)?
+        .into_iter()
+        .map(|p| p.pts)
+        .collect();
+    (!crate::geom::crosses_too_often(&rings)).then_some(rings)
 }
 
 fn rule_of(f: Option<&usvg::Fill>) -> Rule {

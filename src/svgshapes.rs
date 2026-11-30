@@ -27,8 +27,15 @@ use crate::pptx::Rect;
 use crate::read::excerpt;
 use crate::timing::label;
 
-/// An SVG read whole into the component, at most.
-pub const SVG_MAX: u64 = 8 << 20;
+/// An SVG read whole into the component and converted to shapes, at most;
+/// a larger one is kept a picture. Converting takes ten to thirteen times
+/// the SVG (one of 4 MiB took 53 MiB, near the component's 64), and an SVG
+/// this large is all but always over the rule's 800 objects anyway.
+pub const SVG_MAX: u64 = 1 << 20;
+
+fn mib(n: u64) -> String {
+    format!("{:.1} MiB", n as f64 / f64::from(1u32 << 20))
+}
 /// Pictures embedded in one SVG, held in memory for the write, at most.
 pub const MEDIA_MAX: usize = 8 << 20;
 /// One read through the host.
@@ -51,10 +58,10 @@ pub fn read_svg(files: &dyn edit::Files, file: &str) -> Result<String, Fail> {
     }
     if size > SVG_MAX {
         return Err(Fail::Bad(format!(
-            "{} is {} MiB: an SVG placed as shapes is at most {} MiB; place it as a picture (leave out `as`)",
+            "{} is {}: an SVG placed as shapes is at most {}; place it as a picture (leave out `as`)",
             label(file),
-            size >> 20,
-            SVG_MAX >> 20
+            mib(size),
+            mib(SVG_MAX)
         )));
     }
     let mut bytes: Vec<u8> = Vec::with_capacity(size as usize);
@@ -82,9 +89,9 @@ pub fn too_large(files: &dyn edit::Files, file: &str) -> Option<String> {
     let (size, _) = files.stat(file).ok()?;
     (size > SVG_MAX).then(|| {
         format!(
-            "the SVG is {} MiB, more than the {} MiB read as shapes",
-            size >> 20,
-            SVG_MAX >> 20
+            "the SVG is {}, more than the {} read as shapes",
+            mib(size),
+            mib(SVG_MAX)
         )
     })
 }
